@@ -107,6 +107,29 @@ describe('toMessagesInput', () => {
     expect(userContent.every(b => b.type === 'tool_result')).toBe(true);
   });
 
+  it('moves content after tool results into its own user message', async () => {
+    const entries: ConversationEntry[] = [
+      { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'Do stuff' }] },
+      {
+        kind: 'message', role: 'assistant', parts: [
+          { kind: 'toolCall', callId: 'tc1', name: 'fn1', args: '{}' },
+          { kind: 'toolCall', callId: 'tc2', name: 'fn2', args: '{}' },
+        ], reasoning: undefined,
+      },
+      { kind: 'toolResult', callId: 'tc1', payload: 'result1', requiresFollowUp: true },
+      { kind: 'toolResult', callId: 'tc2', payload: 'result2', requiresFollowUp: true },
+      { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'new chat message' }] },
+      { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'late-binding prompt' }] },
+    ];
+    const { messages } = await toMessagesInput(entries);
+    expect(messages.map(m => m.role)).toEqual(['user', 'assistant', 'user', 'user']);
+    expect((messages[2]!.content as MessagesToolResultBlock[]).map(b => b.type)).toEqual(['tool_result', 'tool_result']);
+    expect(messages[3]!.content).toEqual([
+      { type: 'text', text: 'new chat message' },
+      { type: 'text', text: 'late-binding prompt' },
+    ]);
+  });
+
   it('round-trips thinking blocks', async () => {
     const originalBlocks: MessagesAssistantContentBlock[] = [
       { type: 'thinking', thinking: 'Deep thought', signature: 'abc123' },

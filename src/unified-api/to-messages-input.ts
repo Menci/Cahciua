@@ -186,13 +186,20 @@ const imagePartToBlock = async (part: ImagePart): Promise<MessagesImageBlock> =>
   };
 };
 
+// Content following tool results starts its own user message. Anthropic allows
+// text after `tool_result` blocks in one message and joins consecutive user
+// messages anyway, but Gemini models served over the Messages API reject that
+// mixed message with "Requests ending with a model turn are not supported",
+// while accepting the same blocks split across two user messages.
 const appendToUser = (messages: MessagesMessage[], blocks: MessagesUserContentBlock[]): void => {
-  if (blocks.length === 0) return;
-  const last = messages[messages.length - 1];
-  if (last?.role === 'user') {
-    last.content = [...normalizeExisting(last.content), ...blocks];
-  } else {
-    messages.push({ role: 'user', content: blocks });
+  for (const block of blocks) {
+    const last = messages[messages.length - 1];
+    const lastContent = last?.role === 'user' ? normalizeExisting(last.content) : undefined;
+    if (lastContent && !(lastContent.at(-1)?.type === 'tool_result' && block.type !== 'tool_result')) {
+      last!.content = [...lastContent, block];
+    } else {
+      messages.push({ role: 'user', content: [block] });
+    }
   }
 };
 
