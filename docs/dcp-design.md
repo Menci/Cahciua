@@ -124,7 +124,7 @@ Calls are serialized. New input does not preempt a model call, tool side effect,
 
 A wake-up normally has two phases:
 
-1. **Probe** is an outside judge. It receives one forced tool, `decide`.
+1. **Probe** is an outside judge. It receives only the `decide` tool; forced tool choice is requested only when the probe model supports it without disabling reasoning (`full` or `anyToolOnly`), while `none` and `reasoningDisabledOnly` run unforced and treat missing tool calls as `no_action`.
 2. **Primary** runs when `should_act` is `send_message` or `any`.
 
 `should_act=no_action`, missing calls, invalid JSON, invalid enum values, and missing reasons all fail closed. Probe responses are persisted separately and advance the processed watermark, but never enter primary context.

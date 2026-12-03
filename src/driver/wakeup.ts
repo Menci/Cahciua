@@ -93,9 +93,17 @@ export const executeWakeup = async (params: {
     }));
 
     const decideTool = createDecideTool();
+    const probeSupport = params.chatConfig.probe.model.forceToolChoiceSupport ?? 'full';
+    // Only constrain probe when the model supports forced tool choice without
+    // giving up reasoning; otherwise rely on the prompt and treat a response
+    // without a `decide` call as `no_action`.
+    const forceProbeTool = probeSupport === 'full' || probeSupport === 'anyToolOnly';
     const requestedAtMs = Date.now();
     const result = await callLlm(
-      { ...params.chatConfig.probe.model, forceToolChoice: { name: 'decide' } },
+      {
+        ...params.chatConfig.probe.model,
+        ...(forceProbeTool ? { forceToolChoice: { name: 'decide' as const } } : {}),
+      },
       entries,
       system,
       [decideTool].map(toToolSchema),
@@ -107,11 +115,12 @@ export const executeWakeup = async (params: {
       },
     );
     const decision = extractDecideResult(result.entries);
+    const effectiveDecision = decision?.should_act ?? (forceProbeTool ? null : 'no_action');
     const chosenAction = decision && decision.should_act !== 'no_action' ? decision.should_act : null;
     const activated = chosenAction !== null;
     params.log.withFields({
       chatId: params.chatId,
-      decision: decision?.should_act ?? null,
+      decision: effectiveDecision,
       shouldAct: activated,
       reason: decision?.reason,
     }).log('Probe result');

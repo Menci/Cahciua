@@ -365,6 +365,65 @@ describe('Driver probe gate characterization', () => {
     expect(mockCallLlm).toHaveBeenCalledTimes(3);
     expect(sendMessage).not.toHaveBeenCalled();
   });
+
+  it.each(['none', 'reasoningDisabledOnly'] as const)(
+    'omits forceToolChoice for probe when support=%s and treats missing tool call as no_action',
+    async support => {
+      const persistedProbes: ProbeResponseV2[] = [];
+      const persistedTurns: TurnResponseV2[] = [];
+      const plainText: ConversationEntry[] = [{
+        kind: 'message',
+        role: 'assistant',
+        parts: [{ kind: 'text', text: 'No need to reply here.' }],
+        reasoning: undefined,
+      }];
+      mockCallLlm.mockResolvedValue({ entries: plainText, usage: makeUsage(8, 3), forceApplied: false });
+
+      const base = makeChatConfig();
+      const driver = startDriver(
+        `probe-unforced-${support}`,
+        makeDriverDeps({
+          persistProbeResponse: async (_chatId, probe) => { persistedProbes.push(probe); },
+          persistTurnResponse: async (_chatId, turn) => { persistedTurns.push(turn); },
+        }),
+        { probe: { model: { ...base.probe.model, forceToolChoiceSupport: support } } },
+      );
+
+      driver.handleEvent(`probe-unforced-${support}`, buildExternalContext());
+      await vi.waitFor(() => expect(persistedProbes).toHaveLength(1), { timeout: 2000 });
+
+      expect(mockCallLlm).toHaveBeenCalledTimes(1);
+      expect(mockCallLlm.mock.calls[0]![0].forceToolChoice).toBeUndefined();
+      expect(persistedProbes[0]).toMatchObject({ isActivated: false, entries: plainText });
+      expect(persistedTurns).toEqual([]);
+    },
+  );
+
+  it.each(['full', 'anyToolOnly'] as const)(
+    'passes forceToolChoice for probe when support=%s',
+    async support => {
+      const persistedProbes: ProbeResponseV2[] = [];
+      const entries = toolCallEntries('probe-forced', 'decide', JSON.stringify({
+        should_act: 'no_action',
+        reason: 'Nothing to add.',
+      }));
+      mockCallLlm.mockResolvedValue({ entries, usage: makeUsage(8, 3), forceApplied: true });
+
+      const base = makeChatConfig();
+      const driver = startDriver(
+        `probe-forced-${support}`,
+        makeDriverDeps({
+          persistProbeResponse: async (_chatId, probe) => { persistedProbes.push(probe); },
+        }),
+        { probe: { model: { ...base.probe.model, forceToolChoiceSupport: support } } },
+      );
+
+      driver.handleEvent(`probe-forced-${support}`, buildExternalContext());
+      await vi.waitFor(() => expect(persistedProbes).toHaveLength(1), { timeout: 2000 });
+
+      expect(mockCallLlm.mock.calls[0]![0].forceToolChoice).toEqual({ name: 'decide' });
+    },
+  );
 });
 
 describe('Runner persistence and force-tool characterization', () => {

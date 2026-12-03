@@ -37,7 +37,8 @@ Deployment-local group policies can identify eligible accounts through sufficien
 
 Probe and primary logic lives in `executeWakeup()`. Changes must preserve:
 
-- invalid probe output fails closed;
+- invalid or missing probe output fails closed;
+- probe omits `forceToolChoice` when the probe model's `forceToolChoiceSupport` is `none` or `reasoningDisabledOnly`, treating responses without a `decide` call as `no_action`;
 - probe persistence precedes primary activation;
 - `decide` supports `send_message`, `any`, and `no_action`;
 - both `send_message` and `any` activate typing (when configured) and run primary with `forceToolChoice: "any"`;

@@ -59,4 +59,23 @@ describe('per-chat moderation configuration', () => {
   it('rejects non-boolean capability settings', () => {
     expect(() => fixture({ '-100123': { tools: { banSpammer: 'true' } } })).toThrow();
   });
+
+  it('allows probe models with forceToolChoiceSupport none or reasoningDisabledOnly', () => {
+    for (const support of ['none', 'reasoningDisabledOnly'] as const) {
+      writeFileSync(configPath, stringify({
+        models: {
+          primary: { apiBaseUrl: 'https://example.test', apiKey: 'test', model: 'primary' },
+          probe: { apiBaseUrl: 'https://example.test', apiKey: 'test', model: 'probe', forceToolChoiceSupport: support },
+        },
+        telegram: { botToken: 'test', apiId: 1, apiHash: 'test' },
+        runtime: { writeFile: ['cat'], readFile: ['cat'] },
+        chats: {
+          default: { systemFiles: [identityPath], probe: { model: 'probe' }, tools: {} },
+          '-100123': {},
+        },
+      }));
+      const config = loadConfig();
+      expect(resolveChatConfig(config, '-100123').probe.model.forceToolChoiceSupport).toBe(support);
+    }
+  });
 });

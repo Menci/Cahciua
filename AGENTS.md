@@ -130,7 +130,7 @@ The runner performs model-call retries for ignored forced tool choices when `for
 
 Every wake-up runs an outside-judge probe before primary except continuation of an interrupted tool loop. Mentions, direct replies, and runtime events still run probe.
 
-Probe receives only `decide(should_act, reason)`. `should_act` is `send_message`, `any`, or `no_action`. Missing or malformed decisions fail closed. Probe output is persisted in `probe_responses_v2` and never enters primary context.
+Probe receives only `decide(should_act, reason)`. `should_act` is `send_message`, `any`, or `no_action`. Forced tool choice is sent only when the probe model supports it with reasoning intact (`full` or `anyToolOnly`); models with `none` or `reasoningDisabledOnly` run unforced and treat responses without a `decide` call as `no_action`. Missing or malformed decisions always fail closed. Probe output is persisted in `probe_responses_v2` and never enters primary context.
 
 Both `send_message` and `any` activate primary with the typing indicator (when enabled) and `forceToolChoice: "any"` on primary steps:
 
