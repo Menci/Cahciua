@@ -1,0 +1,732 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
+import Database from 'better-sqlite3';
+import sharp from 'sharp';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  appendAgentSessionEntries,
+  createAgentSessionRecord,
+  loadActiveAgentSession,
+  loadAgentSessionEntries,
+} from './agent-sessions';
+import { createDatabase, runMigrations } from './client';
+import { entryCodec } from './codec';
+import { loadLatestCompaction } from './compactions';
+import { loadEvents, loadEventsByMessageIds, loadLatestEventContent, persistEvent } from './events';
+import { loadMediaDescription, persistMediaDescription } from './media';
+import { persistMessage } from './messages';
+import { migrateV2ToV3 } from './migrate-v3';
+import { findModerationAuthor, loadModerationMessageIds } from './moderation';
+import { loadLatestActivatedProbeDecision, loadLatestProcessedEventId, loadProbeCheckpoints, persistProbeLog } from './probe-logs';
+import { messages, users } from './schema';
+import {
+  createAgentSessionStore,
+  createCompactionStore,
+  createEventStore,
+  createProbeStore,
+} from './stores';
+
+initLogger(LogLevel.Error, Format.Pretty);
+const logger = useLogger('db-test');
+const tempDirs: string[] = [];
+
+const makeTempDir = (): string => {
+  const dir = mkdtempSync(join(tmpdir(), 'cahciua-db-test-'));
+  tempDirs.push(dir);
+  return dir;
+};
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('@cahciua/db v3 schema & persistence', () => {
+  it('archives old agent_sessions on new session creation, round-trips Sharp images, merges isSelfSent echoes, and supports moderation queries', async () => {
+    const dir = makeTempDir();
+    const db = createDatabase(join(dir, 'v3.db'), logger);
+    try {
+      runMigrations(db, logger);
+
+      const s1 = createAgentSessionRecord(db, {
+        chatId: '-1001',
+        role: 'primary',
+        adapterKind: 'llm',
+        modelName: 'gpt-5',
+        systemHash: '',
+        providerSessionId: null,
+        cursorMs: 0,
+        seedSummary: null,
+        lastFedEventId: 10,
+        lastInputTokens: 45_000,
+        interrupted: false,
+        needsSeed: false,
+      });
+
+      const img = sharp({ create: { width: 2, height: 2, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } } }).png();
+      await appendAgentSessionEntries(db, s1.id, [{
+        modelName: 'input',
+        entry: { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'pic' }, { kind: 'image', image: img, detail: 'low' }] },
+      }]);
+      const loadedEntries = await loadAgentSessionEntries(db, s1.id);
+      expect(loadedEntries).toHaveLength(1);
+      const imgPart = loadedEntries[0]!.entry.kind === 'message' && loadedEntries[0]!.entry.role === 'user'
+        ? loadedEntries[0]!.entry.parts[1]
+        : undefined;
+      expect(imgPart?.kind).toBe('image');
+
+      const s2 = createAgentSessionRecord(db, {
+        chatId: '-1001',
+        role: 'primary',
+        adapterKind: 'llm',
+        modelName: 'gpt-5',
+        systemHash: '',
+        providerSessionId: null,
+        cursorMs: 2000,
+        seedSummary: 'summary',
+        lastFedEventId: 0,
+        lastInputTokens: 0,
+        interrupted: false,
+        needsSeed: true,
+      });
+      expect(s2.id).toBeGreaterThan(s1.id);
+      expect(loadActiveAgentSession(db, '-1001')?.id).toBe(s2.id);
+      expect(loadActiveAgentSession(db, '-1001')?.lastInputTokens).toBe(0);
+
+      const synth = persistEvent(db, {
+        chatId: '-1001',
+        receivedAtMs: 1000,
+        timestampSec: 1,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: '77',
+          sender: { id: 'bot1', displayName: 'Bot', isBot: true },
+          content: [{ type: 'text', text: 'draft' }],
+          plainText: 'draft',
+          attachments: [],
+          isSelfSent: true,
+        },
+      });
+      const echo = persistEvent(db, {
+        chatId: '-1001',
+        receivedAtMs: 2500,
+        timestampSec: 2,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: '77',
+          sender: { id: 'bot1', displayName: 'Bot', isBot: true },
+          content: [{ type: 'text', text: 'authoritative' }],
+          plainText: 'authoritative',
+          attachments: [],
+        },
+      });
+      expect(echo).toEqual({ id: synth.id, deduplicatedEcho: true });
+
+      // Reverse-order echo race: userbot echo arrives before synthetic self-sent RPC resolves.
+      persistMessage(db, { chatId: '-1001', messageId: '78', date: 3, text: 'echo authoritative', raw: { ok: true } });
+      const echoFirst = persistEvent(db, {
+        chatId: '-1001',
+        receivedAtMs: 2600,
+        timestampSec: 3,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: '78',
+          sender: { id: 'bot1', displayName: 'Bot', isBot: true },
+          content: [{ type: 'text', text: 'echo authoritative' }],
+          plainText: 'echo authoritative',
+          attachments: [],
+        },
+      });
+      persistMessage(db, { chatId: '-1001', messageId: '78', date: 3, text: 'synthetic stub', raw: { ok: false } }, { synthetic: true });
+      const synthSecond = persistEvent(db, {
+        chatId: '-1001',
+        receivedAtMs: 2605,
+        timestampSec: 3,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: '78',
+          sender: { id: 'bot1', displayName: 'Bot', isBot: true },
+          content: [{ type: 'text', text: 'synthetic stub' }],
+          plainText: 'synthetic stub',
+          attachments: [],
+          isSelfSent: true,
+        },
+      });
+      expect(synthSecond).toEqual({ id: echoFirst.id, deduplicatedEcho: true });
+      const ev78 = loadEventsByMessageIds(db, '-1001', ['78']);
+      expect(ev78).toHaveLength(1);
+      expect(ev78[0]!.event.payload).toMatchObject({ type: 'message', isSelfSent: true, plainText: 'echo authoritative' });
+      const msg78 = db.select().from(messages).all().find(m => m.messageId === '78');
+      expect(msg78?.text).toBe('echo authoritative');
+
+      persistEvent(db, {
+        chatId: '-1001',
+        receivedAtMs: 3000,
+        timestampSec: 3,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: '88',
+          sender: { id: 'spammer', displayName: 'Spam', isBot: false },
+          content: [{ type: 'text', text: 'buy' }],
+          plainText: 'buy',
+          attachments: [],
+        },
+      });
+      expect(findModerationAuthor(db, '-1001', '88')).toEqual({ userId: 'spammer' });
+      expect(loadModerationMessageIds(db, '-1001', 'spammer')).toEqual(['88']);
+
+      persistProbeLog(db, {
+        chatId: '-1001',
+        requestedAtMs: 3100,
+        fedUpToEventId: 2,
+        decision: 'any',
+        reason: 'cleanup',
+        modelName: 'probe-m',
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        createdAt: 3100,
+      });
+      expect(loadProbeCheckpoints(db, '-1001', 0)).toEqual([2]);
+      expect(loadLatestActivatedProbeDecision(db, '-1001')).toBe('any');
+
+      persistMediaDescription(db, { hash: 'm1', altText: 'initial' });
+      persistMediaDescription(db, { hash: 'm1', altText: 'updated', stickerSetName: 'pack' });
+      expect(loadMediaDescription(db, 'm1')).toEqual({ hash: 'm1', altText: 'updated', stickerSetName: 'pack' });
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('losslessly migrates a legacy v2 SQLite database via migrateV2ToV3', async () => {
+    const dir = makeTempDir();
+    const oldPath = join(dir, 'old-v2.db');
+    const newPath = join(dir, 'new-v3.db');
+
+    const oldDb = new Database(oldPath);
+    oldDb.exec(`
+      CREATE TABLE users (id TEXT PRIMARY KEY, first_name TEXT NOT NULL, last_name TEXT, username TEXT, is_bot INTEGER NOT NULL, is_premium INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE messages (chat_id TEXT NOT NULL, message_id INTEGER NOT NULL, sender_id TEXT, date INTEGER NOT NULL, edit_date INTEGER, text TEXT, entities TEXT, reply_to_message_id INTEGER, reply_to_top_id INTEGER, reply_quote TEXT, external_reply TEXT, forward_info TEXT, media_group_id TEXT, via_bot_id TEXT, attachments TEXT, deleted_at INTEGER, created_at INTEGER NOT NULL);
+      CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, type TEXT NOT NULL, received_at INTEGER NOT NULL, timestamp INTEGER NOT NULL, utc_offset_min INTEGER NOT NULL DEFAULT 480, message_id TEXT, sender_id TEXT, text TEXT, message_ids TEXT, sender TEXT, content TEXT, attachments TEXT, reply_to_message_id TEXT, reply_quote_content TEXT, external_reply TEXT, forward_info TEXT, is_self_sent INTEGER, service_action TEXT, runtime_data TEXT);
+      CREATE TABLE turn_responses_v2 (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, requested_at INTEGER NOT NULL, entries TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, model_name TEXT NOT NULL DEFAULT '');
+      CREATE TABLE probe_responses_v2 (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, requested_at INTEGER NOT NULL, entries TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, model_name TEXT NOT NULL DEFAULT '', is_activated INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+      CREATE TABLE compactions (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, old_cursor_ms INTEGER NOT NULL, new_cursor_ms INTEGER NOT NULL, summary TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+      CREATE TABLE image_alt_texts (id INTEGER PRIMARY KEY AUTOINCREMENT, image_hash TEXT NOT NULL, alt_text TEXT NOT NULL, alt_text_tokens INTEGER NOT NULL, sticker_set_name TEXT, created_at INTEGER NOT NULL);
+      CREATE TABLE background_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, type_name TEXT NOT NULL, intention TEXT, timeout_ms INTEGER NOT NULL, completed INTEGER NOT NULL DEFAULT 0, params TEXT NOT NULL, checkpoint TEXT, started_ms INTEGER NOT NULL, last_updated_ms INTEGER NOT NULL, final_summary TEXT, full_output_path TEXT);
+      CREATE TABLE primary_sessions (chat_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, adapter_kind TEXT NOT NULL, model_name TEXT NOT NULL DEFAULT '', system_hash TEXT NOT NULL DEFAULT '', provider_session_id TEXT, compaction_cursor_ms INTEGER, last_fed_event_id INTEGER NOT NULL DEFAULT 0, last_fed_event_ms INTEGER NOT NULL DEFAULT 0, needs_seed INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL);
+      CREATE TABLE primary_session_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, generation INTEGER NOT NULL, seq INTEGER NOT NULL, model_name TEXT NOT NULL DEFAULT '', entry TEXT NOT NULL, created_at INTEGER NOT NULL);
+    `);
+
+    oldDb.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, ?)').run('u1', 'Alice', null, 'alice', 0, 0, 1700000000);
+    oldDb.prepare('INSERT INTO messages (chat_id, message_id, sender_id, date, text, created_at) VALUES (?, ?, ?, ?, ?, ?)').run('-1001', 10, 'u1', 1700000010, 'hi bold', 1700000010);
+    oldDb.prepare('INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, message_id, sender_id, text, sender, content, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      5,
+      '-1001',
+      'message',
+      1500,
+      1700000010,
+      480,
+      '10',
+      'u1',
+      'hi bold',
+      JSON.stringify({ id: 'u1', displayName: 'Alice', username: 'alice', isBot: false }),
+      JSON.stringify([{ type: 'text', text: 'hi ' }, { type: 'bold', children: [{ type: 'text', text: 'bold' }] }]),
+      JSON.stringify([{ type: 'animation', animationHash: 'inline-anim', altText: 'inline alt' }]),
+    );
+    // Legacy delete event storing numeric message_ids.
+    oldDb.prepare('INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, message_ids) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      8, '-1001', 'delete', 1700, 1700000020, 480, '[10]',
+    );
+    const trJson = await entryCodec.stringify([
+      {
+        kind: 'message',
+        role: 'assistant',
+        parts: [
+          { kind: 'toolCall', callId: 'c1', name: 'bash', args: '{"command":"ls"}' },
+          { kind: 'toolCall', callId: 'c2', name: 'send_message', args: '{"text":"hi"}' },
+        ],
+        reasoning: undefined,
+      },
+      { kind: 'toolResult', callId: 'c1', payload: 'ok.txt', requiresFollowUp: false },
+      { kind: 'toolResult', callId: 'c2', payload: '{"ok":true}', requiresFollowUp: false },
+    ]);
+    oldDb.prepare('INSERT INTO turn_responses_v2 (chat_id, requested_at, entries, input_tokens, output_tokens, model_name) VALUES (?, ?, ?, ?, ?, ?)').run(
+      '-1001', 1600, trJson, 1200, 50, 'gpt-5',
+    );
+    const probeJson = await entryCodec.stringify([{
+      kind: 'message',
+      role: 'assistant',
+      parts: [{ kind: 'toolCall', callId: 'p1', name: 'decide', args: '{"should_act":"any","reason":"check"}' }],
+      reasoning: undefined,
+    }]);
+    oldDb.prepare('INSERT INTO probe_responses_v2 (chat_id, requested_at, entries, input_tokens, output_tokens, model_name, is_activated, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      '-1001', 1550, probeJson, 100, 10, 'probe-m', 1, 1550,
+    );
+    oldDb.prepare('INSERT INTO compactions (chat_id, old_cursor_ms, new_cursor_ms, summary, created_at) VALUES (?, ?, ?, ?, ?)').run(
+      '-1001', 0, 1200, 'earlier summary', 1200,
+    );
+    oldDb.prepare('INSERT INTO image_alt_texts (image_hash, alt_text, alt_text_tokens, sticker_set_name, created_at) VALUES (?, ?, ?, ?, ?)').run(
+      'hash1', 'a cat', 5, null, 1000,
+    );
+    oldDb.prepare('INSERT INTO primary_sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      '-1001', 2, 'llm', 'gpt-5', '', null, 1200, 5, 1500, 0, 1700,
+    );
+    const entryJson = await entryCodec.stringify({
+      kind: 'message',
+      role: 'user',
+      parts: [{ kind: 'text', text: 'seed entry' }],
+    });
+    oldDb.prepare('INSERT INTO primary_session_entries (chat_id, generation, seq, model_name, entry, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+      '-1001', 2, 0, 'input', entryJson, 1700,
+    );
+    oldDb.close();
+
+    const stats = await migrateV2ToV3(oldPath, newPath, logger);
+    expect(stats).toMatchObject({
+      users: 1,
+      messages: 1,
+      events: 2,
+      toolCallEvents: 1, // bash migrated; send_message skipped
+      compactions: 1,
+      probeLogs: 1,
+      mediaDescriptions: 2,
+      agentSessions: 1,
+      agentSessionEntries: 1,
+    });
+
+    const migrated = createDatabase(newPath, logger);
+    try {
+      const migratedUser = migrated.select().from(users).get()!;
+      expect(Math.floor(migratedUser.updatedAt.getTime() / 1000)).toBe(1700000000);
+      const migratedMsg = migrated.select().from(messages).get()!;
+      expect(Math.floor(migratedMsg.createdAt.getTime() / 1000)).toBe(1700000010);
+
+      // Events and reconstructed tool_call events share monotonically ascending (received_at, id).
+      const evs = loadEvents(migrated, '-1001');
+      expect(evs.map(e => e.id)).toEqual([1, 2, 3]);
+      expect(evs[0]!.event.payload).toMatchObject({
+        type: 'message',
+        content: [{ type: 'text', text: 'hi ' }, { type: 'bold', children: [{ type: 'text', text: 'bold' }] }],
+        plainText: 'hi bold',
+      });
+      expect(evs[0]!.event.payload.type === 'message' && evs[0]!.event.payload.attachments[0]).toEqual({
+        type: 'animation',
+        animationHash: 'inline-anim',
+      });
+      expect(evs[1]!.event.payload).toMatchObject({ type: 'tool_call', name: 'bash', result: 'ok.txt' });
+      expect(evs[2]!.event.payload).toEqual({ type: 'delete', messageIds: ['10'] });
+      expect(loadEventsByMessageIds(migrated, '-1001', ['10'])).toHaveLength(2);
+
+      const sess = loadActiveAgentSession(migrated, '-1001');
+      expect(sess).toMatchObject({
+        adapterKind: 'llm',
+        cursorMs: 1200,
+        seedSummary: 'earlier summary',
+        lastFedEventId: 1, // remapped from old event id 5 -> new sequential id 1
+        lastInputTokens: 1200,
+        interrupted: false,
+      });
+      expect(await loadAgentSessionEntries(migrated, sess!.id)).toHaveLength(1);
+      expect(loadProbeCheckpoints(migrated, '-1001', 0)).toEqual([1]);
+      expect(loadLatestProcessedEventId(migrated, '-1001')).toBe(1);
+      expect(loadLatestActivatedProbeDecision(migrated, '-1001')).toBe('any');
+      expect(loadLatestCompaction(migrated, '-1001')?.summary).toBe('earlier summary');
+      expect(loadMediaDescription(migrated, 'hash1')).toEqual({ hash: 'hash1', altText: 'a cat' });
+      expect(loadMediaDescription(migrated, 'inline-anim')).toEqual({ hash: 'inline-anim', altText: 'inline alt' });
+    } finally {
+      migrated.$client.close();
+    }
+  });
+
+  it('scopes EventStore, AgentSessionStore, ProbeStore, and CompactionStore cleanly per chat', async () => {
+    const dir = makeTempDir();
+    const db = createDatabase(join(dir, 'stores.db'), logger);
+    try {
+      runMigrations(db, logger);
+
+      // --- EventStore ---
+      const chatAEvents = createEventStore(db, '-1001');
+      const chatBEvents = createEventStore(db, '-1002');
+
+      expect(() => chatAEvents.persistEvent({
+        chatId: '-1002',
+        receivedAtMs: 100,
+        timestampSec: 1,
+        utcOffsetMin: 0,
+        payload: { type: 'delete', messageIds: ['1'] },
+      })).toThrow('does not match EventStore chatId');
+
+      const msg1 = chatAEvents.persistEvent({
+        chatId: '-1001',
+        receivedAtMs: 1000,
+        timestampSec: 1,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: '10',
+          sender: { id: 'u1', displayName: 'Alice', isBot: false },
+          content: [{ type: 'text', text: 'hello' }],
+          plainText: 'hello',
+          attachments: [{ type: 'photo', fileName: 'pic.jpg' }],
+        },
+      });
+      chatAEvents.persistEvent({
+        chatId: '-1001',
+        receivedAtMs: 1500,
+        timestampSec: 2,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'edit',
+          messageId: '10',
+          content: [{ type: 'text', text: 'hello edited' }],
+          plainText: 'hello edited',
+          attachments: [{ type: 'document', fileName: 'doc.pdf' }],
+        },
+      });
+      chatAEvents.persistEvent({
+        chatId: '-1001',
+        receivedAtMs: 2000,
+        timestampSec: 3,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'service',
+          action: { action: 'chat_renamed', newTitle: 'Lounge' },
+        },
+      });
+      chatBEvents.persistEvent({
+        chatId: '-1002',
+        receivedAtMs: 1200,
+        timestampSec: 1,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'service',
+          action: { action: 'chat_renamed', newTitle: 'Other Chat' },
+        },
+      });
+
+      expect(msg1.deduplicatedEcho).toBe(false);
+      expect(chatAEvents.loadEvents()).toHaveLength(3);
+      expect(chatAEvents.loadEvents(1500)).toHaveLength(2);
+      expect(chatAEvents.loadEventsByMessageIds(['10'])).toHaveLength(2);
+      expect(chatAEvents.loadMessageSnapshot('10')).toEqual({
+        sender: { id: 'u1', displayName: 'Alice', isBot: false },
+        content: [{ type: 'text', text: 'hello edited' }],
+        plainText: 'hello edited',
+      });
+      expect(loadLatestEventContent(db, '-1001', '10')).toEqual({
+        content: [{ type: 'text', text: 'hello edited' }],
+        attachments: [{ type: 'document', fileName: 'doc.pdf' }],
+      });
+      expect(chatAEvents.loadMessageAttachments('10')).toEqual([{ type: 'document', fileName: 'doc.pdf' }]);
+      expect(chatAEvents.loadMessageAttachments('999')).toBeUndefined();
+      expect(chatAEvents.loadLatestChatTitle()).toBe('Lounge');
+      expect(chatBEvents.loadLatestChatTitle()).toBe('Other Chat');
+
+      expect(chatAEvents.messageExists('10')).toBe(false);
+      persistMessage(db, { chatId: '-1001', messageId: '10', date: 1, text: 'hello', raw: {} });
+      expect(chatAEvents.messageExists('10')).toBe(true);
+      expect(chatBEvents.messageExists('10')).toBe(false);
+
+      // --- AgentSessionStore ---
+      const primarySessions = createAgentSessionStore(db, '-1001');
+      const helperSessions = createAgentSessionStore(db, '-1001', 'helper');
+      const otherChatSessions = createAgentSessionStore(db, '-1002');
+
+      expect(primarySessions.loadActive()).toBeNull();
+      const s1 = primarySessions.create({
+        adapterKind: 'llm',
+        modelName: 'gpt-5',
+        systemHash: 'h1',
+        providerSessionId: null,
+        cursorMs: 0,
+        seedSummary: null,
+        lastFedEventId: 2,
+        lastInputTokens: 100,
+        interrupted: false,
+        needsSeed: false,
+      });
+      expect(s1.chatId).toBe('-1001');
+      expect(s1.role).toBe('primary');
+      expect(helperSessions.loadActive()).toBeNull();
+      expect(otherChatSessions.loadActive()).toBeNull();
+
+      primarySessions.update(s1.id, { lastFedEventId: 5, lastInputTokens: 250, interrupted: true });
+      expect(primarySessions.loadActive()).toMatchObject({
+        id: s1.id,
+        lastFedEventId: 5,
+        lastInputTokens: 250,
+        interrupted: true,
+      });
+
+      await primarySessions.appendEntries(s1.id, [{
+        modelName: 'input',
+        entry: { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'hi' }] },
+      }]);
+      expect(await primarySessions.loadEntries(s1.id)).toHaveLength(1);
+
+      const h1 = helperSessions.create({
+        adapterKind: 'acp',
+        modelName: 'claude',
+        systemHash: 'h2',
+        providerSessionId: 'p-1',
+        cursorMs: 0,
+        seedSummary: null,
+        lastFedEventId: 1,
+        lastInputTokens: 0,
+        interrupted: false,
+        needsSeed: true,
+      });
+      expect(h1.role).toBe('helper');
+      expect(primarySessions.loadActive()?.id).toBe(s1.id);
+
+      // --- ProbeStore ---
+      const chatAProbe = createProbeStore(db, '-1001');
+      const chatBProbe = createProbeStore(db, '-1002');
+
+      // Chat B has no session or probe logs yet -> 0.
+      expect(chatBProbe.loadLatestProcessedEventId()).toBe(0);
+      expect(chatBProbe.loadLatestActivatedDecision()).toBeNull();
+      // Chat A has agent_sessions.lastFedEventId = 5 > no probe logs.
+      expect(chatAProbe.loadLatestProcessedEventId()).toBe(5);
+
+      chatAProbe.persistLog({
+        requestedAtMs: 1000,
+        fedUpToEventId: 3,
+        decision: 'send_message',
+        reason: 'direct question',
+        modelName: 'probe-m',
+        inputTokens: 20,
+        outputTokens: 5,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        createdAt: 1000,
+      });
+      // Session max (5) still exceeds probe max (3).
+      expect(chatAProbe.loadLatestProcessedEventId()).toBe(5);
+      expect(chatAProbe.loadLatestActivatedDecision()).toBe('send_message');
+
+      chatAProbe.persistLog({
+        requestedAtMs: 2000,
+        fedUpToEventId: 9,
+        decision: 'no_action',
+        reason: 'idle',
+        modelName: 'probe-m',
+        inputTokens: 25,
+        outputTokens: 5,
+        cacheReadTokens: 10,
+        cacheWriteTokens: 0,
+        createdAt: 2000,
+      });
+      // Probe max (9) now exceeds session max (5).
+      expect(chatAProbe.loadLatestProcessedEventId()).toBe(9);
+      expect(chatAProbe.loadCheckpoints(0)).toEqual([3, 9]);
+      expect(chatAProbe.loadCheckpoints(1500)).toEqual([9]);
+      // Latest *activated* decision ignores 'no_action'.
+      expect(chatAProbe.loadLatestActivatedDecision()).toBe('send_message');
+
+      // --- CompactionStore ---
+      const chatACompactions = createCompactionStore(db, '-1001');
+      const chatBCompactions = createCompactionStore(db, '-1002');
+
+      expect(chatACompactions.loadLatest()).toBeNull();
+      const c1Id = chatACompactions.persist({
+        fromSessionId: s1.id,
+        toSessionId: s1.id + 1,
+        oldCursorMs: 0,
+        newCursorMs: 1000,
+        summary: 'first summary',
+        inputTokens: 500,
+        outputTokens: 80,
+        cacheReadTokens: 100,
+        cacheWriteTokens: 0,
+        createdAt: 1100,
+      });
+      const c2Id = chatACompactions.persist({
+        fromSessionId: s1.id + 1,
+        toSessionId: s1.id + 2,
+        oldCursorMs: 1000,
+        newCursorMs: 2000,
+        summary: 'second summary',
+        inputTokens: 600,
+        outputTokens: 90,
+        cacheReadTokens: 200,
+        cacheWriteTokens: 50,
+        createdAt: 2100,
+      });
+      expect(c2Id).toBeGreaterThan(c1Id);
+      expect(chatACompactions.loadLatest()).toEqual({
+        id: c2Id,
+        chatId: '-1001',
+        fromSessionId: s1.id + 1,
+        toSessionId: s1.id + 2,
+        oldCursorMs: 1000,
+        newCursorMs: 2000,
+        summary: 'second summary',
+        inputTokens: 600,
+        outputTokens: 90,
+        cacheReadTokens: 200,
+        cacheWriteTokens: 50,
+        createdAt: 2100,
+      });
+      expect(chatBCompactions.loadLatest()).toBeNull();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('migrates all legacy v2 ContentNode variants, reply quotes, external replies, and edits into RichTextNode[]', async () => {
+    const dir = makeTempDir();
+    const oldPath = join(dir, 'old-rich.db');
+    const newPath = join(dir, 'new-rich.db');
+
+    const oldDb = new Database(oldPath);
+    oldDb.exec(`
+      CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, type TEXT NOT NULL, received_at INTEGER NOT NULL, timestamp INTEGER NOT NULL, utc_offset_min INTEGER NOT NULL DEFAULT 480, message_id TEXT, sender_id TEXT, text TEXT, message_ids TEXT, sender TEXT, content TEXT, attachments TEXT, reply_to_message_id TEXT, reply_quote_content TEXT, external_reply TEXT, forward_info TEXT, is_self_sent INTEGER, service_action TEXT, runtime_data TEXT);
+    `);
+
+    const richLegacyNodes = [
+      { type: 'text', text: 'plain <xml> & ' },
+      { type: 'code', text: 'a < b' },
+      { type: 'pre', text: 'const x = 1;', language: 'ts' },
+      { type: 'pre', text: 'raw block' },
+      {
+        type: 'bold',
+        children: [
+          { type: 'italic', children: [{ type: 'text', text: 'bi' }] },
+          { type: 'underline', children: [{ type: 'text', text: 'u' }] },
+          { type: 'strikethrough', children: [{ type: 'text', text: 's' }] },
+          { type: 'spoiler', children: [{ type: 'text', text: 'sp' }] },
+        ],
+      },
+      { type: 'blockquote', children: [{ type: 'text', text: 'quoted' }] },
+      { type: 'link', url: 'https://example.com/?a=1&b=2', children: [{ type: 'text', text: 'site' }] },
+      { type: 'mention', userId: '42', children: [{ type: 'text', text: 'Bob' }] },
+      { type: 'mention', children: [{ type: 'text', text: '@bob' }] },
+      { type: 'custom_emoji', customEmojiId: '999', stickerSetName: 'cats', children: [{ type: 'text', text: '🐱' }] },
+      { type: 'custom_emoji', customEmojiId: '1000', children: [{ type: 'text', text: '🎉' }] },
+      { type: 'contact', displayName: 'Jane Doe', phoneNumber: '+15550100', userId: '77', vcard: 'BEGIN:VCARD' },
+    ];
+
+    oldDb.prepare(
+      'INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, message_id, sender_id, text, content, reply_to_message_id, reply_quote_content, external_reply) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      1,
+      '-1001',
+      'message',
+      1000,
+      1700000001,
+      480,
+      '101',
+      'u1',
+      null,
+      JSON.stringify(richLegacyNodes),
+      '100',
+      JSON.stringify([{ type: 'italic', children: [{ type: 'text', text: 'reply quote' }] }]),
+      JSON.stringify({
+        origin: { senderName: 'External Channel' },
+        quoteContent: [{ type: 'bold', children: [{ type: 'text', text: 'ext quote' }] }],
+        mediaType: 'photo',
+      }),
+    );
+
+    oldDb.prepare(
+      'INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, message_id, text, content) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      2,
+      '-1001',
+      'edit',
+      2000,
+      1700000002,
+      480,
+      '101',
+      'edited text only',
+      null,
+    );
+
+    oldDb.prepare(
+      'INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, message_id, text, content) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      3,
+      '-1001',
+      'message',
+      3000,
+      1700000003,
+      480,
+      '102',
+      '',
+      null,
+    );
+    oldDb.close();
+
+    await migrateV2ToV3(oldPath, newPath, logger);
+
+    const migrated = createDatabase(newPath, logger);
+    try {
+      const evs = loadEvents(migrated, '-1001');
+      expect(evs).toHaveLength(3);
+
+      expect(evs[0]!.event.payload).toEqual({
+        type: 'message',
+        messageId: '101',
+        content: [
+          { type: 'text', text: 'plain <xml> & ' },
+          { type: 'code', text: 'a < b' },
+          { type: 'pre', text: 'const x = 1;', lang: 'ts' },
+          { type: 'pre', text: 'raw block' },
+          {
+            type: 'bold',
+            children: [
+              { type: 'italic', children: [{ type: 'text', text: 'bi' }] },
+              { type: 'underline', children: [{ type: 'text', text: 'u' }] },
+              { type: 'strike', children: [{ type: 'text', text: 's' }] },
+              { type: 'spoiler', children: [{ type: 'text', text: 'sp' }] },
+            ],
+          },
+          { type: 'blockquote', children: [{ type: 'text', text: 'quoted' }] },
+          { type: 'link', href: 'https://example.com/?a=1&b=2', children: [{ type: 'text', text: 'site' }] },
+          { type: 'mention', uid: '42', children: [{ type: 'text', text: 'Bob' }] },
+          { type: 'mention', children: [{ type: 'text', text: '@bob' }] },
+          { type: 'custom_emoji', id: '999', pack: 'cats', fallback: '🐱' },
+          { type: 'custom_emoji', id: '1000', fallback: '🎉' },
+          { type: 'contact', name: 'Jane Doe', phone: '+15550100', uid: '77', vcard: 'BEGIN:VCARD' },
+        ],
+        plainText: 'plain <xml> & a < bconst x = 1;raw blockbiusspquotedsiteBob@bob🐱🎉Jane Doe +15550100 BEGIN:VCARD',
+        attachments: [],
+        replyToMessageId: '100',
+        replyQuote: [{ type: 'italic', children: [{ type: 'text', text: 'reply quote' }] }],
+        externalReply: {
+          origin: { senderName: 'External Channel' },
+          quote: [{ type: 'bold', children: [{ type: 'text', text: 'ext quote' }] }],
+          mediaType: 'photo',
+        },
+      });
+
+      expect(evs[1]!.event.payload).toEqual({
+        type: 'edit',
+        messageId: '101',
+        content: [{ type: 'text', text: 'edited text only' }],
+        plainText: 'edited text only',
+        attachments: [],
+      });
+
+      expect(evs[2]!.event.payload).toEqual({
+        type: 'message',
+        messageId: '102',
+        content: [],
+        plainText: '',
+        attachments: [],
+      });
+    } finally {
+      migrated.$client.close();
+    }
+  });
+});

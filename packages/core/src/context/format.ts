@@ -1,0 +1,448 @@
+import { emojiCacheKey, imageCacheKey } from '@cahciua/contracts';
+import type {
+  ChatAttachment,
+  ChatForwardInfo,
+  ChatMessagePayload,
+  ChatServicePayload,
+  ChatUser,
+  ContextPiece,
+  ContextSegment,
+  ContextWindowState,
+  MessageSnapshot,
+  RichTextNode,
+  TaskCompletedPayload,
+  ToolCallPayload,
+} from '@cahciua/contracts';
+
+import { block, cdata, el, frag, renderXml } from './xml';
+import type { XmlAttrs, XmlChild, XmlNode } from './xml';
+
+// ~2 chars per token for mixed CJK/English/XML.
+export const CHARS_PER_TOKEN = 2;
+// Thumbnail images <= 75,000 px -> ~100 tokens under Claude's formula.
+export const IMAGE_TOKENS = 100;
+
+export const estimatePiecesTokens = (pieces: readonly ContextPiece[]): number => {
+  let total = 0;
+  for (const piece of pieces)
+    total += piece.type === 'text' ? Math.ceil(piece.text.length / CHARS_PER_TOKEN) : IMAGE_TOKENS;
+  return total;
+};
+
+export const estimateSegmentsTokens = (segments: readonly ContextSegment[]): number => {
+  let total = 0;
+  for (const seg of segments)
+    total += estimatePiecesTokens(seg.content);
+  return total;
+};
+
+export type MediaDescriptionKind = 'image' | 'animation' | 'custom_emoji';
+
+export interface MediaDescriptionLookup {
+  altText: string;
+  stickerSetName?: string;
+}
+
+export type DescriptionLookup = (key: string, kind: MediaDescriptionKind) => MediaDescriptionLookup | null;
+
+export interface ContextBuildParams {
+  compactCursorMs?: number;
+  botUserId?: string;
+  contactNames?: Map<string, string>;
+  blockedUserIds?: ReadonlySet<string>;
+  lookupDescription?: DescriptionLookup;
+  lookupMessageSnapshot?: (messageId: string) => MessageSnapshot | undefined;
+}
+
+export interface MessageRenderInput {
+  receivedAtMs: number;
+  timestampSec: number;
+  utcOffsetMin: number;
+  payload: ChatMessagePayload;
+  replyToSender?: ChatUser;
+  replyToContent?: readonly RichTextNode[];
+  edited?: { atSec: number; utcOffsetMin: number };
+  deleted?: boolean;
+}
+
+export interface EditDeltaRenderInput {
+  messageId: string;
+  sender?: ChatUser;
+  receivedAtMs: number;
+  timestampSec: number;
+  utcOffsetMin: number;
+  content: readonly RichTextNode[];
+  attachments: readonly ChatAttachment[];
+}
+
+const REPLY_PREVIEW_MAX_CHARS = 100;
+const TOOL_TEXT_TRUNCATE = 1024;
+
+const graphemeSegmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
+
+const safePrefix = (text: string, maxLen: number): string => {
+  const end = Math.floor(maxLen);
+  if (end <= 0) return '';
+  if (text.length <= end) return text;
+  return text.slice(0, graphemeSegmenter.segment(text).containing(end)!.index);
+};
+
+const safeSuffix = (text: string, maxLen: number): string => {
+  const len = Math.floor(maxLen);
+  if (len <= 0) return '';
+  if (text.length <= len) return text;
+  const start = text.length - len;
+  const hit = graphemeSegmenter.segment(text).containing(start)!;
+  return text.slice(hit.index < start ? hit.index + hit.segment.length : start);
+};
+
+export const truncateToolText = (text: string): string => {
+  if (text.length <= TOOL_TEXT_TRUNCATE) return text;
+  const head = Math.floor(TOOL_TEXT_TRUNCATE * 0.4);
+  const tail = Math.floor(TOOL_TEXT_TRUNCATE * 0.4);
+  const prefix = safePrefix(text, head);
+  const suffix = safeSuffix(text, tail);
+  return `${prefix}\n... [truncated ${text.length - prefix.length - suffix.length} chars] ...\n${suffix}`;
+};
+
+export const formatSender = (user: ChatUser, contactNames?: Map<string, string>): string => {
+  const displayName = contactNames?.get(user.id) ?? (user.displayName !== '' ? user.displayName : (user.username ?? user.id));
+  return user.username && user.username !== displayName ? `${displayName} (@${user.username})` : displayName;
+};
+
+export const formatForwardOrigin = (info: ChatForwardInfo, contactNames?: Map<string, string>): string =>
+  (info.sender ? formatSender(info.sender, contactNames) : undefined)
+  ?? info.senderName
+  ?? (info.fromUserId ? `user:${info.fromUserId}` : undefined)
+  ?? (info.fromChatId ? `chat:${info.fromChatId}` : undefined)
+  ?? 'unknown';
+
+const pad2 = (n: number): string => String(n).padStart(2, '0');
+
+export const formatTimestamp = (epochSec: number, utcOffsetMin: number): string => {
+  const d = new Date((epochSec + utcOffsetMin * 60) * 1000);
+  const sign = utcOffsetMin >= 0 ? '+' : '-';
+  const abs = Math.abs(utcOffsetMin);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
+};
+
+const nonEmpty = (value?: string): string | undefined =>
+  value !== undefined && value !== '' ? value : undefined;
+
+const lookupAttachmentDescription = (
+  att: ChatAttachment,
+  lookup?: DescriptionLookup,
+): MediaDescriptionLookup | null => {
+  if (!lookup) return null;
+  if (att.animationHash) return lookup(att.animationHash, 'animation');
+  if (att.thumbnailWebp) return lookup(imageCacheKey(att.thumbnailWebp), 'image');
+  return null;
+};
+
+const SIMPLE_TAGS = {
+  bold: 'b',
+  italic: 'i',
+  underline: 'u',
+  strike: 's',
+  spoiler: 'spoiler',
+  blockquote: 'blockquote',
+} as const;
+
+const richTextNodeToXml = (node: RichTextNode, lookup?: DescriptionLookup): XmlChild => {
+  switch (node.type) {
+  case 'text':
+    return node.text;
+  case 'code':
+    return el('code', null, node.text);
+  case 'pre':
+    return el('pre', { lang: nonEmpty(node.lang) }, node.text);
+  case 'bold':
+  case 'italic':
+  case 'underline':
+  case 'strike':
+  case 'spoiler':
+  case 'blockquote':
+    return el(SIMPLE_TAGS[node.type], null, richTextToXml(node.children, lookup));
+  case 'link':
+    return el('a', { href: node.href }, richTextToXml(node.children, lookup));
+  case 'mention':
+    return el('mention', { uid: nonEmpty(node.uid) }, richTextToXml(node.children, lookup));
+  case 'custom_emoji': {
+    const cached = node.id && lookup ? lookup(emojiCacheKey(node.id), 'custom_emoji') : null;
+    if (!cached?.altText) return node.fallback;
+    const pack = nonEmpty(node.pack) ?? nonEmpty(cached.stickerSetName);
+    return el('custom-emoji', { pack }, cached.altText);
+  }
+  case 'contact':
+    return el('contact', { name: node.name, phone: node.phone, uid: nonEmpty(node.uid) }, nonEmpty(node.vcard));
+  }
+};
+
+export const richTextToXml = (nodes: readonly RichTextNode[], lookup?: DescriptionLookup): XmlChild[] =>
+  nodes.map(node => richTextNodeToXml(node, lookup));
+
+export const truncateXmlNodes = (
+  nodes: readonly XmlChild[],
+  maxLen = REPLY_PREVIEW_MAX_CHARS,
+): XmlChild[] => {
+  if (maxLen <= 0) return [];
+  let remaining = maxLen;
+  let truncated = false;
+  let ellipsisPlaced = false;
+
+  const consumeText = (text: string): string | null => {
+    if (text.length === 0) return null;
+    if (text.length <= remaining) {
+      remaining -= text.length;
+      return text;
+    }
+    const prefix = safePrefix(text, remaining);
+    truncated = true;
+    if (prefix.length === 0) return null;
+    ellipsisPlaced = true;
+    return `${prefix}…`;
+  };
+
+  const walk = (children: readonly XmlChild[]): XmlChild[] => {
+    const out: XmlChild[] = [];
+    for (const child of children) {
+      if (truncated) break;
+      if (child == null || child === false) continue;
+      if (typeof child === 'string') {
+        const kept = consumeText(child);
+        if (kept !== null) out.push(kept);
+        continue;
+      }
+      if (child.kind === 'cdata') {
+        const kept = consumeText(child.text);
+        if (kept !== null) out.push(cdata(kept));
+        continue;
+      }
+      if (child.kind === 'element' && child.children.length === 0) {
+        out.push(child);
+        continue;
+      }
+      const next = walk(child.children);
+      if (next.length > 0) {
+        if (truncated && !ellipsisPlaced) {
+          next.push('…');
+          ellipsisPlaced = true;
+        }
+        out.push({ ...child, children: next });
+      }
+    }
+    return out;
+  };
+
+  const result = walk(nodes);
+  if (truncated && !ellipsisPlaced) result.push('…');
+  return result;
+};
+
+const truncatePlain = (text: string, max = REPLY_PREVIEW_MAX_CHARS): string =>
+  text.length <= max ? text : `${safePrefix(text, max)}…`;
+
+const renderAttachments = (
+  attachments: readonly ChatAttachment[],
+  messageId: string,
+  lookup?: DescriptionLookup,
+): { xmlNodes: XmlNode[]; imagePieces: ContextPiece[] } => {
+  const xmlNodes: XmlNode[] = [];
+  const imagePieces: ContextPiece[] = [];
+  for (let i = 0; i < attachments.length; i++) {
+    const att = attachments[i]!;
+    const desc = lookupAttachmentDescription(att, lookup);
+    const stickerSetName = att.stickerSetName ?? desc?.stickerSetName;
+    const attrs: XmlAttrs = {
+      type: att.type,
+      mime: nonEmpty(att.mimeType),
+      name: nonEmpty(att.fileName),
+      size: att.width != null && att.height != null ? `${att.width}x${att.height}` : undefined,
+      duration: att.duration,
+      pack: nonEmpty(stickerSetName),
+      'file-id': `${messageId}:${i}`,
+    };
+    if (desc?.altText) {
+      const tag = att.type === 'sticker' ? 'sticker' : (att.type === 'animation' ? 'animation' : 'image');
+      xmlNodes.push(el(tag, attrs, desc.altText));
+    } else {
+      xmlNodes.push(el('attachment', attrs));
+      if (att.thumbnailWebp)
+        imagePieces.push({ type: 'image', data: Buffer.from(att.thumbnailWebp, 'base64'), mimeType: 'image/webp' });
+    }
+  }
+  return { xmlNodes, imagePieces };
+};
+
+const renderBodySegment = (
+  tag: 'message' | 'message-edited',
+  attrs: XmlAttrs,
+  prefixNodes: readonly XmlChild[],
+  content: readonly RichTextNode[],
+  attachments: readonly ChatAttachment[],
+  messageId: string,
+  receivedAtMs: number,
+  lookup?: DescriptionLookup,
+): ContextSegment => {
+  const { xmlNodes, imagePieces } = renderAttachments(attachments, messageId, lookup);
+  return {
+    receivedAtMs,
+    content: [
+      {
+        type: 'text',
+        text: renderXml(block(tag, attrs, [
+          ...prefixNodes,
+          frag(richTextToXml(content, lookup)),
+          ...xmlNodes,
+        ])),
+      },
+      ...imagePieces,
+    ],
+  };
+};
+
+export const renderMessageSegment = (msg: MessageRenderInput, params: ContextBuildParams): ContextSegment => {
+  const p = msg.payload;
+  const isMyself = (p.isSelfSent ?? false) || Boolean(params.botUserId && p.sender?.id === params.botUserId);
+  const isBlocked = Boolean(p.sender?.id && params.blockedUserIds?.has(p.sender.id));
+
+  const attrs: XmlAttrs = {
+    id: p.messageId,
+    sender: p.sender ? formatSender(p.sender, params.contactNames) : undefined,
+    myself: isMyself,
+    t: formatTimestamp(msg.timestampSec, msg.utcOffsetMin),
+    edited: msg.edited ? formatTimestamp(msg.edited.atSec, msg.edited.utcOffsetMin) : undefined,
+    forwarded_from: p.forwardInfo ? formatForwardOrigin(p.forwardInfo, params.contactNames) : undefined,
+  };
+
+  if (isBlocked || msg.deleted) {
+    return {
+      receivedAtMs: msg.receivedAtMs,
+      content: [{
+        type: 'text',
+        text: renderXml(el('message', { ...attrs, ...(isBlocked ? { blocked: true } : { deleted: true }) })),
+      }],
+    };
+  }
+
+  const previewNodes = (nodes?: readonly RichTextNode[]): XmlChild[] =>
+    nodes && nodes.length > 0
+      ? truncateXmlNodes(richTextToXml(nodes, params.lookupDescription))
+      : [];
+
+  let replyNode: XmlNode | null = null;
+  if (p.replyToMessageId) {
+    const hasQuote = Boolean(p.replyQuote && p.replyQuote.length > 0);
+    replyNode = el('in-reply-to', {
+      id: p.replyToMessageId,
+      sender: msg.replyToSender ? formatSender(msg.replyToSender, params.contactNames) : undefined,
+      quoted: hasQuote,
+    }, previewNodes(hasQuote ? p.replyQuote : msg.replyToContent));
+  } else if (p.externalReply) {
+    replyNode = el('in-reply-to', {
+      external: true,
+      sender: formatForwardOrigin(p.externalReply.origin, params.contactNames),
+      media: nonEmpty(p.externalReply.mediaType),
+    }, previewNodes(p.externalReply.quote));
+  }
+
+  return renderBodySegment(
+    'message',
+    attrs,
+    replyNode ? [replyNode] : [],
+    p.content,
+    p.attachments,
+    p.messageId,
+    msg.receivedAtMs,
+    params.lookupDescription,
+  );
+};
+
+export const renderEditDeltaSegment = (entry: EditDeltaRenderInput, params: ContextBuildParams): ContextSegment =>
+  renderBodySegment(
+    'message-edited',
+    {
+      id: entry.messageId,
+      sender: entry.sender ? formatSender(entry.sender, params.contactNames) : undefined,
+      t: formatTimestamp(entry.timestampSec, entry.utcOffsetMin),
+    },
+    [],
+    entry.content,
+    entry.attachments,
+    entry.messageId,
+    entry.receivedAtMs,
+    params.lookupDescription,
+  );
+
+export const renderDeleteDeltaXml = (messageId: string, timestampSec: number, utcOffsetMin: number): string =>
+  renderXml(el('message-deleted', { id: messageId, t: formatTimestamp(timestampSec, utcOffsetMin) }));
+
+export const renderNameChangeXml = (
+  prev: ChatUser,
+  current: ChatUser,
+  timestampSec: number,
+  utcOffsetMin: number,
+  contactNames?: Map<string, string>,
+): string =>
+  renderXml(el('event', {
+    type: 'name_change',
+    t: formatTimestamp(timestampSec, utcOffsetMin),
+    from_name: formatSender(prev, contactNames),
+    to_name: formatSender(current, contactNames),
+  }));
+
+export const renderServiceXml = (
+  payload: ChatServicePayload,
+  timestampSec: number,
+  utcOffsetMin: number,
+  state: ContextWindowState,
+  params: ContextBuildParams,
+): string => {
+  const baseAttrs: XmlAttrs = {
+    type: payload.action.action,
+    t: formatTimestamp(timestampSec, utcOffsetMin),
+    actor: payload.actor ? formatSender(payload.actor, params.contactNames) : undefined,
+  };
+  const a = payload.action;
+  switch (a.action) {
+  case 'members_joined':
+    return renderXml(el('event', { ...baseAttrs, members: a.members.map(m => formatSender(m, params.contactNames)).join(', ') }));
+  case 'member_left':
+    return renderXml(el('event', { ...baseAttrs, member: formatSender(a.member, params.contactNames) }));
+  case 'chat_renamed':
+    return renderXml(el('event', { ...baseAttrs, from: state.chatTitle, to: a.newTitle }));
+  case 'chat_photo_changed':
+  case 'chat_photo_deleted':
+    return renderXml(el('event', baseAttrs));
+  case 'message_pinned': {
+    const snap = state.messageSnapshots.get(a.messageId) ?? params.lookupMessageSnapshot?.(a.messageId);
+    const preview = snap ? truncatePlain(snap.plainText) : '';
+    return renderXml(el('event', { ...baseAttrs, message_id: a.messageId }, nonEmpty(preview)));
+  }
+  }
+};
+
+export const renderTaskCompletedXml = (payload: TaskCompletedPayload, timestampSec: number, utcOffsetMin: number): string =>
+  renderXml(block('runtime-event', {
+    type: 'task_completed',
+    'task-id': payload.taskId,
+    'task-type': payload.taskType,
+    t: formatTimestamp(timestampSec, utcOffsetMin),
+  }, [
+    payload.intention ? el('intention', null, payload.intention) : null,
+    block('final-summary', null, payload.finalSummary),
+    payload.hasFullOutput ? el('note', null, 'Full output available. Use read_task_output tool to view.') : null,
+  ]));
+
+export const renderToolCallXml = (payload: ToolCallPayload, receivedAtMs: number): string =>
+  renderXml(block('tool-call', { name: payload.name, t: new Date(receivedAtMs).toISOString() }, [
+    el('args', null, cdata(truncateToolText(payload.args))),
+    el('result', null, payload.result != null
+      ? cdata(truncateToolText(payload.result))
+      : '[no result — interrupted]'),
+  ]));
+
+export const segmentsToXml = (segments: readonly ContextSegment[]): string =>
+  segments
+    .flatMap(seg => seg.content.map(p => (p.type === 'text' ? p.text : '[thumbnail]')))
+    .join('\n');

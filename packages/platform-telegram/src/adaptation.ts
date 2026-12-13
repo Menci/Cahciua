@@ -1,0 +1,288 @@
+import type {
+  ChatAttachment,
+  ChatDeletePayload,
+  ChatEditPayload,
+  ChatEvent,
+  ChatExternalReply,
+  ChatForwardInfo,
+  ChatMessagePayload,
+  ChatServiceAction,
+  ChatServicePayload,
+  ChatUser,
+  RichTextNode,
+} from '@cahciua/contracts';
+
+import type { IngressTelegramMessage, IngressTelegramMessageDelete, IngressTelegramMessageEdit } from './ingress-meta';
+import type { Attachment, ExternalReplyInfo, ForwardInfo, MessageEntity, SharedContact, TelegramUser } from './message';
+
+const adaptUser = (user: TelegramUser): ChatUser => {
+  const name = [user.firstName, user.lastName].filter(Boolean).join(' ');
+  return {
+    id: user.id,
+    displayName: name !== '' ? name : (user.username ?? user.id),
+    ...(user.username ? { username: user.username } : {}),
+    isBot: user.isBot,
+  };
+};
+
+const adaptAttachments = (attachments?: Attachment[]): ChatAttachment[] => {
+  if (!attachments || attachments.length === 0) return [];
+  return attachments.map(({
+    type,
+    mimeType,
+    fileName,
+    width,
+    height,
+    duration,
+    thumbnailWebp,
+    animationHash,
+    stickerSetName,
+  }) => ({
+    type,
+    ...(mimeType ? { mimeType } : {}),
+    ...(fileName ? { fileName } : {}),
+    ...(width != null ? { width } : {}),
+    ...(height != null ? { height } : {}),
+    ...(duration != null ? { duration } : {}),
+    ...(thumbnailWebp ? { thumbnailWebp } : {}),
+    ...(animationHash ? { animationHash } : {}),
+    ...(stickerSetName ? { stickerSetName } : {}),
+  }));
+};
+
+const adaptForwardInfo = (info?: ForwardInfo): ChatForwardInfo | undefined => {
+  if (!info) return undefined;
+  return {
+    ...(info.fromUserId ? { fromUserId: info.fromUserId } : {}),
+    ...(info.fromChatId ? { fromChatId: info.fromChatId } : {}),
+    ...(info.sender ? { sender: adaptUser(info.sender) } : {}),
+    ...(info.senderName ? { senderName: info.senderName } : {}),
+  };
+};
+
+const appendNodes = (target: RichTextNode[], nodes: RichTextNode[]): void => {
+  for (const node of nodes) {
+    const prev = target.at(-1);
+    if (node.type === 'text' && prev?.type === 'text')
+      prev.text += node.text;
+    else
+      target.push(node);
+  }
+};
+
+const wrapEntityNodes = (
+  entity: MessageEntity,
+  rawText: string,
+  children: RichTextNode[],
+): RichTextNode[] => {
+  const requireField = <T>(value: T | undefined, field: string): T => {
+    if (value === undefined) throw new Error(`Telegram ${entity.type} entity has no ${field}`);
+    return value;
+  };
+  switch (entity.type) {
+  case 'code':
+    return [{ type: 'code', text: rawText }];
+  case 'pre':
+    return [{
+      type: 'pre',
+      text: rawText,
+      ...(entity.language ? { lang: entity.language } : {}),
+    }];
+  case 'bold':
+  case 'italic':
+  case 'underline':
+  case 'spoiler':
+  case 'blockquote':
+    return [{ type: entity.type, children }];
+  case 'strikethrough':
+    return [{ type: 'strike', children }];
+  case 'text_link':
+    return [{ type: 'link', href: requireField(entity.url, 'url'), children }];
+  case 'url':
+    return [{ type: 'link', href: rawText, children }];
+  case 'mention':
+    return [{ type: 'mention', children }];
+  case 'text_mention':
+    return [{ type: 'mention', uid: requireField(entity.userId, 'userId'), children }];
+  case 'custom_emoji':
+    return [{
+      type: 'custom_emoji',
+      id: requireField(entity.customEmojiId, 'customEmojiId'),
+      ...(entity.customEmojiSetName ? { pack: entity.customEmojiSetName } : {}),
+      fallback: rawText,
+    }];
+  default:
+    return children;
+  }
+};
+
+const buildRichTextSpan = (
+  text: string,
+  entities: MessageEntity[],
+  start: number,
+  end: number,
+): RichTextNode[] => {
+  const out: RichTextNode[] = [];
+  let pos = start;
+  let i = 0;
+
+  while (i < entities.length) {
+    const entity = entities[i]!;
+    const eStart = entity.offset;
+    const eEnd = entity.offset + entity.length;
+    if (eStart < start || eEnd > end) {
+      i++;
+      continue;
+    }
+    if (eStart > pos) appendNodes(out, [{ type: 'text', text: text.slice(pos, eStart) }]);
+
+    const childEntities: MessageEntity[] = [];
+    let j = i + 1;
+    while (j < entities.length && entities[j]!.offset < eEnd) {
+      if (entities[j]!.offset + entities[j]!.length <= eEnd)
+        childEntities.push(entities[j]!);
+      j++;
+    }
+
+    const rawText = text.slice(eStart, eEnd);
+    const children: RichTextNode[] = childEntities.length > 0
+      ? buildRichTextSpan(text, childEntities, eStart, eEnd)
+      : (rawText.length > 0 ? [{ type: 'text', text: rawText }] : []);
+    appendNodes(out, wrapEntityNodes(entity, rawText, children));
+    pos = eEnd;
+    i = j;
+  }
+
+  if (pos < end) appendNodes(out, [{ type: 'text', text: text.slice(pos, end) }]);
+  return out;
+};
+
+const entitiesToRichText = (
+  text: string,
+  entities?: MessageEntity[],
+): { content: RichTextNode[]; plainText: string } => {
+  if (text === '') return { content: [], plainText: '' };
+  if (!entities || entities.length === 0)
+    return { content: [{ type: 'text', text }], plainText: text };
+  const sorted = [...entities].sort((a, b) => a.offset - b.offset || b.length - a.length);
+  return { content: buildRichTextSpan(text, sorted, 0, text.length), plainText: text };
+};
+
+const contactToRichText = (contact: SharedContact): { content: RichTextNode[]; plainText: string } => {
+  const name = [contact.firstName, contact.lastName].filter(Boolean).join(' ').trim();
+  const displayName = name !== '' ? name : contact.phoneNumber;
+  return {
+    content: [{
+      type: 'contact',
+      name: displayName,
+      phone: contact.phoneNumber,
+      ...(contact.userId !== '0' ? { uid: contact.userId } : {}),
+      ...(contact.vcard ? { vcard: contact.vcard } : {}),
+    }],
+    plainText: [displayName, contact.phoneNumber, contact.vcard].filter(Boolean).join(' '),
+  };
+};
+
+const adaptMessageContent = (msg: {
+  contact?: SharedContact;
+  text: string;
+  entities?: MessageEntity[];
+}): { content: RichTextNode[]; plainText: string } =>
+  msg.contact ? contactToRichText(msg.contact) : entitiesToRichText(msg.text, msg.entities);
+
+const adaptExternalReply = (reply?: ExternalReplyInfo): ChatExternalReply | undefined => {
+  if (!reply) return undefined;
+  const origin = adaptForwardInfo(reply.origin) ?? {};
+  const quote = reply.quote ? entitiesToRichText(reply.quote.text, reply.quote.entities).content : [];
+  if (Object.keys(origin).length === 0 && quote.length === 0 && !reply.mediaType) return undefined;
+  return {
+    origin,
+    ...(quote.length > 0 ? { quote } : {}),
+    ...(reply.mediaType ? { mediaType: reply.mediaType } : {}),
+  };
+};
+
+export const adaptMessage = (msg: IngressTelegramMessage): ChatEvent<ChatMessagePayload> => {
+  const rendered = adaptMessageContent(msg);
+  const replyQuote = msg.replyQuote ? entitiesToRichText(msg.replyQuote.text, msg.replyQuote.entities).content : [];
+  const externalReply = adaptExternalReply(msg.externalReply);
+  const forwardInfo = adaptForwardInfo(msg.forwardInfo);
+
+  return {
+    chatId: msg.chatId,
+    receivedAtMs: msg.receivedAtMs,
+    timestampSec: msg.date,
+    utcOffsetMin: msg.utcOffsetMin,
+    payload: {
+      type: 'message',
+      messageId: String(msg.messageId),
+      ...(msg.sender ? { sender: adaptUser(msg.sender) } : {}),
+      content: rendered.content,
+      plainText: rendered.plainText,
+      attachments: adaptAttachments(msg.attachments),
+      ...(msg.replyToMessageId != null ? { replyToMessageId: String(msg.replyToMessageId) } : {}),
+      ...(replyQuote.length > 0 ? { replyQuote } : {}),
+      ...(externalReply ? { externalReply } : {}),
+      ...(forwardInfo ? { forwardInfo } : {}),
+    },
+  };
+};
+
+export const adaptEdit = (edit: IngressTelegramMessageEdit): ChatEvent<ChatEditPayload> => {
+  const rendered = adaptMessageContent(edit);
+  return {
+    chatId: edit.chatId,
+    receivedAtMs: edit.receivedAtMs,
+    timestampSec: edit.editDate,
+    utcOffsetMin: edit.utcOffsetMin,
+    payload: {
+      type: 'edit',
+      messageId: String(edit.messageId),
+      ...(edit.sender ? { sender: adaptUser(edit.sender) } : {}),
+      content: rendered.content,
+      plainText: rendered.plainText,
+      attachments: adaptAttachments(edit.attachments),
+    },
+  };
+};
+
+export const adaptDelete = (del: IngressTelegramMessageDelete): ChatEvent<ChatDeletePayload> => ({
+  chatId: del.chatId,
+  receivedAtMs: del.receivedAtMs,
+  timestampSec: Math.floor(del.receivedAtMs / 1000),
+  utcOffsetMin: del.utcOffsetMin,
+  payload: {
+    type: 'delete',
+    messageIds: del.messageIds.map(String),
+  },
+});
+
+export const adaptServiceEvent = (msg: IngressTelegramMessage): ChatEvent<ChatServicePayload> | null => {
+  let action: ChatServiceAction | null = null;
+  if (msg.newChatMembers && msg.newChatMembers.length > 0)
+    action = { action: 'members_joined', members: msg.newChatMembers.map(adaptUser) };
+  else if (msg.leftChatMember)
+    action = { action: 'member_left', member: adaptUser(msg.leftChatMember) };
+  else if (msg.newChatTitle != null)
+    action = { action: 'chat_renamed', newTitle: msg.newChatTitle };
+  else if (msg.newChatPhoto)
+    action = { action: 'chat_photo_changed' };
+  else if (msg.deleteChatPhoto)
+    action = { action: 'chat_photo_deleted' };
+  else if (msg.pinnedMessage)
+    action = { action: 'message_pinned', messageId: String(msg.pinnedMessage.messageId) };
+
+  if (!action) return null;
+
+  return {
+    chatId: msg.chatId,
+    receivedAtMs: msg.receivedAtMs,
+    timestampSec: msg.date,
+    utcOffsetMin: msg.utcOffsetMin,
+    payload: {
+      type: 'service',
+      ...(msg.sender ? { actor: adaptUser(msg.sender) } : {}),
+      action,
+    },
+  };
+};

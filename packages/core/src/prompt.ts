@@ -1,0 +1,73 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { renderMarkdownString } from '@velin-dev/core-vue';
+
+import type { ActiveTaskInfo } from './background-task/types';
+
+const findRepoRoot = (): string => {
+  let dir = dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 6; i++) {
+    if (existsSync(resolve(dir, 'prompts'))) return dir;
+    dir = resolve(dir, '..');
+  }
+  return process.cwd();
+};
+
+const repoRoot = findRepoRoot();
+const basePath = resolve(repoRoot, 'package.json');
+const loadPrompt = (file: string): string =>
+  readFileSync(resolve(repoRoot, 'prompts', file), 'utf-8');
+
+const cleanVelinOutput = (raw: string): string =>
+  raw
+    .replace(/<!--\[-->/g, '')
+    .replace(/<!--]-->/g, '')
+    .replace(/<!--v-if-->/g, '')
+    .replace(/​/g, '\n')
+    .replace(/\\`/g, '`')
+    .replace(/\\_/g, '_')
+    .replace(/^[^\S\n]+$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+const systemPromptTemplate = loadPrompt('system.velin.md');
+const lateBindingTemplate = loadPrompt('late-binding.velin.md');
+const compactionSystemTemplate = loadPrompt('compaction-system.velin.md');
+const compactionUserTemplate = loadPrompt('compaction-late-binding.velin.md');
+
+interface SystemPromptParams {
+  modelName: string;
+  currentChannel?: string;
+  chatId: string;
+  chatTitle?: string;
+  systemFiles?: { filename: string; content: string }[];
+}
+
+export const renderPrimarySystemPrompt = async (params: SystemPromptParams): Promise<string> =>
+  cleanVelinOutput((await renderMarkdownString(systemPromptTemplate, { ...params, mode: 'primary' }, basePath)).rendered);
+
+export const renderProbeSystemPrompt = async (params: SystemPromptParams): Promise<string> =>
+  cleanVelinOutput((await renderMarkdownString(systemPromptTemplate, { ...params, mode: 'probe' }, basePath)).rendered);
+
+export const renderPrimaryLateBindingPrompt = async (params: {
+  timeNow: string;
+  mustSendMessage: boolean;
+  isInterrupted: boolean;
+  activeBackgroundTasks: ActiveTaskInfo[];
+  probeReason?: string;
+}): Promise<string> =>
+  cleanVelinOutput((await renderMarkdownString(lateBindingTemplate, { ...params, mode: 'primary' }, basePath)).rendered);
+
+export const renderProbeLateBindingPrompt = async (params: {
+  timeNow: string;
+  activeBackgroundTasks: ActiveTaskInfo[];
+}): Promise<string> =>
+  cleanVelinOutput((await renderMarkdownString(lateBindingTemplate, { ...params, mode: 'probe' }, basePath)).rendered);
+
+export const renderCompactionSystemPrompt = async (): Promise<string> =>
+  cleanVelinOutput((await renderMarkdownString(compactionSystemTemplate, {}, basePath)).rendered);
+
+export const renderCompactionUserInstruction = async (): Promise<string> =>
+  cleanVelinOutput((await renderMarkdownString(compactionUserTemplate, {}, basePath)).rendered);

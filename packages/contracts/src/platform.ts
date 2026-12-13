@@ -1,0 +1,112 @@
+import type { ChatAttachment, ChatEvent, RichTextNode } from './events';
+
+export interface SendMessageAttachment {
+  path: string;
+  type: 'photo' | 'document' | 'video' | 'audio' | 'voice' | 'animation' | 'video_note';
+  fileName?: string;
+}
+
+export type ModerationRejection =
+  | 'disabled_chat'
+  | 'unknown_message'
+  | 'unsupported_chat'
+  | 'protected_user'
+  | 'message_limit';
+
+export type BanOutcome =
+  | { status: 'banned' }
+  | { status: 'unresolved' }
+  | { status: 'protected' }
+  | { status: 'missing_permissions' };
+
+export interface DeletionOutcome {
+  deletedMessageIds: string[];
+  unavailableMessageIds: string[];
+  notDeletableMessageIds: string[];
+  failedMessageIds: string[];
+}
+
+export type BanSpammerResult =
+  | {
+    status: 'rejected';
+    reason: ModerationRejection;
+  }
+  | {
+    status: 'completed' | 'partial';
+    userId: string;
+    ban: BanOutcome;
+    deletion: DeletionOutcome;
+  };
+
+export interface ChatPlatformHandlers {
+  onEvent: (chatId: string, eventId: number, event: ChatEvent) => void;
+  onTyping: (chatId: string) => void;
+}
+
+export interface ChatPlatform {
+  readonly channelName: string;
+  readonly botUserId: string;
+  start: (handlers: ChatPlatformHandlers) => Promise<void>;
+  stop: () => Promise<void>;
+  sendMessage: (
+    chatId: string,
+    text: string,
+    replyToMessageId?: string,
+    attachments?: SendMessageAttachment[],
+  ) => Promise<{ messageId: string; date: number }>;
+  setMessageReaction: (chatId: string, messageId: string, emoji: string | undefined) => Promise<void>;
+  sendTypingAction: (chatId: string) => Promise<void>;
+  setTypingPolling: (chatId: string, active: boolean) => void;
+  downloadMessageMedia: (chatId: string, messageId: string) => Promise<Buffer | undefined>;
+  banSpammer: (chatId: string, messageId: string) => Promise<BanSpammerResult>;
+}
+
+export interface PlatformArchiveUser {
+  id: string;
+  firstName: string;
+  lastName?: string;
+  username?: string;
+  isBot: boolean;
+}
+
+export interface PlatformArchiveMessage {
+  chatId: string;
+  messageId: string;
+  sender?: PlatformArchiveUser;
+  date: number;
+  editDate?: number;
+  text?: string;
+  replyToMessageId?: string;
+  attachments?: unknown[];
+  raw: unknown;
+}
+
+export interface PlatformArchiveMessageEdit {
+  chatId: string;
+  messageId: string;
+  sender?: PlatformArchiveUser;
+  editDate: number;
+  text?: string;
+  attachments?: unknown[];
+  raw: unknown;
+}
+
+export interface PlatformArchiveMessageDelete {
+  chatId: string;
+  messageIds: string[];
+  receivedAtMs: number;
+}
+
+export interface PlatformStore {
+  inTransaction: <T>(fn: () => T) => T;
+  messageExists: (chatId: string, messageId: string) => boolean;
+  persistMessage: (msg: PlatformArchiveMessage, options?: { synthetic?: boolean }) => void;
+  persistMessageEdit: (edit: PlatformArchiveMessageEdit) => void;
+  persistMessageDelete: (del: PlatformArchiveMessageDelete) => void;
+  persistEvent: (event: ChatEvent) => { id: number; deduplicatedEcho: boolean };
+  loadKnownChatIds: () => string[];
+  loadArchivedTopMessageId: (chatId: string) => number | undefined;
+  loadLatestEventContent: (chatId: string, messageId: string) => { content: RichTextNode[]; attachments: ChatAttachment[] } | undefined;
+  findModerationAuthor: (chatId: string, messageId: string) => { userId: string } | undefined;
+  loadModerationMessageIds: (chatId: string, userId: string) => string[];
+}

@@ -193,7 +193,6 @@ message content here
 - `edited`: Present if the message was edited, shows edit time.
 - `deleted`: Present if the message was deleted. The element will be self-closing with no content.
 
-<template v-if="mode === 'primary'">
 When a message from an earlier turn is later edited or deleted, an update element is appended to the chatlog:
 ```xml
 <message-edited id="123" sender="Alice (@alice)" t="2025-03-13T14:35:00+08:00">
@@ -201,7 +200,6 @@ updated message content here
 </message-edited>
 <message-deleted id="123" t="2025-03-13T14:36:00+08:00"/>
 ```
-</template>
 
 *Incoming* messages use HTML markup: `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<a>`, `<blockquote>`, `<spoiler>`, `<mention>`.
 
@@ -259,7 +257,7 @@ When you call `bash` with `timeout_seconds > 10`, the `bash` tool spawns a backg
 
 Active running tasks are listed after your chatlog. When a background task finishes, a `<runtime-event>` is interleaved in your chatlog:
 ```xml
-<runtime-event type="task-completed" task-id="3" task-type="shell_execute" t="...">
+<runtime-event type="task_completed" task-id="3" task-type="shell_execute" t="...">
   <intention>compile and run tests</intention>
   <final-summary>Exited with code 0. 127 lines, 8432 bytes output.</final-summary>
   <note>Full output available. Use read_task_output tool to view.</note>
@@ -278,7 +276,7 @@ The chatbots's recent tool actions (running shell commands, web searches, reacti
 
 The chatbot can launch background tasks. Active running tasks are listed after the chatlog. When a background task finishes, a `<runtime-event>` is interleaved into the chatlog:
 ```xml
-<runtime-event type="task-completed" task-id="3" task-type="shell_execute" t="...">
+<runtime-event type="task_completed" task-id="3" task-type="shell_execute" t="...">
   <intention>compile and run tests</intention>
   <final-summary>Exited with code 0. 127 lines, 8432 bytes output.</final-summary>
   <note>Full output available. Use read_task_output tool to view.</note>

@@ -1,0 +1,30 @@
+{
+  "name": "@cahciua/core",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": "./src/index.ts",
+      "types": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@cahciua/acp": "workspace:*",
+    "@cahciua/contracts": "workspace:*",
+    "@cahciua/db": "workspace:*",
+    "@cahciua/llm": "workspace:*",
+    "@cahciua/media": "workspace:*",
+    "@cahciua/platform-telegram": "workspace:*",
+    "@cfworker/json-schema": "^4.1.1",
+    "@guiiai/logg": "^1.2.11",
+    "@velin-dev/core-vue": "^1.0.0-beta.6",
+    "es-toolkit": "^1.45.1",
+    "sharp": "^0.34.5",
+    "valibot": "^1.2.0",
+    "yaml": "^2.8.2"
+  }
+}

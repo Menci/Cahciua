@@ -1,14 +1,10 @@
 {
-  "extends": "./tsconfig.json",
+  "extends": "./tsconfig.base.json",
   "compilerOptions": {
-    "rootDir": ".",
-    "noEmit": true,
-    "declaration": false,
-    "declarationMap": false,
-    "sourceMap": false
+    "noEmit": true
   },
   "include": [
-    "src/**/*.ts",
+    "packages/*/src/**/*.ts",
     "scripts/**/*.ts",
     "eslint.config.ts",
     "vitest.config.ts",

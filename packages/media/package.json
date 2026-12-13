@@ -1,0 +1,26 @@
+{
+  "name": "@cahciua/media",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": "./src/index.ts",
+      "types": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@cahciua/contracts": "workspace:*",
+    "@cahciua/llm": "workspace:*",
+    "@guiiai/logg": "^1.2.11",
+    "@velin-dev/core-vue": "^1.0.0-beta.6",
+    "ffmpeg-static": "^5.3.0",
+    "ffprobe-static": "^3.1.0",
+    "lottie-frame": "^1.1.0",
+    "p-limit": "^7.3.3",
+    "sharp": "^0.34.5"
+  }
+}

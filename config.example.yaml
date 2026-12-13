@@ -44,7 +44,7 @@ telegram:
   botToken: ""
   apiId: 0
   apiHash: ""
-  userbotEnabled: false
+  # Session file paths (run `pnpm login` once to authorize the userbot)
   # userbotSessionPath: "data/session"
 
 database:
@@ -61,7 +61,7 @@ backgroundTasks:
   outputDir: "./data/task-outputs"
   retentionCount: 20
 
-# Every key other than "default" is a resident chat ID. Per-chat objects are
+# Every key other than "default" is a configured chat ID. Per-chat objects are
 # deep-merged over default; unconfigured chats are archived but never projected.
 chats:
   default:
@@ -120,7 +120,7 @@ chats:
         # search: "tavily" # tavily | microsoft-grounding | jina | exa
         # fetch: "jina"
 
-  # Replace with a Telegram chat ID to enable residency and Driver processing.
+  # Replace with a Telegram chat ID to enable chat session processing.
   "-1000000000000": {}
   # To enable moderation for a specific group:
   # "-1001234567890":

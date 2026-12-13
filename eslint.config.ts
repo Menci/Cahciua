@@ -1,9 +1,73 @@
-import tsParser from '@typescript-eslint/parser';
-import tsPlugin from '@typescript-eslint/eslint-plugin';
-import importPlugin from 'eslint-plugin-import';
-import stylisticPlugin from '@stylistic/eslint-plugin';
+import { existsSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 
+import stylisticPlugin from '@stylistic/eslint-plugin';
+import tsPlugin from '@typescript-eslint/eslint-plugin';
+import tsParser from '@typescript-eslint/parser';
 import type { Linter } from 'eslint';
+import importPlugin from 'eslint-plugin-import';
+
+const rootDir = import.meta.dirname;
+const packagesDir = join(rootDir, 'packages');
+
+const workspacePackageNames = readdirSync(packagesDir, { withFileTypes: true })
+  .filter(entry => entry.isDirectory() && existsSync(join(packagesDir, entry.name, 'package.json')))
+  .map(entry => entry.name)
+  .sort();
+
+const workspaceDepConfigs: Linter.Config[] = [
+  ...workspacePackageNames.flatMap((name): Linter.Config[] => {
+    const pkgDir = join(packagesDir, name);
+    return [
+      {
+        files: [`packages/${name}/src/**/*.{ts,tsx}`],
+        ignores: ['**/*.test.{ts,tsx}'],
+        rules: {
+          'import/no-extraneous-dependencies': [
+            'error',
+            {
+              packageDir: [pkgDir],
+              devDependencies: false,
+              optionalDependencies: false,
+              peerDependencies: false,
+              includeTypes: true,
+            },
+          ],
+        },
+      },
+      {
+        files: [`packages/${name}/src/**/*.test.{ts,tsx}`],
+        rules: {
+          'import/no-extraneous-dependencies': [
+            'error',
+            {
+              packageDir: [pkgDir, rootDir],
+              devDependencies: true,
+              optionalDependencies: false,
+              peerDependencies: false,
+              includeTypes: true,
+            },
+          ],
+        },
+      },
+    ];
+  }),
+  {
+    files: ['scripts/**/*.{ts,tsx}'],
+    rules: {
+      'import/no-extraneous-dependencies': [
+        'error',
+        {
+          packageDir: [rootDir],
+          devDependencies: true,
+          optionalDependencies: false,
+          peerDependencies: false,
+          includeTypes: true,
+        },
+      ],
+    },
+  },
+];
 
 const commonConfig: Linter.Config = {
   plugins: {
@@ -48,7 +112,7 @@ const commonConfig: Linter.Config = {
     '@typescript-eslint/consistent-type-imports': ['error', { disallowTypeAnnotations: false }],
 
     'stylistic/indent': ['error', 2, {
-      'offsetTernaryExpressions': true
+      'offsetTernaryExpressions': true,
     }],
     'stylistic/linebreak-style': ['error', 'unix'],
     'stylistic/semi': ['error', 'always'],
@@ -79,19 +143,19 @@ const commonConfig: Linter.Config = {
       'ObjectExpression': { 'multiline': true, 'consistent': true },
       'ObjectPattern': { 'multiline': true, 'consistent': true },
       'ImportDeclaration': { 'multiline': true, 'consistent': true },
-      'ExportDeclaration': { 'multiline': true, 'consistent': true }
+      'ExportDeclaration': { 'multiline': true, 'consistent': true },
     }],
     'stylistic/array-bracket-newline': ['error', 'consistent'],
     'stylistic/function-paren-newline': ['error', 'consistent'],
     'stylistic/member-delimiter-style': ['error', {
       'multiline': {
         'delimiter': 'semi',
-        'requireLast': true
+        'requireLast': true,
       },
       'singleline': {
         'delimiter': 'semi',
-        'requireLast': false
-      }
+        'requireLast': false,
+      },
     }],
     'stylistic/type-annotation-spacing': ['error'],
     'stylistic/jsx-quotes': ['error', 'prefer-double'],
@@ -125,6 +189,7 @@ const config: Linter.Config[] = [
       parserOptions,
     },
   },
+  ...workspaceDepConfigs,
   {
     ignores: [
       '**/node_modules/**',
