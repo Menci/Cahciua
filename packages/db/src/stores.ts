@@ -2,6 +2,7 @@ import type {
   AgentSessionRecord,
   ChatAttachment,
   ChatEvent,
+  ChatLinkPreview,
   CompactionMeta,
   MessageSnapshot,
   ProbeLogRecord,
@@ -28,6 +29,7 @@ import {
   loadEventsByMessageIds,
   loadLatestChatTitle,
   loadLatestEventContent,
+  loadMessageLinkPreviews,
   loadMessageSnapshot,
   persistEvent,
 } from './events';
@@ -45,6 +47,7 @@ export interface EventStore {
   persistEvent: (event: ChatEvent) => { id: number; deduplicatedEcho: boolean };
   loadMessageSnapshot: (messageId: string) => MessageSnapshot | undefined;
   loadMessageAttachments: (messageId: string) => ChatAttachment[] | undefined;
+  loadMessageLinkPreviews: (messageId: string) => ChatLinkPreview[] | undefined;
   messageExists: (messageId: string) => boolean;
   loadLatestChatTitle: () => string | undefined;
 }
@@ -59,6 +62,7 @@ export const createEventStore = (db: DB, chatId: string): EventStore => ({
   },
   loadMessageSnapshot: messageId => loadMessageSnapshot(db, chatId, messageId),
   loadMessageAttachments: messageId => loadLatestEventContent(db, chatId, messageId)?.attachments,
+  loadMessageLinkPreviews: messageId => loadMessageLinkPreviews(db, chatId, messageId),
   messageExists: messageId => messageExists(db, chatId, messageId),
   loadLatestChatTitle: () => loadLatestChatTitle(db, chatId),
 });

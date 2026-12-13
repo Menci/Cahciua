@@ -292,4 +292,30 @@ describe('createPrimaryTools', () => {
       requiresFollowUp: true,
     });
   });
+
+  it('resolves link preview image file_ids (messageId:lp:index) for read_image across native and HTTP sources', async () => {
+    const { deps, endpoint } = createFixture();
+    const image = await createTinyPng();
+    deps.chatConfig.imageToText = { model: endpoint };
+    deps.loadMessageLinkPreviews = vi.fn(() => [
+      { url: 'https://t.me/post/1', image: { fromPlatformWebPage: true } },
+      { url: 'https://example.com/a', resolvedUrl: 'https://example.com/a', image: { imageUrl: 'https://cdn.example/cover.png' } },
+    ]);
+    deps.downloadWebPagePhoto = vi.fn(async () => image);
+    deps.downloadPreviewImage = vi.fn(async () => image);
+    vi.mocked(describeImage).mockResolvedValue('preview cover');
+
+    const readImage = findTool(createPrimaryTools(deps), 'read_image');
+    await expect(readImage.execute({ file_id: '55:lp:0', detail: 'high' })).resolves.toEqual({
+      content: JSON.stringify({ ok: true, description: 'preview cover' }),
+      requiresFollowUp: true,
+    });
+    expect(deps.downloadWebPagePhoto).toHaveBeenCalledExactlyOnceWith('55');
+
+    await expect(readImage.execute({ file_id: '55:lp:1', detail: 'low' })).resolves.toEqual({
+      content: JSON.stringify({ ok: true, description: 'preview cover' }),
+      requiresFollowUp: true,
+    });
+    expect(deps.downloadPreviewImage).toHaveBeenCalledExactlyOnceWith('https://cdn.example/cover.png', 'https://example.com/a');
+  });
 });

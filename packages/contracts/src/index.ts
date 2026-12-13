@@ -17,6 +17,14 @@ export type {
   MessageSnapshot,
 } from './context';
 export type {
+  InboundEnrichmentPipeline,
+  InboundEnrichStage,
+  InboundEnrichTarget,
+  NativeWebPageData,
+  NativeWebPageHint,
+} from './enrich';
+export { mergeLinkPreviews } from './events';
+export type {
   ChatAttachment,
   ChatAttachmentType,
   ChatDeletePayload,
@@ -26,6 +34,9 @@ export type {
   ChatEventType,
   ChatExternalReply,
   ChatForwardInfo,
+  ChatLinkPreview,
+  ChatLinkPreviewImage,
+  ChatMessageEnrichPayload,
   ChatMessagePayload,
   ChatServiceAction,
   ChatServicePayload,

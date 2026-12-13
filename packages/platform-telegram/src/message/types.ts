@@ -116,6 +116,35 @@ export interface SharedContact {
   userId: string;
 }
 
+export interface TelegramWebPageReady {
+  kind: 'ready';
+  id: string;
+  url: string;
+  displayUrl?: string;
+  siteName?: string;
+  title?: string;
+  description?: string;
+  author?: string;
+  hasPhoto: boolean;
+}
+
+export interface TelegramWebPagePending {
+  kind: 'pending';
+  id: string;
+  url?: string;
+}
+
+export interface TelegramWebPageEmpty {
+  kind: 'empty';
+  id: string;
+  url?: string;
+}
+
+export type TelegramWebPage =
+  | TelegramWebPageReady
+  | TelegramWebPagePending
+  | TelegramWebPageEmpty;
+
 export interface TelegramMessage {
   messageId: number;
   chatId: string;
@@ -132,6 +161,7 @@ export interface TelegramMessage {
   mediaGroupId?: string;
   viaBotId?: string;
   attachments?: Attachment[];
+  webPage?: TelegramWebPage;
   /**
    * A contact card shared as message media. Messengers deliver it as structured
    * fields rather than text, so it needs its own slot; folding it into `text`
@@ -160,6 +190,7 @@ export interface TelegramMessageEdit {
   entities?: MessageEntity[];
   replyToMessageId?: number;
   attachments?: Attachment[];
+  webPage?: TelegramWebPage;
   contact?: SharedContact;
 }
 

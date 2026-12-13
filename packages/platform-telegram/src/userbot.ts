@@ -4,8 +4,8 @@ import { DeletedMessage, EditedMessage, NewMessage, Raw } from 'teleproto/events
 import type { DeletedMessageEvent } from 'teleproto/events';
 import type { StringSession } from 'teleproto/sessions';
 
-import type { TelegramMessage, TelegramMessageDelete, TelegramMessageEdit } from './message';
-import { fromTeleprotoDelete, fromTeleprotoEdit, fromTeleprotoMessage } from './message/teleproto';
+import type { TelegramMessage, TelegramMessageDelete, TelegramMessageEdit, TelegramWebPage } from './message';
+import { convertWebPage, fromTeleprotoDelete, fromTeleprotoEdit, fromTeleprotoMessage } from './message/teleproto';
 import { createTeleprotoLogger } from './teleproto-logger';
 import { isTypingLikeAction } from './typing-action';
 
@@ -20,6 +20,11 @@ export interface TypingEvent {
   userId: string;
 }
 
+export interface WebPageUpdateEvent {
+  chatId?: string;
+  webPage: TelegramWebPage;
+}
+
 export interface UserbotClient {
   start(): Promise<void>;
   stop(): Promise<void>;
@@ -27,11 +32,14 @@ export interface UserbotClient {
   onMessageEdit: (handler: (edit: TelegramMessageEdit) => void) => void;
   onMessageDelete: (handler: (del: TelegramMessageDelete) => void) => void;
   onTyping: (handler: (event: TypingEvent) => void) => void;
+  onWebPageUpdate?: (handler: (event: WebPageUpdateEvent) => void) => void;
   /** Messages with `afterId < id <= throughId`, oldest first, without metadata resolution. */
   fetchMessageRange(chatId: string, afterId: number, throughId: number): Promise<TelegramMessage[]>;
   /** Latest message id per dialog, as listed when the client started. */
   dialogTopMessageIds(): ReadonlyMap<string, number>;
   downloadMessageMedia(chatId: string, messageId: number): Promise<Buffer | undefined>;
+  downloadWebPagePhotoById?: (webPageId: string) => Promise<Buffer | undefined>;
+  downloadWebPagePhoto?: (chatId: string, messageId: number) => Promise<Buffer | undefined>;
   openChat(chatId: string): Promise<void>;
   raw(): TelegramClient;
 }
@@ -58,16 +66,37 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
   const editBus = createChannel<TelegramMessageEdit>('userbot:edit');
   const deleteBus = createChannel<TelegramMessageDelete>('userbot:delete');
   const typingBus = createChannel<TypingEvent>('userbot:typing');
+  const webPageBus = createChannel<WebPageUpdateEvent>('userbot:webpage');
+
+  const WEB_PAGE_PHOTO_TTL_MS = 120_000;
+  const webPagePhotos = new Map<string, { photo: Api.Photo; expiresAt: number }>();
+
+  const cacheWebPagePhoto = (webpage: Api.TypeWebPage | undefined): void => {
+    if (!(webpage instanceof Api.WebPage) || !(webpage.photo instanceof Api.Photo))
+      return;
+    const now = Date.now();
+    for (const [id, entry] of webPagePhotos) {
+      if (entry.expiresAt <= now) webPagePhotos.delete(id);
+    }
+    webPagePhotos.set(String(webpage.id), { photo: webpage.photo, expiresAt: now + WEB_PAGE_PHOTO_TTL_MS });
+  };
+
+  const cacheMessageWebPagePhoto = (message: Api.Message | Api.MessageService): void => {
+    if (message instanceof Api.Message && message.media instanceof Api.MessageMediaWebPage)
+      cacheWebPagePhoto(message.media.webpage);
+  };
 
   const registerHandlers = () => {
     client.addEventHandler(event => {
       if (!event.message) return;
+      cacheMessageWebPagePhoto(event.message);
       const message = fromTeleprotoMessage(event.message, 'userbot', event._entities);
       if (message) messageBus.emit(message);
     }, new NewMessage({}));
 
     client.addEventHandler(event => {
       if (!event.message) return;
+      cacheMessageWebPagePhoto(event.message);
       const edit = fromTeleprotoEdit(event.message, event._entities);
       if (edit) editBus.emit(edit);
     }, new EditedMessage({}));
@@ -89,6 +118,18 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
           typingBus.emit({ chatId, userId: String(update.fromId.userId) });
       }
     }, new Raw({ types: [Api.UpdateChannelUserTyping, Api.UpdateChatUserTyping] }));
+
+    client.addEventHandler((update: Api.TypeUpdate) => {
+      if (update instanceof Api.UpdateChannelWebPage) {
+        cacheWebPagePhoto(update.webpage);
+        const webPage = convertWebPage(update.webpage);
+        if (webPage) webPageBus.emit({ chatId: `-100${update.channelId}`, webPage });
+      } else if (update instanceof Api.UpdateWebPage) {
+        cacheWebPagePhoto(update.webpage);
+        const webPage = convertWebPage(update.webpage);
+        if (webPage) webPageBus.emit({ webPage });
+      }
+    }, new Raw({ types: [Api.UpdateChannelWebPage, Api.UpdateWebPage] }));
   };
 
   const topMessageIds = new Map<string, number>();
@@ -118,6 +159,7 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
 
   const toMessages = (messages: Api.Message[]): TelegramMessage[] =>
     messages.flatMap(message => {
+      cacheMessageWebPagePhoto(message);
       const converted = fromTeleprotoMessage(message, 'userbot');
       return converted ? [converted] : [];
     });
@@ -140,6 +182,24 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     return Buffer.isBuffer(result) ? result : undefined;
   };
 
+  const downloadWebPagePhotoById = async (webPageId: string): Promise<Buffer | undefined> => {
+    const cached = webPagePhotos.get(webPageId);
+    if (!cached || cached.expiresAt <= Date.now()) return undefined;
+    const result = await client.downloadMedia(new Api.MessageMediaPhoto({ photo: cached.photo }), {});
+    return Buffer.isBuffer(result) ? result : undefined;
+  };
+
+  const downloadWebPagePhoto = async (chatId: string, messageId: number): Promise<Buffer | undefined> => {
+    const messages = await client.getMessages(chatId, { ids: [messageId] });
+    const message = messages[0];
+    if (!(message?.media instanceof Api.MessageMediaWebPage)) return undefined;
+    const webpage = message.media.webpage;
+    if (!(webpage instanceof Api.WebPage) || !(webpage.photo instanceof Api.Photo))
+      return undefined;
+    const result = await client.downloadMedia(new Api.MessageMediaPhoto({ photo: webpage.photo }), {});
+    return Buffer.isBuffer(result) ? result : undefined;
+  };
+
   const openChat = async (chatId: string) => {
     await client.getInputEntity(chatId);
   };
@@ -151,9 +211,12 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     onMessageEdit: editBus.on,
     onMessageDelete: deleteBus.on,
     onTyping: typingBus.on,
+    onWebPageUpdate: webPageBus.on,
     fetchMessageRange,
     dialogTopMessageIds: () => topMessageIds,
     downloadMessageMedia,
+    downloadWebPagePhotoById,
+    downloadWebPagePhoto,
     openChat,
     raw: () => client,
   };

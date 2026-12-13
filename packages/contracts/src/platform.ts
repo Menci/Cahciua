@@ -1,4 +1,4 @@
-import type { ChatAttachment, ChatEvent, RichTextNode } from './events';
+import type { ChatAttachment, ChatEvent, ChatLinkPreview, RichTextNode } from './events';
 
 export interface SendMessageAttachment {
   path: string;
@@ -58,6 +58,7 @@ export interface ChatPlatform {
   sendTypingAction: (chatId: string) => Promise<void>;
   setTypingPolling: (chatId: string, active: boolean) => void;
   downloadMessageMedia: (chatId: string, messageId: string) => Promise<Buffer | undefined>;
+  downloadWebPagePhoto?: (chatId: string, messageId: string) => Promise<Buffer | undefined>;
   banSpammer: (chatId: string, messageId: string) => Promise<BanSpammerResult>;
 }
 
@@ -107,6 +108,7 @@ export interface PlatformStore {
   loadKnownChatIds: () => string[];
   loadArchivedTopMessageId: (chatId: string) => number | undefined;
   loadLatestEventContent: (chatId: string, messageId: string) => { content: RichTextNode[]; attachments: ChatAttachment[] } | undefined;
+  loadMessageLinkPreviews: (chatId: string, messageId: string) => ChatLinkPreview[] | undefined;
   findModerationAuthor: (chatId: string, messageId: string) => { userId: string } | undefined;
   loadModerationMessageIds: (chatId: string, userId: string) => string[];
 }

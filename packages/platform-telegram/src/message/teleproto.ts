@@ -12,6 +12,7 @@ import type {
   TelegramMessageDelete,
   TelegramMessageEdit,
   TelegramUser,
+  TelegramWebPage,
 } from './types';
 
 export type TeleprotoEntityMap = ReadonlyMap<string, unknown>;
@@ -238,6 +239,41 @@ const convertContact = (media: Api.MessageMediaContact): SharedContact => ({
   userId: String(media.userId),
 });
 
+export const convertWebPage = (webpage: Api.TypeWebPage): TelegramWebPage | undefined => {
+  if (webpage instanceof Api.WebPage) {
+    const hasPhoto = webpage.photo != null && !(webpage.photo instanceof Api.PhotoEmpty);
+    return {
+      kind: 'ready',
+      id: String(webpage.id),
+      url: webpage.url,
+      ...(webpage.displayUrl ? { displayUrl: webpage.displayUrl } : {}),
+      ...(webpage.siteName ? { siteName: webpage.siteName } : {}),
+      ...(webpage.title ? { title: webpage.title } : {}),
+      ...(webpage.description ? { description: webpage.description } : {}),
+      ...(webpage.author ? { author: webpage.author } : {}),
+      hasPhoto,
+    };
+  }
+  if (webpage instanceof Api.WebPagePending) {
+    return {
+      kind: 'pending',
+      id: String(webpage.id),
+      ...(webpage.url ? { url: webpage.url } : {}),
+    };
+  }
+  if (webpage instanceof Api.WebPageEmpty) {
+    return {
+      kind: 'empty',
+      id: String(webpage.id),
+      ...(webpage.url ? { url: webpage.url } : {}),
+    };
+  }
+  return undefined;
+};
+
+const extractMessageWebPage = (media: Api.TypeMessageMedia | undefined): TelegramWebPage | undefined =>
+  media instanceof Api.MessageMediaWebPage ? convertWebPage(media.webpage) : undefined;
+
 const convertContent = (message: Api.Message): ContentResult => {
   const rawText = message.message !== '' ? message.message : (message.richText ?? '');
   const base = { text: rawText, entities: convertEntities(message.entities) };
@@ -407,6 +443,7 @@ export const fromTeleprotoMessage = (
     forwardInfo: convertForwardInfo(message, entities),
     mediaGroupId: message.groupedId?.toString(),
     viaBotId: message.viaBotId == null ? undefined : String(message.viaBotId),
+    ...(extractMessageWebPage(message.media) ? { webPage: extractMessageWebPage(message.media) } : {}),
     ...message.media instanceof Api.MessageMediaContact
       ? { contact: convertContact(message.media) }
       : {},
@@ -430,6 +467,7 @@ export const fromTeleprotoEdit = (
     text: content.text,
     entities: content.entities,
     attachments: content.attachments,
+    ...(extractMessageWebPage(message.media) ? { webPage: extractMessageWebPage(message.media) } : {}),
     ...message.media instanceof Api.MessageMediaContact
       ? { contact: convertContact(message.media) }
       : {},

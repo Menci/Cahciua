@@ -58,6 +58,26 @@ export type ChatServiceAction =
   | { action: 'chat_photo_deleted' }
   | { action: 'message_pinned'; messageId: string };
 
+export interface ChatLinkPreviewImage {
+  width?: number;
+  height?: number;
+  thumbnailWebp?: string;
+  /** Source image URL for direct HTTP previews, enabling on-demand full-res reads. */
+  imageUrl?: string;
+  /** True when the image originates from platform-native web page media (e.g. Telegram WebPage.photo). */
+  fromPlatformWebPage?: boolean;
+}
+
+export interface ChatLinkPreview {
+  url: string;
+  resolvedUrl?: string;
+  siteName?: string;
+  title?: string;
+  description?: string;
+  author?: string;
+  image?: ChatLinkPreviewImage;
+}
+
 export interface ChatMessagePayload {
   type: 'message';
   messageId: string;
@@ -65,6 +85,7 @@ export interface ChatMessagePayload {
   content: RichTextNode[];
   plainText: string;
   attachments: ChatAttachment[];
+  linkPreviews?: ChatLinkPreview[];
   replyToMessageId?: string;
   replyQuote?: RichTextNode[];
   externalReply?: ChatExternalReply;
@@ -79,6 +100,13 @@ export interface ChatEditPayload {
   content: RichTextNode[];
   plainText: string;
   attachments: ChatAttachment[];
+  linkPreviews?: ChatLinkPreview[];
+}
+
+export interface ChatMessageEnrichPayload {
+  type: 'message_enrich';
+  messageId: string;
+  linkPreviews?: ChatLinkPreview[];
 }
 
 export interface ChatDeletePayload {
@@ -112,6 +140,7 @@ export interface ToolCallPayload {
 export type ChatEventPayload =
   | ChatMessagePayload
   | ChatEditPayload
+  | ChatMessageEnrichPayload
   | ChatDeletePayload
   | ChatServicePayload
   | TaskCompletedPayload
@@ -134,3 +163,74 @@ export interface StoredChatEvent {
   id: number;
   event: ChatEvent;
 }
+
+const previewMatchKey = (url: string): string => {
+  try {
+    const parsed = new URL(url);
+    parsed.hash = '';
+    return parsed.href.replace(/\/+$/, '');
+  } catch {
+    return url.trim();
+  }
+};
+
+const mergeSinglePreview = (
+  existing: ChatLinkPreview,
+  incoming: ChatLinkPreview,
+): { merged: ChatLinkPreview; changed: boolean } => {
+  const merged: ChatLinkPreview = { ...existing };
+  let changed = false;
+
+  const fill = <K extends 'resolvedUrl' | 'siteName' | 'title' | 'description' | 'author'>(key: K): void => {
+    const next = incoming[key];
+    if (!next) return;
+    if (!merged[key]) {
+      merged[key] = next;
+      changed = true;
+    }
+  };
+
+  fill('resolvedUrl');
+  fill('siteName');
+  fill('title');
+  fill('description');
+  fill('author');
+
+  if (incoming.image) {
+    const preferIncomingImage = !merged.image
+      || (!merged.image.thumbnailWebp && Boolean(incoming.image.thumbnailWebp));
+    if (preferIncomingImage) {
+      merged.image = incoming.image;
+      changed = true;
+    }
+  }
+
+  return { merged, changed };
+};
+
+export const mergeLinkPreviews = (
+  existing: readonly ChatLinkPreview[] | undefined,
+  incoming: readonly ChatLinkPreview[] | undefined,
+): { previews: ChatLinkPreview[]; changed: boolean } => {
+  const out = existing ? existing.map(p => ({ ...p })) : [];
+  if (!incoming || incoming.length === 0) return { previews: out, changed: false };
+
+  let changed = false;
+  for (const next of incoming) {
+    const nextKeys = new Set([previewMatchKey(next.url), ...(next.resolvedUrl ? [previewMatchKey(next.resolvedUrl)] : [])]);
+    const idx = out.findIndex(cur =>
+      nextKeys.has(previewMatchKey(cur.url))
+      || (cur.resolvedUrl !== undefined && nextKeys.has(previewMatchKey(cur.resolvedUrl))));
+    if (idx === -1) {
+      out.push({ ...next });
+      changed = true;
+    } else {
+      const res = mergeSinglePreview(out[idx]!, next);
+      if (res.changed) {
+        out[idx] = res.merged;
+        changed = true;
+      }
+    }
+  }
+  return { previews: out, changed };
+};

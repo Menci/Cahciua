@@ -2,6 +2,7 @@ import { emojiCacheKey, imageCacheKey } from '@cahciua/contracts';
 import type {
   ChatAttachment,
   ChatForwardInfo,
+  ChatLinkPreview,
   ChatMessagePayload,
   ChatServicePayload,
   ChatUser,
@@ -73,9 +74,12 @@ export interface EditDeltaRenderInput {
   utcOffsetMin: number;
   content: readonly RichTextNode[];
   attachments: readonly ChatAttachment[];
+  linkPreviews?: readonly ChatLinkPreview[];
 }
 
 const REPLY_PREVIEW_MAX_CHARS = 100;
+const LINK_PREVIEW_TITLE_MAX_CHARS = 150;
+const LINK_PREVIEW_DESC_MAX_CHARS = 350;
 const TOOL_TEXT_TRUNCATE = 1024;
 
 const graphemeSegmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
@@ -274,17 +278,74 @@ const renderAttachments = (
   return { xmlNodes, imagePieces };
 };
 
+const renderLinkPreviews = (
+  linkPreviews: readonly ChatLinkPreview[] | undefined,
+  messageId: string,
+  lookup?: DescriptionLookup,
+): { xmlNodes: XmlNode[]; imagePieces: ContextPiece[] } => {
+  if (!linkPreviews || linkPreviews.length === 0) return { xmlNodes: [], imagePieces: [] };
+  const xmlNodes: XmlNode[] = [];
+  const imagePieces: ContextPiece[] = [];
+
+  for (let i = 0; i < linkPreviews.length; i++) {
+    const lp = linkPreviews[i]!;
+    const title = nonEmpty(lp.title) ? truncatePlain(lp.title!, LINK_PREVIEW_TITLE_MAX_CHARS) : undefined;
+    const desc = nonEmpty(lp.description) ? truncatePlain(lp.description!, LINK_PREVIEW_DESC_MAX_CHARS) : undefined;
+    const rawAuthor = nonEmpty(lp.author);
+    const author = rawAuthor && !title?.includes(rawAuthor) ? rawAuthor : undefined;
+
+    let imageNode: XmlNode | undefined;
+    if (lp.image) {
+      const descLookup = lp.image.thumbnailWebp && lookup
+        ? lookup(imageCacheKey(lp.image.thumbnailWebp), 'image')
+        : null;
+      const imageAttrs: XmlAttrs = {
+        type: 'photo',
+        size: lp.image.width != null && lp.image.height != null ? `${lp.image.width}x${lp.image.height}` : undefined,
+        'file-id': `${messageId}:lp:${i}`,
+      };
+      if (descLookup?.altText) {
+        imageNode = el('image', imageAttrs, descLookup.altText);
+      } else {
+        imageNode = el('attachment', imageAttrs);
+        if (lp.image.thumbnailWebp)
+          imagePieces.push({ type: 'image', data: Buffer.from(lp.image.thumbnailWebp, 'base64'), mimeType: 'image/webp' });
+      }
+    }
+
+    const attrs: XmlAttrs = {
+      url: lp.url,
+      'resolved-url': nonEmpty(lp.resolvedUrl),
+      site: nonEmpty(lp.siteName),
+      author,
+      title,
+    };
+
+    if (imageNode) {
+      xmlNodes.push(block('link-preview', attrs, [desc, imageNode]));
+    } else if (desc) {
+      xmlNodes.push(el('link-preview', attrs, desc));
+    } else {
+      xmlNodes.push(el('link-preview', attrs));
+    }
+  }
+
+  return { xmlNodes, imagePieces };
+};
+
 const renderBodySegment = (
   tag: 'message' | 'message-edited',
   attrs: XmlAttrs,
   prefixNodes: readonly XmlChild[],
   content: readonly RichTextNode[],
   attachments: readonly ChatAttachment[],
+  linkPreviews: readonly ChatLinkPreview[] | undefined,
   messageId: string,
   receivedAtMs: number,
   lookup?: DescriptionLookup,
 ): ContextSegment => {
-  const { xmlNodes, imagePieces } = renderAttachments(attachments, messageId, lookup);
+  const attRendered = renderAttachments(attachments, messageId, lookup);
+  const lpRendered = renderLinkPreviews(linkPreviews, messageId, lookup);
   return {
     receivedAtMs,
     content: [
@@ -293,10 +354,12 @@ const renderBodySegment = (
         text: renderXml(block(tag, attrs, [
           ...prefixNodes,
           frag(richTextToXml(content, lookup)),
-          ...xmlNodes,
+          ...attRendered.xmlNodes,
+          ...lpRendered.xmlNodes,
         ])),
       },
-      ...imagePieces,
+      ...attRendered.imagePieces,
+      ...lpRendered.imagePieces,
     ],
   };
 };
@@ -352,6 +415,7 @@ export const renderMessageSegment = (msg: MessageRenderInput, params: ContextBui
     replyNode ? [replyNode] : [],
     p.content,
     p.attachments,
+    p.linkPreviews,
     p.messageId,
     msg.receivedAtMs,
     params.lookupDescription,
@@ -369,6 +433,7 @@ export const renderEditDeltaSegment = (entry: EditDeltaRenderInput, params: Cont
     [],
     entry.content,
     entry.attachments,
+    entry.linkPreviews,
     entry.messageId,
     entry.receivedAtMs,
     params.lookupDescription,

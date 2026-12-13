@@ -31,6 +31,13 @@ import { useLogger } from './config/logger';
 import { loadContacts } from './contacts';
 import { createDescriptionLookup, renderOldMessagesXml } from './context';
 import type { ContextBuildParams } from './context';
+import {
+  createInboundEnrichmentPipeline,
+  createLinkPreviewEnrichStage,
+  createMediaEnrichStage,
+} from './inbound/enrichment-pipeline';
+import { createLinkPreviewer, DEFAULT_LINK_PREVIEW_CONFIG } from './link-preview';
+import type { LinkPreviewConfig } from './link-preview';
 import { createWorkspaceFileReader } from './runtime-file';
 import { createPrimaryTools } from './tools';
 import type { CahciuaTool } from './tools';
@@ -122,10 +129,31 @@ export const startApp = async (): Promise<void> => {
       getCustomEmojiInfo: clients.bot.getCustomEmojiInfo,
     });
 
+    const linkPreviewConfigs = new Map<string, LinkPreviewConfig>(
+      [...config.chats.entries()].flatMap(([chatId, cc]) => (cc.linkPreview ? [[chatId, cc.linkPreview]] : [])),
+    );
+    const linkPreviewer = createLinkPreviewer({
+      configs: linkPreviewConfigs,
+      media,
+      logger,
+    });
+    const maxLinkPreviewTimeoutMs = Math.max(
+      DEFAULT_LINK_PREVIEW_CONFIG.totalTimeoutMs,
+      ...[...linkPreviewConfigs.values()].map(cfg => cfg.totalTimeoutMs),
+    );
+    const enricher = createInboundEnrichmentPipeline({
+      stages: [
+        createMediaEnrichStage(media),
+        createLinkPreviewEnrichStage(linkPreviewer, maxLinkPreviewTimeoutMs),
+      ],
+      logger,
+      enrichLateWebPage: ({ chatId, page }) => linkPreviewer.buildPreviewFromNativePage({ chatId, page }),
+    });
+
     const platform = createTelegramGateway({
       clients,
       store: createPlatformStore(db),
-      media,
+      enricher,
       readFile: createWorkspaceFileReader(config.runtime),
       configuredChatIds,
       moderationEnabledChatIds,
@@ -188,8 +216,11 @@ export const startApp = async (): Promise<void> => {
         banSpammer: messageId => platform.banSpammer(chatId, messageId),
         setMessageReaction: (messageId, emoji) => platform.setMessageReaction(chatId, messageId, emoji),
         loadMessageAttachments: eventStore.loadMessageAttachments,
+        loadMessageLinkPreviews: eventStore.loadMessageLinkPreviews,
         messageExists: eventStore.messageExists,
         downloadMessageMedia: messageId => platform.downloadMessageMedia(chatId, messageId),
+        downloadWebPagePhoto: messageId => platform.downloadWebPagePhoto?.(chatId, messageId) ?? Promise.resolve(undefined),
+        downloadPreviewImage: (imageUrl, referer) => linkPreviewer.downloadPreviewImage(imageUrl, referer),
         readOldMessages: messageIds =>
           renderOldMessagesXml(eventStore.loadEventsByMessageIds(messageIds), buildContextParams()),
         backgroundTask: {

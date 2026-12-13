@@ -10,4 +10,8 @@ export type {
   TelegramMessageDelete,
   TelegramMessageEdit,
   TelegramUser,
+  TelegramWebPage,
+  TelegramWebPageEmpty,
+  TelegramWebPagePending,
+  TelegramWebPageReady,
 } from './types';

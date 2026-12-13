@@ -32,7 +32,7 @@ Enforceable repository rules and workspace index for contributors and agents.
 | Command | `pnpm test:run` | Runs the Vitest test suite once (`pnpm test` runs in watch mode). |
 | Command | `pnpm typecheck` | Typechecks all workspace packages and the ESLint TypeScript project. |
 | Doc | `docs/content-aware-frame-selection.md` | Deferred MSE-based key-frame selection notes for animation and video descriptions. |
-| Doc | `docs/next-phase-backlog.md` | Deferred follow-up work for link previews, content-aware frame selection, `ContextPass` extensions, multi-agent sessions, and additional providers/platforms. |
+| Doc | `docs/next-phase-backlog.md` | Deferred follow-up work for content-aware frame selection, `ContextPass` extensions, multi-agent sessions, and additional providers/platforms. |
 | Package | `packages/acp` | `@cahciua/acp` (`llm`): ACP stdio JSON-RPC client pool (AGY) and loopback HTTP MCP server. |
 | Package | `packages/contracts` | `@cahciua/contracts` (leaf): Zero-dependency platform-neutral domain contracts (`ChatEvent`, `ChatPlatform`, `PlatformStore`, `ContextPass`, `AgentSession`, `MediaDescriber`). |
 | Package | `packages/core` | `@cahciua/core` (all packages): Config, `frozenCheckpoints` context builder, `ChatSession`/Probe/compaction loop, builtin LLM & ACP `AgentSession`s, Valibot-typed tools, in-memory background command manager, and `app.ts` entrypoint. |

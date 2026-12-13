@@ -18,6 +18,7 @@
     "big-integer": "^1.6.52",
     "markdown-it": "^14.1.1",
     "markdown-it-math-loose": "^4.1.1",
+    "p-limit": "^7.3.3",
     "p-queue": "^10.0.0",
     "p-retry": "^9.0.0",
     "teleproto": "^1.233.0"

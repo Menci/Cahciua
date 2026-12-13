@@ -262,5 +262,31 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
     return enrichments;
   };
 
-  return { enrichInboundMedia };
+  const enrichImageBuffer: MediaDescriber['enrichImageBuffer'] = async ({
+    chatId,
+    buffer,
+    caption,
+  }) => {
+    const meta = await sharp(buffer).metadata();
+    if (meta.width == null || meta.height == null)
+      throw new Error('Image buffer has no raster dimensions');
+    const thumbnailWebp = await generateThumbnail(buffer);
+    const cfg = compiled.get(chatId)?.image;
+    if (cfg) {
+      await describeWithCache(
+        imageCacheKey(thumbnailWebp),
+        cfg.limit,
+        cfg.model,
+        'image-to-text',
+        'Describe this image.',
+        async () => ({
+          system: await renderImageToTextSystemPrompt({ caption: caption ?? '' }),
+          images: [await toPng(buffer)],
+        }),
+      );
+    }
+    return { thumbnailWebp, width: meta.width, height: meta.height };
+  };
+
+  return { enrichInboundMedia, enrichImageBuffer };
 };

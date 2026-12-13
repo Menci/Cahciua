@@ -45,6 +45,11 @@ export interface MediaDescriber {
     caption: string;
     downloadMedia: () => Promise<Buffer | undefined>;
   }) => Promise<InboundAttachmentEnrichment[]>;
+  enrichImageBuffer: (params: {
+    chatId: string;
+    buffer: Buffer;
+    caption?: string;
+  }) => Promise<{ thumbnailWebp: string; width: number; height: number }>;
 }
 
 export const emojiCacheKey = (customEmojiId: string): string => `emoji:${customEmojiId}`;

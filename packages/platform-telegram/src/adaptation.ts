@@ -5,6 +5,7 @@ import type {
   ChatEvent,
   ChatExternalReply,
   ChatForwardInfo,
+  ChatLinkPreview,
   ChatMessagePayload,
   ChatServiceAction,
   ChatServicePayload,
@@ -202,7 +203,10 @@ const adaptExternalReply = (reply?: ExternalReplyInfo): ChatExternalReply | unde
   };
 };
 
-export const adaptMessage = (msg: IngressTelegramMessage): ChatEvent<ChatMessagePayload> => {
+export const adaptMessage = (
+  msg: IngressTelegramMessage,
+  linkPreviews?: ChatLinkPreview[],
+): ChatEvent<ChatMessagePayload> => {
   const rendered = adaptMessageContent(msg);
   const replyQuote = msg.replyQuote ? entitiesToRichText(msg.replyQuote.text, msg.replyQuote.entities).content : [];
   const externalReply = adaptExternalReply(msg.externalReply);
@@ -220,6 +224,7 @@ export const adaptMessage = (msg: IngressTelegramMessage): ChatEvent<ChatMessage
       content: rendered.content,
       plainText: rendered.plainText,
       attachments: adaptAttachments(msg.attachments),
+      ...(linkPreviews && linkPreviews.length > 0 ? { linkPreviews } : {}),
       ...(msg.replyToMessageId != null ? { replyToMessageId: String(msg.replyToMessageId) } : {}),
       ...(replyQuote.length > 0 ? { replyQuote } : {}),
       ...(externalReply ? { externalReply } : {}),
@@ -228,7 +233,10 @@ export const adaptMessage = (msg: IngressTelegramMessage): ChatEvent<ChatMessage
   };
 };
 
-export const adaptEdit = (edit: IngressTelegramMessageEdit): ChatEvent<ChatEditPayload> => {
+export const adaptEdit = (
+  edit: IngressTelegramMessageEdit,
+  linkPreviews?: ChatLinkPreview[],
+): ChatEvent<ChatEditPayload> => {
   const rendered = adaptMessageContent(edit);
   return {
     chatId: edit.chatId,
@@ -242,6 +250,7 @@ export const adaptEdit = (edit: IngressTelegramMessageEdit): ChatEvent<ChatEditP
       content: rendered.content,
       plainText: rendered.plainText,
       attachments: adaptAttachments(edit.attachments),
+      ...(linkPreviews && linkPreviews.length > 0 ? { linkPreviews } : {}),
     },
   };
 };

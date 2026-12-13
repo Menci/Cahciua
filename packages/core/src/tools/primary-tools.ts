@@ -1,4 +1,4 @@
-import type { BanSpammerResult, ChatAttachment, SendMessageAttachment } from '@cahciua/contracts';
+import type { BanSpammerResult, ChatAttachment, ChatLinkPreview, SendMessageAttachment } from '@cahciua/contracts';
 import { describeImage } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
 
@@ -37,8 +37,11 @@ export interface PrimaryToolsDependencies {
   banSpammer: (messageId: string) => Promise<BanSpammerResult>;
   setMessageReaction: (messageId: string, emoji: string | undefined) => Promise<void>;
   loadMessageAttachments: (messageId: string) => ChatAttachment[] | undefined;
+  loadMessageLinkPreviews?: (messageId: string) => ChatLinkPreview[] | undefined;
   messageExists: (messageId: string) => boolean;
   downloadMessageMedia: (messageId: string) => Promise<Buffer | undefined>;
+  downloadWebPagePhoto?: (messageId: string) => Promise<Buffer | undefined>;
+  downloadPreviewImage?: (imageUrl: string, referer?: string) => Promise<Buffer>;
   readOldMessages: (messageIds: string[]) => Promise<string> | string;
   backgroundTask: Pick<BashToolDeps, 'runCommand'> & ManageTaskToolDeps;
   log: Logger;
@@ -68,6 +71,13 @@ export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[
     chatId: deps.chatId,
     loadMessageAttachments: (_chatId, messageId) => deps.loadMessageAttachments(messageId),
     downloadMessageMedia: (_chatId, messageId) => deps.downloadMessageMedia(messageId),
+    ...(deps.loadMessageLinkPreviews
+      ? { loadMessageLinkPreviews: (_chatId: string, messageId: string) => deps.loadMessageLinkPreviews!(messageId) }
+      : {}),
+    ...(deps.downloadWebPagePhoto
+      ? { downloadWebPagePhoto: (_chatId: string, messageId: string) => deps.downloadWebPagePhoto!(messageId) }
+      : {}),
+    ...(deps.downloadPreviewImage ? { downloadPreviewImage: deps.downloadPreviewImage } : {}),
   });
 
   const tools: CahciuaTool[] = [

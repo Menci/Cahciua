@@ -1,8 +1,10 @@
+import { mergeLinkPreviews } from '@cahciua/contracts';
 import type {
   ChatAttachment,
   ChatEditPayload,
   ChatEvent,
   ChatEventPayload,
+  ChatLinkPreview,
   ChatMessagePayload,
   MessageSnapshot,
   RichTextNode,
@@ -61,6 +63,8 @@ const extractIndexedFields = (
     return { messageId: p.messageId, senderId: p.sender?.id ?? null, isSelfSent: !!p.isSelfSent };
   case 'edit':
     return { messageId: p.messageId, senderId: p.sender?.id ?? null, isSelfSent: false };
+  case 'message_enrich':
+    return { messageId: p.messageId, senderId: null, isSelfSent: false };
   case 'service':
     return { messageId: null, senderId: p.actor?.id ?? null, isSelfSent: false };
   case 'delete':
@@ -84,6 +88,34 @@ export const loadLatestEventContent = (
   const payload = loadLatestMessageOrEditPayload(db, chatId, messageId);
   if (!payload) return undefined;
   return { content: payload.content, attachments: payload.attachments };
+};
+
+export const loadMessageLinkPreviews = (
+  db: DB,
+  chatId: string,
+  messageId: string,
+): ChatLinkPreview[] | undefined => {
+  const rows = db.select({ payload: events.payload })
+    .from(events)
+    .where(and(
+      eq(events.chatId, chatId),
+      eq(events.messageId, messageId),
+      inArray(events.type, ['message', 'edit', 'message_enrich']),
+    ))
+    .orderBy(events.id)
+    .all();
+  if (rows.length === 0) return undefined;
+
+  let previews: ChatLinkPreview[] = [];
+  for (const row of rows) {
+    const p = expectPayloadType(row.payload, ['message', 'edit', 'message_enrich'] as const);
+    if (p.type === 'message' || p.type === 'edit') {
+      previews = p.linkPreviews ? p.linkPreviews.map(lp => ({ ...lp })) : [];
+    } else if (p.linkPreviews) {
+      previews = mergeLinkPreviews(previews, p.linkPreviews).previews;
+    }
+  }
+  return previews;
 };
 
 export const persistEvent = (
@@ -183,7 +215,7 @@ export const loadEventsByMessageIds = (db: DB, chatId: string, messageIds: strin
     .where(and(
       eq(events.chatId, chatId),
       or(
-        and(inArray(events.type, ['message', 'edit']), inArray(events.messageId, messageIds)),
+        and(inArray(events.type, ['message', 'edit', 'message_enrich']), inArray(events.messageId, messageIds)),
         and(
           eq(events.type, 'delete'),
           sql`exists (select 1 from json_each(json_extract(${events.payload}, '$.messageIds')) where json_each.value in (${idList}))`,

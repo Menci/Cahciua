@@ -1,3 +1,4 @@
+import { mergeLinkPreviews } from '@cahciua/contracts';
 import type {
   ContextPass,
   ContextSegment,
@@ -76,6 +77,9 @@ const freezeBucket = (eventId: number, checkpoints: readonly number[]): number =
   while (bucket < checkpoints.length && eventId > checkpoints[bucket]!) bucket++;
   return bucket;
 };
+
+const isSameFreezeBucket = (aEventId: number, bEventId: number, checkpoints: readonly number[]): boolean =>
+  freezeBucket(aEventId, checkpoints) === freezeBucket(bEventId, checkpoints);
 
 /**
  * Projects stored chat events into context segments.
@@ -190,21 +194,21 @@ export const buildContext = (
       if (excludeSelfActions && selfSentIds.has(p.messageId)) continue;
       if (sender?.id && params.blockedUserIds?.has(sender.id)) continue;
 
-      const curBucket = freezeBucket(id, frozenCheckpoints);
       const target = byMessageId.get(p.messageId);
-      if (target && freezeBucket(target.eventId, frozenCheckpoints) === curBucket) {
+      if (target && isSameFreezeBucket(target.eventId, id, frozenCheckpoints)) {
         target.payload = {
           ...target.payload,
           content: p.content,
           plainText: p.plainText,
           attachments: p.attachments,
+          ...(p.linkPreviews ? { linkPreviews: p.linkPreviews } : { linkPreviews: undefined }),
         };
         target.edited = { atSec: event.timestampSec, utcOffsetMin: event.utcOffsetMin };
         continue;
       }
 
       const existingEdit = pendingEdits.get(p.messageId);
-      if (existingEdit && freezeBucket(existingEdit.eventId, frozenCheckpoints) === curBucket) {
+      if (existingEdit && isSameFreezeBucket(existingEdit.eventId, id, frozenCheckpoints)) {
         existingEdit.eventId = id;
         existingEdit.sender = sender;
         existingEdit.receivedAtMs = event.receivedAtMs;
@@ -212,6 +216,7 @@ export const buildContext = (
         existingEdit.utcOffsetMin = event.utcOffsetMin;
         existingEdit.content = p.content;
         existingEdit.attachments = p.attachments;
+        existingEdit.linkPreviews = p.linkPreviews;
       } else {
         const delta: WorkingEditedDelta = {
           kind: 'message_edited',
@@ -223,10 +228,29 @@ export const buildContext = (
           utcOffsetMin: event.utcOffsetMin,
           content: p.content,
           attachments: p.attachments,
+          ...(p.linkPreviews ? { linkPreviews: p.linkPreviews } : {}),
         };
         entries.push(delta);
         pendingEdits.set(p.messageId, delta);
       }
+      continue;
+    }
+
+    if (p.type === 'message_enrich') {
+      if (!emit || !p.linkPreviews || p.linkPreviews.length === 0) continue;
+      const target = byMessageId.get(p.messageId);
+      if (target && isSameFreezeBucket(target.eventId, id, frozenCheckpoints)) {
+        const merged = mergeLinkPreviews(target.payload.linkPreviews, p.linkPreviews);
+        if (merged.changed)
+          target.payload = { ...target.payload, linkPreviews: merged.previews };
+        continue;
+      }
+      const existingEdit = pendingEdits.get(p.messageId);
+      if (existingEdit && isSameFreezeBucket(existingEdit.eventId, id, frozenCheckpoints)) {
+        const merged = mergeLinkPreviews(existingEdit.linkPreviews, p.linkPreviews);
+        if (merged.changed) existingEdit.linkPreviews = merged.previews;
+      }
+      // Cross-bucket enrichment is intentionally ignored so frozen prefixes remain byte-immutable.
       continue;
     }
 

@@ -1,15 +1,21 @@
+import { mergeLinkPreviews } from '@cahciua/contracts';
 import type {
   ChatEvent,
+  ChatLinkPreview,
   ChatPlatform,
   ChatPlatformHandlers,
   CustomEmojiItem,
-  MediaDescriber,
+  InboundEnrichmentPipeline,
+  InboundEnrichTarget,
+  NativeWebPageData,
+  NativeWebPageHint,
   PlatformArchiveMessage,
   PlatformArchiveUser,
   PlatformStore,
   SendMessageAttachment,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
+import pLimit from 'p-limit';
 import PQueue from 'p-queue';
 import pRetry from 'p-retry';
 import type { StringSession } from 'teleproto/sessions';
@@ -19,12 +25,19 @@ import { createBotClient } from './bot';
 import type { BotClient, SentMessage } from './bot';
 import { captureIngressMetadata } from './ingress-meta';
 import type { IngressTelegramMessage, IngressTelegramMessageDelete, IngressTelegramMessageEdit } from './ingress-meta';
-import type { Attachment, MessageEntity, TelegramMessage, TelegramUser } from './message';
+import type {
+  Attachment,
+  MessageEntity,
+  TelegramMessage,
+  TelegramUser,
+  TelegramWebPage,
+  TelegramWebPageReady,
+} from './message';
 import { createMetadataResolver } from './message/resolve-metadata';
 import { createModerationService } from './moderation';
 import { createModerationApi } from './moderation-api';
 import { createUserbotClient } from './userbot';
-import type { TypingEvent, UserbotClient } from './userbot';
+import type { TypingEvent, UserbotClient, WebPageUpdateEvent } from './userbot';
 
 export interface TelegramClientOptions {
   apiId: number;
@@ -56,17 +69,29 @@ export const createTelegramClients = (
   }, logger),
 });
 
-interface PersistedInbound {
-  id: number;
-  event: ChatEvent;
-}
-
 type InboundItem =
-  | { kind: 'message'; chatId: string; message: IngressTelegramMessage; fromRecovery?: boolean; persisted?: PersistedInbound }
-  | { kind: 'edit'; chatId: string; edit: IngressTelegramMessageEdit; persisted?: PersistedInbound }
-  | { kind: 'delete'; chatId: string; del: IngressTelegramMessageDelete; persisted?: PersistedInbound };
+  | { kind: 'message'; chatId: string; message: IngressTelegramMessage; fromRecovery?: boolean }
+  | { kind: 'edit'; chatId: string; edit: IngressTelegramMessageEdit }
+  | { kind: 'delete'; chatId: string; del: IngressTelegramMessageDelete };
+
+type PreparedItem =
+  | {
+    kind: 'message';
+    message: IngressTelegramMessage;
+    linkPreviews: ChatLinkPreview[];
+    fromRecovery?: boolean;
+    lateWebPagePending?: { webPageId: string };
+  }
+  | {
+    kind: 'edit';
+    edit: IngressTelegramMessageEdit;
+    linkPreviews: ChatLinkPreview[];
+    lateWebPagePending?: { webPageId: string };
+  };
 
 const MEDIA_GROUP_TYPES = new Set(['photo', 'video', 'audio', 'document']);
+const INBOUND_PREPARE_CONCURRENCY = 8;
+const WEB_PAGE_TRACKER_TTL_MS = 60_000;
 
 const parseTelegramMessageId = (messageId: string): number => {
   const num = Number(messageId);
@@ -78,7 +103,7 @@ const parseTelegramMessageId = (messageId: string): number => {
 export interface TelegramGatewayDeps {
   clients: TelegramClients;
   store: PlatformStore;
-  media?: MediaDescriber;
+  enricher?: InboundEnrichmentPipeline;
   readFile: (path: string) => Promise<Buffer>;
   configuredChatIds: ReadonlySet<string>;
   moderationEnabledChatIds: ReadonlySet<string>;
@@ -120,6 +145,22 @@ const collectCustomEmojis = (
     }];
   }));
 
+const mergeAttachmentEnrichments = (
+  attachments: Attachment[] | undefined,
+  enrichments: InboundEnrichTarget['attachmentEnrichments'],
+): Attachment[] | undefined => {
+  if (!attachments) return undefined;
+  return attachments.map((att, i) => {
+    const enrichment = enrichments[i];
+    if (!enrichment) return { ...att };
+    return {
+      ...att,
+      ...(enrichment.thumbnailWebp !== undefined ? { thumbnailWebp: enrichment.thumbnailWebp } : {}),
+      ...(enrichment.animationHash !== undefined ? { animationHash: enrichment.animationHash } : {}),
+    };
+  });
+};
+
 export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform => {
   const { bot, userbot } = deps.clients;
   const log = deps.logger.withContext('telegram');
@@ -129,80 +170,411 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   const recoveredTopByChat = new Map<string, number>();
 
   let heldInbound: InboundItem[] | undefined;
+  let activeHandlersRef: ChatPlatformHandlers | undefined;
 
   const stopController = new AbortController();
-  const chatQueues = new Map<string, PQueue>();
+  const prepareLimit = pLimit(INBOUND_PREPARE_CONCURRENCY);
+  const commitQueues = new Map<string, PQueue>();
 
-  const getChatQueue = (chatId: string): PQueue => {
-    const existing = chatQueues.get(chatId);
+  // --- WebPagePending tracker (handles early updates, blocking waiters, and 60s late patches) ---
+  const recentWebPages = new Map<string, { webPage: TelegramWebPage; expiresAt: number }>();
+  const webPageWaiters = new Map<string, Set<(webPage: TelegramWebPage) => void>>();
+  const lateWebPageTargets = new Map<string, { chatId: string; messageId: string; expiresAt: number }>();
+
+  const pruneWebPageMaps = (now: number): void => {
+    for (const [id, entry] of recentWebPages) {
+      if (entry.expiresAt <= now) recentWebPages.delete(id);
+    }
+    for (const [id, entry] of lateWebPageTargets) {
+      if (entry.expiresAt <= now) lateWebPageTargets.delete(id);
+    }
+  };
+
+  const toNativeWebPageData = (
+    page: TelegramWebPageReady,
+    chatId: string,
+    messageId: number,
+  ): NativeWebPageData => ({
+    url: page.url,
+    ...(page.displayUrl ? { displayUrl: page.displayUrl } : {}),
+    ...(page.siteName ? { siteName: page.siteName } : {}),
+    ...(page.title ? { title: page.title } : {}),
+    ...(page.description ? { description: page.description } : {}),
+    ...(page.author ? { author: page.author } : {}),
+    ...(page.hasPhoto
+      ? {
+          downloadPhoto: async () =>
+            (await userbot.downloadWebPagePhotoById?.(page.id))
+            ?? (await userbot.downloadWebPagePhoto?.(chatId, messageId)),
+        }
+      : {}),
+  });
+
+  const getCommitQueue = (chatId: string): PQueue => {
+    const existing = commitQueues.get(chatId);
     if (existing) return existing;
     const queue = new PQueue({ concurrency: 1 });
     queue.addEventListener('idle', () => {
-      if (queue.size === 0 && queue.pending === 0 && chatQueues.get(chatId) === queue)
-        chatQueues.delete(chatId);
+      if (queue.size === 0 && queue.pending === 0 && commitQueues.get(chatId) === queue)
+        commitQueues.delete(chatId);
     });
-    chatQueues.set(chatId, queue);
+    commitQueues.set(chatId, queue);
     return queue;
   };
 
-  const enqueueChat = (chatId: string, item: InboundItem, activeHandlers: ChatPlatformHandlers): void => {
-    if (stopController.signal.aborted) return;
-    const queue = getChatQueue(chatId);
-    void queue.add(async () => {
+  const dispatchLateWebPageEnrich = (
+    chatId: string,
+    messageId: string,
+    page: TelegramWebPageReady,
+  ): void => {
+    if (stopController.signal.aborted || !deps.enricher?.enrichLateWebPage || !deps.configuredChatIds.has(chatId))
+      return;
+    const handlers = activeHandlersRef;
+    if (!handlers) return;
+
+    const msgNum = Number(messageId);
+    const nativePage = toNativeWebPageData(page, chatId, Number.isFinite(msgNum) ? msgNum : 0);
+    const enrichPromise = prepareLimit(async () => {
+      if (stopController.signal.aborted) return null;
       try {
-        await pRetry(() => processItem(item, activeHandlers), {
-          retries: Infinity,
-          minTimeout: 1_000,
-          maxTimeout: 30_000,
-          randomize: true,
-          signal: stopController.signal,
-          onFailedAttempt: context => {
-            log.withError(context.error).withFields({
-              chatId,
-              attempt: context.attemptNumber,
-              retryInMs: context.retryDelay,
-            }).error('Inbound processing failed; chat remains blocked until retry succeeds');
-          },
-        });
+        return await deps.enricher!.enrichLateWebPage!({ chatId, messageId, page: nativePage });
       } catch (error) {
-        if (stopController.signal.aborted) return;
-        throw error;
+        if (!stopController.signal.aborted)
+          log.withError(error).withFields({ chatId, messageId }).warn('Late web page enrichment failed');
+        return null;
       }
+    });
+    void enrichPromise.catch(() => undefined);
+
+    const queue = getCommitQueue(chatId);
+    void queue.add(async () => {
+      const preview = await enrichPromise;
+      if (!preview || stopController.signal.aborted) return;
+
+      const existing = deps.store.loadMessageLinkPreviews(chatId, messageId);
+      const merged = mergeLinkPreviews(existing, [preview]);
+      if (!merged.changed) return;
+
+      const nowMs = Date.now();
+      const event: ChatEvent = {
+        chatId,
+        receivedAtMs: nowMs,
+        timestampSec: Math.floor(nowMs / 1000),
+        utcOffsetMin: -new Date(nowMs).getTimezoneOffset(),
+        payload: {
+          type: 'message_enrich',
+          messageId,
+          linkPreviews: [preview],
+        },
+      };
+      const persisted = deps.store.persistEvent(event);
+      handlers.onEvent(chatId, persisted.id, event);
     }).catch(error => {
-      if (stopController.signal.aborted) return;
-      log.withError(error).withFields({ chatId }).error('Inbound processing failed with non-retriable error');
+      if (!stopController.signal.aborted)
+        log.withError(error).withFields({ chatId, messageId }).error('Failed to commit late web page enrichment');
     });
   };
 
-  const downloadMessageMedia = async (chatId: string, messageId: string): Promise<Buffer | undefined> =>
-    await userbot.downloadMessageMedia(chatId, parseTelegramMessageId(messageId));
+  const handleWebPageUpdate = (update: WebPageUpdateEvent): void => {
+    if (stopController.signal.aborted) return;
+    const now = Date.now();
+    pruneWebPageMaps(now);
 
-  const enrichMedia = async (
+    const { webPage } = update;
+    if (webPage.kind === 'pending') return;
+
+    recentWebPages.set(webPage.id, { webPage, expiresAt: now + WEB_PAGE_TRACKER_TTL_MS });
+
+    const waiters = webPageWaiters.get(webPage.id);
+    if (waiters) {
+      webPageWaiters.delete(webPage.id);
+      for (const resolve of waiters) resolve(webPage);
+    }
+
+    const lateTarget = lateWebPageTargets.get(webPage.id);
+    if (lateTarget) {
+      lateWebPageTargets.delete(webPage.id);
+      if (webPage.kind === 'ready')
+        dispatchLateWebPageEnrich(lateTarget.chatId, lateTarget.messageId, webPage);
+    }
+  };
+
+  const createNativeWebPageHint = (
+    webPage: TelegramWebPage | undefined,
     chatId: string,
     messageId: number,
-    text: string,
-    attachments: Attachment[] | undefined,
-    entities: MessageEntity[] | undefined,
-    extraSpans: Array<{ text: string; entities?: MessageEntity[] }> = [],
-  ): Promise<Attachment[] | undefined> => {
-    if (!deps.media || !deps.configuredChatIds.has(chatId)) return attachments;
-    const enrichments = await deps.media.enrichInboundMedia({
-      chatId,
-      attachments: attachments ?? [],
-      customEmojis: collectCustomEmojis(text, entities, extraSpans),
-      caption: text,
-      downloadMedia: () => userbot.downloadMessageMedia(chatId, messageId),
+  ): { hint?: NativeWebPageHint; pendingTracker?: { webPageId: string; wasConsumed: () => boolean } } => {
+    if (!webPage) return {};
+    if (webPage.kind === 'ready')
+      return { hint: { kind: 'ready', page: toNativeWebPageData(webPage, chatId, messageId) } };
+    if (webPage.kind === 'empty')
+      return { hint: { kind: 'empty', ...(webPage.url ? { url: webPage.url } : {}) } };
+
+    // Pending: check if UpdateChannelWebPage already arrived before prepare started.
+    const recent = recentWebPages.get(webPage.id);
+    if (recent && recent.expiresAt > Date.now()) {
+      if (recent.webPage.kind === 'ready')
+        return { hint: { kind: 'ready', page: toNativeWebPageData(recent.webPage, chatId, messageId) } };
+      if (recent.webPage.kind === 'empty')
+        return { hint: { kind: 'empty', ...(recent.webPage.url ? { url: recent.webPage.url } : {}) } };
+    }
+
+    let consumed = false;
+    const waitForUpdate = (signal: AbortSignal): Promise<NativeWebPageData | null> => {
+      const hit = recentWebPages.get(webPage.id);
+      if (hit && hit.expiresAt > Date.now()) {
+        consumed = true;
+        return Promise.resolve(
+          hit.webPage.kind === 'ready' ? toNativeWebPageData(hit.webPage, chatId, messageId) : null,
+        );
+      }
+      if (signal.aborted) return Promise.resolve(null);
+
+      return new Promise<NativeWebPageData | null>(resolve => {
+        const settle = (updated: TelegramWebPage): void => {
+          signal.removeEventListener('abort', onAbort);
+          consumed = true;
+          resolve(updated.kind === 'ready' ? toNativeWebPageData(updated, chatId, messageId) : null);
+        };
+        const onAbort = (): void => {
+          const set = webPageWaiters.get(webPage.id);
+          set?.delete(settle);
+          if (set?.size === 0) webPageWaiters.delete(webPage.id);
+          resolve(null);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        let set = webPageWaiters.get(webPage.id);
+        if (!set) {
+          set = new Set();
+          webPageWaiters.set(webPage.id, set);
+        }
+        set.add(settle);
+      });
+    };
+
+    return {
+      hint: {
+        kind: 'pending',
+        webPageId: webPage.id,
+        ...(webPage.url ? { url: webPage.url } : {}),
+        waitForUpdate,
+      },
+      pendingTracker: {
+        webPageId: webPage.id,
+        wasConsumed: () => consumed,
+      },
+    };
+  };
+
+  const registerLateWebPageIfNeeded = (chatId: string, messageId: string, webPageId: string): void => {
+    const now = Date.now();
+    pruneWebPageMaps(now);
+    const recent = recentWebPages.get(webPageId);
+    if (recent && recent.expiresAt > now) {
+      if (recent.webPage.kind === 'ready')
+        dispatchLateWebPageEnrich(chatId, messageId, recent.webPage);
+      return;
+    }
+    lateWebPageTargets.set(webPageId, { chatId, messageId, expiresAt: now + WEB_PAGE_TRACKER_TTL_MS });
+  };
+
+  const runRetryable = async <T>(chatId: string, fn: () => Promise<T>): Promise<T> =>
+    await pRetry(fn, {
+      retries: Infinity,
+      minTimeout: 1_000,
+      maxTimeout: 30_000,
+      randomize: true,
+      signal: stopController.signal,
+      onFailedAttempt: context => {
+        log.withError(context.error).withFields({
+          chatId,
+          attempt: context.attemptNumber,
+          retryInMs: context.retryDelay,
+        }).error('Inbound processing failed; retrying');
+      },
     });
-    if (!attachments) return undefined;
-    return attachments.map((att, i) => {
-      const enrichment = enrichments[i];
-      if (!enrichment) return { ...att };
-      return {
-        ...att,
-        ...(enrichment.thumbnailWebp !== undefined ? { thumbnailWebp: enrichment.thumbnailWebp } : {}),
-        ...(enrichment.animationHash !== undefined ? { animationHash: enrichment.animationHash } : {}),
+
+  const prepareMessageOrEdit = async (
+    item: Extract<InboundItem, { kind: 'message' | 'edit' }>,
+  ): Promise<PreparedItem | undefined> => {
+    if (stopController.signal.aborted) return undefined;
+
+    if (item.kind === 'message') {
+      const msg = item.message;
+      const recoveredTop = recoveredTopByChat.get(msg.chatId);
+      if (!item.fromRecovery && recoveredTop != null && msg.messageId <= recoveredTop
+        && deps.store.messageExists(msg.chatId, String(msg.messageId)))
+        return undefined;
+
+      const isConfigured = deps.configuredChatIds.has(msg.chatId);
+      const previewEvent = adaptMessage(msg);
+      const { hint, pendingTracker } = isConfigured && deps.enricher
+        ? createNativeWebPageHint(msg.webPage, msg.chatId, msg.messageId)
+        : {};
+
+      const bestEffortTarget: InboundEnrichTarget = {
+        chatId: msg.chatId,
+        messageId: String(msg.messageId),
+        content: previewEvent.payload.content,
+        plainText: previewEvent.payload.plainText,
+        attachments: msg.attachments ?? [],
+        customEmojis: [],
+        downloadMedia: () => userbot.downloadMessageMedia(msg.chatId, msg.messageId),
+        ...(hint ? { nativeWebPage: hint } : {}),
+        attachmentEnrichments: [],
+        linkPreviews: [],
       };
+
+      // Run required stages (metadata + media, with infinite retry) concurrently
+      // with best-effort stages (link preview, bounded once without infinite retry).
+      const requiredPromise = runRetryable(msg.chatId, async () => {
+        const resolved = await metadataResolver.resolveMessageMetadata(msg);
+        if (!isConfigured || !deps.enricher) return resolved;
+
+        const extraSpans = [
+          ...(resolved.replyQuote ? [resolved.replyQuote] : []),
+          ...(resolved.externalReply?.quote ? [resolved.externalReply.quote] : []),
+        ];
+        const mediaTarget: InboundEnrichTarget = {
+          chatId: resolved.chatId,
+          messageId: String(resolved.messageId),
+          content: previewEvent.payload.content,
+          plainText: resolved.text,
+          attachments: resolved.attachments ?? [],
+          customEmojis: collectCustomEmojis(resolved.text, resolved.entities, extraSpans),
+          downloadMedia: () => userbot.downloadMessageMedia(resolved.chatId, resolved.messageId),
+          attachmentEnrichments: [],
+          linkPreviews: [],
+        };
+        await deps.enricher.enrichRequired(mediaTarget, stopController.signal);
+        const enrichedAttachments = mergeAttachmentEnrichments(resolved.attachments, mediaTarget.attachmentEnrichments);
+        return enrichedAttachments !== undefined ? { ...resolved, attachments: enrichedAttachments } : resolved;
+      });
+
+      const bestEffortPromise = isConfigured && deps.enricher
+        ? deps.enricher.enrichBestEffort(bestEffortTarget, stopController.signal)
+        : Promise.resolve();
+
+      const [enrichedMsg] = await Promise.all([requiredPromise, bestEffortPromise]);
+      const lateWebPagePending = pendingTracker?.wasConsumed() === false
+        ? { webPageId: pendingTracker.webPageId }
+        : undefined;
+
+      return {
+        kind: 'message',
+        message: enrichedMsg,
+        linkPreviews: bestEffortTarget.linkPreviews,
+        ...(item.fromRecovery ? { fromRecovery: true } : {}),
+        ...(lateWebPagePending ? { lateWebPagePending } : {}),
+      };
+    }
+
+    const edit = item.edit;
+    const isConfigured = deps.configuredChatIds.has(edit.chatId);
+    const previewEvent = adaptEdit(edit);
+    const { hint, pendingTracker } = isConfigured && deps.enricher
+      ? createNativeWebPageHint(edit.webPage, edit.chatId, edit.messageId)
+      : {};
+
+    const bestEffortTarget: InboundEnrichTarget = {
+      chatId: edit.chatId,
+      messageId: String(edit.messageId),
+      content: previewEvent.payload.content,
+      plainText: previewEvent.payload.plainText,
+      attachments: edit.attachments ?? [],
+      customEmojis: [],
+      downloadMedia: () => userbot.downloadMessageMedia(edit.chatId, edit.messageId),
+      ...(hint ? { nativeWebPage: hint } : {}),
+      attachmentEnrichments: [],
+      linkPreviews: [],
+    };
+
+    const requiredPromise = runRetryable(edit.chatId, async () => {
+      const resolved = await metadataResolver.resolveMessageMetadata(edit);
+      if (!isConfigured || !deps.enricher) return resolved;
+
+      const mediaTarget: InboundEnrichTarget = {
+        chatId: resolved.chatId,
+        messageId: String(resolved.messageId),
+        content: previewEvent.payload.content,
+        plainText: resolved.text,
+        attachments: resolved.attachments ?? [],
+        customEmojis: collectCustomEmojis(resolved.text, resolved.entities),
+        downloadMedia: () => userbot.downloadMessageMedia(resolved.chatId, resolved.messageId),
+        attachmentEnrichments: [],
+        linkPreviews: [],
+      };
+      await deps.enricher.enrichRequired(mediaTarget, stopController.signal);
+      const enrichedAttachments = mergeAttachmentEnrichments(resolved.attachments, mediaTarget.attachmentEnrichments);
+      return enrichedAttachments !== undefined ? { ...resolved, attachments: enrichedAttachments } : resolved;
     });
+
+    const bestEffortPromise = isConfigured && deps.enricher
+      ? deps.enricher.enrichBestEffort(bestEffortTarget, stopController.signal)
+      : Promise.resolve();
+
+    const [enrichedEdit] = await Promise.all([requiredPromise, bestEffortPromise]);
+    const lateWebPagePending = pendingTracker && !pendingTracker.wasConsumed()
+      ? { webPageId: pendingTracker.webPageId }
+      : undefined;
+
+    return {
+      kind: 'edit',
+      edit: enrichedEdit,
+      linkPreviews: bestEffortTarget.linkPreviews,
+      ...(lateWebPagePending ? { lateWebPagePending } : {}),
+    };
+  };
+
+  const commitPrepared = (prepared: PreparedItem, activeHandlers: ChatPlatformHandlers): void => {
+    if (prepared.kind === 'message') {
+      const msg = prepared.message;
+      const recoveredTop = recoveredTopByChat.get(msg.chatId);
+      if (!prepared.fromRecovery && recoveredTop != null && msg.messageId <= recoveredTop
+        && deps.store.messageExists(msg.chatId, String(msg.messageId)))
+        return;
+
+      const event = adaptServiceEvent(msg) ?? adaptMessage(msg, prepared.linkPreviews);
+      const persisted = deps.store.inTransaction(() => {
+        deps.store.persistMessage(toArchiveMessage(msg));
+        return deps.store.persistEvent(event);
+      });
+      if (prepared.lateWebPagePending && !persisted.deduplicatedEcho && deps.configuredChatIds.has(msg.chatId))
+        registerLateWebPageIfNeeded(msg.chatId, String(msg.messageId), prepared.lateWebPagePending.webPageId);
+      if (persisted.deduplicatedEcho || !deps.configuredChatIds.has(msg.chatId)) return;
+      activeHandlers.onEvent(msg.chatId, persisted.id, event);
+      return;
+    }
+
+    const edit = prepared.edit;
+    const event = adaptEdit(edit, prepared.linkPreviews);
+    const latest = deps.store.loadLatestEventContent(edit.chatId, String(edit.messageId));
+    // Telegram fires edit updates for reactions and link previews with unchanged body/entities.
+    if (
+      latest
+      && JSON.stringify(latest.content) === JSON.stringify(event.payload.content)
+      && JSON.stringify(latest.attachments) === JSON.stringify(event.payload.attachments)
+    ) {
+      log.withFields({ chatId: edit.chatId, messageId: edit.messageId }).debug('Skipped phantom edit');
+      return;
+    }
+
+    const persisted = deps.store.inTransaction(() => {
+      deps.store.persistMessageEdit({
+        chatId: edit.chatId,
+        messageId: String(edit.messageId),
+        ...(edit.sender ? { sender: toArchiveUser(edit.sender) } : {}),
+        editDate: edit.editDate,
+        text: edit.text,
+        attachments: edit.attachments,
+        raw: edit,
+      });
+      return deps.store.persistEvent(event);
+    });
+    if (prepared.lateWebPagePending && deps.configuredChatIds.has(edit.chatId))
+      registerLateWebPageIfNeeded(edit.chatId, String(edit.messageId), prepared.lateWebPagePending.webPageId);
+    if (!deps.configuredChatIds.has(edit.chatId)) return;
+    activeHandlers.onEvent(edit.chatId, persisted.id, event);
   };
 
   const persistDelete = (del: IngressTelegramMessageDelete): { id: number; event: ChatEvent } => {
@@ -218,98 +590,50 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     return { id: persisted.id, event };
   };
 
-  const processItem = async (item: InboundItem, activeHandlers: ChatPlatformHandlers): Promise<void> => {
-    if (item.persisted) {
-      activeHandlers.onEvent(item.chatId, item.persisted.id, item.persisted.event);
-      return;
-    }
+  const enqueueChat = (chatId: string, item: InboundItem, activeHandlers: ChatPlatformHandlers): void => {
+    if (stopController.signal.aborted) return;
+    const commitQueue = getCommitQueue(chatId);
 
-    if (item.kind === 'message') {
-      const msg = item.message;
-      // Live updates for IDs covered by startup offline recovery skip already-archived duplicates,
-      // including delayed MTProto deliveries arriving after heldInbound drains.
-      const recoveredTop = recoveredTopByChat.get(msg.chatId);
-      if (!item.fromRecovery && recoveredTop != null && msg.messageId <= recoveredTop
-        && deps.store.messageExists(msg.chatId, String(msg.messageId)))
-        return;
-
-      const resolved = await metadataResolver.resolveMessageMetadata(msg);
-      const extraSpans = [
-        ...(resolved.replyQuote ? [resolved.replyQuote] : []),
-        ...(resolved.externalReply?.quote ? [resolved.externalReply.quote] : []),
-      ];
-      const enrichedAttachments = await enrichMedia(
-        resolved.chatId,
-        resolved.messageId,
-        resolved.text,
-        resolved.attachments,
-        resolved.entities,
-        extraSpans,
-      );
-      const enrichedMsg: IngressTelegramMessage = enrichedAttachments !== undefined
-        ? { ...resolved, attachments: enrichedAttachments }
-        : resolved;
-
-      const event = adaptServiceEvent(enrichedMsg) ?? adaptMessage(enrichedMsg);
-      const persisted = deps.store.inTransaction(() => {
-        deps.store.persistMessage(toArchiveMessage(enrichedMsg));
-        return deps.store.persistEvent(event);
+    if (item.kind === 'delete') {
+      void commitQueue.add(() => {
+        if (stopController.signal.aborted) return;
+        const persisted = persistDelete(item.del);
+        if (!deps.configuredChatIds.has(item.del.chatId)) return;
+        activeHandlers.onEvent(item.del.chatId, persisted.id, persisted.event);
+      }).catch(error => {
+        if (!stopController.signal.aborted)
+          log.withError(error).withFields({ chatId }).error('Inbound delete commit failed');
       });
-      if (persisted.deduplicatedEcho || !deps.configuredChatIds.has(enrichedMsg.chatId)) return;
-      item.persisted = { id: persisted.id, event };
-      activeHandlers.onEvent(enrichedMsg.chatId, persisted.id, event);
       return;
     }
 
-    if (item.kind === 'edit') {
-      const edit = item.edit;
-      const resolved = await metadataResolver.resolveMessageMetadata(edit);
-      const enrichedAttachments = await enrichMedia(
-        resolved.chatId,
-        resolved.messageId,
-        resolved.text,
-        resolved.attachments,
-        resolved.entities,
-      );
-      const enrichedEdit: IngressTelegramMessageEdit = enrichedAttachments !== undefined
-        ? { ...resolved, attachments: enrichedAttachments }
-        : resolved;
-
-      const event = adaptEdit(enrichedEdit);
-      const latest = deps.store.loadLatestEventContent(enrichedEdit.chatId, String(enrichedEdit.messageId));
-      // Telegram fires edit updates for reactions and link previews with unchanged body/entities.
-      if (
-        latest
-        && JSON.stringify(latest.content) === JSON.stringify(event.payload.content)
-        && JSON.stringify(latest.attachments) === JSON.stringify(event.payload.attachments)
-      ) {
-        log.withFields({ chatId: enrichedEdit.chatId, messageId: enrichedEdit.messageId }).debug('Skipped phantom edit');
-        return;
+    // Start enrichment immediately in the bounded parallel pool while preserving
+    // strict per-chat commit order via `commitQueue`.
+    const preparedPromise = prepareLimit(async () => {
+      try {
+        return await prepareMessageOrEdit(item);
+      } catch (error) {
+        if (stopController.signal.aborted) return undefined;
+        throw error;
       }
+    });
+    void preparedPromise.catch(() => undefined);
 
-      const persisted = deps.store.inTransaction(() => {
-        deps.store.persistMessageEdit({
-          chatId: enrichedEdit.chatId,
-          messageId: String(enrichedEdit.messageId),
-          ...(enrichedEdit.sender ? { sender: toArchiveUser(enrichedEdit.sender) } : {}),
-          editDate: enrichedEdit.editDate,
-          text: enrichedEdit.text,
-          attachments: enrichedEdit.attachments,
-          raw: enrichedEdit,
-        });
-        return deps.store.persistEvent(event);
-      });
-      if (!deps.configuredChatIds.has(enrichedEdit.chatId)) return;
-      item.persisted = { id: persisted.id, event };
-      activeHandlers.onEvent(enrichedEdit.chatId, persisted.id, event);
-      return;
-    }
-
-    const persisted = persistDelete(item.del);
-    if (!deps.configuredChatIds.has(item.del.chatId)) return;
-    item.persisted = persisted;
-    activeHandlers.onEvent(item.del.chatId, persisted.id, persisted.event);
+    void commitQueue.add(async () => {
+      const prepared = await preparedPromise;
+      if (!prepared || stopController.signal.aborted) return;
+      commitPrepared(prepared, activeHandlers);
+    }).catch(error => {
+      if (!stopController.signal.aborted)
+        log.withError(error).withFields({ chatId }).error('Inbound processing failed with non-retriable error');
+    });
   };
+
+  const downloadMessageMedia = async (chatId: string, messageId: string): Promise<Buffer | undefined> =>
+    await userbot.downloadMessageMedia(chatId, parseTelegramMessageId(messageId));
+
+  const downloadWebPagePhoto = async (chatId: string, messageId: string): Promise<Buffer | undefined> =>
+    await userbot.downloadWebPagePhoto?.(chatId, parseTelegramMessageId(messageId));
 
   const dispatchOrHold = (item: InboundItem, activeHandlers: ChatPlatformHandlers): void => {
     if (heldInbound) heldInbound.push(item);
@@ -428,6 +752,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   };
 
   const start = async (activeHandlers: ChatPlatformHandlers): Promise<void> => {
+    activeHandlersRef = activeHandlers;
     heldInbound = [];
 
     userbot.onMessage(msg => {
@@ -453,6 +778,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     userbot.onTyping((event: TypingEvent) => {
       if (deps.configuredChatIds.has(event.chatId)) activeHandlers.onTyping(event.chatId);
     });
+    userbot.onWebPageUpdate?.(handleWebPageUpdate);
 
     // Capture reconnect time before userbot.start() so recovered messages always
     // sort at or before live messages held while getDialogs() warms the cache.
@@ -470,7 +796,10 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
   const stop = async (): Promise<void> => {
     stopController.abort();
-    const queues = [...chatQueues.values()];
+    webPageWaiters.clear();
+    lateWebPageTargets.clear();
+    recentWebPages.clear();
+    const queues = [...commitQueues.values()];
     for (const queue of queues) queue.clear();
     await Promise.all(queues.map(queue => queue.onIdle()));
     await Promise.allSettled([userbot.stop(), bot.stop()]);
@@ -487,6 +816,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     sendTypingAction: chatId => bot.sendTypingAction(chatId),
     setTypingPolling,
     downloadMessageMedia,
+    downloadWebPagePhoto,
     banSpammer: (chatId, messageId) => moderation.banSpammer(chatId, messageId),
   };
 };

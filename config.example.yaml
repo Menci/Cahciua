@@ -122,6 +122,16 @@ chats:
       #   maxFrames: 5
       #   maxConcurrency: 3
 
+      # Inbound link preview enrichment (enabled by default; set `null` to disable).
+      # linkPreview:
+      #   maxUrlsPerMessage: 3
+      #   maxConcurrency: 4
+      #   nativeWaitMs: 1500
+      #   fetchTimeoutMs: 3500
+      #   totalTimeoutMs: 5000
+      #   rewriteRules:
+      #     - ["^https?://(?:www\\.)?x\\.com/(.*)", "https://fixupx.com/$1"]
+
       tools:
         # Enable per chat only; moderation policy belongs in that chat's systemFiles.
         banSpammer: false

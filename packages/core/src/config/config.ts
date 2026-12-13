@@ -7,6 +7,8 @@ import type { LlmEndpoint } from '@cahciua/llm';
 import * as v from 'valibot';
 import { parse as parseYaml } from 'yaml';
 
+import { DEFAULT_LINK_PREVIEW_CONFIG } from '../link-preview';
+import type { LinkPreviewConfig } from '../link-preview';
 import type { WebFetchConfig, WebSearchConfig } from '../tools/web';
 
 export interface DebounceConfig {
@@ -253,6 +255,30 @@ const FrameMediaSchema = v.nullish(v.strictObject({
   maxConcurrency: v.optional(positiveInt, 3),
 }));
 
+const RewriteRuleSchema = v.pipe(
+  v.tuple([nonEmptyString, v.string()]),
+  v.check(([pattern]) => {
+    try {
+      void new RegExp(pattern);
+      return true;
+    } catch {
+      return false;
+    }
+  }, 'Invalid regex pattern in linkPreview.rewriteRules'),
+);
+
+const LinkPreviewSchema = v.optional(
+  v.nullable(v.strictObject({
+    maxUrlsPerMessage: v.optional(positiveInt, DEFAULT_LINK_PREVIEW_CONFIG.maxUrlsPerMessage),
+    maxConcurrency: v.optional(positiveInt, DEFAULT_LINK_PREVIEW_CONFIG.maxConcurrency),
+    nativeWaitMs: v.optional(nonNegativeInt, DEFAULT_LINK_PREVIEW_CONFIG.nativeWaitMs),
+    fetchTimeoutMs: v.optional(positiveInt, DEFAULT_LINK_PREVIEW_CONFIG.fetchTimeoutMs),
+    totalTimeoutMs: v.optional(positiveInt, DEFAULT_LINK_PREVIEW_CONFIG.totalTimeoutMs),
+    rewriteRules: v.optional(v.array(RewriteRuleSchema), () => []),
+  })),
+  () => ({ ...DEFAULT_LINK_PREVIEW_CONFIG, rewriteRules: [] }),
+);
+
 const ChatToolsSchema = v.strictObject({
   banSpammer: v.optional(v.boolean(), false),
   bash: v.optional(v.strictObject({
@@ -275,6 +301,7 @@ const ChatSchema = v.strictObject({
   imageToText: ImageMediaSchema,
   animationToText: FrameMediaSchema,
   customEmojiToText: FrameMediaSchema,
+  linkPreview: LinkPreviewSchema,
   tools: v.optional(ChatToolsSchema, () => ({ banSpammer: false, bash: { defaultWaitMs: 10000 } })),
 });
 
@@ -319,6 +346,7 @@ export interface ResolvedChatConfig {
   imageToText?: ImageMediaConfig;
   animationToText?: FrameMediaConfig;
   customEmojiToText?: FrameMediaConfig;
+  linkPreview?: LinkPreviewConfig;
   tools: {
     banSpammer: boolean;
     bash: { defaultWaitMs: number };
@@ -458,6 +486,7 @@ export const parseConfig = (
             },
           }
         : {}),
+      ...(chat.linkPreview ? { linkPreview: chat.linkPreview } : {}),
       tools: {
         banSpammer: chat.tools.banSpammer,
         bash: chat.tools.bash,

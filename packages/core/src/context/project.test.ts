@@ -527,4 +527,89 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       '<event type="message_pinned" t="1970-01-01T00:00:09+00:00" message_id="999"/>',
     );
   });
+
+  it('folds message_enrich in-place within unfrozen bucket, drops cross-bucket enrich, and renders <link-preview> with image modes', () => {
+    const thumb = Buffer.from('preview-thumb').toString('base64');
+    const events: StoredChatEvent[] = [
+      {
+        id: 10,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 10_000,
+          timestampSec: 10,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'message',
+            messageId: '200',
+            sender: alice,
+            content: [
+              { type: 'text', text: 'check ' },
+              { type: 'link', href: 'https://b23.tv/abc', children: [{ type: 'text', text: 'https://b23.tv/abc' }] },
+            ],
+            plainText: 'check https://b23.tv/abc',
+            attachments: [],
+          },
+        },
+      },
+      {
+        id: 11,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 12_000,
+          timestampSec: 12,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'message_enrich',
+            messageId: '200',
+            linkPreviews: [{
+              url: 'https://b23.tv/abc',
+              resolvedUrl: 'https://www.bilibili.com/video/BV1test',
+              siteName: 'bilibili',
+              title: 'Demo Video',
+              description: 'Video summary',
+              image: { width: 640, height: 400, thumbnailWebp: thumb, fromPlatformWebPage: true },
+            }],
+          },
+        },
+      },
+    ];
+
+    // Primary hasn't seen id=10 yet (frozenCheckpoints=[5]) -> folds in-place with NO `edited` attribute.
+    const primaryRes = buildContext(events, {}, { frozenCheckpoints: [5], emitAfterId: 5 });
+    expect(primaryRes.segments).toHaveLength(1);
+    const primaryText = primaryRes.segments[0]!.content[0];
+    expect(primaryText?.type === 'text' ? primaryText.text : '').toBe([
+      '<message id="200" sender="Alice (@alice)" t="1970-01-01T00:00:10+00:00">',
+      'check <a href="https://b23.tv/abc">https://b23.tv/abc</a>',
+      '<link-preview url="https://b23.tv/abc" resolved-url="https://www.bilibili.com/video/BV1test" site="bilibili" title="Demo Video">',
+      'Video summary',
+      '<attachment type="photo" size="640x400" file-id="200:lp:0"/>',
+      '</link-preview>',
+      '</message>',
+    ].join('\n'));
+    expect(primaryRes.segments[0]!.content[1]).toEqual({
+      type: 'image',
+      data: Buffer.from('preview-thumb'),
+      mimeType: 'image/webp',
+    });
+
+    // When imageToText cache has a description, renders <image> text instead of raw thumbnail.
+    const textModeRes = buildContext(
+      events,
+      { lookupDescription: () => ({ altText: 'Cover illustration' }) },
+      { frozenCheckpoints: [] },
+    );
+    expect(textModeRes.segments[0]!.content).toHaveLength(1);
+    expect(segmentsToXml(textModeRes.segments)).toContain(
+      '<image type="photo" size="640x400" file-id="200:lp:0">Cover illustration</image>',
+    );
+
+    // Probe already saw id=10 (frozenCheckpoints=[10]) -> cross-bucket enrich is ignored, prefix stays byte-immutable.
+    const probeRes = buildContext(events, {}, { frozenCheckpoints: [10] });
+    expect(probeRes.segments).toHaveLength(1);
+    expect(segmentsToXml(probeRes.segments)).not.toContain('<link-preview');
+
+    // Historical lookup (renderOldMessagesXml uses frozenCheckpoints=[]) folds enrich cleanly.
+    expect(renderOldMessagesXml(events)).toContain('<link-preview url="https://b23.tv/abc"');
+  });
 });

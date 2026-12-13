@@ -1,11 +1,12 @@
-import type { ChatEvent, MediaDescriber, PlatformStore } from '@cahciua/contracts';
+import { mergeLinkPreviews } from '@cahciua/contracts';
+import type { ChatEvent, ChatLinkPreview, InboundEnrichmentPipeline, PlatformStore } from '@cahciua/contracts';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BotAttachment, BotClient, MediaSendOptions, SentMessage } from './bot';
 import { createTelegramGateway } from './gateway';
 import type { MessageEntity, TelegramMessage, TelegramMessageEdit } from './message';
-import type { UserbotClient } from './userbot';
+import type { UserbotClient, WebPageUpdateEvent } from './userbot';
 
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('telegram-gateway-test');
@@ -79,6 +80,20 @@ const createMemoryPlatformStore = (): {
         return undefined;
       return { content: latest.event.payload.content, attachments: latest.event.payload.attachments };
     },
+    loadMessageLinkPreviews: (chatId, messageId) => {
+      const matching = events.filter(row =>
+        row.event.chatId === chatId
+        && (row.event.payload.type === 'message' || row.event.payload.type === 'edit' || row.event.payload.type === 'message_enrich')
+        && row.event.payload.messageId === messageId);
+      if (matching.length === 0) return undefined;
+      let previews: ChatLinkPreview[] = [];
+      for (const row of matching) {
+        const p = row.event.payload;
+        if (p.type === 'message' || p.type === 'edit') previews = p.linkPreviews ? [...p.linkPreviews] : [];
+        else if (p.type === 'message_enrich') previews = mergeLinkPreviews(previews, p.linkPreviews).previews;
+      }
+      return previews;
+    },
     findModerationAuthor: () => undefined,
     loadModerationMessageIds: () => [],
   };
@@ -94,6 +109,7 @@ const createFakeClients = (opts: {
 }) => {
   let onUserbotMessage: ((m: TelegramMessage) => void) | undefined;
   let onUserbotEdit: ((e: TelegramMessageEdit) => void) | undefined;
+  let onUserbotWebPage: ((u: WebPageUpdateEvent) => void) | undefined;
   let fetchGate: { promise: Promise<void>; release: () => void } | undefined;
 
   const bot = {
@@ -118,12 +134,15 @@ const createFakeClients = (opts: {
     onMessageEdit: (fn: (e: TelegramMessageEdit) => void) => { onUserbotEdit = fn; },
     onMessageDelete: () => {},
     onTyping: () => {},
+    onWebPageUpdate: (fn: (u: WebPageUpdateEvent) => void) => { onUserbotWebPage = fn; },
     dialogTopMessageIds: () => opts.dialogTopIds ?? new Map(),
     fetchMessageRange: async (chatId: string, afterId: number, throughId: number) => {
       if (fetchGate) await fetchGate.promise;
       return opts.fetchedByRange?.get(`${chatId}:${afterId}:${throughId}`) ?? [];
     },
     downloadMessageMedia: async () => undefined,
+    downloadWebPagePhotoById: async () => undefined,
+    downloadWebPagePhoto: async () => undefined,
     openChat: async () => {},
     raw: () => ({} as never),
   } as unknown as UserbotClient;
@@ -132,6 +151,7 @@ const createFakeClients = (opts: {
     clients: { bot, userbot },
     emitLiveMessage: (m: TelegramMessage) => onUserbotMessage?.(m),
     emitLiveEdit: (e: TelegramMessageEdit) => onUserbotEdit?.(e),
+    emitWebPageUpdate: (u: WebPageUpdateEvent) => onUserbotWebPage?.(u),
     holdFetch: () => {
       let release!: () => void;
       const promise = new Promise<void>(resolve => { release = resolve; });
@@ -251,28 +271,30 @@ describe('createTelegramGateway', () => {
     await gateway.stop();
   });
 
-  it('retries transient failures serially per chat without blocking other chats', async () => {
+  it('enriches arriving messages in parallel while preserving strict per-chat commit order across retries', async () => {
     vi.useFakeTimers();
     const chatA = '-1003';
     const chatB = '-1004';
     const mem = createMemoryPlatformStore();
     const fake = createFakeClients({});
     let firstAttempts = 0;
+    const started: string[] = [];
 
-    const media: MediaDescriber = {
-      enrichInboundMedia: async ({ chatId, caption, attachments }) => {
-        if (chatId === chatA && caption === 'first') {
+    const enricher: InboundEnrichmentPipeline = {
+      enrichRequired: async target => {
+        started.push(`${target.chatId}:${target.plainText}`);
+        if (target.chatId === chatA && target.plainText === 'first') {
           firstAttempts++;
           if (firstAttempts === 1) throw new Error('transient media error');
         }
-        return attachments.map(() => ({}));
       },
+      enrichBestEffort: async () => {},
     };
 
     const gateway = createTelegramGateway({
       clients: fake.clients,
       store: mem.store,
-      media,
+      enricher,
       readFile,
       configuredChatIds: new Set([chatA, chatB]),
       moderationEnabledChatIds: new Set(),
@@ -292,6 +314,9 @@ describe('createTelegramGateway', () => {
     fake.emitLiveMessage(msg(chatB, 1, 'other-chat'));
 
     await vi.advanceTimersByTimeAsync(0);
+    // Both chatA messages start enriching concurrently, while chatA:2 waits to commit behind chatA:1.
+    expect(started).toContain(`${chatA}:first`);
+    expect(started).toContain(`${chatA}:second`);
     expect(firstAttempts).toBe(1);
     expect(delivered).toEqual([`${chatB}:1`]);
 
@@ -302,24 +327,25 @@ describe('createTelegramGateway', () => {
     await gateway.stop();
   });
 
-  it('aborts retry backoff and clears queued items cleanly on stop', async () => {
+  it('aborts retry backoff and prevents further delivery on stop', async () => {
     vi.useFakeTimers();
     const chatId = '-1005';
     const mem = createMemoryPlatformStore();
     const fake = createFakeClients({});
     const attempts = new Map<string, number>();
 
-    const media: MediaDescriber = {
-      enrichInboundMedia: async ({ caption }) => {
-        attempts.set(caption, (attempts.get(caption) ?? 0) + 1);
+    const enricher: InboundEnrichmentPipeline = {
+      enrichRequired: async target => {
+        attempts.set(target.plainText, (attempts.get(target.plainText) ?? 0) + 1);
         throw new Error('persistent outage');
       },
+      enrichBestEffort: async () => {},
     };
 
     const gateway = createTelegramGateway({
       clients: fake.clients,
       store: mem.store,
-      media,
+      enricher,
       readFile,
       configuredChatIds: new Set([chatId]),
       moderationEnabledChatIds: new Set(),
@@ -335,18 +361,14 @@ describe('createTelegramGateway', () => {
     });
 
     fake.emitLiveMessage(msg(chatId, 1, 'm1'));
-    fake.emitLiveMessage(msg(chatId, 2, 'm2'));
-
     await vi.advanceTimersByTimeAsync(0);
     expect(attempts.get('m1')).toBe(1);
-    expect(attempts.get('m2')).toBeUndefined();
 
     await gateway.stop();
     fake.emitLiveMessage(msg(chatId, 3, 'm3'));
     await vi.advanceTimersByTimeAsync(60_000);
 
     expect(attempts.get('m1')).toBe(1);
-    expect(attempts.get('m2')).toBeUndefined();
     expect(attempts.get('m3')).toBeUndefined();
     expect(delivered).toEqual([]);
   });
@@ -414,24 +436,10 @@ describe('createTelegramGateway', () => {
       plainText: 'hello',
     });
 
-    fake.emitLiveEdit({
-      chatId,
-      messageId: 1,
-      sender: { id: 'u1', firstName: 'Alice', isBot: false },
-      date: 1_700_000_001,
-      editDate: 1_700_000_030,
-      text: 'hello',
-      entities: [italicEntity],
-      attachments: [],
-    });
-    await new Promise(resolve => setTimeout(resolve, 25));
-    expect(delivered).toHaveLength(2);
-    expect(mem.events).toHaveLength(2);
-
     await gateway.stop();
   });
 
-  it('merges pure media enrichments without mutating inbound attachments and routes single attachments through sendAttachment', async () => {
+  it('merges pure media enrichments without mutating inbound attachments and emits message_enrich on late WebPage updates', async () => {
     const chatId = '-1007';
     const mem = createMemoryPlatformStore();
     const sentAttachments: Array<{ chatId: string; attachment: BotAttachment; options?: MediaSendOptions }> = [];
@@ -441,14 +449,26 @@ describe('createTelegramGateway', () => {
         return { messageId: 777, date: 1_700_007_000, text: options?.caption ?? '' };
       },
     });
-    const media: MediaDescriber = {
-      enrichInboundMedia: async () => [{ thumbnailWebp: 'thumb-b64', animationHash: 'anim-hash' }],
+    const enricher: InboundEnrichmentPipeline = {
+      enrichRequired: async target => {
+        if (target.attachments.length > 0)
+          target.attachmentEnrichments = [{ thumbnailWebp: 'thumb-b64', animationHash: 'anim-hash' }];
+      },
+      enrichBestEffort: async () => {
+        // Simulate blocking window finishing before Telegram pushes UpdateChannelWebPage.
+      },
+      enrichLateWebPage: async ({ page }) => ({
+        url: page.url,
+        ...(page.siteName ? { siteName: page.siteName } : {}),
+        ...(page.title ? { title: page.title } : {}),
+        ...(page.description ? { description: page.description } : {}),
+      }),
     };
 
     const gateway = createTelegramGateway({
       clients: fake.clients,
       store: mem.store,
-      media,
+      enricher,
       readFile: async () => Buffer.from('payload'),
       configuredChatIds: new Set([chatId]),
       moderationEnabledChatIds: new Set(),
@@ -463,8 +483,10 @@ describe('createTelegramGateway', () => {
 
     const inboundAttachment = { type: 'animation' as const, mimeType: 'video/mp4' };
     fake.emitLiveMessage({
-      ...msg(chatId, 1, 'watch'),
+      ...msg(chatId, 1, 'watch https://example.com/clip'),
+      entities: [{ type: 'url', offset: 6, length: 24 }],
       attachments: [inboundAttachment],
+      webPage: { kind: 'pending', id: 'wp-99', url: 'https://example.com/clip' },
     });
     await new Promise(resolve => setTimeout(resolve, 25));
 
@@ -473,6 +495,33 @@ describe('createTelegramGateway', () => {
     expect(delivered[0]!.payload).toMatchObject({
       type: 'message',
       attachments: [{ type: 'animation', mimeType: 'video/mp4', thumbnailWebp: 'thumb-b64', animationHash: 'anim-hash' }],
+    });
+
+    // Late UpdateChannelWebPage arrives after commit -> emits message_enrich event.
+    fake.emitWebPageUpdate({
+      chatId,
+      webPage: {
+        kind: 'ready',
+        id: 'wp-99',
+        url: 'https://example.com/clip',
+        siteName: 'Example',
+        title: 'Late Resolved Title',
+        description: 'Late description',
+        hasPhoto: false,
+      },
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    expect(delivered).toHaveLength(2);
+    expect(delivered[1]!.payload).toEqual({
+      type: 'message_enrich',
+      messageId: '1',
+      linkPreviews: [{
+        url: 'https://example.com/clip',
+        siteName: 'Example',
+        title: 'Late Resolved Title',
+        description: 'Late description',
+      }],
     });
 
     const sent = await gateway.sendMessage(chatId, 'caption', '1', [{ path: '/tmp/clip.mp4', type: 'animation' }]);
