@@ -22,7 +22,6 @@
     "@guiiai/logg": "^1.2.11",
     "@valibot/to-json-schema": "^1.8.1",
     "@velin-dev/core-vue": "^1.0.0-beta.6",
-    "es-toolkit": "^1.45.1",
     "execa": "^10.2.1",
     "sharp": "^0.34.5",
     "valibot": "^1.6.0",

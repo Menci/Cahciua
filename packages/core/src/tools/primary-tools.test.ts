@@ -45,7 +45,6 @@ const createFixture = () => {
   const deps: PrimaryToolsDependencies = {
     chatId: 'chat-1',
     chatConfig: {
-      imageToText: { enabled: false },
       tools: {
         banSpammer: false,
         bash: { defaultWaitMs: 5000 },
@@ -65,7 +64,6 @@ const createFixture = () => {
     messageExists: vi.fn(() => true),
     downloadMessageMedia: vi.fn(async () => undefined),
     readOldMessages: vi.fn(() => ''),
-    resolveModel: vi.fn(() => endpoint),
     backgroundTask: {
       runCommand: vi.fn(async () => ({
         status: 'running' as const,
@@ -257,7 +255,7 @@ describe('createPrimaryTools', () => {
   it('uses the configured model through the media description call for read_image', async () => {
     const { deps, endpoint } = createFixture();
     const image = await createTinyPng();
-    deps.chatConfig.imageToText = { enabled: true, model: 'vision' };
+    deps.chatConfig.imageToText = { model: endpoint };
     vi.mocked(deps.downloadMessageMedia).mockResolvedValue(image);
     vi.mocked(describeImage).mockResolvedValue('described image');
 
@@ -266,7 +264,6 @@ describe('createPrimaryTools', () => {
       detail: 'high',
     });
 
-    expect(deps.resolveModel).toHaveBeenCalledWith('vision');
     expect(describeImage).toHaveBeenCalledOnce();
     const params = vi.mocked(describeImage).mock.calls[0]![0];
     expect(params).toMatchObject({

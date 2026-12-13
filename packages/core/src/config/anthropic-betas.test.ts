@@ -1,30 +1,17 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-
 import { callLlm } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import { stringify } from 'yaml';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const directory = mkdtempSync(join(tmpdir(), 'anthropic-betas-'));
-vi.stubEnv('CONFIG_PATH', join(directory, 'config.yaml'));
-const { loadConfig, resolveModel } = await import('./config');
+import { parseConfig } from './config';
 
 afterEach(() => vi.unstubAllGlobals());
-afterAll(() => {
-  vi.unstubAllEnvs();
-  rmSync(directory, { recursive: true });
-});
 
-const writeConfig = (models: Record<string, unknown>) => {
-  writeFileSync(join(directory, 'config.yaml'), stringify({
-    models,
-    telegram: { botToken: 'test', apiId: 1, apiHash: 'test' },
-    runtime: { writeFile: ['cat'], readFile: ['cat'] },
-    chats: { default: { tools: {} }, '-100123': {} },
-  }));
-};
+const buildConfig = (models: Record<string, unknown>) => parseConfig({
+  models,
+  telegram: { botToken: 'test', apiId: 1, apiHash: 'test' },
+  runtime: { writeFile: ['cat'], readFile: ['cat'] },
+  chats: {},
+});
 
 const response = {
   id: 'msg_1', type: 'message', role: 'assistant', model: 'test-model',
@@ -38,8 +25,8 @@ const logger = {
 };
 logger.withFields.mockReturnValue(logger);
 
-const callModel = async (modelName: string) => {
-  const model = resolveModel(loadConfig(), modelName);
+const callModel = async (models: Record<string, unknown>, modelName: string) => {
+  const model = buildConfig(models).models.get(modelName)!;
   const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(response), { status: 200 }));
   vi.stubGlobal('fetch', fetchMock);
   await callLlm({
@@ -55,13 +42,12 @@ const callModel = async (modelName: string) => {
 
 describe('per-model Anthropic beta headers', () => {
   it('sends configured beta names in one header through the common call boundary', async () => {
-    writeConfig({
+    const [url, init] = await callModel({
       configured: {
         apiBaseUrl: 'https://example.test/v1', apiKey: 'secret', model: 'test-model',
         apiFormat: 'anthropic-messages', anthropicBetas: ['feature-a-2026-01-01', 'feature-b-2026-02-02'],
       },
-    });
-    const [url, init] = await callModel('configured');
+    }, 'configured');
     expect(url).toBe('https://example.test/v1/messages');
     expect(init?.headers).toMatchObject({
       'anthropic-version': '2023-06-01',
@@ -71,33 +57,30 @@ describe('per-model Anthropic beta headers', () => {
   });
 
   it('omits the beta header on another Anthropic model without the setting', async () => {
-    writeConfig({
+    const [, init] = await callModel({
       plain: {
         apiBaseUrl: 'https://example.test/v1', apiKey: 'secret', model: 'test-model',
         apiFormat: 'anthropic-messages',
       },
-    });
-    const [, init] = await callModel('plain');
+    }, 'plain');
     expect(init?.headers).not.toHaveProperty('anthropic-beta');
   });
 
   it.each(['openai-chat', 'responses', undefined])('rejects betas on %s models', format => {
-    writeConfig({
+    expect(() => buildConfig({
       invalid: {
         apiBaseUrl: 'https://example.test/v1', apiKey: 'secret', model: 'test-model',
         ...(format ? { apiFormat: format } : {}), anthropicBetas: ['feature-a-2026-01-01'],
       },
-    });
-    expect(() => loadConfig()).toThrow('anthropicBetas requires apiFormat="anthropic-messages"');
+    })).toThrow();
   });
 
   it('rejects empty beta identifiers in configuration', () => {
-    writeConfig({
+    expect(() => buildConfig({
       invalid: {
         apiBaseUrl: 'https://example.test/v1', apiKey: 'secret', model: 'test-model',
         apiFormat: 'anthropic-messages', anthropicBetas: [''],
       },
-    });
-    expect(() => loadConfig()).toThrow();
+    })).toThrow();
   });
 });

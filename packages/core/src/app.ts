@@ -12,7 +12,6 @@ import {
   persistMediaDescription,
   runMigrations,
 } from '@cahciua/db';
-import type { LlmEndpoint } from '@cahciua/llm';
 import { createMediaDescriber } from '@cahciua/media';
 import type { ChatMediaPolicy } from '@cahciua/media';
 import {
@@ -26,8 +25,8 @@ import { createAcpAgentSession, createLlmAgentSession } from './agent';
 import { createBackgroundCommandManager } from './background-task';
 import { createChatSession } from './chat';
 import type { ChatSession } from './chat';
-import { getChatIds, loadConfig, resolveChatConfig, resolveModel } from './config/config';
-import type { Config, ResolvedChatConfig } from './config/config';
+import { loadConfig } from './config/config';
+import type { ResolvedChatConfig } from './config/config';
 import { useLogger } from './config/logger';
 import { loadContacts } from './contacts';
 import { createDescriptionLookup, renderOldMessagesXml } from './context';
@@ -67,57 +66,18 @@ const createDisposalStack = (): DisposalStack => {
   };
 };
 
-const resolveMediaModel = (
-  config: Config,
-  chatId: string,
-  sectionName: string,
-  modelName: string | undefined,
-): LlmEndpoint => {
-  if (!modelName) throw new Error(`Chat ${chatId}: ${sectionName}.model is required when enabled`);
-  return resolveModel(config, modelName);
-};
-
-const buildChatMediaPolicy = (
-  config: Config,
-  chatId: string,
-  chatConfig: ResolvedChatConfig,
-): ChatMediaPolicy => {
-  const { imageToText, animationToText, customEmojiToText } = chatConfig;
-  const framePolicy = (
-    sectionName: 'animationToText' | 'customEmojiToText',
-    sec: { enabled: boolean; model?: string; maxConcurrency: number; maxFrames: number },
-  ) => (sec.enabled
-    ? {
-        model: resolveMediaModel(config, chatId, sectionName, sec.model),
-        maxConcurrency: sec.maxConcurrency,
-        maxFrames: sec.maxFrames,
-      }
-    : undefined);
-
-  const image = imageToText.enabled
-    ? {
-        model: resolveMediaModel(config, chatId, 'imageToText', imageToText.model),
-        maxConcurrency: imageToText.maxConcurrency,
-      }
-    : undefined;
-  const animation = framePolicy('animationToText', animationToText);
-  const customEmoji = framePolicy('customEmojiToText', customEmojiToText);
-
-  return {
-    ...(image ? { image } : {}),
-    ...(animation ? { animation } : {}),
-    ...(customEmoji ? { customEmoji } : {}),
-  };
-};
+const toChatMediaPolicy = (chatConfig: ResolvedChatConfig): ChatMediaPolicy => ({
+  ...(chatConfig.imageToText ? { image: chatConfig.imageToText } : {}),
+  ...(chatConfig.animationToText ? { animation: chatConfig.animationToText } : {}),
+  ...(chatConfig.customEmojiToText ? { customEmoji: chatConfig.customEmojiToText } : {}),
+});
 
 export const startApp = async (): Promise<void> => {
   const logger = useLogger('cahciua');
   const config = loadConfig();
-  const chatIds = getChatIds(config);
-  const configuredChatIds = new Set(chatIds);
-  const resolvedChats = new Map(chatIds.map(chatId => [chatId, resolveChatConfig(config, chatId)]));
+  const configuredChatIds = new Set(config.chats.keys());
   const moderationEnabledChatIds = new Set(
-    [...resolvedChats.entries()]
+    [...config.chats.entries()]
       .filter(([, chatConfig]) => chatConfig.tools.banSpammer)
       .map(([chatId]) => chatId),
   );
@@ -151,7 +111,7 @@ export const startApp = async (): Promise<void> => {
     }, logger);
 
     const mediaPolicies = new Map(
-      [...resolvedChats.entries()].map(([chatId, cc]) => [chatId, buildChatMediaPolicy(config, chatId, cc)]),
+      [...config.chats.entries()].map(([chatId, cc]) => [chatId, toChatMediaPolicy(cc)]),
     );
 
     const media = createMediaDescriber({
@@ -187,7 +147,7 @@ export const startApp = async (): Promise<void> => {
     });
     disposal.defer(() => { backgroundTasks.shutdown(); });
 
-    const acpResources = [...resolvedChats.values()].some(cc => cc.primary.kind === 'acp')
+    const acpResources = [...config.chats.values()].some(cc => cc.primary.kind === 'acp')
       ? (() => {
           const mcpServer = createLoopbackMcpServer({ logger });
           disposal.defer(() => mcpServer.close());
@@ -203,7 +163,7 @@ export const startApp = async (): Promise<void> => {
       await Promise.all(active.map(s => s.dispose()));
     });
 
-    for (const [chatId, chatConfig] of resolvedChats) {
+    for (const [chatId, chatConfig] of config.chats) {
       const eventStore = createEventStore(db, chatId);
       const sessionStore = createAgentSessionStore(db, chatId);
       const probeStore = createProbeStore(db, chatId);
@@ -232,7 +192,6 @@ export const startApp = async (): Promise<void> => {
         downloadMessageMedia: messageId => platform.downloadMessageMedia(chatId, messageId),
         readOldMessages: messageIds =>
           renderOldMessagesXml(eventStore.loadEventsByMessageIds(messageIds), buildContextParams()),
-        resolveModel: name => resolveModel(config, name),
         backgroundTask: {
           runCommand: params => backgroundTasks.runCommand(chatId, params),
           listTasks: () => backgroundTasks.listTasks(chatId),

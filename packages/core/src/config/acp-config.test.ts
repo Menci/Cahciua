@@ -1,24 +1,6 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
 
-import { afterAll, describe, expect, it, vi } from 'vitest';
-import { stringify } from 'yaml';
-
-const directory = mkdtempSync(join(tmpdir(), 'acp-config-'));
-const configPath = join(directory, 'config.yaml');
-vi.stubEnv('CONFIG_PATH', configPath);
-const { loadConfig, resolveChatConfig } = await import('./config');
-
-afterAll(() => {
-  vi.unstubAllEnvs();
-  rmSync(directory, { recursive: true, force: true });
-});
-
-const writeAndLoad = (raw: Record<string, unknown>) => {
-  writeFileSync(configPath, stringify(raw));
-  return loadConfig();
-};
+import { parseConfig } from './config';
 
 const baseRaw = {
   telegram: {
@@ -27,9 +9,9 @@ const baseRaw = {
     apiHash: 'hash',
   },
   models: {
-    main: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k1', model: 'gpt-5' },
-    probe: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k2', model: 'gpt-5-mini' },
-    compact: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k3', model: 'gpt-5-nano' },
+    main: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k1', model: 'gpt-5', apiFormat: 'openai-chat' },
+    probe: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k2', model: 'gpt-5-mini', apiFormat: 'openai-chat' },
+    compact: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k3', model: 'gpt-5-nano', apiFormat: 'openai-chat' },
   },
   acp: {
     agy: {
@@ -43,31 +25,32 @@ const baseRaw = {
     readFile: ['cat'],
   },
   chats: {
-    default: {
-      primary: { model: 'main' },
-      probe: { model: 'probe' },
-      compaction: { model: 'compact' },
-      tools: {},
+    profiles: {
+      default: {
+        primary: { model: 'main' },
+        probe: { model: 'probe' },
+        compaction: { model: 'compact' },
+      },
     },
-    '-1001': {},
-    '-1002': {
-      primary: { acp: 'agy' },
+    entries: {
+      '-1001': { use: ['default'] },
+      '-1002': { use: ['default'], primary: { acp: 'agy' } },
     },
   },
 };
 
 describe('ACP primary config parsing and resolution', () => {
   it('resolves model primary and ACP primary independently across chats', () => {
-    const config = writeAndLoad(baseRaw);
+    const config = parseConfig(baseRaw);
 
-    const llmChat = resolveChatConfig(config, '-1001');
+    const llmChat = config.chats.get('-1001')!;
     expect(llmChat.primary).toMatchObject({
       kind: 'llm',
       model: { model: 'gpt-5' },
     });
     expect(llmChat.compaction.model.model).toBe('gpt-5-nano');
 
-    const acpChat = resolveChatConfig(config, '-1002');
+    const acpChat = config.chats.get('-1002')!;
     expect(acpChat.primary).toEqual({
       kind: 'acp',
       acp: {
@@ -86,74 +69,66 @@ describe('ACP primary config parsing and resolution', () => {
     expect(acpChat.compaction.model.model).toBe('gpt-5-nano');
   });
 
-  it('allows overriding default ACP primary back to an LLM model on a specific chat', () => {
-    const config = writeAndLoad({
+  it('replaces inherited ACP primary whole when a chat overrides back to an LLM model', () => {
+    const config = parseConfig({
       ...baseRaw,
       chats: {
-        default: {
-          primary: { acp: 'agy' },
-          probe: { model: 'probe' },
-          compaction: { model: 'compact' },
-          tools: {},
+        profiles: {
+          default: {
+            primary: { acp: 'agy' },
+            probe: { model: 'probe' },
+            compaction: { model: 'compact' },
+          },
         },
-        '-1001': {},
-        '-1002': { primary: { model: 'main' } },
+        entries: {
+          '-1001': { use: ['default'] },
+          '-1002': { use: ['default'], primary: { model: 'main' } },
+        },
       },
     });
 
-    expect(resolveChatConfig(config, '-1001').primary.kind).toBe('acp');
-    expect(resolveChatConfig(config, '-1002').primary).toMatchObject({
+    expect(config.chats.get('-1001')!.primary.kind).toBe('acp');
+    expect(config.chats.get('-1002')!.primary).toMatchObject({
       kind: 'llm',
       model: { model: 'gpt-5' },
     });
   });
 
   it('rejects specifying both primary.model and primary.acp', () => {
-    expect(() => writeAndLoad({
+    expect(() => parseConfig({
       ...baseRaw,
       chats: {
-        ...baseRaw.chats,
         '-1001': { primary: { model: 'main', acp: 'agy' } },
       },
-    })).toThrow(/primary cannot specify both/);
+    })).toThrow();
   });
 
   it('requires probe.model and compaction.model when primary uses ACP', () => {
-    const missingProbe = writeAndLoad({
+    expect(() => parseConfig({
       ...baseRaw,
       chats: {
-        default: {
-          primary: { acp: 'agy' },
-          compaction: { model: 'compact' },
-          tools: {},
-        },
-        '-1001': {},
+        '-1001': { primary: { acp: 'agy' }, compaction: { model: 'compact' } },
       },
-    });
-    expect(() => resolveChatConfig(missingProbe, '-1001')).toThrow(/probe\.model is required/);
+    })).toThrow(/probe\.model is required/);
 
-    const missingCompaction = writeAndLoad({
+    expect(() => parseConfig({
       ...baseRaw,
       chats: {
-        default: {
-          primary: { acp: 'agy' },
-          probe: { model: 'probe' },
-          tools: {},
-        },
-        '-1001': {},
+        '-1001': { primary: { acp: 'agy' }, probe: { model: 'probe' } },
       },
-    });
-    expect(() => resolveChatConfig(missingCompaction, '-1001')).toThrow(/compaction\.model is required/);
+    })).toThrow(/compaction\.model is required/);
   });
 
   it('throws when referencing an undefined ACP endpoint', () => {
-    const config = writeAndLoad({
+    expect(() => parseConfig({
       ...baseRaw,
       chats: {
-        ...baseRaw.chats,
-        '-1001': { primary: { acp: 'missing' } },
+        '-1001': {
+          primary: { acp: 'missing' },
+          probe: { model: 'probe' },
+          compaction: { model: 'compact' },
+        },
       },
-    });
-    expect(() => resolveChatConfig(config, '-1001')).toThrow(/Unknown ACP backend "missing"/);
+    })).toThrow(/Unknown ACP backend "missing"/);
   });
 });

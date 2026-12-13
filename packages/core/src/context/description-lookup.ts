@@ -8,8 +8,8 @@ export const createDescriptionLookup = (
   db: DB,
   chatConfig: Pick<ResolvedChatConfig, 'imageToText' | 'animationToText' | 'customEmojiToText'>,
 ): DescriptionLookup => (key, kind) => {
-  if (kind === 'image' && !chatConfig.imageToText.enabled) return null;
-  if (kind === 'animation' && !chatConfig.animationToText.enabled) return null;
-  if (kind === 'custom_emoji' && !chatConfig.customEmojiToText.enabled) return null;
+  if (kind === 'image' && !chatConfig.imageToText) return null;
+  if (kind === 'animation' && !chatConfig.animationToText) return null;
+  if (kind === 'custom_emoji' && !chatConfig.customEmojiToText) return null;
   return loadMediaDescription(db, key);
 };

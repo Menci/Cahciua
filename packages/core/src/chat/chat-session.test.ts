@@ -35,9 +35,6 @@ const makeChatConfig = (debounce = { initialDelayMs: 10, typingExtendMs: 10, max
   primary: { kind: 'llm', model: makeEndpoint('primary-model') },
   probe: { model: makeEndpoint('probe-model') },
   compaction: { model: makeEndpoint('compact-model'), maxContextEstTokens: 50_000, workingWindowEstTokens: 10_000 },
-  imageToText: { enabled: false, maxConcurrency: 1 },
-  animationToText: { enabled: false, maxConcurrency: 1, maxFrames: 4 },
-  customEmojiToText: { enabled: false, maxConcurrency: 1, maxFrames: 4 },
   debounce,
   systemFiles: [],
   blockedUserIds: [],
@@ -98,7 +95,6 @@ const makeTools = (
       botUserId: platform.botUserId,
       lookupMessageSnapshot: eventStore.loadMessageSnapshot,
     }),
-  resolveModel: () => makeEndpoint(),
   backgroundTask: {
     runCommand: async () => ({
       status: 'completed',

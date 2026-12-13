@@ -20,7 +20,7 @@ pnpm install
 cp config.example.yaml config.yaml
 ```
 
-Fill in `config.yaml`, authorize the userbot session, and start the bot:
+Fill in `config.yaml` and `.env`, authorize the userbot session, and start the bot:
 
 ```bash
 pnpm login

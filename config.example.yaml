@@ -1,31 +1,43 @@
+# Sections `models`, `acp`, and `chats` each support either `{ profiles, entries }`
+# (with `use: [profileA, profileB]` merged in order, own fields overriding last)
+# or a plain flat map when profile reuse is not needed.
+# String values support `${ENV_VAR}` and `${ENV_VAR:-default}` interpolation;
+# an optional `.env` file next to `config.yaml` is loaded automatically (shell env wins).
 models:
-  primary:
-    apiBaseUrl: "https://api.openai.com/v1"
-    apiKey: ""
-    model: "gpt-5.4"
-    apiFormat: "responses" # openai-chat | responses | anthropic-messages
-    timeoutSec: 120 # complete non-streaming request timeout
-    maxImagesAllowed: 100
-    # Extra provider-native request fields are shallow-merged at the wire boundary.
-    # extraBody:
-    #   reasoning:
-    #     effort: "high"
-    #     summary: "auto"
+  profiles:
+    openai:
+      apiBaseUrl: "https://api.openai.com/v1"
+      apiKey: "${OPENAI_API_KEY}"
+      apiFormat: "responses" # openai-chat | responses | anthropic-messages
+      timeoutSec: 120
+      maxImagesAllowed: 100
+      # Extra provider-native request fields are shallow-merged at the wire boundary.
+      # extraBody:
+      #   reasoning:
+      #     summary: "auto"
 
-  probe:
-    apiBaseUrl: "https://api.anthropic.com/v1"
-    apiKey: ""
-    model: "claude-haiku-4-5"
-    apiFormat: "anthropic-messages"
-    # Optional exact beta names for this model; sent as one anthropic-beta header.
-    # anthropicBetas: ["example-feature-2026-01-01"]
-    # Optional reasoning level, rendered per protocol (adaptive thinking + effort
-    # on Anthropic, reasoning.effort on Responses, reasoning_effort on Chat).
-    # reasoningEffort: "medium"
-    # How a forced tool call is requested: none | anyToolOnly | full.
-    # forceToolChoiceSupport: full
-    timeoutSec: 60
-    maxImagesAllowed: 10
+    anthropic:
+      apiBaseUrl: "https://api.anthropic.com/v1"
+      apiKey: "${ANTHROPIC_API_KEY}"
+      apiFormat: "anthropic-messages"
+      timeoutSec: 60
+      maxImagesAllowed: 10
+
+  entries:
+    primary:
+      use: [openai]
+      model: "gpt-5.4"
+      # Optional reasoning level, rendered per protocol (adaptive thinking + effort
+      # on Anthropic, reasoning.effort on Responses, reasoning_effort on Chat).
+      # reasoningEffort: "high"
+
+    probe:
+      use: [anthropic]
+      model: "claude-haiku-4-5"
+      # Optional exact beta names (only valid on apiFormat: "anthropic-messages").
+      # anthropicBetas: ["example-feature-2026-01-01"]
+      # How a forced tool call is requested: none | anyToolOnly | full.
+      # forceToolChoiceSupport: full
 
 # Optional ACP primary backends (primary only; probe, compaction, and media
 # description always use LLM endpoints from `models`).
@@ -40,10 +52,17 @@ models:
 #     # turnTimeoutSec: 300
 #     # processPerSession: false
 
+# Global web search/fetch credentials referenced by per-chat `tools.web`.
+web:
+  tavily: { apiKey: "${TAVILY_API_KEY:-}" }
+  microsoftGrounding: { apiKey: "${MICROSOFT_GROUNDING_API_KEY:-}" }
+  jina: { apiKey: "${JINA_API_KEY:-}" }
+  exa: { apiKey: "${EXA_API_KEY:-}" }
+
 telegram:
-  botToken: ""
-  apiId: 0
-  apiHash: ""
+  botToken: "${TELEGRAM_BOT_TOKEN}"
+  apiId: "${TELEGRAM_API_ID}"
+  apiHash: "${TELEGRAM_API_HASH}"
   # Session file paths (run `pnpm login` once to authorize the userbot)
   # userbotSessionPath: "data/session"
 
@@ -61,70 +80,65 @@ backgroundTasks:
   outputDir: "./data/task-outputs"
   retentionCount: 20
 
-# Every key other than "default" is a configured chat ID. Per-chat objects are
-# deep-merged over default; unconfigured chats are archived but never projected.
+# Every key in `chats.entries` (or flat `chats`) is a configured chat ID.
+# Unconfigured chats are archived but never projected.
 chats:
-  default:
-    primary:
-      # Choose either `model:` (from `models`) or `acp:` (from `acp`).
-      model: "primary"
-      # acp: "agy"
-    probe:
-      # Probe is mandatory and always uses an LLM model. Required when primary uses `acp`.
-      model: "probe"
-    systemFiles:
-      - "prompts/IDENTITY.md"
-      - "prompts/style-enforcements.md"
-    sendTypingAction: true
-    blockedUserIds: []
+  profiles:
+    default:
+      primary:
+        # Choose either `model:` (from `models`) or `acp:` (from `acp`).
+        model: "primary"
+        # acp: "agy"
+      probe:
+        # Required when primary uses `acp`; defaults to `primary.model` for LLM.
+        model: "probe"
+      systemFiles:
+        - "prompts/IDENTITY.md"
+        - "prompts/style-enforcements.md"
+      sendTypingAction: true
+      blockedUserIds: []
 
-    debounce:
-      initialDelayMs: 1000
-      typingExtendMs: 5000
-      maxDelayMs: 30000
+      debounce:
+        initialDelayMs: 1000
+        typingExtendMs: 5000
+        maxDelayMs: 30000
 
-    compaction:
-      maxContextEstTokens: 200000
-      workingWindowEstTokens: 8000
-      # Required when primary uses `acp`.
-      # model: "primary"
+      compaction:
+        maxContextEstTokens: 200000
+        workingWindowEstTokens: 8000
+        # Required when primary uses `acp`.
+        # model: "primary"
 
-    imageToText:
-      enabled: false
-      model: "primary"
-      maxConcurrency: 3
+      # Media-to-text sections are enabled when present and disabled when omitted or null.
+      # imageToText:
+      #   model: "primary"
+      #   maxConcurrency: 3
+      # animationToText:
+      #   model: "primary"
+      #   maxFrames: 5
+      #   maxConcurrency: 3
+      # customEmojiToText:
+      #   model: "primary"
+      #   maxFrames: 5
+      #   maxConcurrency: 3
 
-    animationToText:
-      enabled: false
-      model: "primary"
-      maxFrames: 5
-      maxConcurrency: 3
+      tools:
+        # Enable per chat only; moderation policy belongs in that chat's systemFiles.
+        banSpammer: false
+        bash:
+          defaultWaitMs: 10000
+        # web:
+        #   search: "tavily" # tavily | microsoft-grounding | jina | exa
+        #   fetch: "jina"
 
-    customEmojiToText:
-      enabled: false
-      model: "primary"
-      maxFrames: 5
-      maxConcurrency: 3
-
-    tools:
-      # Enable per chat only; moderation policy belongs in that chat's systemFiles.
-      banSpammer: false
-      bash:
-        defaultWaitMs: 10000
-      web:
-        providers:
-          tavily: { apiKey: "" }
-          microsoftGrounding: { apiKey: "" }
-          jina: { apiKey: "" }
-          exa: { apiKey: "" }
-        # search: "tavily" # tavily | microsoft-grounding | jina | exa
-        # fetch: "jina"
-
-  # Replace with a Telegram chat ID to enable chat session processing.
-  "-1000000000000": {}
-  # To enable moderation for a specific group:
-  # "-1001234567890":
-  #   tools: { banSpammer: true }
-  #   systemFiles:
-  #     - "prompts/IDENTITY.md"
-  #     - "prompts/group-moderation.md"
+  entries:
+    # Replace with a Telegram chat ID to enable chat session processing.
+    "-1000000000000":
+      use: [default]
+    # To enable moderation for a specific group:
+    # "-1001234567890":
+    #   use: [default]
+    #   tools: { banSpammer: true }
+    #   systemFiles:
+    #     - "prompts/IDENTITY.md"
+    #     - "prompts/group-moderation.md"

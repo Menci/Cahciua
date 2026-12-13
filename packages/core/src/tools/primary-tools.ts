@@ -1,5 +1,4 @@
 import type { BanSpammerResult, ChatAttachment, SendMessageAttachment } from '@cahciua/contracts';
-import type { LlmEndpoint } from '@cahciua/llm';
 import { describeImage } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
 
@@ -22,7 +21,7 @@ import { createWorkspaceFileReader } from '../runtime-file';
 type ImageDetail = 'low' | 'high';
 
 export interface PrimaryToolsConfig {
-  imageToText: Pick<ResolvedChatConfig['imageToText'], 'enabled' | 'model'>;
+  imageToText?: Pick<NonNullable<ResolvedChatConfig['imageToText']>, 'model'>;
   tools: ResolvedChatConfig['tools'];
 }
 
@@ -41,7 +40,6 @@ export interface PrimaryToolsDependencies {
   messageExists: (messageId: string) => boolean;
   downloadMessageMedia: (messageId: string) => Promise<Buffer | undefined>;
   readOldMessages: (messageIds: string[]) => Promise<string> | string;
-  resolveModel: (name: string) => LlmEndpoint;
   backgroundTask: Pick<BashToolDeps, 'runCommand'> & ManageTaskToolDeps;
   log: Logger;
 }
@@ -49,16 +47,9 @@ export interface PrimaryToolsDependencies {
 const createImageToTextResolver = (
   deps: PrimaryToolsDependencies,
 ): ((buffer: Buffer, detail: ImageDetail) => Promise<string>) | undefined => {
-  if (!deps.chatConfig.imageToText.enabled) return undefined;
-  const modelName = deps.chatConfig.imageToText.model;
-  if (!modelName) throw new Error('imageToText.model is required when imageToText.enabled=true');
-
-  return async (buffer, detail) => await describeImage({
-    model: deps.resolveModel(modelName),
-    buffer,
-    detail,
-    log: deps.log,
-  });
+  const model = deps.chatConfig.imageToText?.model;
+  if (!model) return undefined;
+  return async (buffer, detail) => await describeImage({ model, buffer, detail, log: deps.log });
 };
 
 export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[] => {

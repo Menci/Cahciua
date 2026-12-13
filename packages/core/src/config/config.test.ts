@@ -1,13 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import type { Logger } from '@guiiai/logg';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import { stringify } from 'yaml';
+import { parse as parseYaml, stringify } from 'yaml';
 
 import { loadContacts } from '../contacts';
-import { getChatIds, loadConfig, resolveChatConfig } from './config';
+import { loadConfig, parseConfig } from './config';
 
 const directory = mkdtempSync(join(tmpdir(), 'core-config-'));
 const configPath = join(directory, 'config.yaml');
@@ -20,16 +20,10 @@ afterAll(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-const writeAndLoad = (raw: Record<string, unknown>) => {
-  vi.stubEnv('CONFIG_PATH', configPath);
-  writeFileSync(configPath, stringify(raw));
-  return loadConfig();
-};
-
 const baseConfig = () => ({
   models: {
-    primary: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k1', model: 'gpt-5' },
-    vision: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k2', model: 'gpt-5-vision' },
+    primary: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k1', model: 'gpt-5', apiFormat: 'responses' },
+    vision: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k2', model: 'gpt-5-vision', apiFormat: 'openai-chat' },
   },
   telegram: {
     botToken: '123:abc',
@@ -41,9 +35,6 @@ const baseConfig = () => ({
     readFile: ['cat'],
   },
   chats: {
-    default: {
-      tools: {},
-    },
     '-1001': {},
   },
 });
@@ -58,145 +49,210 @@ const createMockLogger = () => {
   return logger;
 };
 
-describe('config schema defaults and partial per-chat overrides', () => {
-  it('populates defaults on chats.default while leaving per-chat overrides sparse', () => {
-    const config = writeAndLoad(baseConfig());
+describe('config schema, profile expansion, and single-pass resolution', () => {
+  it('loads YAML from CONFIG_PATH and parses config.example.yaml cleanly', () => {
+    vi.stubEnv('CONFIG_PATH', configPath);
+    writeFileSync(configPath, stringify(baseConfig()));
+    const loaded = loadConfig();
 
-    expect(config.contactsPath).toBeUndefined();
-    expect(getChatIds(config)).toEqual(['-1001']);
-    expect(config.chats['-1001']).toEqual({});
-
-    const resolved = resolveChatConfig(config, '-1001');
-    expect(resolved.sendTypingAction).toBe(true);
-    expect(resolved.blockedUserIds).toEqual([]);
-    expect(resolved.systemFiles).toEqual([]);
-    expect(resolved.debounce).toEqual({
-      initialDelayMs: 1000,
-      typingExtendMs: 5000,
-      maxDelayMs: 30000,
-    });
-    expect(resolved.compaction).toMatchObject({
+    expect(loaded.contactsPath).toBeUndefined();
+    expect([...loaded.chats.keys()]).toEqual(['-1001']);
+    const chat = loaded.chats.get('-1001')!;
+    expect(chat.primary).toMatchObject({ kind: 'llm', model: { model: 'gpt-5', apiFormat: 'responses' } });
+    expect(chat.probe.model.model).toBe('gpt-5');
+    expect(chat.compaction).toMatchObject({
       maxContextEstTokens: 200000,
       workingWindowEstTokens: 8000,
       model: { model: 'gpt-5' },
     });
-    expect(resolved.imageToText).toEqual({
-      enabled: false,
-      model: undefined,
-      maxConcurrency: 3,
-    });
-    expect(resolved.animationToText).toEqual({
-      enabled: false,
-      model: undefined,
-      maxFrames: 5,
-      maxConcurrency: 3,
-    });
-    expect(resolved.customEmojiToText).toEqual({
-      enabled: false,
-      model: undefined,
-      maxFrames: 5,
-      maxConcurrency: 3,
-    });
-    expect(resolved.tools).toEqual({
+    expect(chat.imageToText).toBeUndefined();
+    expect(chat.animationToText).toBeUndefined();
+    expect(chat.customEmojiToText).toBeUndefined();
+    expect(chat.tools).toEqual({
       banSpammer: false,
       bash: { defaultWaitMs: 10000 },
     });
+
+    const examplePath = resolve(__dirname, '../../../../config.example.yaml');
+    const example = parseConfig(parseYaml(readFileSync(examplePath, 'utf-8')), {
+      OPENAI_API_KEY: 'sk-openai',
+      ANTHROPIC_API_KEY: 'sk-anthropic',
+      TELEGRAM_BOT_TOKEN: '123:bot',
+      TELEGRAM_API_ID: '42',
+      TELEGRAM_API_HASH: 'hash',
+    });
+    expect(example.models.get('primary')?.apiFormat).toBe('responses');
+    expect(example.models.get('probe')?.apiFormat).toBe('anthropic-messages');
+    expect(example.telegram.apiId).toBe(42);
+    expect(example.chats.has('-1000000000000')).toBe(true);
   });
 
-  it('merges nested per-chat overrides without injecting schema defaults over customized default values', () => {
-    const config = writeAndLoad({
-      ...baseConfig(),
-      chats: {
-        default: {
-          sendTypingAction: false,
-          debounce: { initialDelayMs: 2500, typingExtendMs: 9000, maxDelayMs: 45000 },
-          compaction: { maxContextEstTokens: 120000, workingWindowEstTokens: 12000 },
-          imageToText: { enabled: false, model: 'vision', maxConcurrency: 6 },
-          animationToText: { enabled: false, model: 'vision', maxFrames: 8, maxConcurrency: 4 },
-          customEmojiToText: { enabled: false, model: 'vision', maxFrames: 7, maxConcurrency: 2 },
-          tools: {
-            banSpammer: true,
-            bash: { defaultWaitMs: 25000 },
-            web: {
-              providers: {
-                tavily: { apiKey: 'default-tavily' },
-                jina: { apiKey: 'default-jina' },
-              },
-              search: 'tavily',
-              fetch: 'jina',
-            },
+  it('interpolates ${VAR} and ${VAR:-default} after profile expansion and loads adjacent .env', () => {
+    const envDir = mkdtempSync(join(tmpdir(), 'core-config-env-'));
+    try {
+      const envConfigPath = join(envDir, 'config.yaml');
+      writeFileSync(join(envDir, '.env'), [
+        'TEST_CAHCIUA_KEY=from-dotenv',
+        'TEST_CAHCIUA_OVERRIDE=from-dotenv',
+        'TEST_CAHCIUA_TG_ID=98765',
+      ].join('\n'));
+      writeFileSync(envConfigPath, stringify({
+        models: {
+          profiles: {
+            used: { apiBaseUrl: 'https://llm.example/v1', apiKey: '${TEST_CAHCIUA_KEY}', apiFormat: 'responses' },
+            unused: { apiBaseUrl: 'https://unused.example/v1', apiKey: '${NEVER_SET_SECRET}', apiFormat: 'openai-chat' },
+          },
+          entries: {
+            primary: { use: ['used'], model: 'gpt-5' },
           },
         },
-        '-1001': {
-          debounce: { initialDelayMs: 500 },
-          compaction: { workingWindowEstTokens: 4000 },
-          imageToText: { enabled: true },
-          animationToText: { enabled: true },
-          customEmojiToText: { maxFrames: 3 },
-          tools: {
-            web: {
-              providers: {
-                tavily: { apiKey: 'chat-tavily' },
-              },
-            },
-          },
-        },
-      },
-    });
-
-    expect(config.chats['-1001']).toEqual({
-      debounce: { initialDelayMs: 500 },
-      compaction: { workingWindowEstTokens: 4000 },
-      imageToText: { enabled: true },
-      animationToText: { enabled: true },
-      customEmojiToText: { maxFrames: 3 },
-      tools: {
         web: {
-          providers: {
-            tavily: { apiKey: 'chat-tavily' },
+          jina: { apiKey: '${UNSET_JINA_KEY:-fallback-jina}' },
+        },
+        telegram: {
+          botToken: '${TEST_CAHCIUA_OVERRIDE}',
+          apiId: '${TEST_CAHCIUA_TG_ID}',
+          apiHash: 'hash',
+        },
+        runtime: { writeFile: ['cat'], readFile: ['cat'] },
+        chats: { '-1001': { tools: { web: { fetch: 'jina' } } } },
+      }));
+
+      vi.stubEnv('CONFIG_PATH', envConfigPath);
+      vi.stubEnv('TEST_CAHCIUA_OVERRIDE', 'from-shell');
+      const loaded = loadConfig();
+
+      expect(loaded.models.get('primary')?.apiKey).toBe('from-dotenv');
+      expect(loaded.telegram.botToken).toBe('from-shell');
+      expect(loaded.telegram.apiId).toBe(98765);
+      expect(loaded.chats.get('-1001')?.tools.webFetch).toEqual({
+        provider: 'jina',
+        jina: { apiKey: 'fallback-jina' },
+      });
+
+      expect(() => parseConfig({
+        ...baseConfig(),
+        telegram: { ...baseConfig().telegram, botToken: '${MISSING_BOT_TOKEN}' },
+      }, {})).toThrow('Missing environment variable "MISSING_BOT_TOKEN"');
+    } finally {
+      delete process.env.TEST_CAHCIUA_KEY;
+      delete process.env.TEST_CAHCIUA_TG_ID;
+      rmSync(envDir, { recursive: true, force: true });
+    }
+  });
+
+  it('expands profiles/entries/use across models and chats, with null disabling inherited media/web sections', () => {
+    const config = parseConfig({
+      models: {
+        profiles: {
+          openai: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k-openai', apiFormat: 'responses', timeoutSec: 90 },
+          reasoning: { reasoningEffort: 'high', extraBody: { reasoning: { summary: 'auto' } } },
+        },
+        entries: {
+          primary: { use: ['openai', 'reasoning'], model: 'gpt-5' },
+          vision: { use: ['openai'], model: 'gpt-5-vision', timeoutSec: 45 },
+        },
+      },
+      web: {
+        tavily: { apiKey: 'tavily-key' },
+        jina: { apiKey: 'jina-key' },
+      },
+      telegram: baseConfig().telegram,
+      runtime: baseConfig().runtime,
+      chats: {
+        profiles: {
+          base: {
+            sendTypingAction: false,
+            debounce: { initialDelayMs: 2500, typingExtendMs: 9000, maxDelayMs: 45000 },
+            compaction: { maxContextEstTokens: 120000, workingWindowEstTokens: 12000 },
+            imageToText: { model: 'vision', maxConcurrency: 6 },
+            animationToText: { model: 'vision', maxFrames: 8, maxConcurrency: 4 },
+            customEmojiToText: { model: 'vision', maxFrames: 7, maxConcurrency: 2 },
+            tools: {
+              bash: { defaultWaitMs: 25000 },
+              web: { search: 'tavily', fetch: 'jina' },
+            },
+          },
+          moderated: {
+            tools: { banSpammer: true },
+          },
+        },
+        entries: {
+          '-1001': {
+            use: ['base', 'moderated'],
+            debounce: { initialDelayMs: 500 },
+            compaction: { workingWindowEstTokens: 4000 },
+            imageToText: null,
+            customEmojiToText: { maxFrames: 3 },
+            tools: {
+              web: { search: null },
+            },
           },
         },
       },
     });
 
-    const resolved = resolveChatConfig(config, '-1001');
-    expect(resolved.sendTypingAction).toBe(false);
-    expect(resolved.debounce).toEqual({ initialDelayMs: 500, typingExtendMs: 9000, maxDelayMs: 45000 });
-    expect(resolved.compaction).toMatchObject({ maxContextEstTokens: 120000, workingWindowEstTokens: 4000 });
-    expect(resolved.imageToText).toEqual({ enabled: true, model: 'vision', maxConcurrency: 6 });
-    expect(resolved.animationToText).toEqual({ enabled: true, model: 'vision', maxFrames: 8, maxConcurrency: 4 });
-    expect(resolved.customEmojiToText).toEqual({ enabled: false, model: 'vision', maxFrames: 3, maxConcurrency: 2 });
-    expect(resolved.tools).toEqual({
+    expect(config.models.get('primary')).toMatchObject({
+      apiBaseUrl: 'https://llm.example/v1',
+      apiKey: 'k-openai',
+      model: 'gpt-5',
+      timeoutSec: 90,
+      reasoningEffort: 'high',
+      extraBody: { reasoning: { summary: 'auto' } },
+    });
+    expect(config.models.get('vision')?.timeoutSec).toBe(45);
+
+    const chat = config.chats.get('-1001')!;
+    expect(chat.sendTypingAction).toBe(false);
+    expect(chat.debounce).toEqual({ initialDelayMs: 500, typingExtendMs: 9000, maxDelayMs: 45000 });
+    expect(chat.compaction).toMatchObject({ maxContextEstTokens: 120000, workingWindowEstTokens: 4000 });
+    expect(chat.imageToText).toBeUndefined();
+    expect(chat.animationToText).toMatchObject({ model: { model: 'gpt-5-vision' }, maxFrames: 8, maxConcurrency: 4 });
+    expect(chat.customEmojiToText).toMatchObject({ model: { model: 'gpt-5-vision' }, maxFrames: 3, maxConcurrency: 2 });
+    expect(chat.tools).toEqual({
       banSpammer: true,
       bash: { defaultWaitMs: 25000 },
-      webSearch: { provider: 'tavily', apiKey: 'chat-tavily' },
-      webFetch: { provider: 'jina', jina: { apiKey: 'default-jina' } },
+      webFetch: { provider: 'jina', jina: { apiKey: 'jina-key' } },
     });
   });
 
-  it('requires tools on chats.default and rejects empty model names in both default and override', () => {
-    expect(() => writeAndLoad({
+  it('rejects unknown keys in strict mode, invalid profile directives, and unresolved model/web references', () => {
+    expect(() => parseConfig({
       ...baseConfig(),
-      chats: { default: {}, '-1001': {} },
+      telegram: { ...baseConfig().telegram, userbotEnabled: true },
     })).toThrow();
 
-    expect(() => writeAndLoad({
+    expect(() => parseConfig({
       ...baseConfig(),
-      chats: { default: { probe: { model: '' }, tools: {} }, '-1001': {} },
-    })).toThrow();
+      chats: {
+        profiles: { base: { use: ['other'] } },
+        entries: { '-1001': { use: ['base'] } },
+      },
+    })).toThrow(/cannot specify "use"/);
 
-    expect(() => writeAndLoad({
+    expect(() => parseConfig({
       ...baseConfig(),
-      chats: { default: { tools: {} }, '-1001': { compaction: { model: '' } } },
-    })).toThrow();
+      chats: {
+        profiles: {},
+        entries: { '-1001': { use: ['missing'] } },
+      },
+    })).toThrow(/Unknown profile "missing"/);
+
+    expect(() => parseConfig({
+      ...baseConfig(),
+      chats: { '-1001': { imageToText: { model: 'missing-vision' } } },
+    })).toThrow(/Unknown model "missing-vision"/);
+
+    expect(() => parseConfig({
+      ...baseConfig(),
+      chats: { '-1001': { tools: { web: { search: 'tavily' } } } },
+    })).toThrow(/web\.tavily\.apiKey is required/);
   });
 
   it('accepts optional contactsPath in root config and rejects empty string', () => {
     const contactsFile = join(directory, 'configured-contacts.json');
-    const config = writeAndLoad({ ...baseConfig(), contactsPath: contactsFile });
-    expect(config.contactsPath).toBe(contactsFile);
-
-    expect(() => writeAndLoad({ ...baseConfig(), contactsPath: '' })).toThrow();
+    expect(parseConfig({ ...baseConfig(), contactsPath: contactsFile }).contactsPath).toBe(contactsFile);
+    expect(() => parseConfig({ ...baseConfig(), contactsPath: '' })).toThrow();
   });
 
   it('rejects non-object extraBody.reasoning when reasoningEffort is set on apiFormat="responses"', () => {
@@ -216,11 +272,11 @@ describe('config schema defaults and partial per-chat overrides', () => {
     });
 
     for (const invalidReasoning of ['high', null, ['high'], 42]) {
-      expect(() => writeAndLoad(withPrimary({ extraBody: { reasoning: invalidReasoning } })))
+      expect(() => parseConfig(withPrimary({ extraBody: { reasoning: invalidReasoning } })))
         .toThrow('extraBody.reasoning must be an object when reasoningEffort is set on apiFormat="responses"');
     }
 
-    expect(writeAndLoad(withPrimary({ extraBody: { reasoning: { summary: 'auto' } } })).models.primary?.extraBody)
+    expect(parseConfig(withPrimary({ extraBody: { reasoning: { summary: 'auto' } } })).models.get('primary')?.extraBody)
       .toEqual({ reasoning: { summary: 'auto' } });
   });
 });

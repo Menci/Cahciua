@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import { loadEnvFile } from 'node:process';
 
 import type { AcpEndpoint, AcpProviderKind } from '@cahciua/acp';
 import type { LlmEndpoint } from '@cahciua/llm';
-import { merge } from 'es-toolkit';
 import * as v from 'valibot';
 import { parse as parseYaml } from 'yaml';
 
@@ -21,228 +21,292 @@ export interface CompactionConfig {
   model: LlmEndpoint;
 }
 
-export type { AcpEndpoint, AcpProviderKind };
+export interface ImageMediaConfig {
+  model: LlmEndpoint;
+  maxConcurrency: number;
+}
 
-const nonEmptyString = v.pipe(v.string(), v.minLength(1));
-
-const llmEndpointEntries = {
-  apiBaseUrl: v.string(),
-  apiKey: v.string(),
-  model: v.string(),
-  apiFormat: v.optional(v.picklist(['openai-chat', 'responses', 'anthropic-messages'])),
-  maxImagesAllowed: v.optional(v.number()),
-  timeoutSec: v.optional(v.number()),
-  extraBody: v.optional(v.record(v.string(), v.unknown())),
-  anthropicBetas: v.optional(v.array(nonEmptyString)),
-  forceToolChoiceSupport: v.optional(v.picklist(['none', 'anyToolOnly', 'full'])),
-  reasoningEffort: v.optional(nonEmptyString),
-};
-
-const LlmEndpointSchema = v.pipe(
-  v.object(llmEndpointEntries),
-  v.check(
-    endpoint => endpoint.anthropicBetas === undefined || endpoint.apiFormat === 'anthropic-messages',
-    'anthropicBetas requires apiFormat="anthropic-messages"',
-  ),
-  v.check(
-    endpoint => endpoint.apiFormat !== 'responses'
-      || endpoint.reasoningEffort === undefined
-      || endpoint.extraBody?.reasoning === undefined
-      || (typeof endpoint.extraBody.reasoning === 'object'
-        && endpoint.extraBody.reasoning !== null
-        && !Array.isArray(endpoint.extraBody.reasoning)),
-    'extraBody.reasoning must be an object when reasoningEffort is set on apiFormat="responses"',
-  ),
-);
-
-const AcpEndpointSchema = v.object({
-  provider: v.picklist(['agy']),
-  model: v.optional(nonEmptyString),
-  thoughtLevel: v.optional(nonEmptyString),
-  command: v.optional(nonEmptyString, 'agy'),
-  args: v.optional(v.array(v.string()), []),
-  workspaceDir: v.optional(nonEmptyString, './data/acp-workspace'),
-  turnTimeoutSec: v.optional(v.pipe(v.number(), v.minValue(1)), 300),
-  processPerSession: v.optional(v.boolean(), false),
-});
+export interface FrameMediaConfig {
+  model: LlmEndpoint;
+  maxFrames: number;
+  maxConcurrency: number;
+}
 
 export type PrimaryBackendConfig =
   | { kind: 'llm'; model: LlmEndpoint }
   | { kind: 'acp'; acp: AcpEndpoint };
 
-const PrimaryTargetSchema = v.pipe(
-  v.object({
-    model: v.optional(nonEmptyString),
-    acp: v.optional(nonEmptyString),
-  }),
-  v.check(
-    primary => !(primary.model !== undefined && primary.acp !== undefined),
-    'primary cannot specify both "model" and "acp"',
-  ),
-);
+export type { AcpEndpoint, AcpProviderKind };
 
-// --- Runtime config schema (top-level, global) ---
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const deepMerge = (
+  base: Record<string, unknown>,
+  override: Record<string, unknown>,
+  replaceWholeKeys: ReadonlySet<string>,
+): Record<string, unknown> => {
+  const merged: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(override)) {
+    const prev = merged[key];
+    merged[key] = !replaceWholeKeys.has(key) && isPlainObject(prev) && isPlainObject(value)
+      ? deepMerge(prev, value, replaceWholeKeys)
+      : value;
+  }
+  return merged;
+};
+
+/**
+ * Expands `{ profiles, entries }` sections into plain named maps by merging each
+ * entry's `use` profiles in order followed by the entry's own fields. Plain
+ * objects merge recursively (except `replaceWholeKeys`); arrays, primitives,
+ * and `null` replace whole. Sections without `profiles`/`entries` pass through
+ * as flat maps.
+ */
+const expandProfiles = (
+  section: unknown,
+  sectionName: string,
+  replaceWholeKeys: ReadonlySet<string> = new Set(),
+): unknown => {
+  if (!isPlainObject(section)) return section;
+  if (!('profiles' in section) && !('entries' in section)) return section;
+
+  const unknownKeys = Object.keys(section).filter(k => k !== 'profiles' && k !== 'entries');
+  if (unknownKeys.length > 0)
+    throw new Error(`${sectionName}: unexpected keys alongside profiles/entries: ${unknownKeys.join(', ')}`);
+
+  const rawProfiles = section.profiles ?? {};
+  if (!isPlainObject(rawProfiles))
+    throw new Error(`${sectionName}.profiles must be an object`);
+  for (const [profileName, profile] of Object.entries(rawProfiles)) {
+    if (!isPlainObject(profile))
+      throw new Error(`${sectionName}.profiles.${profileName} must be an object`);
+    if ('use' in profile)
+      throw new Error(`${sectionName}.profiles.${profileName} cannot specify "use"`);
+  }
+
+  const rawEntries = section.entries;
+  if (!isPlainObject(rawEntries))
+    throw new Error(`${sectionName}.entries must be an object`);
+
+  const expanded: Record<string, unknown> = {};
+  for (const [entryName, rawEntry] of Object.entries(rawEntries)) {
+    if (!isPlainObject(rawEntry))
+      throw new Error(`${sectionName}.entries.${entryName} must be an object`);
+    const { use, ...ownFields } = rawEntry;
+    let merged: Record<string, unknown> = {};
+    if (use !== undefined) {
+      if (!Array.isArray(use) || !use.every((name): name is string => typeof name === 'string'))
+        throw new Error(`${sectionName}.entries.${entryName}.use must be an array of profile names`);
+      for (const profileName of use) {
+        const profile = rawProfiles[profileName];
+        if (!isPlainObject(profile))
+          throw new Error(`Unknown profile "${profileName}" used by "${sectionName}.entries.${entryName}"`);
+        merged = deepMerge(merged, profile, replaceWholeKeys);
+      }
+    }
+    expanded[entryName] = deepMerge(merged, ownFields, replaceWholeKeys);
+  }
+  return expanded;
+};
+
+const ENV_VAR_PATTERN = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
+
+const substituteEnv = (
+  value: unknown,
+  env: Record<string, string | undefined>,
+): unknown => {
+  if (typeof value === 'string') {
+    return value.replace(ENV_VAR_PATTERN, (_match, name: string, fallback: string | undefined) => {
+      const resolved = env[name];
+      if (fallback !== undefined)
+        return resolved !== undefined && resolved !== '' ? resolved : fallback;
+      if (resolved === undefined)
+        throw new Error(`Missing environment variable "${name}" referenced in config`);
+      return resolved;
+    });
+  }
+  if (Array.isArray(value))
+    return value.map(item => substituteEnv(item, env));
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value))
+      out[key] = substituteEnv(item, env);
+    return out;
+  }
+  return value;
+};
+
+const loadOptionalEnvFile = (envPath: string): void => {
+  try {
+    loadEnvFile(envPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+};
+
+const nonEmptyString = v.pipe(v.string(), v.minLength(1));
+const positiveInt = v.pipe(v.number(), v.integer(), v.minValue(1));
+const nonNegativeInt = v.pipe(v.number(), v.integer(), v.minValue(0));
+const integerOrNumericString = v.union([
+  nonNegativeInt,
+  v.pipe(v.string(), v.regex(/^\d+$/), v.transform(Number)),
+]);
+
+const commonLlmEntries = {
+  apiBaseUrl: nonEmptyString,
+  apiKey: v.string(),
+  model: nonEmptyString,
+  maxImagesAllowed: v.optional(nonNegativeInt),
+  timeoutSec: v.optional(v.pipe(v.number(), v.minValue(1))),
+  extraBody: v.optional(v.record(v.string(), v.unknown())),
+  forceToolChoiceSupport: v.optional(v.picklist(['none', 'anyToolOnly', 'full'])),
+  reasoningEffort: v.optional(nonEmptyString),
+};
+
+const LlmEndpointSchema = v.variant('apiFormat', [
+  v.strictObject({
+    ...commonLlmEntries,
+    apiFormat: v.literal('openai-chat'),
+  }),
+  v.pipe(
+    v.strictObject({
+      ...commonLlmEntries,
+      apiFormat: v.literal('responses'),
+    }),
+    v.check(
+      endpoint => endpoint.reasoningEffort === undefined
+        || endpoint.extraBody?.reasoning === undefined
+        || isPlainObject(endpoint.extraBody.reasoning),
+      'extraBody.reasoning must be an object when reasoningEffort is set on apiFormat="responses"',
+    ),
+  ),
+  v.strictObject({
+    ...commonLlmEntries,
+    apiFormat: v.literal('anthropic-messages'),
+    anthropicBetas: v.optional(v.array(nonEmptyString)),
+  }),
+]);
+
+const AcpEndpointSchema = v.strictObject({
+  provider: v.picklist(['agy']),
+  model: v.optional(nonEmptyString),
+  thoughtLevel: v.optional(nonEmptyString),
+  command: v.optional(nonEmptyString, 'agy'),
+  args: v.optional(v.array(v.string()), () => []),
+  workspaceDir: v.optional(nonEmptyString, './data/acp-workspace'),
+  turnTimeoutSec: v.optional(v.pipe(v.number(), v.minValue(1)), 300),
+  processPerSession: v.optional(v.boolean(), false),
+});
+
+const ApiKeyObjectSchema = v.strictObject({
+  apiKey: v.optional(v.string(), ''),
+});
+
+const WebProvidersSchema = v.optional(v.strictObject({
+  tavily: v.optional(ApiKeyObjectSchema),
+  microsoftGrounding: v.optional(ApiKeyObjectSchema),
+  jina: v.optional(ApiKeyObjectSchema),
+  exa: v.optional(ApiKeyObjectSchema),
+}), () => ({}));
 
 const DEFAULT_FILE_SIZE_LIMIT = 20 * 1024 * 1024; // 20 MB
 
-const RuntimeSchema = v.object({
-  shell: v.optional(v.pipe(v.array(v.string()), v.minLength(1)), ['/bin/bash', '-c']),
+const RuntimeSchema = v.strictObject({
+  shell: v.optional(v.pipe(v.array(v.string()), v.minLength(1)), () => ['/bin/bash', '-c']),
   writeFile: v.pipe(v.array(v.string()), v.minLength(1)),
   readFile: v.pipe(v.array(v.string()), v.minLength(1)),
-  writeFileSizeLimit: v.optional(v.number(), DEFAULT_FILE_SIZE_LIMIT),
-  readFileSizeLimit: v.optional(v.number(), DEFAULT_FILE_SIZE_LIMIT),
+  writeFileSizeLimit: v.optional(positiveInt, DEFAULT_FILE_SIZE_LIMIT),
+  readFileSizeLimit: v.optional(positiveInt, DEFAULT_FILE_SIZE_LIMIT),
 });
 
-// --- Chat-level config schemas ---
+const BackgroundTasksSchema = v.optional(v.strictObject({
+  outputDir: v.optional(nonEmptyString, './data/task-outputs'),
+  retentionCount: v.optional(nonNegativeInt, 20),
+}), () => ({ outputDir: './data/task-outputs', retentionCount: 20 }));
 
-// Paired default/override builders keep ChatConfigSchema (with defaults) and
-// ChatOverrideSchema (deep-partial, no defaults) defined from a single field list.
-type AnySchema = v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>;
+const PrimaryTargetSchema = v.union([
+  v.strictObject({ model: nonEmptyString }),
+  v.strictObject({ acp: nonEmptyString }),
+]);
 
-interface SchemaPair<
-  TDefault extends AnySchema = AnySchema,
-  TOverride extends AnySchema = AnySchema,
-> {
-  readonly default: TDefault;
-  readonly override: TOverride;
-}
-
-type PairEntries = Record<string, SchemaPair>;
-
-const withDefault = <
-  const TSchema extends AnySchema,
-  const TDefault extends v.Default<TSchema, undefined>,
->(
-  schema: TSchema,
-  defaultValue: TDefault,
-) => ({
-  default: v.optional(schema, defaultValue),
-  override: v.optional(schema),
+const DebounceSchema = v.strictObject({
+  initialDelayMs: v.optional(nonNegativeInt, 1000),
+  typingExtendMs: v.optional(nonNegativeInt, 5000),
+  maxDelayMs: v.optional(nonNegativeInt, 30000),
 });
 
-const optionalField = <const TSchema extends AnySchema>(schema: TSchema) => {
-  const optional = v.optional(schema);
-  return { default: optional, override: optional };
-};
-
-const section = <TEntries extends PairEntries>(entries: TEntries) => {
-  const defaultEntries = Object.fromEntries(
-    Object.entries(entries).map(([key, pair]) => [key, pair.default]),
-  ) as { [K in keyof TEntries]: TEntries[K]['default'] };
-  const overrideEntries = Object.fromEntries(
-    Object.entries(entries).map(([key, pair]) => [key, pair.override]),
-  ) as { [K in keyof TEntries]: TEntries[K]['override'] };
-  return {
-    default: v.object(defaultEntries),
-    override: v.object(overrideEntries),
-  };
-};
-
-const optionalSection = <TEntries extends PairEntries>(entries: TEntries) => {
-  const pair = section(entries);
-  return {
-    default: v.optional(pair.default, () => ({}) as v.InferInput<typeof pair.default>),
-    override: v.optional(pair.override),
-  };
-};
-
-const requiredSection = <TEntries extends PairEntries>(entries: TEntries) => {
-  const pair = section(entries);
-  return {
-    default: pair.default,
-    override: v.optional(pair.override),
-  };
-};
-
-const apiKeySection = () => optionalSection({
-  apiKey: withDefault(v.string(), ''),
+const CompactionSchema = v.strictObject({
+  maxContextEstTokens: v.optional(positiveInt, 200000),
+  workingWindowEstTokens: v.optional(positiveInt, 8000),
+  model: v.optional(nonEmptyString),
 });
 
-const frameMediaSection = () => optionalSection({
-  enabled: withDefault(v.boolean(), false),
-  model: optionalField(nonEmptyString),
-  maxFrames: withDefault(v.number(), 5),
-  maxConcurrency: withDefault(v.number(), 3),
+const ImageMediaSchema = v.nullish(v.strictObject({
+  model: nonEmptyString,
+  maxConcurrency: v.optional(positiveInt, 3),
+}));
+
+const FrameMediaSchema = v.nullish(v.strictObject({
+  model: nonEmptyString,
+  maxFrames: v.optional(positiveInt, 5),
+  maxConcurrency: v.optional(positiveInt, 3),
+}));
+
+const ChatToolsSchema = v.strictObject({
+  banSpammer: v.optional(v.boolean(), false),
+  bash: v.optional(v.strictObject({
+    defaultWaitMs: v.optional(nonNegativeInt, 10000),
+  }), () => ({ defaultWaitMs: 10000 })),
+  web: v.nullish(v.strictObject({
+    search: v.nullish(v.picklist(['tavily', 'microsoft-grounding', 'jina', 'exa'])),
+    fetch: v.nullish(v.picklist(['jina'])),
+  })),
 });
 
-const chatSection = section({
-  primary: withDefault(PrimaryTargetSchema, () => ({})),
-  systemFiles: withDefault(v.array(v.string()), () => []),
-  sendTypingAction: withDefault(v.boolean(), true),
-  blockedUserIds: withDefault(v.array(v.string()), () => []),
-  debounce: optionalSection({
-    initialDelayMs: withDefault(v.number(), 1000),
-    typingExtendMs: withDefault(v.number(), 5000),
-    maxDelayMs: withDefault(v.number(), 30000),
-  }),
-  compaction: optionalSection({
-    maxContextEstTokens: withDefault(v.number(), 200000),
-    workingWindowEstTokens: withDefault(v.number(), 8000),
-    model: optionalField(nonEmptyString),
-  }),
-  probe: optionalSection({
-    model: optionalField(nonEmptyString),
-  }),
-  imageToText: optionalSection({
-    enabled: withDefault(v.boolean(), false),
-    model: optionalField(nonEmptyString),
-    maxConcurrency: withDefault(v.number(), 3),
-  }),
-  animationToText: frameMediaSection(),
-  customEmojiToText: frameMediaSection(),
-  tools: requiredSection({
-    banSpammer: withDefault(v.boolean(), false),
-    bash: optionalSection({
-      defaultWaitMs: withDefault(v.pipe(v.number(), v.minValue(0)), 10000),
-    }),
-    web: optionalSection({
-      providers: optionalSection({
-        tavily: apiKeySection(),
-        microsoftGrounding: apiKeySection(),
-        jina: apiKeySection(),
-        exa: apiKeySection(),
-      }),
-      search: optionalField(v.picklist(['tavily', 'microsoft-grounding', 'jina', 'exa'])),
-      fetch: optionalField(v.picklist(['jina'])),
-    }),
-  }),
+const ChatSchema = v.strictObject({
+  primary: v.optional(PrimaryTargetSchema, () => ({ model: 'primary' })),
+  systemFiles: v.optional(v.array(nonEmptyString), () => []),
+  sendTypingAction: v.optional(v.boolean(), true),
+  blockedUserIds: v.optional(v.array(v.string()), () => []),
+  debounce: v.optional(DebounceSchema, () => ({ initialDelayMs: 1000, typingExtendMs: 5000, maxDelayMs: 30000 })),
+  compaction: v.optional(CompactionSchema, () => ({ maxContextEstTokens: 200000, workingWindowEstTokens: 8000 })),
+  probe: v.optional(v.strictObject({ model: v.optional(nonEmptyString) }), () => ({})),
+  imageToText: ImageMediaSchema,
+  animationToText: FrameMediaSchema,
+  customEmojiToText: FrameMediaSchema,
+  tools: v.optional(ChatToolsSchema, () => ({ banSpammer: false, bash: { defaultWaitMs: 10000 } })),
 });
 
-const ChatConfigSchema = chatSection.default;
-const ChatOverrideSchema = v.optional(chatSection.override, () => ({}));
-
-const BackgroundTasksSchema = v.optional(v.object({
-  outputDir: v.optional(v.string(), './data/task-outputs'),
-  retentionCount: v.optional(v.number(), 20),
-}), {});
-
-const ConfigSchema = v.object({
-  models: v.record(v.string(), LlmEndpointSchema),
-  acp: v.optional(v.record(v.string(), AcpEndpointSchema), {}),
-  telegram: v.object({
+const RawConfigSchema = v.strictObject({
+  models: v.record(nonEmptyString, LlmEndpointSchema),
+  acp: v.optional(v.record(nonEmptyString, AcpEndpointSchema), () => ({})),
+  web: WebProvidersSchema,
+  telegram: v.strictObject({
     botToken: v.string(),
-    apiId: v.number(),
+    apiId: integerOrNumericString,
     apiHash: v.string(),
     /** Override the persisted userbot session string (defaults to data/session). */
-    userbotSessionPath: v.optional(v.string()),
+    userbotSessionPath: v.optional(nonEmptyString),
     /** Override the bot's local session storage (defaults to data/bot-session). */
-    botSessionPath: v.optional(v.string()),
+    botSessionPath: v.optional(nonEmptyString),
   }),
-  database: v.optional(v.object({
-    path: v.optional(v.string(), './data/cahciua.db'),
-  }), {}),
+  database: v.optional(v.strictObject({
+    path: v.optional(nonEmptyString, './data/cahciua.db'),
+  }), () => ({ path: './data/cahciua.db' })),
   /** Override the contacts export JSON path (defaults to CONTACTS_PATH or contacts.json). */
   contactsPath: v.optional(nonEmptyString),
   runtime: RuntimeSchema,
   backgroundTasks: BackgroundTasksSchema,
-  chats: v.objectWithRest({ default: ChatConfigSchema }, ChatOverrideSchema),
+  chats: v.optional(v.record(nonEmptyString, ChatSchema), () => ({})),
 });
 
-export type Config = v.InferOutput<typeof ConfigSchema>;
-export type ChatConfig = v.InferOutput<typeof ChatConfigSchema>;
+type RawConfig = v.InferOutput<typeof RawConfigSchema>;
+type RawWebProviders = RawConfig['web'];
 
-export type RuntimeConfig = Config['runtime'];
-export type BackgroundTasksConfig = Config['backgroundTasks'];
+export type RuntimeConfig = RawConfig['runtime'];
+export type BackgroundTasksConfig = RawConfig['backgroundTasks'];
+export type TelegramConfig = RawConfig['telegram'];
 
 export interface ResolvedChatConfig {
   primary: PrimaryBackendConfig;
@@ -252,9 +316,9 @@ export interface ResolvedChatConfig {
   debounce: DebounceConfig;
   compaction: CompactionConfig;
   probe: { model: LlmEndpoint };
-  imageToText: { enabled: boolean; model?: string; maxConcurrency: number };
-  animationToText: { enabled: boolean; model?: string; maxFrames: number; maxConcurrency: number };
-  customEmojiToText: { enabled: boolean; model?: string; maxFrames: number; maxConcurrency: number };
+  imageToText?: ImageMediaConfig;
+  animationToText?: FrameMediaConfig;
+  customEmojiToText?: FrameMediaConfig;
   tools: {
     banSpammer: boolean;
     bash: { defaultWaitMs: number };
@@ -263,121 +327,160 @@ export interface ResolvedChatConfig {
   };
 }
 
-export const loadConfig = (): Config => {
-  const configPath = process.env.CONFIG_PATH ?? 'config.yaml';
-  const raw = readFileSync(configPath, 'utf-8');
-  const parsed = parseYaml(raw);
-  return v.parse(ConfigSchema, parsed);
+export interface AppConfig {
+  models: ReadonlyMap<string, LlmEndpoint>;
+  acp: ReadonlyMap<string, AcpEndpoint>;
+  telegram: TelegramConfig;
+  database: RawConfig['database'];
+  contactsPath?: string;
+  runtime: RuntimeConfig;
+  backgroundTasks: BackgroundTasksConfig;
+  chats: ReadonlyMap<string, ResolvedChatConfig>;
+}
+
+const CHAT_REPLACE_WHOLE_KEYS = new Set(['primary']);
+
+const WEB_SEARCH_PROVIDER_KEY: Record<WebSearchConfig['provider'], keyof RawWebProviders> = {
+  'tavily': 'tavily',
+  'microsoft-grounding': 'microsoftGrounding',
+  'jina': 'jina',
+  'exa': 'exa',
 };
 
-export const resolveModel = (config: Config, name: string): LlmEndpoint => {
-  const entry = config.models[name];
-  if (!entry) throw new Error(`Unknown model "${name}" — not found in models registry`);
-  return { ...entry, apiFormat: entry.apiFormat ?? 'openai-chat' };
+const requireModel = (models: ReadonlyMap<string, LlmEndpoint>, name: string): LlmEndpoint => {
+  const endpoint = models.get(name);
+  if (!endpoint) throw new Error(`Unknown model "${name}" — not found in models registry`);
+  return endpoint;
 };
 
-const resolveAcp = (config: Config, name: string): AcpEndpoint => {
-  const entry = config.acp[name];
-  if (!entry) throw new Error(`Unknown ACP backend "${name}" — not found in acp registry`);
-  return { name, ...entry };
+const requireAcp = (acp: ReadonlyMap<string, AcpEndpoint>, name: string): AcpEndpoint => {
+  const endpoint = acp.get(name);
+  if (!endpoint) throw new Error(`Unknown ACP backend "${name}" — not found in acp registry`);
+  return endpoint;
 };
 
-const resolvePrimary = (config: Config, defaultPrimary: ChatConfig['primary'], overridePrimary?: ChatConfig['primary']): PrimaryBackendConfig => {
-  // Per-chat primary selection replaces the default target cleanly so switching
-  // between `model` and `acp` never leaves both keys populated after merge.
-  const effective = overridePrimary && (overridePrimary.model !== undefined || overridePrimary.acp !== undefined)
-    ? overridePrimary
-    : defaultPrimary;
-  if (effective.acp !== undefined) return { kind: 'acp', acp: resolveAcp(config, effective.acp) };
-  return { kind: 'llm', model: resolveModel(config, effective.model ?? 'primary') };
-};
-
-/** Return whitelisted chat IDs (all keys in chats except "default"). */
-export const getChatIds = (config: Config): string[] =>
-  Object.keys(config.chats).filter(k => k !== 'default');
-
-/** Deep-merge default chat config with per-chat overrides and resolve model names. */
-export const resolveChatConfig = (config: Config, chatId: string): ResolvedChatConfig => {
-  const override = config.chats[chatId];
-  if (!override) throw new Error(`Unknown chat "${chatId}" — not found in chats registry`);
-  const { primary: overridePrimary, ...restOverride } = override;
-  const merged: ChatConfig = merge(structuredClone(config.chats.default), restOverride);
-
-  const primary = resolvePrimary(config, config.chats.default.primary, overridePrimary);
-  let probeModel: LlmEndpoint;
-  if (merged.probe.model) {
-    probeModel = resolveModel(config, merged.probe.model);
-  } else if (primary.kind === 'llm') {
-    probeModel = primary.model;
-  } else {
-    throw new Error(`Chat ${chatId}: probe.model is required when primary uses ACP`);
-  }
-
-  let compactionModel: LlmEndpoint;
-  if (merged.compaction.model) {
-    compactionModel = resolveModel(config, merged.compaction.model);
-  } else if (primary.kind === 'llm') {
-    compactionModel = primary.model;
-  } else {
-    throw new Error(`Chat ${chatId}: compaction.model is required when primary uses ACP`);
-  }
-  const web = merged.tools.web;
-  const providers = web.providers;
+const resolveWebTools = (
+  chatId: string,
+  webTools: RawConfig['chats'][string]['tools']['web'],
+  providers: RawWebProviders,
+): { webSearch?: WebSearchConfig; webFetch?: WebFetchConfig } => {
+  if (!webTools) return {};
 
   let webSearch: WebSearchConfig | undefined;
-  if (web.search) {
-    const apiKey = web.search === 'tavily' ? providers.tavily.apiKey
-      : web.search === 'microsoft-grounding' ? providers.microsoftGrounding.apiKey
-        : web.search === 'jina' ? providers.jina.apiKey
-          : providers.exa.apiKey;
-    const providerKey = web.search === 'microsoft-grounding' ? 'microsoftGrounding' : web.search;
+  if (webTools.search) {
+    const providerKey = WEB_SEARCH_PROVIDER_KEY[webTools.search];
+    const apiKey = providers[providerKey]?.apiKey ?? '';
     if (!apiKey)
-      throw new Error(`Chat ${chatId}: tools.web.providers.${providerKey}.apiKey is required for web.search="${web.search}".`);
-    webSearch = { provider: web.search, apiKey };
+      throw new Error(`Chat ${chatId}: web.${providerKey}.apiKey is required for tools.web.search="${webTools.search}".`);
+    webSearch = { provider: webTools.search, apiKey };
   }
 
-  let webFetch: WebFetchConfig | undefined;
-  if (web.fetch === 'jina') {
-    // Jina fetch's apiKey is optional (anonymous tier works); empty string passes through.
-    webFetch = { provider: 'jina', jina: { apiKey: providers.jina.apiKey } };
+  // Jina Reader supports an anonymous tier when apiKey is empty.
+  const webFetch: WebFetchConfig | undefined = webTools.fetch === 'jina'
+    ? { provider: 'jina', jina: { apiKey: providers.jina?.apiKey ?? '' } }
+    : undefined;
+
+  return {
+    ...(webSearch ? { webSearch } : {}),
+    ...(webFetch ? { webFetch } : {}),
+  };
+};
+
+export const parseConfig = (
+  raw: unknown,
+  env: Record<string, string | undefined> = process.env,
+): AppConfig => {
+  const expanded = isPlainObject(raw)
+    ? {
+        ...raw,
+        ...('models' in raw ? { models: expandProfiles(raw.models, 'models') } : {}),
+        ...('acp' in raw ? { acp: expandProfiles(raw.acp, 'acp') } : {}),
+        ...('chats' in raw ? { chats: expandProfiles(raw.chats, 'chats', CHAT_REPLACE_WHOLE_KEYS) } : {}),
+      }
+    : raw;
+
+  const prepared = substituteEnv(expanded, env);
+  const parsed = v.parse(RawConfigSchema, prepared);
+  const models = new Map<string, LlmEndpoint>(Object.entries(parsed.models));
+  const acp = new Map<string, AcpEndpoint>(
+    Object.entries(parsed.acp).map(([name, endpoint]) => [name, { name, ...endpoint }]),
+  );
+
+  const chats = new Map<string, ResolvedChatConfig>();
+  for (const [chatId, chat] of Object.entries(parsed.chats)) {
+    const primary: PrimaryBackendConfig = 'acp' in chat.primary
+      ? { kind: 'acp', acp: requireAcp(acp, chat.primary.acp) }
+      : { kind: 'llm', model: requireModel(models, chat.primary.model) };
+
+    const resolveFallbackModel = (field: 'probe.model' | 'compaction.model', name?: string): LlmEndpoint => {
+      if (name) return requireModel(models, name);
+      if (primary.kind === 'llm') return primary.model;
+      throw new Error(`Chat ${chatId}: ${field} is required when primary uses ACP`);
+    };
+
+    const probeModel = resolveFallbackModel('probe.model', chat.probe.model);
+    const compactionModel = resolveFallbackModel('compaction.model', chat.compaction.model);
+    const webTools = resolveWebTools(chatId, chat.tools.web, parsed.web);
+
+    chats.set(chatId, {
+      primary,
+      systemFiles: chat.systemFiles.map(path => ({
+        filename: basename(path),
+        content: readFileSync(path, 'utf-8').trim(),
+      })),
+      sendTypingAction: chat.sendTypingAction,
+      blockedUserIds: chat.blockedUserIds,
+      debounce: chat.debounce,
+      compaction: {
+        maxContextEstTokens: chat.compaction.maxContextEstTokens,
+        workingWindowEstTokens: chat.compaction.workingWindowEstTokens,
+        model: compactionModel,
+      },
+      probe: { model: probeModel },
+      ...(chat.imageToText
+        ? { imageToText: { model: requireModel(models, chat.imageToText.model), maxConcurrency: chat.imageToText.maxConcurrency } }
+        : {}),
+      ...(chat.animationToText
+        ? {
+            animationToText: {
+              model: requireModel(models, chat.animationToText.model),
+              maxFrames: chat.animationToText.maxFrames,
+              maxConcurrency: chat.animationToText.maxConcurrency,
+            },
+          }
+        : {}),
+      ...(chat.customEmojiToText
+        ? {
+            customEmojiToText: {
+              model: requireModel(models, chat.customEmojiToText.model),
+              maxFrames: chat.customEmojiToText.maxFrames,
+              maxConcurrency: chat.customEmojiToText.maxConcurrency,
+            },
+          }
+        : {}),
+      tools: {
+        banSpammer: chat.tools.banSpammer,
+        bash: chat.tools.bash,
+        ...webTools,
+      },
+    });
   }
 
   return {
-    primary,
-    systemFiles: merged.systemFiles.map(path => ({
-      filename: basename(path),
-      content: readFileSync(path, 'utf-8').trim(),
-    })),
-    debounce: merged.debounce,
-    sendTypingAction: merged.sendTypingAction,
-    blockedUserIds: merged.blockedUserIds,
-    compaction: {
-      ...merged.compaction,
-      model: compactionModel,
-    },
-    probe: { model: probeModel },
-    imageToText: {
-      enabled: merged.imageToText.enabled,
-      model: merged.imageToText.model,
-      maxConcurrency: merged.imageToText.maxConcurrency,
-    },
-    animationToText: {
-      enabled: merged.animationToText.enabled,
-      model: merged.animationToText.model,
-      maxFrames: merged.animationToText.maxFrames,
-      maxConcurrency: merged.animationToText.maxConcurrency,
-    },
-    customEmojiToText: {
-      enabled: merged.customEmojiToText.enabled,
-      model: merged.customEmojiToText.model,
-      maxFrames: merged.customEmojiToText.maxFrames,
-      maxConcurrency: merged.customEmojiToText.maxConcurrency,
-    },
-    tools: {
-      banSpammer: merged.tools.banSpammer,
-      bash: { defaultWaitMs: merged.tools.bash.defaultWaitMs },
-      ...(webSearch ? { webSearch } : {}),
-      ...(webFetch ? { webFetch } : {}),
-    },
+    models,
+    acp,
+    telegram: parsed.telegram,
+    database: parsed.database,
+    ...(parsed.contactsPath !== undefined ? { contactsPath: parsed.contactsPath } : {}),
+    runtime: parsed.runtime,
+    backgroundTasks: parsed.backgroundTasks,
+    chats,
   };
+};
+
+export const loadConfig = (): AppConfig => {
+  const configPath = process.env.CONFIG_PATH ?? 'config.yaml';
+  loadOptionalEnvFile(resolve(dirname(resolve(configPath)), '.env'));
+  const raw = readFileSync(configPath, 'utf-8');
+  return parseConfig(parseYaml(raw), process.env);
 };
