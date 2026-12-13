@@ -20,7 +20,6 @@ import type {
   ContextPiece,
 } from '@cahciua/contracts';
 import type { AgentSessionStore } from '@cahciua/db';
-import type { ToolResult as IRToolResult } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 import sharp from 'sharp';
 
@@ -28,7 +27,7 @@ import { createManagedAgentSession } from './managed-session';
 import type { ManagedTurnContext } from './managed-session';
 import { reportToolCallOutcome } from './tool-hooks';
 import { executeToolCall } from '../tools';
-import type { CahciuaTool } from '../tools';
+import type { CahciuaTool, ExecutedToolResult } from '../tools';
 
 const MCP_SERVER_NAME = 'cahciua';
 const MAX_ACP_PROMPT_IMAGES = 8;
@@ -193,7 +192,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
     else void drainSteer();
   };
 
-  const handleMcpToolCall = async (name: string, args: Record<string, unknown>): Promise<IRToolResult> => {
+  const handleMcpToolCall = async (name: string, args: Record<string, unknown>): Promise<ExecutedToolResult> => {
     const turn = activeTurn;
     if (!turn) throw new Error(`MCP tool call "${name}" arrived outside an active turn`);
     const callId = `acp-${Date.now()}-${++turn.callSeq}`;
@@ -205,7 +204,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
     turn.turnWindingDown = false;
     turn.hooks.onToolStart(name);
 
-    let result: IRToolResult | undefined;
+    let result: ExecutedToolResult | undefined;
     try {
       result = await executeToolCall(callId, name, argsJson, turn.tools, log);
       if (!disposed) {

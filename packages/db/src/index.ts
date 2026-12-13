@@ -10,15 +10,6 @@ export type {
   CreateAgentSessionInput,
   UpdateAgentSessionPatch,
 } from './agent-sessions';
-export {
-  insertBackgroundTask,
-  loadBackgroundTask,
-  loadCompletedBackgroundTasks,
-  loadIncompleteBackgroundTasks,
-  markBackgroundTaskCompleted,
-  updateBackgroundTaskCheckpoint,
-} from './background-tasks';
-export type { BackgroundTaskRow } from './background-tasks';
 export { createDatabase, inTransaction, runMigrations } from './client';
 export type { DB } from './client';
 export { loadLatestCompaction, persistCompaction } from './compactions';

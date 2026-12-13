@@ -12,7 +12,7 @@ export type {
   MediaDescriptionKind,
   MediaDescriptionLookup,
 } from './format';
-export { buildFlattenedEntries, pieceToInputPart } from './llm-entries';
+export { buildFlattenedParts, pieceToInputPart } from './llm-parts';
 export {
   buildContext,
   createUserRenamePass,

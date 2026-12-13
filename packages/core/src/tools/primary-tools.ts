@@ -3,26 +3,21 @@ import type { LlmEndpoint } from '@cahciua/llm';
 import { describeImage } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
 
-import {
-  createAttachmentDownloader,
-  createBanSpammerTool,
-  createBashTool,
-  createDownloadFileTool,
-  createKillTaskTool,
-  createReactTool,
-  createReadImageTool,
-  createReadOldMessagesTool,
-  createReadTaskOutputTool,
-  createSendMessageTool,
-  createSleepTool,
-  createWebFetchTool,
-  createWebSearchTool,
-} from './index';
-import type { CahciuaTool } from './index';
+import { createAttachmentDownloader } from './attachment-downloader';
+import { createBanSpammerTool } from './ban-spammer';
+import { createBashTool } from './bash';
+import type { BashToolDeps } from './bash';
+import { createDownloadFileTool } from './download-file';
+import { createManageTaskTool } from './manage-task';
+import type { ManageTaskToolDeps } from './manage-task';
+import { createReactTool } from './react';
+import { createReadImageTool } from './read-image';
+import { createReadOldMessagesTool } from './read-old-messages';
+import { createSendMessageTool } from './send-message';
+import type { CahciuaTool } from './types';
+import { createWebFetchTool, createWebSearchTool } from './web';
 import type { ResolvedChatConfig, RuntimeConfig } from '../config/config';
 import { createWorkspaceFileReader } from '../runtime-file';
-import { createWebFetcher } from '../web-fetch';
-import { createWebSearcher } from '../web-search';
 
 type ImageDetail = 'low' | 'high';
 
@@ -47,21 +42,7 @@ export interface PrimaryToolsDependencies {
   downloadMessageMedia: (messageId: string) => Promise<Buffer | undefined>;
   readOldMessages: (messageIds: string[]) => Promise<string> | string;
   resolveModel: (name: string) => LlmEndpoint;
-  backgroundTask: {
-    startTask: (
-      typeName: string,
-      sessionId: string,
-      params: unknown,
-      intention: string | undefined,
-      timeoutMs: number,
-    ) => number;
-    killTask: (taskId: number) => { ok: boolean; error?: string };
-    readTaskOutput: (
-      taskId: number,
-      offset?: number,
-      limit?: number,
-    ) => Promise<{ content: string; totalLines: number; truncated: boolean } | { error: string }>;
-  };
+  backgroundTask: Pick<BashToolDeps, 'runCommand'> & ManageTaskToolDeps;
   log: Logger;
 }
 
@@ -104,17 +85,16 @@ export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[
       ? [createBanSpammerTool(deps.banSpammer)]
       : []),
     createReactTool(deps.setMessageReaction, deps.messageExists),
-    createBashTool(deps.runtimeConfig, {
-      startTask: deps.backgroundTask.startTask,
-      sessionId: deps.chatId,
-      backgroundThresholdSec: deps.chatConfig.tools.bash.backgroundThresholdSec,
+    createBashTool({
+      runCommand: deps.backgroundTask.runCommand,
+      defaultWaitMs: deps.chatConfig.tools.bash.defaultWaitMs,
     }),
   ];
 
   if (deps.chatConfig.tools.webSearch)
-    tools.push(createWebSearchTool(createWebSearcher(deps.chatConfig.tools.webSearch)));
+    tools.push(createWebSearchTool(deps.chatConfig.tools.webSearch));
   if (deps.chatConfig.tools.webFetch)
-    tools.push(createWebFetchTool(createWebFetcher(deps.chatConfig.tools.webFetch)));
+    tools.push(createWebFetchTool(deps.chatConfig.tools.webFetch));
 
   tools.push(
     createDownloadFileTool({
@@ -126,10 +106,8 @@ export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[
       readFile: createWorkspaceFileReader(deps.runtimeConfig),
       resolveImageToText: createImageToTextResolver(deps),
     }),
-    createKillTaskTool(deps.backgroundTask.killTask),
-    createReadTaskOutputTool(deps.backgroundTask.readTaskOutput),
+    createManageTaskTool(deps.backgroundTask),
     createReadOldMessagesTool(deps.readOldMessages),
-    createSleepTool(),
   );
 
   return tools;

@@ -1,15 +1,13 @@
 import type { AgentSessionRecord } from '@cahciua/contracts';
-import type { ConversationEntry } from '@cahciua/llm';
 import { and, desc, eq, sql } from 'drizzle-orm';
 
 import { inTransaction } from './client';
 import type { DB } from './client';
-import { entryCodec } from './codec';
 import { agentSessionEntries, agentSessions } from './schema';
 
 export interface AgentSessionEntryRecord {
   modelName: string;
-  entry: ConversationEntry;
+  entry: Record<string, unknown>;
 }
 
 export type CreateAgentSessionInput = Omit<AgentSessionRecord, 'id' | 'active' | 'createdAt' | 'updatedAt'>;
@@ -66,24 +64,21 @@ export const updateAgentSessionRecord = (
     .run();
 };
 
-export const loadAgentSessionEntries = async (db: DB, sessionId: number): Promise<AgentSessionEntryRecord[]> => {
-  const rows = db.select().from(agentSessionEntries)
+export const loadAgentSessionEntries = (db: DB, sessionId: number): AgentSessionEntryRecord[] =>
+  db.select({
+    modelName: agentSessionEntries.modelName,
+    entry: agentSessionEntries.entry,
+  }).from(agentSessionEntries)
     .where(eq(agentSessionEntries.sessionId, sessionId))
     .orderBy(agentSessionEntries.seq, agentSessionEntries.id)
     .all();
-  return await Promise.all(rows.map(async row => ({
-    modelName: row.modelName,
-    entry: await entryCodec.parse(row.entry) as ConversationEntry,
-  })));
-};
 
-export const appendAgentSessionEntries = async (
+export const appendAgentSessionEntries = (
   db: DB,
   sessionId: number,
   batch: AgentSessionEntryRecord[],
-): Promise<void> => {
+): void => {
   if (batch.length === 0) return;
-  const serialized = await Promise.all(batch.map(item => entryCodec.stringify(item.entry)));
   const now = Date.now();
   inTransaction(db, () => {
     const row = db.select({ maxSeq: sql<number | null>`max(${agentSessionEntries.seq})` })
@@ -91,12 +86,13 @@ export const appendAgentSessionEntries = async (
       .where(eq(agentSessionEntries.sessionId, sessionId))
       .get();
     const startSeq = row?.maxSeq != null ? row.maxSeq + 1 : 0;
-    for (let i = 0; i < serialized.length; i++) {
+    for (let i = 0; i < batch.length; i++) {
+      const item = batch[i]!;
       db.insert(agentSessionEntries).values({
         sessionId,
         seq: startSeq + i,
-        modelName: batch[i]!.modelName,
-        entry: serialized[i]!,
+        modelName: item.modelName,
+        entry: item.entry,
         createdAt: now,
       }).run();
     }

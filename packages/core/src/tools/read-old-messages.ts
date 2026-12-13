@@ -1,3 +1,5 @@
+import * as v from 'valibot';
+
 import { createTool } from './create-tool';
 import type { CahciuaTool } from './types';
 
@@ -19,21 +21,15 @@ export const createReadOldMessagesTool = (
   description:
     'Read older messages in the current chat by their message IDs. '
     + 'Use this when you are interested in a message which you know its ID but not its content.',
-  parameters: {
-    type: 'object',
-    properties: {
-      message_ids: {
-        type: 'array',
-        minItems: 1,
-        maxItems: MAX_READ_OLD_MESSAGE_IDS,
-        items: { type: 'string' },
-        description: `The message IDs to read. Accepts up to ${MAX_READ_OLD_MESSAGE_IDS} IDs per call.`,
-      },
-    },
-    required: ['message_ids'],
-  },
-  execute: async input => {
-    const { message_ids } = input as { message_ids: string[] };
+  schema: v.object({
+    message_ids: v.pipe(
+      v.array(v.string()),
+      v.minLength(1),
+      v.maxLength(MAX_READ_OLD_MESSAGE_IDS),
+      v.description(`The message IDs to read. Accepts up to ${MAX_READ_OLD_MESSAGE_IDS} IDs per call.`),
+    ),
+  }),
+  execute: async ({ message_ids }) => {
     const messageIds = [...new Set(message_ids.map(id => String(id)).filter(id => id !== ''))];
     if (messageIds.length === 0)
       return { content: JSON.stringify({ error: 'message_ids must contain at least one message ID.' }), requiresFollowUp: true };

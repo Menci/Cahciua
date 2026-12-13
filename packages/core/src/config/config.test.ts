@@ -99,7 +99,7 @@ describe('config schema defaults and partial per-chat overrides', () => {
     });
     expect(resolved.tools).toEqual({
       banSpammer: false,
-      bash: { backgroundThresholdSec: 10 },
+      bash: { defaultWaitMs: 10000 },
     });
   });
 
@@ -116,7 +116,7 @@ describe('config schema defaults and partial per-chat overrides', () => {
           customEmojiToText: { enabled: false, model: 'vision', maxFrames: 7, maxConcurrency: 2 },
           tools: {
             banSpammer: true,
-            bash: { backgroundThresholdSec: 25 },
+            bash: { defaultWaitMs: 25000 },
             web: {
               providers: {
                 tavily: { apiKey: 'default-tavily' },
@@ -168,7 +168,7 @@ describe('config schema defaults and partial per-chat overrides', () => {
     expect(resolved.customEmojiToText).toEqual({ enabled: false, model: 'vision', maxFrames: 3, maxConcurrency: 2 });
     expect(resolved.tools).toEqual({
       banSpammer: true,
-      bash: { backgroundThresholdSec: 25 },
+      bash: { defaultWaitMs: 25000 },
       webSearch: { provider: 'tavily', apiKey: 'chat-tavily' },
       webFetch: { provider: 'jina', jina: { apiKey: 'default-jina' } },
     });
@@ -197,6 +197,31 @@ describe('config schema defaults and partial per-chat overrides', () => {
     expect(config.contactsPath).toBe(contactsFile);
 
     expect(() => writeAndLoad({ ...baseConfig(), contactsPath: '' })).toThrow();
+  });
+
+  it('rejects non-object extraBody.reasoning when reasoningEffort is set on apiFormat="responses"', () => {
+    const withPrimary = (extra: Record<string, unknown>) => ({
+      ...baseConfig(),
+      models: {
+        ...baseConfig().models,
+        primary: {
+          apiBaseUrl: 'https://llm.example/v1',
+          apiKey: 'k1',
+          model: 'gpt-5',
+          apiFormat: 'responses',
+          reasoningEffort: 'high',
+          ...extra,
+        },
+      },
+    });
+
+    for (const invalidReasoning of ['high', null, ['high'], 42]) {
+      expect(() => writeAndLoad(withPrimary({ extraBody: { reasoning: invalidReasoning } })))
+        .toThrow('extraBody.reasoning must be an object when reasoningEffort is set on apiFormat="responses"');
+    }
+
+    expect(writeAndLoad(withPrimary({ extraBody: { reasoning: { summary: 'auto' } } })).models.primary?.extraBody)
+      .toEqual({ reasoning: { summary: 'auto' } });
   });
 });
 

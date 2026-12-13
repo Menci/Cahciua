@@ -1,81 +1,73 @@
-import { execFile } from 'node:child_process';
+import * as v from 'valibot';
 
 import { createTool } from './create-tool';
-import type { CahciuaTool, ToolResult } from './types';
-import type { RuntimeConfig } from '../config/config';
+import type { CahciuaTool } from './types';
+import type { RunCommandParams, RunCommandResult } from '../background-task';
 
-const BASH_MAX_OUTPUT = 4096;
-const BASH_TIMEOUT_MS = 30_000;
+export interface BashToolDeps {
+  runCommand: (params: RunCommandParams) => Promise<RunCommandResult>;
+  defaultWaitMs: number;
+}
 
-export const createBashTool = (runtime: RuntimeConfig, backgroundTask: {
-  startTask: (typeName: string, sessionId: string, params: unknown, intention: string | undefined, timeoutMs: number) => number;
-  sessionId: string;
-  backgroundThresholdSec: number;
-}): CahciuaTool => createTool({
+export const createBashTool = (deps: BashToolDeps): CahciuaTool => createTool({
   name: 'bash',
   description:
-    'Execute a shell command. Output (stdout + stderr combined) is truncated to 4 KB. '
-    + 'For large outputs, redirect to a file and read specific ranges. '
-    + `When you set \`timeout_seconds > ${backgroundTask.backgroundThresholdSec}\`, the \`bash\` tool spawns a background task, immediately returning a task ID.`,
-  parameters: {
-    type: 'object',
-    properties: {
-      command: { type: 'string', description: 'The shell command to execute.' },
-      timeout_seconds: {
-        type: 'number',
-        description: `Timeout in seconds. Commands with \`timeout_seconds > ${backgroundTask.backgroundThresholdSec}\` run as background tasks and return immediately with a task ID. For short commands (e.g. ls, cat), set to \`${backgroundTask.backgroundThresholdSec}\`; builds or tests may need 60-300s.`,
-      },
-      intention: { type: 'string', description: 'Brief description of what this command does (shown in background task status).' },
-    },
-    required: ['command', 'timeout_seconds'],
-  },
-  execute: async input => {
-    const { command, timeout_seconds, intention } = input as { command: string; timeout_seconds: number; intention?: string };
-    const timeoutSec = timeout_seconds;
+    'Execute a shell command. Synchronous output (stdout + stderr combined) is truncated to 4 KB. '
+    + `If the command does not finish within \`wait_ms\` (default ${deps.defaultWaitMs} ms), it continues running in the background and returns a task ID; `
+    + 'you will be notified when it completes and can use `manage_task` to inspect output or kill it.',
+  schema: v.object({
+    command: v.pipe(v.string(), v.minLength(1), v.description('The shell command to execute.')),
+    wait_ms: v.optional(v.pipe(
+      v.number(),
+      v.integer(),
+      v.minValue(0),
+      v.maxValue(60_000),
+      v.description(`Milliseconds to wait synchronously before moving the command to the background (0 to start in background immediately). Default: ${deps.defaultWaitMs}.`),
+    )),
+    timeout_seconds: v.optional(v.pipe(
+      v.number(),
+      v.minValue(1),
+      v.maxValue(600),
+      v.description('Maximum execution time in seconds before the command is killed. Default: 120.'),
+    )),
+    intention: v.optional(v.pipe(
+      v.string(),
+      v.description('Brief description of what this command does (shown in background task status).'),
+    )),
+  }),
+  execute: async ({ command, wait_ms, timeout_seconds, intention }) => {
+    const result = await deps.runCommand({
+      command,
+      waitMs: wait_ms ?? deps.defaultWaitMs,
+      timeoutMs: Math.round((timeout_seconds ?? 120) * 1000),
+      ...(intention ? { intention } : {}),
+    });
 
-    if (timeoutSec > backgroundTask.backgroundThresholdSec) {
-      const taskId = backgroundTask.startTask(
-        'shell_execute',
-        backgroundTask.sessionId,
-        { command, shell: runtime.shell },
-        intention,
-        timeoutSec * 1000,
-      );
+    if (result.status === 'completed') {
       return {
-        content: JSON.stringify({ background_task_id: taskId, message: `Background task started (id: ${taskId}). You will be notified when it completes. Use \`kill_task\` to cancel or \`read_task_output\` to view the results.` }),
+        content: JSON.stringify({
+          status: 'completed',
+          exit_code: result.exitCode,
+          output: result.output,
+          truncated: result.truncated,
+          total_lines: result.totalLines,
+          total_bytes: result.totalBytes,
+        }),
         requiresFollowUp: true,
       };
     }
 
-    return await new Promise<ToolResult>(resolve => {
-      const child = execFile(
-        runtime.shell[0]!,
-        [...runtime.shell.slice(1), command],
-        { timeout: Math.min(timeoutSec * 1000, BASH_TIMEOUT_MS), maxBuffer: BASH_MAX_OUTPUT * 2 },
-        (error, stdout, stderr) => {
-          let output = stdout + stderr;
-          let truncated = false;
-          if (output.length > BASH_MAX_OUTPUT) {
-            output = output.slice(0, BASH_MAX_OUTPUT);
-            if ((output.charCodeAt(output.length - 1) & 0xFC00) === 0xD800)
-              output = output.slice(0, -1);
-            truncated = true;
-          }
-          const processError = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string } | null;
-          let exitCode: number | string = 0;
-          if (processError?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-            exitCode = 'truncated';
-          } else if (processError) {
-            if (child.exitCode != null) exitCode = child.exitCode;
-            else if (processError.signal) exitCode = `signal:${processError.signal}`;
-            else exitCode = processError.killed ? 'timeout' : 'failed';
-          }
-          resolve({
-            content: JSON.stringify({ exit_code: exitCode, output, truncated }),
-            requiresFollowUp: true,
-          });
-        },
-      );
-    });
+    return {
+      content: JSON.stringify({
+        status: 'running',
+        task_id: result.taskId,
+        partial_output: result.output,
+        output_truncated: result.truncated,
+        total_lines: result.totalLines,
+        total_bytes: result.totalBytes,
+        message: `Command is still running in the background (task #${result.taskId}). You will be notified when it completes. Use manage_task to inspect output or kill it.`,
+      }),
+      requiresFollowUp: true,
+    };
   },
 });

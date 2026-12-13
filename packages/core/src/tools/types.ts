@@ -9,7 +9,7 @@ export interface CahciuaTool {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
-  validate: (input: unknown) => { valid: boolean; errors: string[] };
+  validate: (input: unknown) => { valid: true; value: unknown } | { valid: false; errors: string[] };
   execute: (input: unknown) => Promise<ToolResult> | ToolResult;
   /**
    * Replaces the thrown error text in the result the model sees. Use it when the

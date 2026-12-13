@@ -1,7 +1,8 @@
-import { execFile } from 'node:child_process';
+import { ExecaError, execa } from 'execa';
+import * as v from 'valibot';
 
 import { createTool } from './create-tool';
-import type { CahciuaTool, ToolResult } from './types';
+import type { CahciuaTool } from './types';
 import type { RuntimeConfig } from '../config/config';
 
 const DOWNLOAD_TIMEOUT_MS = 60_000;
@@ -12,17 +13,17 @@ export const createDownloadFileTool = (deps: {
 }): CahciuaTool => createTool({
   name: 'download_file',
   description: 'Download a file attachment from the chat.',
-  parameters: {
-    type: 'object',
-    properties: {
-      file_id: { type: 'string', description: 'The \`file-id\` attribute of an attachment element. (Typical format: \`number:number\`)' },
-      path: { type: 'string', description: 'Destination file path in the workspace.' },
-    },
-    required: ['file_id', 'path'],
-  },
-  execute: async input => {
-    const { file_id, path } = input as { file_id: string; path: string };
-
+  schema: v.object({
+    file_id: v.pipe(
+      v.string(),
+      v.description('The `file-id` attribute of an attachment element. (Typical format: `number:number`)'),
+    ),
+    path: v.pipe(
+      v.string(),
+      v.description('Destination file path in the workspace.'),
+    ),
+  }),
+  execute: async ({ file_id, path }) => {
     const buffer = await deps.downloadAttachment(file_id);
 
     if (buffer.length > deps.runtime.writeFileSizeLimit) {
@@ -33,24 +34,23 @@ export const createDownloadFileTool = (deps: {
     }
 
     const writeCmd = deps.runtime.writeFile;
-    return await new Promise<ToolResult>((resolve, reject) => {
-      const child = execFile(
-        writeCmd[0]!,
-        [...writeCmd.slice(1), path],
-        { timeout: DOWNLOAD_TIMEOUT_MS, maxBuffer: 1024 },
-        (error, _stdout, stderr) => {
-          if (error) {
-            reject(new Error(`Failed to write file: ${stderr === '' ? error.message : stderr}`));
-          } else {
-            resolve({
-              content: JSON.stringify({ ok: true, path, size: buffer.length }),
-              requiresFollowUp: true,
-            });
-          }
-        },
-      );
-      if (!child.stdin) throw new Error('Runtime write command has no stdin stream');
-      child.stdin.end(buffer);
-    });
+    try {
+      await execa(writeCmd[0]!, [...writeCmd.slice(1), path], {
+        input: buffer,
+        timeout: DOWNLOAD_TIMEOUT_MS,
+        maxBuffer: 1024,
+      });
+    } catch (error) {
+      const stderr = error instanceof ExecaError && typeof error.stderr === 'string'
+        ? error.stderr
+        : '';
+      const detail = stderr !== '' ? stderr : (error instanceof Error ? error.message : String(error));
+      throw new Error(`Failed to write file: ${detail}`, { cause: error });
+    }
+
+    return {
+      content: JSON.stringify({ ok: true, path, size: buffer.length }),
+      requiresFollowUp: true,
+    };
   },
 });

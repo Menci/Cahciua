@@ -23,7 +23,7 @@ import {
 import type { ChatPhase } from './phase';
 import { runProbe } from './probe';
 import { maybeCompactChat } from '../agent/compaction';
-import type { ActiveTaskInfo } from '../background-task/types';
+import type { ActiveTaskInfo } from '../background-task';
 import type { ResolvedChatConfig } from '../config/config';
 import { buildContext, formatTimestamp } from '../context';
 import type { ContextBuildParams } from '../context';
@@ -231,6 +231,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
     renderParams: ContextBuildParams;
     backgroundTasks: ActiveTaskInfo[];
     timeNow: string;
+    nowMs: number;
     chatTitle?: string;
     activationAction: 'send_message' | 'any';
     probeReason?: string;
@@ -251,6 +252,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
 
       const envelopeText = await renderPrimaryLateBindingPrompt({
         timeNow: turn.timeNow,
+        nowMs: turn.nowMs,
         mustSendMessage: turn.activationAction === 'send_message',
         isInterrupted: turn.interrupted,
         activeBackgroundTasks: turn.backgroundTasks,
@@ -384,6 +386,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
             buildParams: renderParams,
             ...(passes ? { passes } : {}),
             timeNow,
+            nowMs,
             activeBackgroundTasks: backgroundTasks,
             lastProcessedEventId,
             probeStore,
@@ -413,6 +416,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
           renderParams,
           backgroundTasks,
           timeNow,
+          nowMs,
           chatTitle,
           activationAction,
           probeReason,

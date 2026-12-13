@@ -7,8 +7,7 @@ import { merge } from 'es-toolkit';
 import * as v from 'valibot';
 import { parse as parseYaml } from 'yaml';
 
-import type { WebFetchConfig } from '../web-fetch/types';
-import type { WebSearchConfig } from '../web-search/types';
+import type { WebFetchConfig, WebSearchConfig } from '../tools/web';
 
 export interface DebounceConfig {
   initialDelayMs: number;
@@ -35,14 +34,25 @@ const llmEndpointEntries = {
   timeoutSec: v.optional(v.number()),
   extraBody: v.optional(v.record(v.string(), v.unknown())),
   anthropicBetas: v.optional(v.array(nonEmptyString)),
-  forceToolChoiceSupport: v.optional(v.picklist(['none', 'reasoningDisabledOnly', 'anyToolOnly', 'full'])),
+  forceToolChoiceSupport: v.optional(v.picklist(['none', 'anyToolOnly', 'full'])),
   reasoningEffort: v.optional(nonEmptyString),
 };
 
 const LlmEndpointSchema = v.pipe(
   v.object(llmEndpointEntries),
-  v.check(endpoint => endpoint.anthropicBetas === undefined || endpoint.apiFormat === 'anthropic-messages',
-    'anthropicBetas requires apiFormat="anthropic-messages"'),
+  v.check(
+    endpoint => endpoint.anthropicBetas === undefined || endpoint.apiFormat === 'anthropic-messages',
+    'anthropicBetas requires apiFormat="anthropic-messages"',
+  ),
+  v.check(
+    endpoint => endpoint.apiFormat !== 'responses'
+      || endpoint.reasoningEffort === undefined
+      || endpoint.extraBody?.reasoning === undefined
+      || (typeof endpoint.extraBody.reasoning === 'object'
+        && endpoint.extraBody.reasoning !== null
+        && !Array.isArray(endpoint.extraBody.reasoning)),
+    'extraBody.reasoning must be an object when reasoningEffort is set on apiFormat="responses"',
+  ),
 );
 
 const AcpEndpointSchema = v.object({
@@ -183,7 +193,7 @@ const chatSection = section({
   tools: requiredSection({
     banSpammer: withDefault(v.boolean(), false),
     bash: optionalSection({
-      backgroundThresholdSec: withDefault(v.number(), 10),
+      defaultWaitMs: withDefault(v.pipe(v.number(), v.minValue(0)), 10000),
     }),
     web: optionalSection({
       providers: optionalSection({
@@ -247,7 +257,7 @@ export interface ResolvedChatConfig {
   customEmojiToText: { enabled: boolean; model?: string; maxFrames: number; maxConcurrency: number };
   tools: {
     banSpammer: boolean;
-    bash: { backgroundThresholdSec: number };
+    bash: { defaultWaitMs: number };
     webSearch?: WebSearchConfig;
     webFetch?: WebFetchConfig;
   };
@@ -365,7 +375,7 @@ export const resolveChatConfig = (config: Config, chatId: string): ResolvedChatC
     },
     tools: {
       banSpammer: merged.tools.banSpammer,
-      bash: { backgroundThresholdSec: merged.tools.bash.backgroundThresholdSec },
+      bash: { defaultWaitMs: merged.tools.bash.defaultWaitMs },
       ...(webSearch ? { webSearch } : {}),
       ...(webFetch ? { webFetch } : {}),
     },

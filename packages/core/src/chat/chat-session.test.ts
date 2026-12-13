@@ -7,27 +7,22 @@ import {
   createProbeStore,
   runMigrations,
 } from '@cahciua/db';
-import { callLlm } from '@cahciua/llm';
-import type { ConversationEntry, LlmEndpoint } from '@cahciua/llm';
+import { getLlmProtocol } from '@cahciua/llm';
+import type { LlmCallResult, LlmEndpoint } from '@cahciua/llm';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-vi.mock('@cahciua/llm', async importOriginal => {
-  const actual = await importOriginal<typeof import('@cahciua/llm')>();
-  return { ...actual, callLlm: vi.fn() };
-});
 
 import { createChatSession } from './chat-session';
 import { computeDebounceDelayMs } from './phase';
 import { createLlmAgentSession } from '../agent';
 import type { ResolvedChatConfig } from '../config/config';
 import { renderOldMessagesXml } from '../context';
+import { createPrimaryTools } from '../tools';
 import type { CahciuaTool } from '../tools';
-import { createPrimaryTools } from '../tools/primary-tools';
 
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('chat-session-test');
-const mockCallLlm = vi.mocked(callLlm);
+const mockCallLlm = vi.spyOn(getLlmProtocol('anthropic-messages'), 'call');
 
 const makeEndpoint = (model = 'model'): LlmEndpoint => ({
   apiBaseUrl: 'https://llm.example',
@@ -47,7 +42,7 @@ const makeChatConfig = (debounce = { initialDelayMs: 10, typingExtendMs: 10, max
   systemFiles: [],
   blockedUserIds: [],
   sendTypingAction: true,
-  tools: { bash: { backgroundThresholdSec: 5 }, banSpammer: false },
+  tools: { bash: { defaultWaitMs: 5000 }, banSpammer: false },
 });
 
 const makeFakePlatform = () => {
@@ -105,21 +100,36 @@ const makeTools = (
     }),
   resolveModel: () => makeEndpoint(),
   backgroundTask: {
-    startTask: () => 1,
+    runCommand: async () => ({
+      status: 'completed',
+      exitCode: 0,
+      output: '',
+      truncated: false,
+      totalLines: 0,
+      totalBytes: 0,
+    }),
+    listTasks: () => [],
+    readTaskOutput: async () => ({ status: 'completed', content: '', totalLines: 0, truncated: false }),
     killTask: () => ({ ok: true }),
-    readTaskOutput: async () => ({ content: '', totalLines: 0, truncated: false }),
   },
   log: logger,
 });
 
 const usage = { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 };
 
-const decideEntry = (shouldAct: 'send_message' | 'any' | 'no_action', reason = 'ok'): ConversationEntry[] => [{
-  kind: 'message',
-  role: 'assistant',
-  parts: [{ kind: 'toolCall', callId: 'p1', name: 'decide', args: JSON.stringify({ should_act: shouldAct, reason }) }],
-  reasoning: undefined,
-}];
+const decideResult = (
+  shouldAct: 'send_message' | 'any' | 'no_action',
+  reason = 'ok',
+): LlmCallResult => ({
+  entries: [{
+    role: 'assistant',
+    content: [{ type: 'tool_use', id: 'p1', name: 'decide', input: { should_act: shouldAct, reason } }],
+  }],
+  text: '',
+  toolCalls: [{ callId: 'p1', name: 'decide', args: JSON.stringify({ should_act: shouldAct, reason }) }],
+  usage,
+  forceApplied: true,
+});
 
 const makeMessageEvent = (
   chatId: string,
@@ -264,7 +274,7 @@ describe('ChatSession', () => {
       session.onEvent(p2.id, ev2);
       expect(loadEventsSpy).not.toHaveBeenCalled();
 
-      mockCallLlm.mockResolvedValueOnce({ entries: decideEntry('no_action', 'chatter'), usage });
+      mockCallLlm.mockResolvedValueOnce(decideResult('no_action', 'chatter'));
       await vi.advanceTimersByTimeAsync(199);
       expect(mockCallLlm).not.toHaveBeenCalled();
 
@@ -325,7 +335,7 @@ describe('ChatSession', () => {
         session.onEvent(persisted.id, ev);
       };
 
-      mockCallLlm.mockResolvedValueOnce({ entries: decideEntry('no_action', 'chatter'), usage });
+      mockCallLlm.mockResolvedValueOnce(decideResult('no_action', 'chatter'));
       const t1 = Date.now();
       emitMsg('1', 'seen original', t1);
       await waitUntil(() => mockCallLlm.mock.calls.length === 1);
@@ -348,15 +358,16 @@ describe('ChatSession', () => {
       });
 
       mockCallLlm
-        .mockResolvedValueOnce({ entries: decideEntry('send_message', 'direct question'), usage })
+        .mockResolvedValueOnce(decideResult('send_message', 'direct question'))
         .mockResolvedValueOnce({
           entries: [{
-            kind: 'message',
             role: 'assistant',
-            parts: [{ kind: 'toolCall', callId: 's1', name: 'send_message', args: JSON.stringify({ text: 'hello!' }) }],
-            reasoning: undefined,
+            content: [{ type: 'tool_use', id: 's1', name: 'send_message', input: { text: 'hello!' } }],
           }],
+          text: '',
+          toolCalls: [{ callId: 's1', name: 'send_message', args: JSON.stringify({ text: 'hello!' }) }],
           usage,
+          forceApplied: false,
         });
 
       emitMsg('2', 'hey bot?', t2 + 5);
@@ -365,10 +376,11 @@ describe('ChatSession', () => {
       expect(fake.sent[0]).toEqual({ chatId, text: 'hello!' });
       expect(fake.typingCalls).toBeGreaterThanOrEqual(1);
 
-      const probe2First = mockCallLlm.mock.calls[1]![1][0]!;
-      const probe2Text = probe2First.kind === 'message' && probe2First.role === 'user'
-        ? probe2First.parts.map(p => p.kind === 'text' ? p.text : '').join('\n')
-        : '';
+      const probe2First = mockCallLlm.mock.calls[1]![0].entries[0]!;
+      const probe2Blocks = Array.isArray(probe2First.content) ? probe2First.content : [];
+      const probe2Text = probe2Blocks
+        .map(block => (typeof block === 'object' && block !== null && 'text' in block && typeof block.text === 'string' ? block.text : ''))
+        .join('\n');
       expect(probe2Text).toContain('seen original');
       expect(probe2Text).toContain('<message-edited id="1"');
       expect(probe2Text).toContain('hey bot?');
@@ -486,7 +498,8 @@ describe('ChatSession', () => {
 
       await waitUntil(() => envelope.length > 0);
       expect(mockCallLlm).not.toHaveBeenCalled();
-      expect(envelope).not.toContain('MUST send at least one response message');
+      expect(envelope).toContain('reply_optional');
+      expect(envelope).not.toContain('reply_required');
 
       const ev2 = makeMessageEvent(chatId, '2', 'steer me', now + 50);
       const p2 = eventStore.persistEvent(ev2);
@@ -506,9 +519,9 @@ describe('ChatSession', () => {
       mockCallLlm
         .mockImplementationOnce(async () => {
           await probeGate;
-          return { entries: decideEntry('no_action', 'wait'), usage };
+          return decideResult('no_action', 'wait');
         })
-        .mockResolvedValueOnce({ entries: decideEntry('no_action', 'done'), usage });
+        .mockResolvedValueOnce(decideResult('no_action', 'done'));
 
       const ev3 = makeMessageEvent(chatId, '3', 'triggers probe', Date.now() + 100);
       const p3 = eventStore.persistEvent(ev3);
@@ -576,7 +589,7 @@ describe('ChatSession', () => {
 
       mockCallLlm
         .mockRejectedValueOnce(new Error('upstream 503'))
-        .mockResolvedValueOnce({ entries: decideEntry('no_action', 'recovered'), usage });
+        .mockResolvedValueOnce(decideResult('no_action', 'recovered'));
 
       const ev1 = makeMessageEvent(chatId, '1', 'trigger failure', 10_000);
       const p1 = eventStore.persistEvent(ev1);

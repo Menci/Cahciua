@@ -1,22 +1,13 @@
-import type { ConversationEntry, ToolCallPart, ToolResult as IRToolResult } from '@cahciua/llm';
+import type { ToolResult } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
 import type { CahciuaTool } from './types';
 
-export const extractToolCalls = (entries: ConversationEntry[]): ToolCallPart[] => {
-  const calls: ToolCallPart[] = [];
-  for (const entry of entries) {
-    if (entry.kind === 'message' && entry.role === 'assistant') {
-      for (const part of entry.parts) {
-        if (part.kind === 'toolCall') calls.push(part);
-      }
-    }
-  }
-  return calls;
-};
+export interface ExecutedToolResult extends ToolResult {
+  requiresFollowUp: boolean;
+}
 
-const toolError = (id: string, message: string): IRToolResult => ({
-  kind: 'toolResult',
+const toolError = (id: string, message: string): ExecutedToolResult => ({
   callId: id,
   payload: JSON.stringify({ error: message }),
   requiresFollowUp: true,
@@ -28,28 +19,31 @@ export const executeToolCall = async (
   args: string,
   tools: CahciuaTool[],
   log: Logger,
-): Promise<IRToolResult> => {
+): Promise<ExecutedToolResult> => {
   const tool = tools.find(candidate => candidate.name === name);
   if (!tool) return toolError(id, `Unknown tool: ${name}`);
 
   let parsed: unknown;
-  try {
-    parsed = JSON.parse(args);
-  } catch {
-    log.withFields({ tool: name, args }).error('Tool call has invalid JSON args');
-    return toolError(id, `Invalid JSON in tool arguments: ${args.slice(0, 200)}`);
+  if (args.trim() === '') {
+    parsed = {};
+  } else {
+    try {
+      parsed = JSON.parse(args);
+    } catch {
+      log.withFields({ tool: name, args }).error('Tool call has invalid JSON args');
+      return toolError(id, `Invalid JSON in tool arguments: ${args.slice(0, 200)}`);
+    }
   }
 
-  const { valid, errors } = tool.validate(parsed);
-  if (!valid) {
-    log.withFields({ tool: name, errors }).error('Tool call args failed schema validation');
-    return toolError(id, `Arguments do not match schema: ${errors.join('; ')}`);
+  const validation = tool.validate(parsed);
+  if (!validation.valid) {
+    log.withFields({ tool: name, errors: validation.errors }).error('Tool call args failed schema validation');
+    return toolError(id, `Arguments do not match schema: ${validation.errors.join('; ')}`);
   }
 
   try {
-    const { content, requiresFollowUp } = await tool.execute(parsed);
+    const { content, requiresFollowUp } = await tool.execute(validation.value);
     return {
-      kind: 'toolResult',
       callId: id,
       payload: content,
       requiresFollowUp,

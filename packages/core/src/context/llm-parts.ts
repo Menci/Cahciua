@@ -1,26 +1,25 @@
 import type { ContextPiece, ContextSegment } from '@cahciua/contracts';
-import type { InputMessage, InputPart } from '@cahciua/llm';
-import sharp from 'sharp';
+import type { InputPart } from '@cahciua/llm';
 
 import { CHARS_PER_TOKEN, IMAGE_TOKENS } from './format';
 
 export const pieceToInputPart = (piece: ContextPiece): InputPart =>
   piece.type === 'text'
     ? { kind: 'text', text: piece.text }
-    : { kind: 'image', image: sharp(piece.data), detail: 'low' };
+    : { kind: 'image', data: piece.data, mimeType: piece.mimeType, detail: 'low' };
 
 const partTokens = (part: InputPart): number =>
   part.kind === 'image' ? IMAGE_TOKENS : Math.ceil(part.text.length / CHARS_PER_TOKEN);
 
 /**
- * Flattens context segments into one user InputMessage with one InputPart per
+ * Flattens context segments into a single InputPart array with one part per
  * piece so Anthropic 1h prompt caching can tag the block before any trailing prompt.
  */
-export const buildFlattenedEntries = (
+export const buildFlattenedParts = (
   segments: readonly ContextSegment[],
   maxTokens: number,
   summary?: string,
-): InputMessage | null => {
+): InputPart[] | null => {
   const kept = segments.flatMap(seg => seg.content.map(pieceToInputPart));
   if (kept.length === 0 && !summary) return null;
 
@@ -33,9 +32,5 @@ export const buildFlattenedEntries = (
   while (total > maxTokens && kept.length > 1)
     total -= partTokens(kept.shift()!);
 
-  return {
-    kind: 'message',
-    role: 'user',
-    parts: summaryPart ? [summaryPart, ...kept] : kept,
-  };
+  return summaryPart ? [summaryPart, ...kept] : kept;
 };

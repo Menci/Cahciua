@@ -87,7 +87,7 @@ const buildToolGuide = (tools: ToolSchema[], mcpServerName: string): string => {
     '- `ToolName`: one of the tool names listed below',
     '- `Arguments`: a JSON object matching that tool\'s schema below',
     '',
-    'Every available tool schema is already provided below. Never call `manage_task`, `list_resources`, or `read_resource`, and never attempt to read external schema files.',
+    'Every available tool schema is already provided below. Never call AGY\'s built-in `manage_task`, `list_resources`, or `read_resource` tools, and never attempt to read external schema files; to manage background commands, invoke the MCP `manage_task` tool below through `call_mcp_tool`.',
     '',
     '### Available tools',
   ];

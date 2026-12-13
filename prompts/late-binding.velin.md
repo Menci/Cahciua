@@ -6,6 +6,7 @@ const props = defineProps({
   mode: { type: String, required: true },
 
   timeNow: { type: String, required: true },
+  nowMs: { type: Number, default: () => Date.now() },
 
   // primary-only signals
   mustSendMessage: { type: Boolean, default: true },
@@ -16,42 +17,32 @@ const props = defineProps({
   probeReason: { type: String, default: '' },
 })
 
-const backgroundTasksXml = computed(() => {
+const formatCommandPreview = (command) => {
+  const clean = String(command ?? '').replace(/\s+/g, ' ').trim()
+  return clean.length > 60 ? `${clean.slice(0, 60)}...` : clean
+}
+
+const backgroundTaskItems = computed(() => {
   const tasks = props.activeBackgroundTasks
-  if (!tasks || tasks.length === 0) return ''
-  const lines = ['<active-background-tasks>']
-  for (const t of tasks) {
-    lines.push(`<task id="${t.id}" type="${t.typeName}" timeout-ms="${t.timeoutMs}" started-ms="${t.startedMs}">`)
-    if (t.intention) lines.push(`<intention>${t.intention}</intention>`)
-    lines.push(`<live-summary>\n${t.liveSummary}\n</live-summary>`)
-    lines.push('</task>')
-  }
-  lines.push('</active-background-tasks>')
-  return lines.join('\n')
+  if (!tasks || tasks.length === 0) return []
+  return tasks.map((t) => {
+    const elapsedSec = Math.max(0, Math.floor((props.nowMs - t.startedMs) / 1000))
+    const timeoutSec = Math.round(t.timeoutMs / 1000)
+    const intention = t.intention ? ` [${t.intention}]` : ''
+    return {
+      id: t.id,
+      prefix: `#${t.id} running ${elapsedSec}s/${timeoutSec}s (${t.lines} lines, ${t.bytes} bytes)${intention}: `,
+      cmdPreview: formatCommandPreview(t.command),
+    }
+  })
 })
 </script>
 
-Current time: {{ timeNow }}
-
 <template v-if="mode === 'primary'">
-<template v-if="mustSendMessage">
-Turn instruction: Inspect the new chatlog updates. You MUST send at least one response message via `send_message` on this turn.
-</template>
-<template v-else>
-Turn instruction: Inspect the new chatlog updates and run any needed tool actions. Sending a message is NOT required on this turn; once your silent actions are done (or if no action is needed), finish without calling any more tools.
-</template>
-<template v-if="probeReason">
-Hint: {{ probeReason }} (advisory only; use your own judgement)
-</template>
-<template v-if="isInterrupted">
-Interrupted: New messages arrived while you were performing your earlier tool calls. Review the new messages and continue, adjust, or drop your previous work as appropriate.
-</template>
-<template v-if="backgroundTasksXml">
-Active background tasks:
-{{ backgroundTasksXml }}
-</template>
+[{{ timeNow }}] {{ mustSendMessage ? 'reply_required' : 'reply_optional' }}<template v-if="probeReason"><br>Hint: {{ probeReason }}</template><template v-if="isInterrupted"><br>Interrupted: new messages arrived mid-turn.</template><template v-if="backgroundTaskItems.length > 0"><br>Background tasks:<template v-for="item in backgroundTaskItems" :key="item.id"><br>- {{ item.prefix }}<code>{{ item.cmdPreview }}</code></template></template>
 </template>
 <template v-else-if="mode === 'probe'">
+Current time: {{ timeNow }}
 
 ## Your task
 
@@ -65,10 +56,9 @@ The chatlog may contain multiple chatbots. please focus on the chatbot that matc
 
 You MUST call `decide` exactly once. You MUST NOT call other tools than `decide`.
 
-<template v-if="backgroundTasksXml">
+<template v-if="backgroundTaskItems.length > 0">
 
-Active background tasks the bot is currently waiting on:
-{{ backgroundTasksXml }}
+Background tasks:<template v-for="item in backgroundTaskItems" :key="item.id"><br>- {{ item.prefix }}<code>{{ item.cmdPreview }}</code></template>
 
 </template>
 

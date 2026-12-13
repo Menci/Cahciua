@@ -4,18 +4,19 @@ import { resolve } from 'node:path';
 import { renderMarkdownString } from '@velin-dev/core-vue';
 import { describe, expect, it } from 'vitest';
 
-// The system prompt is meant to change dynamically. These tests therefore only
-// cover two things and deliberately avoid asserting on any specific wording:
-//   1. every template compiles (in both `primary` and `probe` where applicable);
-//   2. custom XML prompt tags survive Markdown conversion (regression #62).
-//
-// Regression reference: https://github.com/moeru-ai/velin/pull/62
+import { renderPrimaryLateBindingPrompt, renderProbeLateBindingPrompt } from './prompt';
+
+// Static prompt templates (`system.velin.md`, etc.) are intentionally flexible in
+// wording, so we only verify that every template compiles cleanly and preserves
+// custom XML prompt tags across Markdown conversion (https://github.com/moeru-ai/velin/pull/62).
+// `late-binding.velin.md` has a machine-structured contract, so its tests also
+// assert the status envelope and background task-list format.
 
 // basePath must be a file (not directory) so createRequire resolves pnpm's node_modules
-const basePath = resolve(__dirname, '../../../../package.json');
+const basePath = resolve(__dirname, '../../../package.json');
 
 const renderTemplate = async (name: string, data: Record<string, unknown> = {}) => {
-  const template = readFileSync(resolve(__dirname, `../../../../prompts/${name}`), 'utf-8');
+  const template = readFileSync(resolve(__dirname, `../../../prompts/${name}`), 'utf-8');
   const { rendered } = await renderMarkdownString(template, data, basePath);
   return rendered;
 };
@@ -46,17 +47,74 @@ describe.each(MODES)('late-binding.velin.md (mode=%s)', mode => {
   });
 });
 
+// Structured late-binding envelope and background task summary
 describe.each([true, false])('late-binding.velin.md primary mustSendMessage=%s', mustSendMessage => {
-  it('compiles with probeReason', async () => {
-    const rendered = await renderTemplate('late-binding.velin.md', {
-      mode: 'primary',
+  it('renders terse status envelope with probeReason', async () => {
+    const rendered = await renderPrimaryLateBindingPrompt({
       timeNow: '2026-09-30T00:00:00Z',
       mustSendMessage,
+      isInterrupted: false,
+      activeBackgroundTasks: [],
       probeReason: 'check message 1',
     });
     expectCompiled(rendered);
-    if (mustSendMessage) expect(rendered).toContain('MUST send at least one response message');
-    else expect(rendered).toContain('Sending a message is NOT required on this turn');
+    expect(rendered).toBe(
+      `[2026-09-30T00:00:00Z] ${mustSendMessage ? 'reply_required' : 'reply_optional'}\nHint: check message 1`,
+    );
+  });
+});
+
+describe('late-binding.velin.md background task summary', () => {
+  it('formats active tasks as compact single lines with raw integer bytes and 60-char command truncation', async () => {
+    const longCommand = `echo   hello\n\tworld   ${'x'.repeat(70)}`;
+    const expectedPrefix = `echo hello world ${'x'.repeat(43)}...`;
+
+    const tasks = [
+      {
+        id: 1,
+        command: 'pnpm test:run',
+        startedMs: 100_000,
+        timeoutMs: 300_000,
+        lines: 120,
+        bytes: 8432,
+      },
+      {
+        id: 2,
+        command: longCommand,
+        intention: 'run long job',
+        startedMs: 105_000,
+        timeoutMs: 60_000,
+        lines: 5,
+        bytes: 1024,
+      },
+    ];
+
+    const primary = await renderPrimaryLateBindingPrompt({
+      timeNow: '2026-09-30T12:00:00+08:00',
+      nowMs: 112_000,
+      mustSendMessage: false,
+      isInterrupted: true,
+      probeReason: 'task update',
+      activeBackgroundTasks: tasks,
+    });
+
+    expect(primary).toBe([
+      '[2026-09-30T12:00:00+08:00] reply_optional',
+      'Hint: task update',
+      'Interrupted: new messages arrived mid-turn.',
+      'Background tasks:',
+      '- #1 running 12s/300s (120 lines, 8432 bytes): `pnpm test:run`',
+      `- #2 running 7s/60s (5 lines, 1024 bytes) [run long job]: \`${expectedPrefix}\``,
+    ].join('\n'));
+
+    const probe = await renderProbeLateBindingPrompt({
+      timeNow: '2026-09-30T12:00:00+08:00',
+      nowMs: 112_000,
+      activeBackgroundTasks: tasks,
+    });
+    expect(probe).toContain('Background tasks:');
+    expect(probe).toContain('- #1 running 12s/300s (120 lines, 8432 bytes): `pnpm test:run`');
+    expect(probe).toContain(`- #2 running 7s/60s (5 lines, 1024 bytes) [run long job]: \`${expectedPrefix}\``);
   });
 });
 

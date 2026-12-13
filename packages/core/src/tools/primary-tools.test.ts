@@ -1,15 +1,11 @@
 import { describeImage } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { CahciuaTool } from './index';
 import { createPrimaryTools } from './primary-tools';
 import type { PrimaryToolsDependencies } from './primary-tools';
-import { createWebFetcher } from '../web-fetch';
-import { createWebSearcher } from '../web-search';
+import type { CahciuaTool } from './types';
 
-vi.mock('../web-fetch', () => ({ createWebFetcher: vi.fn() }));
-vi.mock('../web-search', () => ({ createWebSearcher: vi.fn() }));
 vi.mock('@cahciua/media', () => ({
   describeImage: vi.fn(),
 }));
@@ -52,7 +48,7 @@ const createFixture = () => {
       imageToText: { enabled: false },
       tools: {
         banSpammer: false,
-        bash: { backgroundThresholdSec: 10 },
+        bash: { defaultWaitMs: 5000 },
       },
     },
     runtimeConfig: {
@@ -71,9 +67,22 @@ const createFixture = () => {
     readOldMessages: vi.fn(() => ''),
     resolveModel: vi.fn(() => endpoint),
     backgroundTask: {
-      startTask: vi.fn(() => 9),
-      killTask: vi.fn(() => ({ ok: true })),
-      readTaskOutput: vi.fn(async () => ({ content: 'done', totalLines: 1, truncated: false })),
+      runCommand: vi.fn(async () => ({
+        status: 'running' as const,
+        taskId: 9,
+        output: '',
+        truncated: false,
+        totalLines: 0,
+        totalBytes: 0,
+      })),
+      listTasks: vi.fn(() => []),
+      readTaskOutput: vi.fn(async () => ({
+        status: 'completed' as const,
+        content: 'done',
+        totalLines: 1,
+        truncated: false,
+      })),
+      killTask: vi.fn(() => ({ ok: true as const })),
     },
     log: logger as unknown as Logger,
   };
@@ -82,9 +91,11 @@ const createFixture = () => {
 };
 
 beforeEach(() => {
-  vi.mocked(createWebFetcher).mockReset();
-  vi.mocked(createWebSearcher).mockReset();
   vi.mocked(describeImage).mockReset();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 describe('createPrimaryTools', () => {
@@ -106,10 +117,14 @@ describe('createPrimaryTools', () => {
 
   it('preserves tool order and inserts configured web providers in place', async () => {
     const { deps } = createFixture();
-    const search = vi.fn(async () => ({ results: [] }));
-    const fetch = vi.fn(async (url: string) => ({ url, content: 'page' }));
-    vi.mocked(createWebSearcher).mockReturnValue({ search });
-    vi.mocked(createWebFetcher).mockReturnValue({ fetch });
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetchMock);
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({ results: [] }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        code: 200,
+        data: { url: 'https://example.test', content: 'page' },
+      }), { status: 200 }));
 
     expect(createPrimaryTools(deps).map(tool => tool.name)).toEqual([
       'send_message',
@@ -117,10 +132,8 @@ describe('createPrimaryTools', () => {
       'bash',
       'download_file',
       'read_image',
-      'kill_task',
-      'read_task_output',
+      'manage_task',
       'read_old_messages',
-      'sleep',
     ]);
 
     const webSearch = { provider: 'exa' as const, apiKey: 'exa-key' };
@@ -137,18 +150,16 @@ describe('createPrimaryTools', () => {
       'web_fetch',
       'download_file',
       'read_image',
-      'kill_task',
-      'read_task_output',
+      'manage_task',
       'read_old_messages',
-      'sleep',
     ]);
-    expect(createWebSearcher).toHaveBeenCalledWith(webSearch);
-    expect(createWebFetcher).toHaveBeenCalledWith(webFetch);
 
     await findTool(tools, 'web_search').execute({ query: 'query' });
     await findTool(tools, 'web_fetch').execute({ url: 'https://example.test' });
-    expect(search).toHaveBeenCalledWith('query');
-    expect(fetch).toHaveBeenCalledWith('https://example.test');
+    expect(fetchMock.mock.calls[0]![0]).toBe('https://api.exa.ai/search');
+    expect(fetchMock.mock.calls[0]![1]!.headers).toMatchObject({ Authorization: 'Bearer exa-key' });
+    expect(fetchMock.mock.calls[1]![0]).toBe('https://r.jina.ai/https://example.test');
+    expect(fetchMock.mock.calls[1]![1]!.headers).toMatchObject({ Authorization: 'Bearer jina-key' });
   });
 
   it('keeps send_message semantics and checks Telegram message ids before I/O', async () => {
@@ -197,31 +208,34 @@ describe('createPrimaryTools', () => {
     expect(logger.log).toHaveBeenCalledWith('send_message tool called');
   });
 
-  it('wires background task start, kill, and output reads to the current chat', async () => {
+  it('wires bash and manage_task operations to chat-bound backgroundTask deps', async () => {
     const { deps } = createFixture();
     const tools = createPrimaryTools(deps);
 
     await findTool(tools, 'bash').execute({
       command: 'long-command',
+      wait_ms: 2500,
       timeout_seconds: 11,
       intention: 'wait for output',
     });
-    await findTool(tools, 'kill_task').execute({ task_id: 9 });
-    await findTool(tools, 'read_task_output').execute({
+    await findTool(tools, 'manage_task').execute({ action: 'list' });
+    await findTool(tools, 'manage_task').execute({
+      action: 'output',
       task_id: 9,
       offset: 10,
       limit: 20,
     });
+    await findTool(tools, 'manage_task').execute({ action: 'kill', task_id: 9 });
 
-    expect(deps.backgroundTask.startTask).toHaveBeenCalledWith(
-      'shell_execute',
-      'chat-1',
-      { command: 'long-command', shell: deps.runtimeConfig.shell },
-      'wait for output',
-      11_000,
-    );
-    expect(deps.backgroundTask.killTask).toHaveBeenCalledWith(9);
+    expect(deps.backgroundTask.runCommand).toHaveBeenCalledWith({
+      command: 'long-command',
+      waitMs: 2500,
+      timeoutMs: 11_000,
+      intention: 'wait for output',
+    });
+    expect(deps.backgroundTask.listTasks).toHaveBeenCalledOnce();
     expect(deps.backgroundTask.readTaskOutput).toHaveBeenCalledWith(9, 10, 20);
+    expect(deps.backgroundTask.killTask).toHaveBeenCalledWith(9);
   });
 
   it('shares the Telegram attachment downloader with download_file', async () => {

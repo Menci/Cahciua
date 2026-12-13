@@ -1,0 +1,578 @@
+import type { Logger } from '@guiiai/logg';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { callLlm } from './index';
+import { openaiChatProtocol } from './openai-chat';
+import { openaiResponsesProtocol } from './openai-responses';
+import { postJson } from '../http';
+import { resolveForcing } from '../tool-choice';
+import type { ForceToolChoiceSupport, NativeEntry, ProviderFormat, ToolSchema } from '../types';
+
+const createNoopLogger = (): Logger => {
+  const logger = {
+    withError: () => logger,
+    withFields: () => logger,
+    error: () => {},
+    log: () => {},
+  };
+  return logger as unknown as Logger;
+};
+
+const tools: ToolSchema[] = [
+  { name: 'send_message', description: 'send a message', parameters: { type: 'object', properties: {} } },
+  { name: 'bash', description: 'run shell command', parameters: { type: 'object', properties: {} } },
+];
+
+const pngBytes = Buffer.from('png-data');
+const jpgBytes = Buffer.from('jpg-data');
+
+const mockProviderResponse = (format: ProviderFormat): Record<string, unknown> => {
+  if (format === 'anthropic-messages') {
+    return {
+      content: [{ type: 'tool_use', id: 't1', name: 'send_message', input: {} }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    };
+  }
+  if (format === 'openai-chat') {
+    return {
+      choices: [{
+        finish_reason: 'tool_calls',
+        message: {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 't1', type: 'function', function: { name: 'send_message', arguments: '{}' } }],
+        },
+      }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    };
+  }
+  return {
+    status: 'completed',
+    output: [{ type: 'function_call', id: 'fc_1', call_id: 't1', name: 'send_message', arguments: '{}' }],
+    usage: { input_tokens: 1, output_tokens: 1 },
+  };
+};
+
+const captureCall = async (opts: {
+  support?: ForceToolChoiceSupport;
+  reasoningEffort?: string;
+  format?: ProviderFormat;
+  extraBody?: Record<string, unknown>;
+  forceToolChoice?: 'any' | { name: string };
+}) => {
+  const format = opts.format ?? 'anthropic-messages';
+  let capturedBody: Record<string, unknown> = {};
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+    capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+    return new Response(JSON.stringify(mockProviderResponse(format)), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }));
+
+  const result = await callLlm({
+    endpoint: {
+      apiBaseUrl: 'http://x',
+      apiKey: 'k',
+      model: 'm',
+      apiFormat: format,
+      ...(opts.support ? { forceToolChoiceSupport: opts.support } : {}),
+      ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
+      ...(opts.extraBody ? { extraBody: opts.extraBody } : {}),
+    },
+    system: 'sys',
+    userParts: [{ kind: 'text', text: 'hi' }],
+    tools,
+    forceToolChoice: opts.forceToolChoice ?? { name: 'send_message' },
+    log: createNoopLogger(),
+    label: 't',
+  });
+
+  return { body: capturedBody, forceApplied: result.forceApplied };
+};
+
+const extractToolNames = (body: Record<string, unknown>): string[] => {
+  const wireTools = (body.tools as Record<string, unknown>[] | undefined) ?? [];
+  return wireTools.map(t => {
+    if (typeof t.name === 'string') return t.name;
+    const fn = t.function as { name?: string } | undefined;
+    return fn?.name ?? '';
+  });
+};
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe('callLlm', () => {
+  it('places Anthropic 1h cache breakpoint right before the trailing userPart block', async () => {
+    let capturedBody: Record<string, unknown> = {};
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({
+        content: [{ type: 'text', text: 'ok' }],
+        usage: { input_tokens: 10, output_tokens: 2 },
+      }), { status: 200 });
+    }));
+
+    await callLlm({
+      endpoint: {
+        apiBaseUrl: 'http://x',
+        apiKey: 'k',
+        model: 'claude',
+        apiFormat: 'anthropic-messages',
+      },
+      system: 'sys',
+      userParts: [
+        { kind: 'text', text: 'stable history' },
+        { kind: 'text', text: 'late-binding' },
+      ],
+      log: createNoopLogger(),
+      label: 'probe',
+    });
+
+    const messages = capturedBody.messages as NativeEntry[];
+    expect(messages).toHaveLength(1);
+    const content = messages[0]!.content as Record<string, unknown>[];
+    expect(content).toEqual([
+      { type: 'text', text: 'stable history', cache_control: { type: 'ephemeral', ttl: '1h' } },
+      { type: 'text', text: 'late-binding' },
+    ]);
+  });
+});
+
+describe('forceToolChoiceSupport & reasoning effort', () => {
+  it('full (and default) names the tool and keeps every schema', async () => {
+    const explicit = await captureCall({ support: 'full' });
+    expect(extractToolNames(explicit.body)).toEqual(['send_message', 'bash']);
+    expect(explicit.body.tool_choice).toEqual({ type: 'tool', name: 'send_message' });
+    expect(explicit.forceApplied).toBe(true);
+
+    const defaulted = await captureCall({});
+    expect(defaulted.body.tool_choice).toEqual({ type: 'tool', name: 'send_message' });
+    expect(defaulted.forceApplied).toBe(true);
+  });
+
+  it('anyToolOnly narrows to one tool for named forcing and keeps all tools for any', async () => {
+    const named = await captureCall({ support: 'anyToolOnly' });
+    expect(extractToolNames(named.body)).toEqual(['send_message']);
+    expect(named.body.tool_choice).toEqual({ type: 'any' });
+    expect(named.forceApplied).toBe(true);
+
+    const anyChoice = await captureCall({ support: 'anyToolOnly', forceToolChoice: 'any', format: 'openai-chat' });
+    expect(extractToolNames(anyChoice.body)).toEqual(['send_message', 'bash']);
+    expect(anyChoice.body.tool_choice).toBe('required');
+    expect(anyChoice.forceApplied).toBe(true);
+  });
+
+  it('none omits tool_choice while preserving reasoning effort across protocols', async () => {
+    const anthropic = await captureCall({ support: 'none', reasoningEffort: 'high', format: 'anthropic-messages' });
+    expect(anthropic.body.tool_choice).toBeUndefined();
+    expect(anthropic.body.thinking).toEqual({ type: 'adaptive' });
+    expect(anthropic.body.output_config).toEqual({ effort: 'high' });
+    expect(anthropic.forceApplied).toBe(false);
+
+    const chat = await captureCall({ support: 'none', reasoningEffort: 'low', format: 'openai-chat' });
+    expect(chat.body.reasoning_effort).toBe('low');
+    expect(chat.body.tool_choice).toBeUndefined();
+    expect(chat.forceApplied).toBe(false);
+
+    const responses = await captureCall({ support: 'none', reasoningEffort: 'low', format: 'responses' });
+    expect(responses.body.reasoning).toEqual({ effort: 'low' });
+    expect(responses.body.tool_choice).toBeUndefined();
+    expect(responses.forceApplied).toBe(false);
+  });
+
+  it('merges reasoningEffort into extraBody.reasoning on Responses API', async () => {
+    const { body } = await captureCall({
+      support: 'none',
+      format: 'responses',
+      reasoningEffort: 'medium',
+      extraBody: { reasoning: { summary: 'detailed' } },
+    });
+    expect(body.reasoning).toEqual({ summary: 'detailed', effort: 'medium' });
+  });
+
+  it('rejects non-object extraBody.reasoning when reasoningEffort is set on Responses API', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(callLlm({
+      endpoint: {
+        apiBaseUrl: 'http://x',
+        apiKey: 'k',
+        model: 'm',
+        apiFormat: 'responses',
+        reasoningEffort: 'medium',
+        extraBody: { reasoning: 'high' },
+      },
+      system: 'sys',
+      userParts: [{ kind: 'text', text: 'hi' }],
+      log: createNoopLogger(),
+      label: 't',
+    })).rejects.toThrow('Responses API extraBody.reasoning must be an object when reasoningEffort is set');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('throws when forcing without tools or naming an unknown tool under anyToolOnly', () => {
+    const endpoint = { apiBaseUrl: 'http://x', apiKey: 'k', model: 'm', apiFormat: 'openai-chat' as const };
+    expect(() => resolveForcing(endpoint, 'any', undefined)).toThrow();
+    expect(() => resolveForcing(endpoint, 'any', [])).toThrow();
+    expect(() => resolveForcing(
+      { ...endpoint, forceToolChoiceSupport: 'anyToolOnly' },
+      { name: 'missing' },
+      tools,
+    )).toThrow();
+  });
+});
+
+describe('openaiResponsesProtocol', () => {
+  it('constructs user messages, merges consecutive user entries, builds tool outputs, and strips reasoning', () => {
+    const userMsg = openaiResponsesProtocol.makeUserMessage([
+      { kind: 'text', text: 'hello' },
+      { kind: 'image', data: pngBytes, mimeType: 'image/png', detail: 'low' },
+    ]);
+    expect(userMsg).toEqual({
+      type: 'message',
+      role: 'user',
+      content: [
+        { type: 'input_text', text: 'hello' },
+        { type: 'input_image', image_url: `data:image/png;base64,${pngBytes.toString('base64')}`, detail: 'low' },
+      ],
+    });
+
+    const merged = openaiResponsesProtocol.appendUserMessage(
+      [openaiResponsesProtocol.makeUserMessage([{ kind: 'text', text: 'first' }])],
+      openaiResponsesProtocol.makeUserMessage([{ kind: 'text', text: 'second' }]),
+    );
+    expect(merged).toEqual([
+      {
+        type: 'message',
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'first' },
+          { type: 'input_text', text: 'second' },
+        ],
+      },
+    ]);
+    expect(() => openaiResponsesProtocol.appendUserMessage(
+      [{ type: 'message', role: 'user', content: 'first' }],
+      openaiResponsesProtocol.makeUserMessage([{ kind: 'text', text: 'second' }]),
+    )).toThrow('Expected user message content to be an array');
+
+    const toolEntries = openaiResponsesProtocol.makeToolResultEntries([
+      { callId: 'c1', payload: 'done' },
+      { callId: 'c2', payload: [{ kind: 'image', data: jpgBytes, mimeType: 'image/jpeg' }] },
+    ]);
+    expect(toolEntries).toEqual([
+      { type: 'function_call_output', call_id: 'c1', output: 'done' },
+      {
+        type: 'function_call_output',
+        call_id: 'c2',
+        output: [{ type: 'input_image', image_url: `data:image/jpeg;base64,${jpgBytes.toString('base64')}` }],
+      },
+    ]);
+
+    expect(openaiResponsesProtocol.stripReasoning({ type: 'reasoning', id: 'rs_1', summary: [] })).toBeNull();
+    const fc: NativeEntry = { type: 'function_call', call_id: 'c1', name: 'f', arguments: '{}' };
+    expect(openaiResponsesProtocol.stripReasoning(fc)).toBe(fc);
+  });
+
+  it('preserves assistant output items verbatim, trims images, and rejects incomplete responses', async () => {
+    let capturedBody: Record<string, unknown> = {};
+    const rawOutput = [
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'thinking' }], encrypted_content: 'enc' },
+      { type: 'message', role: 'assistant', id: 'msg_1', content: [{ type: 'output_text', text: 'Hi!' }] },
+      { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'bash', arguments: '{"cmd":"ls"}' },
+      { type: 'web_search_call', id: 'ws_1' },
+    ];
+
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({
+        status: 'completed',
+        output: rawOutput,
+        usage: { input_tokens: 50, output_tokens: 20, input_tokens_details: { cached_tokens: 15 } },
+      }), { status: 200 });
+    }));
+
+    const entries: NativeEntry[] = [
+      openaiResponsesProtocol.makeUserMessage([{ kind: 'image', data: pngBytes, mimeType: 'image/png' }]),
+      ...openaiResponsesProtocol.makeToolResultEntries([
+        { callId: 'c1', payload: [{ kind: 'image', data: jpgBytes, mimeType: 'image/jpeg' }] },
+      ]),
+    ];
+    const snapshot = structuredClone(entries);
+
+    const res = await openaiResponsesProtocol.call({
+      endpoint: {
+        apiBaseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-1',
+        model: 'gpt-5',
+        apiFormat: 'responses',
+        maxImagesAllowed: 0,
+      },
+      entries,
+      system: 'instructions here',
+      log: createNoopLogger(),
+      label: 'resp',
+    });
+
+    expect(entries).toEqual(snapshot);
+    const input = capturedBody.input as NativeEntry[];
+    expect(input[0]!.content).toEqual([{ type: 'input_text', text: '[image removed]' }]);
+    expect(input[1]!.output).toBe('[image removed]');
+
+    expect(res.entries).toEqual(rawOutput.slice(0, 3));
+    expect(res.text).toBe('Hi!');
+    expect(res.toolCalls).toEqual([{ callId: 'call_1', name: 'bash', args: '{"cmd":"ls"}' }]);
+    expect(res.usage).toEqual({
+      inputTokens: 50,
+      outputTokens: 20,
+      cacheReadTokens: 15,
+      cacheWriteTokens: 0,
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      status: 'incomplete',
+      incomplete_details: { reason: 'max_output_tokens' },
+      output: [],
+    }), { status: 200 })));
+
+    await expect(openaiResponsesProtocol.call({
+      endpoint: { apiBaseUrl: 'https://api.openai.com/v1', apiKey: 'sk-1', model: 'gpt-5', apiFormat: 'responses' },
+      entries: [],
+      system: '',
+      log: createNoopLogger(),
+      label: 'resp',
+    })).rejects.toThrow('Responses API returned incomplete: max_output_tokens');
+  });
+});
+
+describe('openaiChatProtocol', () => {
+  it('hoists tool result images into trailing user messages after all role:tool entries', () => {
+    const entries = openaiChatProtocol.makeToolResultEntries([
+      {
+        callId: 'c1',
+        payload: [{ kind: 'image', data: pngBytes, mimeType: 'image/png', detail: 'high' }],
+      },
+      { callId: 'c2', payload: 'plain' },
+      {
+        callId: 'c3',
+        payload: [
+          { kind: 'text', text: 'screenshot attached' },
+          { kind: 'image', data: jpgBytes, mimeType: 'image/jpeg' },
+        ],
+      },
+    ]);
+
+    expect(entries.map(e => e.role)).toEqual(['tool', 'tool', 'tool', 'user', 'user']);
+    expect(entries[0]).toEqual({
+      role: 'tool',
+      tool_call_id: 'c1',
+      content: '[Refer to the image below for tool result c1]',
+    });
+    expect(entries[1]).toEqual({ role: 'tool', tool_call_id: 'c2', content: 'plain' });
+    expect(entries[2]).toEqual({ role: 'tool', tool_call_id: 'c3', content: 'screenshot attached' });
+    expect(entries[3]).toEqual({
+      role: 'user',
+      content: [
+        { type: 'text', text: '(Images from tool result c1:)' },
+        { type: 'image_url', image_url: { url: `data:image/png;base64,${pngBytes.toString('base64')}`, detail: 'high' } },
+      ],
+    });
+    expect(entries[4]).toEqual({
+      role: 'user',
+      content: [
+        { type: 'text', text: '(Images from tool result c3:)' },
+        { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${jpgBytes.toString('base64')}` } },
+      ],
+    });
+  });
+
+  it('merges consecutive user messages and strips all chat reasoning variants cleanly', () => {
+    const merged = openaiChatProtocol.appendUserMessage(
+      [openaiChatProtocol.makeUserMessage([{ kind: 'text', text: 'first' }])],
+      openaiChatProtocol.makeUserMessage([{ kind: 'text', text: 'second' }]),
+    );
+    expect(merged).toEqual([
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'first' },
+          { type: 'text', text: 'second' },
+        ],
+      },
+    ]);
+    expect(() => openaiChatProtocol.appendUserMessage(
+      [{ role: 'user', content: 'first' }],
+      openaiChatProtocol.makeUserMessage([{ kind: 'text', text: 'second' }]),
+    )).toThrow('Expected user message content to be an array');
+
+    expect(openaiChatProtocol.stripReasoning({
+      role: 'assistant',
+      content: 'reply',
+      reasoning: 'r1',
+      reasoning_content: 'r2',
+      reasoning_text: 'r3',
+      reasoning_details: [{ type: 'r' }],
+      reasoning_opaque: 'sig',
+      custom: 42,
+    })).toEqual({
+      role: 'assistant',
+      content: 'reply',
+      custom: 42,
+    });
+
+    expect(openaiChatProtocol.stripReasoning({
+      role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'hmm' }, { type: 'redacted_thinking', data: 'x' }],
+    })).toBeNull();
+
+    expect(openaiChatProtocol.stripReasoning({
+      role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'hmm' }],
+      tool_calls: [{ id: 't1', type: 'function', function: { name: 'f', arguments: '{}' } }],
+    })).toEqual({
+      role: 'assistant',
+      content: null,
+      tool_calls: [{ id: 't1', type: 'function', function: { name: 'f', arguments: '{}' } }],
+    });
+
+    expect(openaiChatProtocol.stripReasoning({
+      role: 'assistant',
+      content: null,
+      reasoning_content: 'only thought',
+    })).toBeNull();
+  });
+
+  it('keeps choice.message verbatim, trims images, and reads DeepSeek cache hit usage', async () => {
+    let capturedBody: Record<string, unknown> = {};
+    const rawMessage = {
+      role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'x' }, { type: 'text', text: 'Answer' }],
+      reasoning_content: 'thought',
+      vendor_signature: 'abc',
+      tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'ping', arguments: '{"a":1}' } }],
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({
+        choices: [{ finish_reason: 'tool_calls', message: rawMessage }],
+        usage: { prompt_tokens: 120, completion_tokens: 30, prompt_cache_hit_tokens: 80 },
+      }), { status: 200 });
+    }));
+
+    const entries: NativeEntry[] = [
+      openaiChatProtocol.makeUserMessage([{ kind: 'image', data: pngBytes, mimeType: 'image/png' }]),
+      openaiChatProtocol.makeUserMessage([
+        { kind: 'text', text: 'keep me' },
+        { kind: 'image', data: jpgBytes, mimeType: 'image/jpeg' },
+      ]),
+    ];
+
+    const res = await openaiChatProtocol.call({
+      endpoint: {
+        apiBaseUrl: 'https://api.deepseek.com/v1',
+        apiKey: 'ds-key',
+        model: 'deepseek-reasoner',
+        apiFormat: 'openai-chat',
+        maxImagesAllowed: 1,
+      },
+      entries,
+      system: 'sys prompt',
+      log: createNoopLogger(),
+      label: 'chat',
+    });
+
+    const sentMessages = capturedBody.messages as NativeEntry[];
+    expect(sentMessages[0]).toEqual({ role: 'system', content: 'sys prompt' });
+    expect(sentMessages[1]!.content).toEqual([{ type: 'text', text: '[image removed]' }]);
+    expect((sentMessages[2]!.content as Record<string, unknown>[]).some(b => b.type === 'image_url')).toBe(true);
+
+    expect(res.entries).toEqual([rawMessage]);
+    expect(res.text).toBe('Answer');
+    expect(res.toolCalls).toEqual([{ callId: 'tc_1', name: 'ping', args: '{"a":1}' }]);
+    expect(res.usage).toEqual({
+      inputTokens: 120,
+      outputTokens: 30,
+      cacheReadTokens: 80,
+      cacheWriteTokens: 0,
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      choices: [],
+      usage: { prompt_tokens: 1, completion_tokens: 0 },
+    }), { status: 200 })));
+
+    await expect(openaiChatProtocol.call({
+      endpoint: { apiBaseUrl: 'https://api.deepseek.com/v1', apiKey: 'ds-key', model: 'm', apiFormat: 'openai-chat' },
+      entries: [],
+      system: '',
+      log: createNoopLogger(),
+      label: 'chat',
+    })).rejects.toThrow('Chat Completions response contained no choices');
+  });
+});
+
+describe('postJson HTTP transport', () => {
+  it('propagates non-OK status errors with apiName and body', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('bad request', { status: 400 })));
+
+    await expect(postJson({
+      url: 'http://x/messages',
+      headers: {},
+      body: {},
+      apiName: 'Messages API',
+    })).rejects.toThrow('Messages API 400: bad request');
+  });
+
+  it('forwards pre-aborted and mid-flight caller AbortSignal and supports timeoutSec', async () => {
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('caller cancelled'));
+
+    let receivedSignal: AbortSignal | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      receivedSignal = init.signal ?? undefined;
+      if (receivedSignal?.aborted) throw receivedSignal.reason;
+      return new Response('{}', { status: 200 });
+    }));
+
+    await expect(postJson({
+      url: 'http://x/responses',
+      headers: {},
+      body: {},
+      signal: preAborted.signal,
+      apiName: 'Responses API',
+    })).rejects.toThrow('caller cancelled');
+    expect(receivedSignal?.aborted).toBe(true);
+
+    const midFlight = new AbortController();
+    vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+    })));
+    const inflight = postJson({
+      url: 'http://x/responses',
+      headers: {},
+      body: {},
+      signal: midFlight.signal,
+      apiName: 'Responses API',
+    });
+    midFlight.abort(new Error('aborted mid-flight'));
+    await expect(inflight).rejects.toThrow('aborted mid-flight');
+
+    vi.useFakeTimers();
+    const pending = postJson({
+      url: 'http://x/chat/completions',
+      headers: {},
+      body: {},
+      timeoutSec: 5,
+      apiName: 'Chat Completions API',
+    });
+    const assertion = expect(pending).rejects.toThrow('Chat Completions API request timed out after 5s');
+    await vi.advanceTimersByTimeAsync(5000);
+    await assertion;
+  });
+});

@@ -13,8 +13,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@guiiai/logg": "^1.2.11",
-    "jsonrepair": "^3.14.0",
-    "sharp": "^0.34.5"
+    "@guiiai/logg": "^1.2.11"
   }
 }

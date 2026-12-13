@@ -1,4 +1,5 @@
 import type { BanSpammerResult } from '@cahciua/contracts';
+import * as v from 'valibot';
 
 import { createTool } from './create-tool';
 import type { CahciuaTool } from './types';
@@ -28,18 +29,21 @@ export const createBanSpammerTool = (
 ): CahciuaTool => createTool({
   name: 'ban_spammer',
   description: 'Permanently ban the verified author of a spam message in this chat and delete known messages that Telegram permits within the 48-hour bot window. Apply the moderation policy in the current chat system files. Eligible targets have fewer than 10 observed messages. Summoned inline bots and their summoners remain eligible, including accounts outside the group; owners and administrators are protected. Stay silent when moderation succeeds or when the target or its messages were already gone; send a brief anonymous error notice only if an unexpected operational failure requires human administrator attention.',
-  parameters: {
-    type: 'object',
-    properties: {
-      message_id: { type: 'string', pattern: '^[1-9][0-9]{0,9}$', description: 'An actual spam message ID in the current chat. Its verified author is the target.' },
-      reason: { type: 'string', minLength: 1, maxLength: 1000, description: 'Explain how the account and message meet the group moderation criteria. This reason stays in the private audit record.' },
-    },
-    required: ['message_id', 'reason'],
-    additionalProperties: false,
-  },
+  schema: v.strictObject({
+    message_id: v.pipe(
+      v.string(),
+      v.regex(/^[1-9][0-9]{0,9}$/),
+      v.description('An actual spam message ID in the current chat. Its verified author is the target.'),
+    ),
+    reason: v.pipe(
+      v.string(),
+      v.minLength(1),
+      v.maxLength(1000),
+      v.description('Explain how the account and message meet the group moderation criteria. This reason stays in the private audit record.'),
+    ),
+  }),
   failureMessage: `The moderation request failed with an unexpected error before completion. Report briefly that spam moderation failed so human administrators can inspect. ${CONFIDENTIALITY_NOTICE}`,
-  execute: async input => {
-    const { message_id, reason } = input as { message_id: string; reason: string };
+  execute: async ({ message_id, reason }) => {
     if (reason.trim().length === 0) throw new Error('A moderation reason is required');
     const result = await banSpammer(message_id);
     if (result.status === 'rejected') {

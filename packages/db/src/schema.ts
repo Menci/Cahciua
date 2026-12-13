@@ -65,13 +65,13 @@ export const agentSessions = sqliteTable('agent_sessions', {
   index('agent_sessions_chat_role_active_idx').on(table.chatId, table.role, table.active),
 ]);
 
-/** Append-only native ConversationEntry ledger for Builtin LLM agent sessions. */
+/** Append-only provider-native JSON entry ledger for LLM agent sessions. */
 export const agentSessionEntries = sqliteTable('agent_session_entries', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   sessionId: integer('session_id').notNull().references(() => agentSessions.id, { onDelete: 'cascade' }),
   seq: integer('seq').notNull(),
   modelName: text('model_name').notNull().default(''),
-  entry: text('entry').notNull(),
+  entry: text('entry', { mode: 'json' }).notNull().$type<Record<string, unknown>>(),
   createdAt: integer('created_at').notNull(),
 }, table => [
   index('agent_session_entries_session_seq_idx').on(table.sessionId, table.seq),
@@ -119,21 +119,3 @@ export const mediaDescriptions = sqliteTable('media_descriptions', {
   stickerSetName: text('sticker_set_name'),
   createdAt: integer('created_at').notNull(),
 });
-
-export const backgroundTasks = sqliteTable('background_tasks', {
-  id: integer('id').primaryKey({ autoIncrement: true }),
-  sessionId: text('session_id').notNull(),
-  typeName: text('type_name').notNull(),
-  intention: text('intention'),
-  timeoutMs: integer('timeout_ms').notNull(),
-  completed: integer('completed', { mode: 'boolean' }).notNull().default(false),
-  params: text('params', { mode: 'json' }).notNull().$type<unknown>(),
-  checkpoint: text('checkpoint', { mode: 'json' }).$type<unknown>(),
-  startedMs: integer('started_ms').notNull(),
-  lastUpdatedMs: integer('last_updated_ms').notNull(),
-  finalSummary: text('final_summary'),
-  fullOutputPath: text('full_output_path'),
-}, table => [
-  index('background_tasks_session_idx').on(table.sessionId),
-  index('background_tasks_completed_idx').on(table.completed),
-]);

@@ -20,5 +20,5 @@ if (existsSync(newPath)) {
 
 initLogger(LogLevel.Log, Format.Pretty);
 const logger = useLogger('migrate-v3');
-const stats = await migrateV2ToV3(oldPath, newPath, logger);
+const stats = migrateV2ToV3(oldPath, newPath, logger);
 logger.withFields(stats).log('Migration v2 -> v3 complete');

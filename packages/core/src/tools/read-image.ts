@@ -1,5 +1,6 @@
 import type { InputPart } from '@cahciua/llm';
 import sharp from 'sharp';
+import * as v from 'valibot';
 
 import { createTool } from './create-tool';
 import type { CahciuaTool } from './types';
@@ -19,26 +20,21 @@ export const createReadImageTool = (deps: {
 }): CahciuaTool => createTool({
   name: 'read_image',
   description: 'Read and analyze an image from either a chat attachment or the filesystem.',
-  parameters: {
-    type: 'object',
-    properties: {
-      file_id: {
-        type: 'string',
-        description: 'The `file-id` from an `<attachment>` element. (Typical format: `number:number`)',
-      },
-      path: {
-        type: 'string',
-        description: 'Filesystem path to a local image file.',
-      },
-      detail: {
-        type: 'string',
-        enum: ['low', 'high'],
-        description: 'Resolution level. Use "high" to read fine details or text in the image. Default: low.',
-      },
-    },
-  },
-  execute: async input => {
-    const { file_id, path, detail: rawDetail } = input as { file_id?: string; path?: string; detail?: string };
+  schema: v.object({
+    file_id: v.optional(v.pipe(
+      v.string(),
+      v.description('The `file-id` from an `<attachment>` element. (Typical format: `number:number`)'),
+    )),
+    path: v.optional(v.pipe(
+      v.string(),
+      v.description('Filesystem path to a local image file.'),
+    )),
+    detail: v.optional(v.pipe(
+      v.picklist(['low', 'high']),
+      v.description('Resolution level. Use "high" to read fine details or text in the image. Default: low.'),
+    )),
+  }),
+  execute: async ({ file_id, path, detail: rawDetail }) => {
     const detail: 'low' | 'high' = rawDetail === 'high' ? 'high' : 'low';
 
     if ((!file_id && !path) || (file_id && path))
@@ -62,7 +58,7 @@ export const createReadImageTool = (deps: {
     }
 
     return {
-      content: [{ kind: 'image', image: sharp(resizedBuffer), detail }] satisfies InputPart[],
+      content: [{ kind: 'image', data: resizedBuffer, mimeType: 'image/png', detail }] satisfies InputPart[],
       requiresFollowUp: true,
     };
   },

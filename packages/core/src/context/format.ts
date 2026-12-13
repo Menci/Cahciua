@@ -431,7 +431,7 @@ export const renderTaskCompletedXml = (payload: TaskCompletedPayload, timestampS
   }, [
     payload.intention ? el('intention', null, payload.intention) : null,
     block('final-summary', null, payload.finalSummary),
-    payload.hasFullOutput ? el('note', null, 'Full output available. Use read_task_output tool to view.') : null,
+    payload.hasFullOutput ? el('note', null, 'Full output available. Use manage_task(action="output") to view.') : null,
   ]));
 
 export const renderToolCallXml = (payload: ToolCallPayload, receivedAtMs: number): string =>

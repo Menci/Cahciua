@@ -8,6 +8,7 @@ import {
   createPlatformStore,
   createProbeStore,
   loadMediaDescription,
+  persistEvent,
   persistMediaDescription,
   runMigrations,
 } from '@cahciua/db';
@@ -22,8 +23,7 @@ import {
 } from '@cahciua/platform-telegram';
 
 import { createAcpAgentSession, createLlmAgentSession } from './agent';
-import { createBackgroundTaskManager } from './background-task/manager';
-import { shellTaskFactory } from './background-task/shell';
+import { createBackgroundCommandManager } from './background-task';
 import { createChatSession } from './chat';
 import type { ChatSession } from './chat';
 import { getChatIds, loadConfig, resolveChatConfig, resolveModel } from './config/config';
@@ -33,8 +33,8 @@ import { loadContacts } from './contacts';
 import { createDescriptionLookup, renderOldMessagesXml } from './context';
 import type { ContextBuildParams } from './context';
 import { createWorkspaceFileReader } from './runtime-file';
+import { createPrimaryTools } from './tools';
 import type { CahciuaTool } from './tools';
-import { createPrimaryTools } from './tools/primary-tools';
 
 interface DisposalStack {
   defer: (op: () => void | Promise<void>) => void;
@@ -175,17 +175,17 @@ export const startApp = async (): Promise<void> => {
 
     const sessions = new Map<string, ChatSession>();
 
-    const backgroundTasks = createBackgroundTaskManager({
-      db,
-      onEvent: (chatId, eventId, event) => {
-        sessions.get(chatId)?.onEvent(eventId, event);
+    const backgroundTasks = createBackgroundCommandManager({
+      shell: config.runtime.shell,
+      onTaskCompleted: (chatId, event) => {
+        const { id } = persistEvent(db, event);
+        sessions.get(chatId)?.onEvent(id, event);
       },
-      taskOutputDir: config.backgroundTasks.outputDir,
+      outputDir: config.backgroundTasks.outputDir,
       retentionCount: config.backgroundTasks.retentionCount,
       logger,
     });
     disposal.defer(() => { backgroundTasks.shutdown(); });
-    backgroundTasks.registerFactory(shellTaskFactory);
 
     const acpResources = [...resolvedChats.values()].some(cc => cc.primary.kind === 'acp')
       ? (() => {
@@ -234,9 +234,10 @@ export const startApp = async (): Promise<void> => {
           renderOldMessagesXml(eventStore.loadEventsByMessageIds(messageIds), buildContextParams()),
         resolveModel: name => resolveModel(config, name),
         backgroundTask: {
-          startTask: backgroundTasks.startTask,
-          killTask: taskId => backgroundTasks.killTask(taskId, 'tool_call'),
-          readTaskOutput: backgroundTasks.readTaskOutput,
+          runCommand: params => backgroundTasks.runCommand(chatId, params),
+          listTasks: () => backgroundTasks.listTasks(chatId),
+          readTaskOutput: (taskId, offset, limit) => backgroundTasks.readTaskOutput(chatId, taskId, offset, limit),
+          killTask: taskId => backgroundTasks.killTask(chatId, taskId),
         },
         log: chatLog,
       });
@@ -290,7 +291,6 @@ export const startApp = async (): Promise<void> => {
     if (disposal.disposed) return;
 
     for (const session of sessions.values()) session.start();
-    backgroundTasks.recoverTasks();
     logger.withFields({ chats: sessions.size }).log('Cahciua is running');
   } catch (error) {
     process.removeListener('SIGINT', handleSignal);

@@ -29,23 +29,6 @@ CREATE TABLE `agent_sessions` (
 );
 --> statement-breakpoint
 CREATE INDEX `agent_sessions_chat_role_active_idx` ON `agent_sessions` (`chat_id`,`role`,`active`);--> statement-breakpoint
-CREATE TABLE `background_tasks` (
-	`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-	`session_id` text NOT NULL,
-	`type_name` text NOT NULL,
-	`intention` text,
-	`timeout_ms` integer NOT NULL,
-	`completed` integer DEFAULT false NOT NULL,
-	`params` text NOT NULL,
-	`checkpoint` text,
-	`started_ms` integer NOT NULL,
-	`last_updated_ms` integer NOT NULL,
-	`final_summary` text,
-	`full_output_path` text
-);
---> statement-breakpoint
-CREATE INDEX `background_tasks_session_idx` ON `background_tasks` (`session_id`);--> statement-breakpoint
-CREATE INDEX `background_tasks_completed_idx` ON `background_tasks` (`completed`);--> statement-breakpoint
 CREATE TABLE `compactions` (
 	`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
 	`chat_id` text NOT NULL,

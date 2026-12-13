@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import type { InputPart, ToolResult as IRToolResult, ToolSchema } from '@cahciua/llm';
+import type { InputPart, ToolResult, ToolSchema } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -21,7 +21,7 @@ const graphemeSegmenter = new Intl.Segmenter('und', { granularity: 'grapheme' })
 
 export interface McpChatBinding {
   tools: ToolSchema[];
-  callTool: (name: string, args: Record<string, unknown>) => Promise<IRToolResult>;
+  callTool: (name: string, args: Record<string, unknown>) => Promise<ToolResult>;
   instructions?: string;
 }
 
@@ -79,7 +79,7 @@ export const truncateUtf8HeadTail = (text: string, maxBytes: number): string => 
   return `${head}${markerTemplate(omitted)}${tail}`;
 };
 
-const toMcpContent = async (payload: string | InputPart[]): Promise<CallToolResult['content']> => {
+const toMcpContent = (payload: string | InputPart[]): CallToolResult['content'] => {
   if (typeof payload === 'string') {
     return [{ type: 'text', text: truncateUtf8HeadTail(payload, MAX_MCP_TEXT_BYTES) }];
   }
@@ -90,11 +90,10 @@ const toMcpContent = async (payload: string | InputPart[]): Promise<CallToolResu
     if (part.kind === 'text') {
       textParts.push(part.text);
     } else {
-      const pngBuffer = await part.image.png().toBuffer();
       imageBlocks.push({
         type: 'image',
-        mimeType: 'image/png',
-        data: pngBuffer.toString('base64'),
+        mimeType: part.mimeType,
+        data: part.data.toString('base64'),
       });
     }
   }
@@ -225,7 +224,7 @@ export const createLoopbackMcpServer = (deps: { logger: Logger }) => {
       const toolArgs = request.params.arguments ?? {};
       try {
         const result = await entry.binding.callTool(toolName, toolArgs);
-        return { content: await toMcpContent(result.payload) };
+        return { content: toMcpContent(result.payload) };
       } catch (error) {
         log.withError(error).withFields({ chatId, toolName }).error('Unhandled error in MCP tool execution');
         throw error;

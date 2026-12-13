@@ -1,6 +1,11 @@
 import type { AgentTurnHooks } from '@cahciua/contracts';
-import { formatToolResultText } from '@cahciua/llm';
-import type { ToolResult } from '@cahciua/llm';
+
+import type { ExecutedToolResult } from '../tools';
+
+const formatToolResultText = (payload: ExecutedToolResult['payload']): string =>
+  typeof payload === 'string'
+    ? payload
+    : payload.map(part => (part.kind === 'text' ? part.text : '[image]')).join('\n');
 
 export const reportToolCallOutcome = (
   hooks: AgentTurnHooks,
@@ -9,7 +14,7 @@ export const reportToolCallOutcome = (
     callId: string;
     name: string;
     args: string;
-    result: ToolResult;
+    result: ExecutedToolResult;
   },
 ): void => {
   if (params.name === 'send_message') {

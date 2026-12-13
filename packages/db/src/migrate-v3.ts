@@ -9,17 +9,12 @@ import type {
   ChatUser,
   RichTextNode,
 } from '@cahciua/contracts';
-import { formatToolResultText } from '@cahciua/llm';
-import type { ConversationEntry, ToolResult } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 import Database from 'better-sqlite3';
 
 import { createDatabase, runMigrations } from './client';
-import { entryCodec } from './codec';
 import {
-  agentSessionEntries,
   agentSessions,
-  backgroundTasks,
   compactions,
   events,
   mediaDescriptions,
@@ -60,6 +55,50 @@ interface LegacyInlineDescription {
   stickerSetName: string | null;
   createdAt: number;
 }
+
+interface LegacyToolCallPart {
+  kind: 'toolCall';
+  callId: string;
+  name: string;
+  args: string;
+}
+
+type LegacyOutputPart = LegacyToolCallPart | { kind: 'text' | 'reasoning' | 'textGroup' };
+
+type LegacyToolResultPart = { kind: 'text'; text: string } | { kind: 'image' };
+
+interface LegacyToolResult {
+  kind: 'toolResult';
+  callId: string;
+  payload: string | LegacyToolResultPart[];
+}
+
+interface LegacyAssistantMessage {
+  kind: 'message';
+  role: 'assistant';
+  parts: LegacyOutputPart[];
+}
+
+type LegacyConversationEntry =
+  | LegacyAssistantMessage
+  | LegacyToolResult
+  | { kind: 'message'; role: 'system' | 'user' };
+
+const parseLegacyEntries = (raw: string): LegacyConversationEntry[] => {
+  const parsed: unknown = JSON.parse(raw);
+  // Legacy v2 entry columns wrap the array in a `{ _: entries, meta }` envelope.
+  const data = typeof parsed === 'object' && parsed !== null && '_' in parsed
+    ? (parsed as { _: unknown })._
+    : parsed;
+  if (!Array.isArray(data))
+    throw new Error('Invalid legacy entries JSON: expected an array');
+  return data as LegacyConversationEntry[];
+};
+
+const formatLegacyToolResult = (payload: LegacyToolResult['payload']): string =>
+  typeof payload === 'string'
+    ? payload
+    : payload.map(p => (p.kind === 'text' ? p.text : '[image]')).join('\n');
 
 const requireNumber = (value: unknown, field: string): number => {
   if (value == null) throw new Error(`Missing required numeric column ${field}`);
@@ -220,20 +259,18 @@ export interface MigrationStats {
   compactions: number;
   probeLogs: number;
   mediaDescriptions: number;
-  backgroundTasks: number;
   agentSessions: number;
-  agentSessionEntries: number;
 }
 
 /**
  * One-shot migration from the v2 schema into a fresh v3 SQLite database.
  * Never modifies the source database file.
  */
-export const migrateV2ToV3 = async (
+export const migrateV2ToV3 = (
   oldDbPath: string,
   newDbPath: string,
   logger: Logger,
-): Promise<MigrationStats> => {
+): MigrationStats => {
   const src = new Database(oldDbPath, { readonly: true });
   const dst = createDatabase(newDbPath, logger);
   runMigrations(dst, logger);
@@ -246,9 +283,7 @@ export const migrateV2ToV3 = async (
     compactions: 0,
     probeLogs: 0,
     mediaDescriptions: 0,
-    backgroundTasks: 0,
     agentSessions: 0,
-    agentSessionEntries: 0,
   };
 
   try {
@@ -455,7 +490,7 @@ export const migrateV2ToV3 = async (
       }
     }
 
-    const lastTurnStatsByChat = new Map<string, { requestedAt: number; inputTokens: number; interrupted: boolean }>();
+    const lastTurnStatsByChat = new Map<string, { requestedAt: number; inputTokens: number }>();
     if (tableExists(src, 'turn_responses_v2')) {
       const rows = src.prepare('SELECT * FROM turn_responses_v2 ORDER BY requested_at ASC, id ASC').all() as Array<Record<string, unknown>>;
       let toolSeq = 0;
@@ -463,17 +498,13 @@ export const migrateV2ToV3 = async (
         const chatId = String(r.chat_id);
         const requestedAt = requireNumber(r.requested_at, 'turn_responses_v2.requested_at');
         const inputTokens = requireNumber(r.input_tokens, 'turn_responses_v2.input_tokens');
-        const parsed = await entryCodec.parse(String(r.entries)) as ConversationEntry[];
+        const parsed = parseLegacyEntries(String(r.entries));
 
-        const results = new Map<string, ToolResult>();
-        let interrupted = false;
+        const results = new Map<string, LegacyToolResult>();
         for (const e of parsed) {
-          if (e.kind === 'toolResult') {
-            results.set(e.callId, e);
-            if (e.requiresFollowUp) interrupted = true;
-          }
+          if (e.kind === 'toolResult') results.set(e.callId, e);
         }
-        lastTurnStatsByChat.set(chatId, { requestedAt, inputTokens, interrupted });
+        lastTurnStatsByChat.set(chatId, { requestedAt, inputTokens });
 
         const utcOffsetMin = -new Date(requestedAt).getTimezoneOffset();
         for (const e of parsed) {
@@ -497,7 +528,7 @@ export const migrateV2ToV3 = async (
                 callId: part.callId,
                 name: part.name,
                 args: part.args,
-                ...(res ? { result: formatToolResultText(res.payload) } : {}),
+                ...(res ? { result: formatLegacyToolResult(res.payload) } : {}),
               },
             });
           }
@@ -575,7 +606,7 @@ export const migrateV2ToV3 = async (
         const requestedAtMs = requireNumber(r.requested_at, 'probe_responses_v2.requested_at');
         let decision: 'send_message' | 'any' | 'no_action' | 'invalid' = r.is_activated ? 'send_message' : 'no_action';
         let reason: string | null = null;
-        const entries = await entryCodec.parse(String(r.entries)) as ConversationEntry[];
+        const entries = parseLegacyEntries(String(r.entries));
         for (const e of entries) {
           if (e.kind !== 'message' || e.role !== 'assistant') continue;
           for (const p of e.parts) {
@@ -638,40 +669,16 @@ export const migrateV2ToV3 = async (
       }
     })();
 
-    if (tableExists(src, 'background_tasks')) {
-      const rows = src.prepare('SELECT * FROM background_tasks ORDER BY id ASC').all() as Array<Record<string, unknown>>;
-      dst.$client.transaction(() => {
-        for (const r of rows) {
-          const parsedParams = parseJson<unknown>(r.params as string | null);
-          if (parsedParams === undefined) throw new Error(`Legacy background task ${String(r.id)} has empty params`);
-          dst.insert(backgroundTasks).values({
-            id: requireNumber(r.id, 'background_tasks.id'),
-            sessionId: String(r.session_id),
-            typeName: String(r.type_name),
-            intention: r.intention != null ? String(r.intention) : null,
-            timeoutMs: requireNumber(r.timeout_ms, 'background_tasks.timeout_ms'),
-            completed: Boolean(r.completed),
-            params: parsedParams,
-            checkpoint: parseJson<unknown>(r.checkpoint as string | null) ?? null,
-            startedMs: requireNumber(r.started_ms, 'background_tasks.started_ms'),
-            lastUpdatedMs: requireNumber(r.last_updated_ms, 'background_tasks.last_updated_ms'),
-            finalSummary: r.final_summary != null ? String(r.final_summary) : null,
-            fullOutputPath: r.full_output_path != null ? String(r.full_output_path) : null,
-          }).run();
-          stats.backgroundTasks++;
-        }
-      })();
-    }
-
     if (tableExists(src, 'primary_sessions')) {
       const rows = src.prepare('SELECT * FROM primary_sessions').all() as Array<Record<string, unknown>>;
-      const hasEntriesTable = tableExists(src, 'primary_session_entries');
       dst.$client.transaction(() => {
         for (const r of rows) {
           const chatId = String(r.chat_id);
-          const oldGen = requireNumber(r.generation, 'primary_sessions.generation');
           const adapterKind = String(r.adapter_kind);
-          const needsSeed = Boolean(r.needs_seed);
+          // v2 'llm' primary_session_entries use a legacy format incompatible with v3's
+          // protocol-specific raw provider JSON ('llm:<format>'); force re-seed from events/compactions.
+          const isLegacyLlm = adapterKind === 'llm';
+          const needsSeed = isLegacyLlm || Boolean(r.needs_seed);
           const comp = latestCompactionByChat.get(chatId);
           const turnStats = lastTurnStatsByChat.get(chatId);
           const afterComp = turnStats && (!comp || turnStats.requestedAt >= comp.createdAt) ? turnStats : undefined;
@@ -684,7 +691,7 @@ export const migrateV2ToV3 = async (
             remappedFedId = mapped;
           }
           const updatedAt = requireNumber(r.updated_at, 'primary_sessions.updated_at');
-          const res = dst.insert(agentSessions).values({
+          dst.insert(agentSessions).values({
             chatId,
             role: 'primary',
             adapterKind,
@@ -697,30 +704,13 @@ export const migrateV2ToV3 = async (
             seedSummary: comp?.summary ?? null,
             lastFedEventId: needsSeed ? 0 : remappedFedId,
             lastInputTokens: needsSeed ? 0 : (afterComp?.inputTokens ?? 0),
-            interrupted: !needsSeed && adapterKind === 'llm' ? (afterComp?.interrupted ?? false) : false,
+            interrupted: false,
             needsSeed,
             active: true,
             createdAt: updatedAt,
             updatedAt,
           }).run();
-          const newSessionId = Number(res.lastInsertRowid);
           stats.agentSessions++;
-
-          if (hasEntriesTable) {
-            const entryRows = src.prepare(
-              'SELECT * FROM primary_session_entries WHERE chat_id = ? AND generation = ? ORDER BY seq ASC, id ASC',
-            ).all(chatId, oldGen) as Array<Record<string, unknown>>;
-            for (const er of entryRows) {
-              dst.insert(agentSessionEntries).values({
-                sessionId: newSessionId,
-                seq: requireNumber(er.seq, 'primary_session_entries.seq'),
-                modelName: String(er.model_name ?? ''),
-                entry: String(er.entry),
-                createdAt: requireNumber(er.created_at, 'primary_session_entries.created_at'),
-              }).run();
-              stats.agentSessionEntries++;
-            }
-          }
         }
       })();
     }

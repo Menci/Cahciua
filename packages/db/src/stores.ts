@@ -67,8 +67,8 @@ export interface AgentSessionStore {
   loadActive: () => AgentSessionRecord | null;
   create: (input: Omit<CreateAgentSessionInput, 'chatId' | 'role'>) => AgentSessionRecord;
   update: (sessionId: number, patch: UpdateAgentSessionPatch) => void;
-  loadEntries: (sessionId: number) => Promise<AgentSessionEntryRecord[]>;
-  appendEntries: (sessionId: number, entries: AgentSessionEntryRecord[]) => Promise<void>;
+  loadEntries: (sessionId: number) => AgentSessionEntryRecord[];
+  appendEntries: (sessionId: number, entries: AgentSessionEntryRecord[]) => void;
 }
 
 export const createAgentSessionStore = (

@@ -1,6 +1,5 @@
 import type { ToolSchema } from '@cahciua/llm';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
-import sharp from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
@@ -53,29 +52,24 @@ describe('createLoopbackMcpServer', () => {
       parameters: { type: 'object', properties: {} },
     };
 
+    const sampleImage = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
     const endpoint = await server.registerChat('-100999', {
       tools: [echoTool, imgTool],
       instructions: 'Call via cahciua.',
       callTool: async (name, args) => {
         if (name === 'img') {
-          const image = sharp({
-            create: { width: 2, height: 2, channels: 4, background: { r: 0, g: 128, b: 255, alpha: 1 } },
-          });
           return {
-            kind: 'toolResult',
             callId: 'c1',
             payload: [
               { kind: 'text', text: 'image caption' },
-              { kind: 'image', image, detail: 'high' },
+              { kind: 'image', data: sampleImage, mimeType: 'image/png', detail: 'high' },
             ],
-            requiresFollowUp: true,
           };
         }
         return {
-          kind: 'toolResult',
           callId: 'c2',
           payload: String(args.text ?? ''),
-          requiresFollowUp: true,
         };
       },
     });
@@ -142,7 +136,6 @@ describe('createLoopbackMcpServer', () => {
     expect(bigBlock.text).toContain('_TAIL');
     expect(bigBlock.text).toContain('truncated');
 
-    // Multimodal tool result encodes Sharp image as base64 PNG.
     const imgCall = await rpcPost(endpoint.url, {
       jsonrpc: '2.0',
       id: 5,
@@ -150,13 +143,10 @@ describe('createLoopbackMcpServer', () => {
       params: { name: 'img', arguments: {} },
     });
     const imgContent = (imgCall.json?.result as { content: Array<{ type: string; text?: string; mimeType?: string; data?: string }> }).content;
-    expect(imgContent).toHaveLength(2);
-    expect(imgContent[0]).toEqual({ type: 'text', text: 'image caption' });
-    expect(imgContent[1]?.type).toBe('image');
-    expect(imgContent[1]?.mimeType).toBe('image/png');
-    const decoded = await sharp(Buffer.from(imgContent[1]!.data!, 'base64')).metadata();
-    expect(decoded.width).toBe(2);
-    expect(decoded.height).toBe(2);
+    expect(imgContent).toEqual([
+      { type: 'text', text: 'image caption' },
+      { type: 'image', mimeType: 'image/png', data: sampleImage.toString('base64') },
+    ]);
 
     endpoint.unregister();
     const afterUnregister = await rpcPost(endpoint.url, { jsonrpc: '2.0', id: 6, method: 'ping' });

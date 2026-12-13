@@ -1,12 +1,11 @@
 import type { ContextPass, ProbeLogRecord, StoredChatEvent } from '@cahciua/contracts';
 import type { ProbeStore } from '@cahciua/db';
 import { callLlm } from '@cahciua/llm';
-import type { ConversationEntry, InputMessage } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
-import type { ActiveTaskInfo } from '../background-task/types';
+import type { ActiveTaskInfo } from '../background-task';
 import type { ResolvedChatConfig } from '../config/config';
-import { buildContext, buildFlattenedEntries } from '../context';
+import { buildContext, buildFlattenedParts } from '../context';
 import type { ContextBuildParams } from '../context';
 import { renderProbeLateBindingPrompt, renderProbeSystemPrompt } from '../prompt';
 import { createDecideTool, extractDecideResult, toToolSchema } from '../tools';
@@ -33,6 +32,7 @@ export const runProbe = async (params: {
   buildParams: ContextBuildParams;
   passes?: readonly ContextPass[];
   timeNow: string;
+  nowMs?: number;
   activeBackgroundTasks: ActiveTaskInfo[];
   lastProcessedEventId: number;
   probeStore: ProbeStore;
@@ -49,8 +49,8 @@ export const runProbe = async (params: {
     ...(params.passes ? { passes: params.passes } : {}),
   });
 
-  const historyMsg = buildFlattenedEntries(segments, params.chatConfig.compaction.maxContextEstTokens, params.summary);
-  if (!historyMsg) throw new Error('probe context is empty');
+  const historyParts = buildFlattenedParts(segments, params.chatConfig.compaction.maxContextEstTokens, params.summary);
+  if (!historyParts) throw new Error('probe context is empty');
 
   const system = await renderProbeSystemPrompt({
     currentChannel: params.channelName,
@@ -62,33 +62,25 @@ export const runProbe = async (params: {
 
   const lateBinding = await renderProbeLateBindingPrompt({
     timeNow: params.timeNow,
+    ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
     activeBackgroundTasks: params.activeBackgroundTasks,
   });
-  const entries: ConversationEntry[] = [
-    historyMsg,
-    { kind: 'message', role: 'user', parts: [{ kind: 'text', text: lateBinding }] } satisfies InputMessage,
-  ];
 
   const requestedAtMs = Date.now();
-  const result = await callLlm(
-    {
-      ...params.chatConfig.probe.model,
-      forceToolChoice: { name: 'decide' as const },
-    },
-    entries,
+  const result = await callLlm({
+    endpoint: params.chatConfig.probe.model,
     system,
-    PROBE_TOOL_SCHEMAS,
-    {
-      log: params.log,
-      label: `probe:${params.chatId}`,
-      dumpId: `${params.chatId}.probe`,
-      maxImagesAllowed: params.chatConfig.probe.model.maxImagesAllowed,
-    },
-  );
+    userParts: [...historyParts, { kind: 'text', text: lateBinding }],
+    tools: PROBE_TOOL_SCHEMAS,
+    forceToolChoice: { name: 'decide' },
+    log: params.log,
+    label: `probe:${params.chatId}`,
+    dumpId: `${params.chatId}.probe`,
+  });
 
-  const decision = extractDecideResult(result.entries);
+  const decision = extractDecideResult(result.toolCalls);
   const loggedDecision: ProbeLogRecord['decision'] = decision?.should_act
-    ?? (result.forceApplied !== false ? 'invalid' : 'no_action');
+    ?? (result.forceApplied ? 'invalid' : 'no_action');
   const activated = decision !== null && decision.should_act !== 'no_action';
 
   params.log.withFields({

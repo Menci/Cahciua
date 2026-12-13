@@ -4,7 +4,6 @@ import { join } from 'node:path';
 
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import Database from 'better-sqlite3';
-import sharp from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
@@ -14,7 +13,6 @@ import {
   loadAgentSessionEntries,
 } from './agent-sessions';
 import { createDatabase, runMigrations } from './client';
-import { entryCodec } from './codec';
 import { loadLatestCompaction } from './compactions';
 import { loadEvents, loadEventsByMessageIds, loadLatestEventContent, persistEvent } from './events';
 import { loadMediaDescription, persistMediaDescription } from './media';
@@ -45,7 +43,7 @@ afterEach(() => {
 });
 
 describe('@cahciua/db v3 schema & persistence', () => {
-  it('archives old agent_sessions on new session creation, round-trips Sharp images, merges isSelfSent echoes, and supports moderation queries', async () => {
+  it('archives old agent_sessions on new session creation, round-trips JSON entries synchronously, merges isSelfSent echoes, and supports moderation queries', () => {
     const dir = makeTempDir();
     const db = createDatabase(join(dir, 'v3.db'), logger);
     try {
@@ -54,7 +52,7 @@ describe('@cahciua/db v3 schema & persistence', () => {
       const s1 = createAgentSessionRecord(db, {
         chatId: '-1001',
         role: 'primary',
-        adapterKind: 'llm',
+        adapterKind: 'llm:openai-responses',
         modelName: 'gpt-5',
         systemHash: '',
         providerSessionId: null,
@@ -66,22 +64,30 @@ describe('@cahciua/db v3 schema & persistence', () => {
         needsSeed: false,
       });
 
-      const img = sharp({ create: { width: 2, height: 2, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } } }).png();
-      await appendAgentSessionEntries(db, s1.id, [{
+      appendAgentSessionEntries(db, s1.id, [{
         modelName: 'input',
-        entry: { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'pic' }, { kind: 'image', image: img, detail: 'low' }] },
+        entry: { role: 'user', content: [{ type: 'input_text', text: 'pic' }] },
       }]);
-      const loadedEntries = await loadAgentSessionEntries(db, s1.id);
-      expect(loadedEntries).toHaveLength(1);
-      const imgPart = loadedEntries[0]!.entry.kind === 'message' && loadedEntries[0]!.entry.role === 'user'
-        ? loadedEntries[0]!.entry.parts[1]
-        : undefined;
-      expect(imgPart?.kind).toBe('image');
+      appendAgentSessionEntries(db, s1.id, [{
+        modelName: 'gpt-5',
+        entry: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'nice' }] },
+      }]);
+      const loadedEntries = loadAgentSessionEntries(db, s1.id);
+      expect(loadedEntries).toEqual([
+        {
+          modelName: 'input',
+          entry: { role: 'user', content: [{ type: 'input_text', text: 'pic' }] },
+        },
+        {
+          modelName: 'gpt-5',
+          entry: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'nice' }] },
+        },
+      ]);
 
       const s2 = createAgentSessionRecord(db, {
         chatId: '-1001',
         role: 'primary',
-        adapterKind: 'llm',
+        adapterKind: 'llm:openai-responses',
         modelName: 'gpt-5',
         systemHash: '',
         providerSessionId: null,
@@ -207,7 +213,7 @@ describe('@cahciua/db v3 schema & persistence', () => {
     }
   });
 
-  it('losslessly migrates a legacy v2 SQLite database via migrateV2ToV3', async () => {
+  it('losslessly migrates a legacy v2 SQLite database via migrateV2ToV3', () => {
     const dir = makeTempDir();
     const oldPath = join(dir, 'old-v2.db');
     const newPath = join(dir, 'new-v3.db');
@@ -246,28 +252,48 @@ describe('@cahciua/db v3 schema & persistence', () => {
     oldDb.prepare('INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, message_ids) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
       8, '-1001', 'delete', 1700, 1700000020, 480, '[10]',
     );
-    const trJson = await entryCodec.stringify([
-      {
-        kind: 'message',
-        role: 'assistant',
-        parts: [
-          { kind: 'toolCall', callId: 'c1', name: 'bash', args: '{"command":"ls"}' },
-          { kind: 'toolCall', callId: 'c2', name: 'send_message', args: '{"text":"hi"}' },
-        ],
-        reasoning: undefined,
-      },
-      { kind: 'toolResult', callId: 'c1', payload: 'ok.txt', requiresFollowUp: false },
-      { kind: 'toolResult', callId: 'c2', payload: '{"ok":true}', requiresFollowUp: false },
-    ]);
+    oldDb.prepare('INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, message_id, sender_id, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      12, '-1002', 'message', 1800, 1700000030, 480, '20', 'u1', 'acp ping',
+    );
+    const trJson = JSON.stringify({
+      _: [
+        {
+          kind: 'message',
+          role: 'assistant',
+          parts: [
+            { kind: 'toolCall', callId: 'c1', name: 'bash', args: '{"command":"ls"}' },
+            { kind: 'toolCall', callId: 'c2', name: 'send_message', args: '{"text":"hi"}' },
+            { kind: 'toolCall', callId: 'c3', name: 'view_image', args: '{"id":"1"}' },
+          ],
+        },
+        { kind: 'toolResult', callId: 'c1', payload: 'ok.txt', requiresFollowUp: false },
+        { kind: 'toolResult', callId: 'c2', payload: '{"ok":true}', requiresFollowUp: false },
+        {
+          kind: 'toolResult',
+          callId: 'c3',
+          payload: [
+            { kind: 'text', text: 'screenshot' },
+            { kind: 'image', image: { base64: 'AA==', format: 'png' }, detail: 'low' },
+          ],
+          requiresFollowUp: false,
+        },
+      ],
+      meta: { '/3/payload/1/image': 'sharp' },
+    });
     oldDb.prepare('INSERT INTO turn_responses_v2 (chat_id, requested_at, entries, input_tokens, output_tokens, model_name) VALUES (?, ?, ?, ?, ?, ?)').run(
       '-1001', 1600, trJson, 1200, 50, 'gpt-5',
     );
-    const probeJson = await entryCodec.stringify([{
-      kind: 'message',
-      role: 'assistant',
-      parts: [{ kind: 'toolCall', callId: 'p1', name: 'decide', args: '{"should_act":"any","reason":"check"}' }],
-      reasoning: undefined,
-    }]);
+    oldDb.prepare('INSERT INTO turn_responses_v2 (chat_id, requested_at, entries, input_tokens, output_tokens, model_name) VALUES (?, ?, ?, ?, ?, ?)').run(
+      '-1002', 1850, JSON.stringify({ _: [], meta: {} }), 900, 20, 'acp-model',
+    );
+    const probeJson = JSON.stringify({
+      _: [{
+        kind: 'message',
+        role: 'assistant',
+        parts: [{ kind: 'toolCall', callId: 'p1', name: 'decide', args: '{"should_act":"any","reason":"check"}' }],
+      }],
+      meta: {},
+    });
     oldDb.prepare('INSERT INTO probe_responses_v2 (chat_id, requested_at, entries, input_tokens, output_tokens, model_name, is_activated, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
       '-1001', 1550, probeJson, 100, 10, 'probe-m', 1, 1550,
     );
@@ -277,30 +303,34 @@ describe('@cahciua/db v3 schema & persistence', () => {
     oldDb.prepare('INSERT INTO image_alt_texts (image_hash, alt_text, alt_text_tokens, sticker_set_name, created_at) VALUES (?, ?, ?, ?, ?)').run(
       'hash1', 'a cat', 5, null, 1000,
     );
+    oldDb.prepare('INSERT INTO background_tasks (session_id, type_name, timeout_ms, params, started_ms, last_updated_ms) VALUES (?, ?, ?, ?, ?, ?)').run(
+      '-1001', 'legacy-job', 60_000, '{}', 1000, 1000,
+    );
     oldDb.prepare('INSERT INTO primary_sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
       '-1001', 2, 'llm', 'gpt-5', '', null, 1200, 5, 1500, 0, 1700,
     );
-    const entryJson = await entryCodec.stringify({
-      kind: 'message',
-      role: 'user',
-      parts: [{ kind: 'text', text: 'seed entry' }],
+    oldDb.prepare('INSERT INTO primary_sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      '-1002', 1, 'acp:agy', 'claude', 'sys-h', 'acp-sess-1', 0, 12, 1800, 0, 1900,
+    );
+    const entryJson = JSON.stringify({
+      _: { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'seed entry' }] },
+      meta: {},
     });
     oldDb.prepare('INSERT INTO primary_session_entries (chat_id, generation, seq, model_name, entry, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
       '-1001', 2, 0, 'input', entryJson, 1700,
     );
     oldDb.close();
 
-    const stats = await migrateV2ToV3(oldPath, newPath, logger);
-    expect(stats).toMatchObject({
+    const stats = migrateV2ToV3(oldPath, newPath, logger);
+    expect(stats).toEqual({
       users: 1,
       messages: 1,
-      events: 2,
-      toolCallEvents: 1, // bash migrated; send_message skipped
+      events: 3,
+      toolCallEvents: 2, // bash + view_image migrated; send_message skipped
       compactions: 1,
       probeLogs: 1,
       mediaDescriptions: 2,
-      agentSessions: 1,
-      agentSessionEntries: 1,
+      agentSessions: 2,
     });
 
     const migrated = createDatabase(newPath, logger);
@@ -312,7 +342,7 @@ describe('@cahciua/db v3 schema & persistence', () => {
 
       // Events and reconstructed tool_call events share monotonically ascending (received_at, id).
       const evs = loadEvents(migrated, '-1001');
-      expect(evs.map(e => e.id)).toEqual([1, 2, 3]);
+      expect(evs.map(e => e.id)).toEqual([1, 2, 3, 4]);
       expect(evs[0]!.event.payload).toMatchObject({
         type: 'message',
         content: [{ type: 'text', text: 'hi ' }, { type: 'bold', children: [{ type: 'text', text: 'bold' }] }],
@@ -323,19 +353,34 @@ describe('@cahciua/db v3 schema & persistence', () => {
         animationHash: 'inline-anim',
       });
       expect(evs[1]!.event.payload).toMatchObject({ type: 'tool_call', name: 'bash', result: 'ok.txt' });
-      expect(evs[2]!.event.payload).toEqual({ type: 'delete', messageIds: ['10'] });
+      expect(evs[2]!.event.payload).toMatchObject({ type: 'tool_call', name: 'view_image', result: 'screenshot\n[image]' });
+      expect(evs[3]!.event.payload).toEqual({ type: 'delete', messageIds: ['10'] });
       expect(loadEventsByMessageIds(migrated, '-1001', ['10'])).toHaveLength(2);
 
-      const sess = loadActiveAgentSession(migrated, '-1001');
-      expect(sess).toMatchObject({
+      const llmSess = loadActiveAgentSession(migrated, '-1001');
+      expect(llmSess).toMatchObject({
         adapterKind: 'llm',
         cursorMs: 1200,
         seedSummary: 'earlier summary',
-        lastFedEventId: 1, // remapped from old event id 5 -> new sequential id 1
-        lastInputTokens: 1200,
+        lastFedEventId: 0,
+        lastInputTokens: 0,
         interrupted: false,
+        needsSeed: true,
       });
-      expect(await loadAgentSessionEntries(migrated, sess!.id)).toHaveLength(1);
+      expect(loadAgentSessionEntries(migrated, llmSess!.id)).toEqual([]);
+
+      const acpEvs = loadEvents(migrated, '-1002');
+      expect(acpEvs).toHaveLength(1);
+      const acpSess = loadActiveAgentSession(migrated, '-1002');
+      expect(acpSess).toMatchObject({
+        adapterKind: 'acp:agy',
+        providerSessionId: 'acp-sess-1',
+        lastFedEventId: acpEvs[0]!.id,
+        lastInputTokens: 900,
+        interrupted: false,
+        needsSeed: false,
+      });
+
       expect(loadProbeCheckpoints(migrated, '-1001', 0)).toEqual([1]);
       expect(loadLatestProcessedEventId(migrated, '-1001')).toBe(1);
       expect(loadLatestActivatedProbeDecision(migrated, '-1001')).toBe('any');
@@ -347,7 +392,7 @@ describe('@cahciua/db v3 schema & persistence', () => {
     }
   });
 
-  it('scopes EventStore, AgentSessionStore, ProbeStore, and CompactionStore cleanly per chat', async () => {
+  it('scopes EventStore, AgentSessionStore, ProbeStore, and CompactionStore cleanly per chat', () => {
     const dir = makeTempDir();
     const db = createDatabase(join(dir, 'stores.db'), logger);
     try {
@@ -467,11 +512,14 @@ describe('@cahciua/db v3 schema & persistence', () => {
         interrupted: true,
       });
 
-      await primarySessions.appendEntries(s1.id, [{
+      primarySessions.appendEntries(s1.id, [{
         modelName: 'input',
-        entry: { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'hi' }] },
+        entry: { role: 'user', content: 'hi' },
       }]);
-      expect(await primarySessions.loadEntries(s1.id)).toHaveLength(1);
+      expect(primarySessions.loadEntries(s1.id)).toEqual([{
+        modelName: 'input',
+        entry: { role: 'user', content: 'hi' },
+      }]);
 
       const h1 = helperSessions.create({
         adapterKind: 'acp',
@@ -583,7 +631,7 @@ describe('@cahciua/db v3 schema & persistence', () => {
     }
   });
 
-  it('migrates all legacy v2 ContentNode variants, reply quotes, external replies, and edits into RichTextNode[]', async () => {
+  it('migrates all legacy v2 ContentNode variants, reply quotes, external replies, and edits into RichTextNode[]', () => {
     const dir = makeTempDir();
     const oldPath = join(dir, 'old-rich.db');
     const newPath = join(dir, 'new-rich.db');
@@ -667,7 +715,7 @@ describe('@cahciua/db v3 schema & persistence', () => {
     );
     oldDb.close();
 
-    await migrateV2ToV3(oldPath, newPath, logger);
+    migrateV2ToV3(oldPath, newPath, logger);
 
     const migrated = createDatabase(newPath, logger);
     try {

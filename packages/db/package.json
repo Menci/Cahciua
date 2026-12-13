@@ -14,10 +14,8 @@
   },
   "dependencies": {
     "@cahciua/contracts": "workspace:*",
-    "@cahciua/llm": "workspace:*",
     "@guiiai/logg": "^1.2.11",
     "better-sqlite3": "^11.7.0",
-    "drizzle-orm": "^0.38.0",
-    "sharp": "^0.34.5"
+    "drizzle-orm": "^0.38.0"
   }
 }

@@ -42,9 +42,13 @@ const callModel = async (modelName: string) => {
   const model = resolveModel(loadConfig(), modelName);
   const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(response), { status: 200 }));
   vi.stubGlobal('fetch', fetchMock);
-  await callLlm(model, [{
-    kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'hello' }],
-  }], 'system', undefined, { log: logger as unknown as Logger, label: 'beta-test' });
+  await callLlm({
+    endpoint: model,
+    system: 'system',
+    userParts: [{ kind: 'text', text: 'hello' }],
+    log: logger as unknown as Logger,
+    label: 'beta-test',
+  });
   expect(fetchMock).toHaveBeenCalledOnce();
   return fetchMock.mock.calls[0]!;
 };

@@ -1,7 +1,6 @@
-import { callLlm, extractAssistantText } from '@cahciua/llm';
-import type { ConversationEntry, InputMessage, LlmEndpoint } from '@cahciua/llm';
+import { callLlm } from '@cahciua/llm';
+import type { LlmEndpoint } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
-import sharp from 'sharp';
 
 import { renderImageToTextSystemPrompt } from './prompts';
 
@@ -13,26 +12,23 @@ export const callDescriptionLlm = async (params: {
   log: Logger;
   label: string;
 }): Promise<string> => {
-  const entries: ConversationEntry[] = [{
-    kind: 'message',
-    role: 'user',
-    parts: [
+  const result = await callLlm({
+    endpoint: params.model,
+    system: params.system,
+    userParts: [
       { kind: 'text', text: params.userText },
-      ...params.images.map(buffer => ({
+      ...params.images.map(data => ({
         kind: 'image' as const,
-        image: sharp(buffer),
+        data,
+        mimeType: 'image/png',
         detail: 'high' as const,
       })),
     ],
-  } satisfies InputMessage];
-
-  const result = await callLlm(params.model, entries, params.system, undefined, {
     log: params.log,
     label: params.label,
-    maxImagesAllowed: params.model.maxImagesAllowed,
   });
 
-  return extractAssistantText(result.entries);
+  return result.text;
 };
 
 export const describeImage = async (params: {

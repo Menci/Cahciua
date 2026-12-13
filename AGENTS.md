@@ -7,7 +7,7 @@ Enforceable repository rules and workspace index for contributors and agents.
 | Scope | Requirement | Enforcement |
 |---|---|---|
 | Index maintenance | Keep `Index` sorted and accurate whenever commands, docs, packages, or scripts are added, renamed, or removed. | Repository review |
-| Package DAG & imports | Preserve the acyclic workspace DAG (`contracts` and `llm` -> `acp`, `db`, `media`, `platform-telegram` -> `core`), declare all runtime and workspace imports per package, use `@cahciua/*` across packages, and use relative paths within a package. | ESLint (`import/no-extraneous-dependencies`) and `pnpm typecheck` |
+| Package DAG & imports | Preserve the acyclic workspace DAG (leaves `contracts` and `llm` -> `acp` [`llm`], `db` [`contracts`], `media` [`contracts`, `llm`], `platform-telegram` [`contracts`] -> `core`), declare all runtime and workspace imports per package, use `@cahciua/*` across packages, and use relative paths within a package. | ESLint (`import/no-extraneous-dependencies`) and `pnpm typecheck` |
 | Runtime compatibility | Never add runtime fallbacks for legacy v1/v2 data; migrate historical v2 SQLite databases losslessly via `pnpm db:migrate-v3`. | Code review and `packages/db/src/migrate-v3.ts` |
 | Error propagation | Propagate failures with their original error or error chain; never silently catch errors or invent fallback defaults for invalid data. | Tests and code review |
 | Code style & conventions | Use functional factories, `const`, arrow functions (classes only for library contracts or `Error` subclasses), strict TypeScript without `any`, `import type`, kebab-case filenames, `@guiiai/logg` for runtime logs (`console.log` for CLI output only), and 2-space / single-quote / semicolon / multiline-trailing-comma / 1TBS / LF formatting. | ESLint (`pnpm lint`) and `pnpm typecheck` |
@@ -32,12 +32,12 @@ Enforceable repository rules and workspace index for contributors and agents.
 | Command | `pnpm test:run` | Runs the Vitest test suite once (`pnpm test` runs in watch mode). |
 | Command | `pnpm typecheck` | Typechecks all workspace packages and the ESLint TypeScript project. |
 | Doc | `docs/content-aware-frame-selection.md` | Deferred MSE-based key-frame selection notes for animation and video descriptions. |
-| Doc | `docs/next-phase-backlog.md` | Deferred follow-up work for `packages/llm`, Valibot tool schemas, background tasks, and future extensions. |
+| Doc | `docs/next-phase-backlog.md` | Deferred follow-up work for link previews, content-aware frame selection, `ContextPass` extensions, multi-agent sessions, and additional providers/platforms. |
 | Package | `packages/acp` | `@cahciua/acp` (`llm`): ACP stdio JSON-RPC client pool (AGY) and loopback HTTP MCP server. |
 | Package | `packages/contracts` | `@cahciua/contracts` (leaf): Zero-dependency platform-neutral domain contracts (`ChatEvent`, `ChatPlatform`, `PlatformStore`, `ContextPass`, `AgentSession`, `MediaDescriber`). |
-| Package | `packages/core` | `@cahciua/core` (all packages): Config, `frozenCheckpoints` context builder, `ChatSession`/Probe/compaction loop, builtin LLM & ACP `AgentSession`s, tools, background tasks, and `app.ts` entrypoint. |
-| Package | `packages/db` | `@cahciua/db` (`contracts`, `llm`): 9-table Drizzle/SQLite schema, baseline migration, synchronous persistence queries, and lossless v2 -> v3 migration. |
-| Package | `packages/llm` | `@cahciua/llm` (leaf): Non-streaming LLM transports (OpenAI Chat Completions, Responses, Anthropic Messages), `unified-api` IR codecs, and request dumps. |
+| Package | `packages/core` | `@cahciua/core` (all packages): Config, `frozenCheckpoints` context builder, `ChatSession`/Probe/compaction loop, builtin LLM & ACP `AgentSession`s, Valibot-typed tools, in-memory background command manager, and `app.ts` entrypoint. |
+| Package | `packages/db` | `@cahciua/db` (`contracts`): 8-table Drizzle/SQLite schema, baseline migration, synchronous persistence queries, and lossless v2 -> v3 migration. |
+| Package | `packages/llm` | `@cahciua/llm` (leaf): Native non-streaming LLM protocol drivers (Anthropic Messages, OpenAI Responses, OpenAI Chat Completions) with `AbortSignal` support and request dumps. |
 | Package | `packages/media` | `@cahciua/media` (`contracts`, `llm`): Cross-chat `MediaDescriber`, content-addressed cache deduplication, thumbnails, and animation/TGS/video frame extraction. |
 | Package | `packages/platform-telegram` | `@cahciua/platform-telegram` (`contracts`): Dual-channel `teleproto` adapter (`userbot` ingress, gap recovery, `bot` outbound, Markdown-to-HTML, spam moderation). |
 | Script | `scripts/import-contacts.ts` | CLI entry importing `contacts.json` entries into the Telegram userbot account. |

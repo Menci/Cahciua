@@ -22,7 +22,7 @@ models:
     # Optional reasoning level, rendered per protocol (adaptive thinking + effort
     # on Anthropic, reasoning.effort on Responses, reasoning_effort on Chat).
     # reasoningEffort: "medium"
-    # How a forced tool call is requested: none | reasoningDisabledOnly | anyToolOnly | full.
+    # How a forced tool call is requested: none | anyToolOnly | full.
     # forceToolChoiceSupport: full
     timeoutSec: 60
     maxImagesAllowed: 10
@@ -110,7 +110,7 @@ chats:
       # Enable per chat only; moderation policy belongs in that chat's systemFiles.
       banSpammer: false
       bash:
-        backgroundThresholdSec: 10
+        defaultWaitMs: 10000
       web:
         providers:
           tavily: { apiKey: "" }

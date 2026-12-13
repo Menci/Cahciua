@@ -508,7 +508,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       '<final-summary>',
       'exit 0 &lt;ok&gt;',
       '</final-summary>',
-      '<note>Full output available. Use read_task_output tool to view.</note>',
+      '<note>Full output available. Use manage_task(action=&quot;output&quot;) to view.</note>',
       '</runtime-event>',
     ].join('\n'));
     expect(xml).toContain(

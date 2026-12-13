@@ -5,14 +5,14 @@ import type {
   ContextSegment,
 } from '@cahciua/contracts';
 import type { AgentSessionStore, CompactionStore, EventStore } from '@cahciua/db';
-import { callLlm, extractAssistantText } from '@cahciua/llm';
-import type { ConversationEntry, InputMessage, LlmEndpoint } from '@cahciua/llm';
+import { callLlm } from '@cahciua/llm';
+import type { LlmEndpoint } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
 import type { CompactionConfig } from '../config/config';
 import {
   buildContext,
-  buildFlattenedEntries,
+  buildFlattenedParts,
   estimatePiecesTokens,
   estimateSegmentsTokens,
 } from '../context';
@@ -59,13 +59,8 @@ const runCompactionLlm = async (params: {
     renderCompactionUserInstruction(),
   ]);
 
-  const historyMsg = buildFlattenedEntries(params.segmentsWindow, COMPACT_MAX_TOKENS, params.existingSummary);
-  if (!historyMsg) throw new Error('compaction window is empty');
-
-  const entries: ConversationEntry[] = [
-    historyMsg,
-    { kind: 'message', role: 'user', parts: [{ kind: 'text', text: userInstruction }] } satisfies InputMessage,
-  ];
+  const historyParts = buildFlattenedParts(params.segmentsWindow, COMPACT_MAX_TOKENS, params.existingSummary);
+  if (!historyParts) throw new Error('compaction window is empty');
 
   let summary = '';
   let inputTokens = 0;
@@ -74,13 +69,15 @@ const runCompactionLlm = async (params: {
   let cacheWriteTokens = 0;
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    const result = await callLlm(params.endpoint, entries, systemPrompt, undefined, {
+    const result = await callLlm({
+      endpoint: params.endpoint,
+      system: systemPrompt,
+      userParts: [...historyParts, { kind: 'text', text: userInstruction }],
       log: params.log,
       label: `compact:${params.chatId}`,
       dumpId: `${params.chatId}.compact`,
-      maxImagesAllowed: params.endpoint.maxImagesAllowed,
     });
-    summary = extractAssistantText(result.entries);
+    summary = result.text;
     inputTokens += result.usage.inputTokens;
     outputTokens += result.usage.outputTokens;
     cacheReadTokens += result.usage.cacheReadTokens;

@@ -8,15 +8,11 @@ import {
   createEventStore,
   runMigrations,
 } from '@cahciua/db';
-import { callLlm } from '@cahciua/llm';
-import type { LlmCallResult, LlmEndpoint } from '@cahciua/llm';
+import { getLlmProtocol } from '@cahciua/llm';
+import type { LlmCallResult, LlmEndpoint, ProviderFormat } from '@cahciua/llm';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
+import * as v from 'valibot';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-vi.mock('@cahciua/llm', async importOriginal => {
-  const actual = await importOriginal<typeof import('@cahciua/llm')>();
-  return { ...actual, callLlm: vi.fn() };
-});
 
 import { createAcpAgentSession } from './acp-session';
 import { maybeCompactChat } from './compaction';
@@ -27,16 +23,17 @@ import { createTool } from '../tools/create-tool';
 
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('agent-sessions-test');
-const mockCallLlm = vi.mocked(callLlm);
+const anthropicCall = vi.spyOn(getLlmProtocol('anthropic-messages'), 'call');
+const openaiChatCall = vi.spyOn(getLlmProtocol('openai-chat'), 'call');
 const mcpServers: ReturnType<typeof createLoopbackMcpServer>[] = [];
 
 const usage = { inputTokens: 100, outputTokens: 20, cacheReadTokens: 5, cacheWriteTokens: 0 };
 
-const makeLlmEndpoint = (model = 'model-a'): LlmEndpoint => ({
+const makeLlmEndpoint = (model = 'model-a', apiFormat: ProviderFormat = 'anthropic-messages'): LlmEndpoint => ({
   apiBaseUrl: 'https://llm.example',
   apiKey: 'key',
   model,
-  apiFormat: 'anthropic-messages',
+  apiFormat,
 });
 
 const makeAcpEndpoint = (overrides: Partial<AcpEndpoint> = {}): AcpEndpoint => ({
@@ -55,18 +52,36 @@ const makeAcpEndpoint = (overrides: Partial<AcpEndpoint> = {}): AcpEndpoint => (
 const makeSendTool = () => createTool({
   name: 'send_message',
   description: 'send',
-  parameters: { type: 'object', properties: { text: { type: 'string' }, still_working: { type: 'boolean' } }, required: ['text'] },
+  schema: v.object({
+    text: v.string(),
+    still_working: v.optional(v.boolean()),
+  }),
   execute: input => ({
     content: JSON.stringify({ ok: true, message_id: '55' }),
-    requiresFollowUp: (input as { still_working?: boolean }).still_working ?? false,
+    requiresFollowUp: input.still_working ?? false,
   }),
 });
 
 const makeBashTool = () => createTool({
   name: 'bash',
   description: 'bash',
-  parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
+  schema: v.object({
+    command: v.string(),
+  }),
   execute: () => ({ content: 'hello.txt', requiresFollowUp: true }),
+});
+
+const makeImageTool = () => createTool({
+  name: 'read_image',
+  description: 'read image',
+  schema: v.object({}),
+  execute: () => ({
+    content: [
+      { kind: 'text', text: 'caption' },
+      { kind: 'image', data: Buffer.from('img'), mimeType: 'image/png' },
+    ],
+    requiresFollowUp: false,
+  }),
 });
 
 const waitUntil = async (predicate: () => boolean, timeoutMs = 2000): Promise<void> => {
@@ -78,7 +93,8 @@ const waitUntil = async (predicate: () => boolean, timeoutMs = 2000): Promise<vo
 };
 
 beforeEach(() => {
-  mockCallLlm.mockReset();
+  anthropicCall.mockReset();
+  openaiChatCall.mockReset();
 });
 
 afterEach(async () => {
@@ -86,14 +102,14 @@ afterEach(async () => {
 });
 
 describe('createLlmAgentSession', () => {
-  it('seeds symmetrically, retains silent turns, emits onToolCall for non-send tools, strips reasoning on model switch, and creates a new session row on reset', async () => {
+  it('persists native wire JSON synchronously, retains silent turns, emits onToolCall for non-send tools, strips reasoning on intra-protocol model switch, and resets cleanly', async () => {
     const db = createDatabase(':memory:', logger);
     try {
       runMigrations(db, logger);
       const store = createAgentSessionStore(db, '-1001');
       const session = createLlmAgentSession({
         chatId: '-1001',
-        endpoint: makeLlmEndpoint('model-a'),
+        endpoint: makeLlmEndpoint('model-a', 'anthropic-messages'),
         maxContextEstTokens: 100_000,
         store,
         logger,
@@ -103,7 +119,7 @@ describe('createLlmAgentSession', () => {
       const processedEventIds: number[] = [];
       const req = (deltaText: string, id: number, ms: number): AgentTurnRequest<CahciuaTool> => ({
         systemPrompt: 'sys',
-        tools: [makeSendTool(), makeBashTool()],
+        tools: [makeSendTool(), makeBashTool(), makeImageTool()],
         getDelta: () => ({ pieces: [{ type: 'text', text: deltaText }], lastFedEventId: id, hasExternalContent: true }),
         envelopeText: `ENV_${id}`,
         cursorMs: 0,
@@ -122,69 +138,97 @@ describe('createLlmAgentSession', () => {
         },
       });
 
-      mockCallLlm.mockResolvedValueOnce({
-        entries: [{
-          kind: 'message',
-          role: 'assistant',
-          parts: [
-            { kind: 'reasoning', data: { source: 'anthropicMessages', data: { type: 'thinking', thinking: 'hmm', signature: 'sig1' } } },
-            { kind: 'text', text: 'quiet turn 1' },
-          ],
-          reasoning: undefined,
-        }],
+      const turn1Assistant = {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'hmm', signature: 'sig1', vendor_ext: 'keep-thinking' },
+          { type: 'text', text: 'quiet turn 1', citations: [{ type: 'custom', id: 'c1' }] },
+        ],
+      };
+      anthropicCall.mockResolvedValueOnce({
+        entries: [turn1Assistant],
+        text: 'quiet turn 1',
+        toolCalls: [],
         usage,
+        forceApplied: false,
       });
       await session.runTurn(req('<message id="1">hi</message>', 1, 1000));
       const s1 = store.loadActive()!;
-      expect(s1.adapterKind).toBe('llm');
+      expect(s1.adapterKind).toBe('llm:anthropic-messages');
       expect(s1.lastFedEventId).toBe(1);
       expect(session.getLastFedEventId()).toBe(1);
       expect(s1.lastInputTokens).toBe(100);
       expect(s1.interrupted).toBe(false);
       expect(processedEventIds).toEqual([1]);
 
-      mockCallLlm
+      const storedAfterTurn1 = store.loadEntries(s1.id);
+      expect(storedAfterTurn1).toHaveLength(2);
+      expect(storedAfterTurn1[0]!.modelName).toBe('input');
+      expect(storedAfterTurn1[1]).toEqual({ modelName: 'model-a', entry: turn1Assistant });
+
+      anthropicCall
         .mockResolvedValueOnce({
           entries: [{
-            kind: 'message',
             role: 'assistant',
-            parts: [{ kind: 'toolCall', callId: 'b1', name: 'bash', args: '{"command":"ls"}' }],
-            reasoning: undefined,
+            content: [{ type: 'tool_use', id: 'b1', name: 'bash', input: { command: 'ls' } }],
           }],
+          text: '',
+          toolCalls: [{ callId: 'b1', name: 'bash', args: '{"command":"ls"}' }],
           usage,
+          forceApplied: false,
         })
         .mockResolvedValueOnce({
           entries: [{
-            kind: 'message',
             role: 'assistant',
-            parts: [{ kind: 'toolCall', callId: 's1', name: 'send_message', args: '{"text":"done"}' }],
-            reasoning: undefined,
+            content: [
+              { type: 'tool_use', id: 's1', name: 'send_message', input: { text: 'done' } },
+              { type: 'tool_use', id: 'i1', name: 'read_image', input: {} },
+            ],
           }],
+          text: '',
+          toolCalls: [
+            { callId: 's1', name: 'send_message', args: '{"text":"done"}' },
+            { callId: 'i1', name: 'read_image', args: '{}' },
+          ],
           usage,
+          forceApplied: false,
         });
       await session.runTurn(req('<message id="2">list files</message>', 2, 2000));
-      expect(toolEvents).toHaveLength(1);
+      expect(toolEvents).toHaveLength(2);
       expect(toolEvents[0]).toMatchObject({ name: 'bash', result: 'hello.txt' });
+      expect(toolEvents[1]).toMatchObject({ name: 'read_image', result: 'caption\n[image]' });
       expect(session.getLastFedEventId()).toBe(2);
+
+      expect(anthropicCall.mock.calls[1]![0].entries[1]).toEqual(turn1Assistant);
+      expect(anthropicCall.mock.calls[2]![0].entries.at(-1)).toEqual({
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'b1', content: 'hello.txt' }],
+      });
 
       const switched = createLlmAgentSession({
         chatId: '-1001',
-        endpoint: makeLlmEndpoint('model-b'),
+        endpoint: makeLlmEndpoint('model-b', 'anthropic-messages'),
         maxContextEstTokens: 100_000,
         store,
         logger,
       });
-      mockCallLlm.mockResolvedValueOnce({
-        entries: [{ kind: 'message', role: 'assistant', parts: [{ kind: 'text', text: 'ok' }], reasoning: undefined }],
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'ok' }] }],
+        text: 'ok',
+        toolCalls: [],
         usage,
+        forceApplied: false,
       });
       await switched.runTurn(req('<message id="3">ping</message>', 3, 3000));
-      const sentToModelB = JSON.stringify(mockCallLlm.mock.calls[3]![1]);
+      expect(store.loadActive()!.id).toBe(s1.id);
+      const sentToModelB = JSON.stringify(anthropicCall.mock.calls[3]![0].entries);
       expect(sentToModelB).toContain('quiet turn 1');
+      expect(sentToModelB).toContain('citations');
       expect(sentToModelB).not.toContain('sig1');
 
       const s2 = await switched.reset({ cursorMs: 3001, summary: 'new summary' });
       expect(s2.id).toBeGreaterThan(s1.id);
+      expect(s2.adapterKind).toBe('llm:anthropic-messages');
       expect(s2.lastInputTokens).toBe(0);
       expect(s2.needsSeed).toBe(true);
       expect(s2.seedSummary).toBe('new summary');
@@ -194,24 +238,99 @@ describe('createLlmAgentSession', () => {
     }
   });
 
-  it('skips post-dispose DB writes, tool execution, and onProcessedEventId when disposed mid-turn', async () => {
+  it('re-seeds on cross-protocol switch without replaying prior wire entries', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1006');
+      let seedCount = 0;
+
+      const makeReq = (id: number): AgentTurnRequest<CahciuaTool> => ({
+        systemPrompt: 'sys',
+        tools: [],
+        getDelta: () => ({ pieces: [{ type: 'text', text: `delta-${id}` }], lastFedEventId: id, hasExternalContent: true }),
+        envelopeText: `ENV_${id}`,
+        cursorMs: 0,
+        getSeedContext: async () => {
+          seedCount++;
+          return {
+            segments: [{ receivedAtMs: id * 1000, content: [{ type: 'text', text: `seed-${id}` }] }],
+            lastFedEventId: id,
+            cursorMs: 0,
+          };
+        },
+        hooks: {
+          onToolStart: () => {},
+          onSendMessageCompleted: () => {},
+          checkInterrupt: () => false,
+          onToolCall: () => {},
+          onProcessedEventId: () => {},
+        },
+      });
+
+      const chatSessionA = createLlmAgentSession({
+        chatId: '-1006',
+        endpoint: makeLlmEndpoint('gpt-chat-a', 'openai-chat'),
+        maxContextEstTokens: 100_000,
+        store,
+        logger,
+      });
+      expect(chatSessionA.adapterKind).toBe('llm:openai-chat');
+      openaiChatCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: 'chat answer', reasoning_content: 'hidden cot', vendor_flag: true }],
+        text: 'chat answer',
+        toolCalls: [],
+        usage,
+        forceApplied: false,
+      });
+      await chatSessionA.runTurn(makeReq(1));
+      const chatRow = store.loadActive()!;
+      expect(chatRow.adapterKind).toBe('llm:openai-chat');
+      expect(seedCount).toBe(1);
+
+      const anthropicSession = createLlmAgentSession({
+        chatId: '-1006',
+        endpoint: makeLlmEndpoint('claude-a', 'anthropic-messages'),
+        maxContextEstTokens: 100_000,
+        store,
+        logger,
+      });
+      expect(anthropicSession.adapterKind).toBe('llm:anthropic-messages');
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'anthropic ok' }] }],
+        text: 'anthropic ok',
+        toolCalls: [],
+        usage,
+        forceApplied: false,
+      });
+      await anthropicSession.runTurn(makeReq(2));
+      const anthropicRow = store.loadActive()!;
+      expect(anthropicRow.adapterKind).toBe('llm:anthropic-messages');
+      expect(anthropicRow.id).toBeGreaterThan(chatRow.id);
+      expect(seedCount).toBe(2);
+      expect(JSON.stringify(anthropicCall.mock.calls[0]![0].entries)).not.toContain('vendor_flag');
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('aborts the active AbortSignal on dispose and skips post-dispose DB writes and onProcessedEventId', async () => {
     const db = createDatabase(':memory:', logger);
     try {
       runMigrations(db, logger);
       const store = createAgentSessionStore(db, '-1005');
       const session = createLlmAgentSession({
         chatId: '-1005',
-        endpoint: makeLlmEndpoint('model-a'),
+        endpoint: makeLlmEndpoint('model-a', 'anthropic-messages'),
         maxContextEstTokens: 100_000,
         store,
         logger,
       });
 
       const processedIds: number[] = [];
-      const startedTools: string[] = [];
       const makeReq = (id: number): AgentTurnRequest<CahciuaTool> => ({
         systemPrompt: 'sys',
-        tools: [makeBashTool()],
+        tools: [],
         getDelta: () => ({ pieces: [{ type: 'text', text: `msg-${id}` }], lastFedEventId: id, hasExternalContent: true }),
         envelopeText: `ENV_${id}`,
         cursorMs: 0,
@@ -221,7 +340,7 @@ describe('createLlmAgentSession', () => {
           cursorMs: 0,
         }),
         hooks: {
-          onToolStart: name => { startedTools.push(name); },
+          onToolStart: () => {},
           onSendMessageCompleted: () => {},
           checkInterrupt: () => false,
           onToolCall: () => {},
@@ -229,44 +348,45 @@ describe('createLlmAgentSession', () => {
         },
       });
 
-      mockCallLlm.mockResolvedValueOnce({
-        entries: [{ kind: 'message', role: 'assistant', parts: [{ kind: 'text', text: 'initial' }], reasoning: undefined }],
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'initial' }] }],
+        text: 'initial',
+        toolCalls: [],
         usage,
+        forceApplied: false,
       });
       await session.runTurn(makeReq(1));
       const before = store.loadActive()!;
-      const entriesBefore = await store.loadEntries(before.id);
+      const entriesBefore = store.loadEntries(before.id);
       expect(before.lastFedEventId).toBe(1);
 
-      let resolveInFlight!: (res: LlmCallResult) => void;
+      let capturedSignal: AbortSignal | undefined;
       let llmCalled!: () => void;
       const llmCalledP = new Promise<void>(r => { llmCalled = r; });
-      mockCallLlm.mockImplementationOnce(() => {
+      anthropicCall.mockImplementationOnce(params => {
+        capturedSignal = params.signal;
         llmCalled();
-        return new Promise<LlmCallResult>(r => { resolveInFlight = r; });
+        return new Promise<LlmCallResult>((_resolve, reject) => {
+          params.signal?.addEventListener('abort', () => {
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          }, { once: true });
+        });
       });
 
       const turnP = session.runTurn(makeReq(2));
       await llmCalledP;
-      await session.dispose();
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal!.aborted).toBe(false);
 
-      resolveInFlight({
-        entries: [{
-          kind: 'message',
-          role: 'assistant',
-          parts: [{ kind: 'toolCall', callId: 'b-disposed', name: 'bash', args: '{"command":"ls"}' }],
-          reasoning: undefined,
-        }],
-        usage: { ...usage, inputTokens: 999 },
-      });
+      await session.dispose();
+      expect(capturedSignal!.aborted).toBe(true);
       await turnP;
 
       expect(store.loadActive()?.lastFedEventId).toBe(1);
       expect(store.loadActive()?.lastInputTokens).toBe(100);
-      expect(await store.loadEntries(before.id)).toHaveLength(entriesBefore.length);
+      expect(store.loadEntries(before.id)).toHaveLength(entriesBefore.length);
       expect(processedIds).toEqual([1]);
-      expect(startedTools).toEqual([]);
-      expect(mockCallLlm).toHaveBeenCalledTimes(2);
+      expect(anthropicCall).toHaveBeenCalledTimes(2);
     } finally {
       db.$client.close();
     }
@@ -538,7 +658,7 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
       });
 
       const prevSession = sessionStore.create({
-        adapterKind: 'llm',
+        adapterKind: 'llm:anthropic-messages',
         modelName: 'primary',
         systemHash: '',
         providerSessionId: null,
@@ -558,9 +678,12 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
         logger,
       });
 
-      mockCallLlm.mockResolvedValueOnce({
-        entries: [{ kind: 'message', role: 'assistant', parts: [{ kind: 'text', text: 'compacted summary' }], reasoning: undefined }],
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'compacted summary' }] }],
+        text: 'compacted summary',
+        toolCalls: [],
         usage,
+        forceApplied: false,
       });
 
       const first = await maybeCompactChat({

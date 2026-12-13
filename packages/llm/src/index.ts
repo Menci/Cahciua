@@ -1,14 +1,17 @@
-export { callLlm } from './llm/call';
-export type { ForceToolChoice, LlmCallConfig, LlmCallOptions, LlmCallResult, LlmCallUsage, ToolSchema } from './llm/call';
-export { applyAnthropicCachePoints } from './llm/messages';
-export type { AnthropicCacheTagged } from './llm/messages';
-export type { ForceToolChoiceSupport, LlmEndpoint, ProviderFormat } from './llm/types';
-export { createCodec, extractAssistantText, formatToolResultText, stripReasoning } from './unified-api';
+export { callLlm, getLlmProtocol } from './protocols';
 export type {
-  ConversationEntry,
-  InputMessage,
+  ForceToolChoice,
+  ForceToolChoiceSupport,
   InputPart,
-  OutputMessage,
-  ToolCallPart,
+  LlmCallParams,
+  LlmCallResult,
+  LlmCallUsage,
+  LlmEndpoint,
+  LlmProtocol,
+  LlmProtocolCallParams,
+  NativeEntry,
+  ProviderFormat,
+  ToolCall,
   ToolResult,
-} from './unified-api';
+  ToolSchema,
+} from './types';

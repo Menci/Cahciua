@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 import { renderMarkdownString } from '@velin-dev/core-vue';
 
-import type { ActiveTaskInfo } from './background-task/types';
+import type { ActiveTaskInfo } from './background-task';
 
 const findRepoRoot = (): string => {
   let dir = dirname(fileURLToPath(import.meta.url));
@@ -26,8 +26,12 @@ const cleanVelinOutput = (raw: string): string =>
     .replace(/<!--]-->/g, '')
     .replace(/<!--v-if-->/g, '')
     .replace(/​/g, '\n')
+    .replace(/\\\n/g, '\n')
     .replace(/\\`/g, '`')
     .replace(/\\_/g, '_')
+    .replace(/\\\[/g, '[')
+    .replace(/\\#/g, '#')
+    .replace(/^\\- /gm, '- ')
     .replace(/^[^\S\n]+$/gm, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -53,6 +57,7 @@ export const renderProbeSystemPrompt = async (params: SystemPromptParams): Promi
 
 export const renderPrimaryLateBindingPrompt = async (params: {
   timeNow: string;
+  nowMs?: number;
   mustSendMessage: boolean;
   isInterrupted: boolean;
   activeBackgroundTasks: ActiveTaskInfo[];
@@ -62,6 +67,7 @@ export const renderPrimaryLateBindingPrompt = async (params: {
 
 export const renderProbeLateBindingPrompt = async (params: {
   timeNow: string;
+  nowMs?: number;
   activeBackgroundTasks: ActiveTaskInfo[];
 }): Promise<string> =>
   cleanVelinOutput((await renderMarkdownString(lateBindingTemplate, { ...params, mode: 'probe' }, basePath)).rendered);

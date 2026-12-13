@@ -1,3 +1,5 @@
+import * as v from 'valibot';
+
 import { createTool } from './create-tool';
 import type { CahciuaTool } from './types';
 
@@ -7,17 +9,12 @@ export const createReactTool = (
 ): CahciuaTool => createTool({
   name: 'react',
   description: 'Add or remove your emoji reaction on a message in the current chat. Bot accounts can only set one reaction per message; calling react again replaces the previous one.',
-  parameters: {
-    type: 'object',
-    properties: {
-      message_id: { type: 'string', description: 'The ID of an existing message.' },
-      emoji: { type: 'string', description: 'A single emoji (e.g. "👍", "❤️"). Required unless remove=true.' },
-      remove: { type: 'boolean', description: 'Set to `true` to clear your reaction on this message instead of adding one. Defaults to `false`.' },
-    },
-    required: ['message_id'],
-  },
-  execute: async input => {
-    const { message_id, emoji, remove } = input as { message_id: string; emoji?: string; remove?: boolean };
+  schema: v.object({
+    message_id: v.pipe(v.string(), v.description('The ID of an existing message.')),
+    emoji: v.optional(v.pipe(v.string(), v.description('A single emoji (e.g. "👍", "❤️"). Required unless remove=true.'))),
+    remove: v.optional(v.pipe(v.boolean(), v.description('Set to `true` to clear your reaction on this message instead of adding one. Defaults to `false`.'))),
+  }),
+  execute: async ({ message_id, emoji, remove }) => {
     if (!messageExists(message_id))
       return { content: JSON.stringify({ error: `No such message_id ${message_id} in this chat — refusing to call Telegram with an unknown id.` }), requiresFollowUp: true };
     const targetEmoji = remove ? undefined : emoji;
