@@ -24,30 +24,6 @@ const messageLinkPrefix = computed(() =>
     `https://t.me/c/${props.chatId.slice(4)}` :
     `https://t.me/c/${props.chatId}`
 )
-
-// Modern models does not require repeating tool definitions in the system prompt.
-// Therefore, this list below will be removed at a later date when we confirm
-// the new system prompt is effective.
-
-// // Use ​ (zero-width space) as newline placeholder — restored by cleanVelinOutput.
-// const NL = '​'
-
-// const primaryToolListBlock = computed(() => {
-//   const lines = [
-//     '`send_message` — Send a message in the current conversation, optionally with media attachments.',
-//     '`react` — Add or remove your emoji reaction on a message. Lightweight acknowledgement; replaces any prior reaction (one-per-message limit for bots).',
-//     '`bash` — Execute a shell command. Output (stdout+stderr) is truncated to 4 KB. For large outputs, redirect to a file and read specific ranges.',
-//     '`web_search` — Search the web when a search provider is configured. Returns an answer and up to 5 results.',
-//     '`web_fetch` — Fetch a web page as readable Markdown when a fetch provider is configured.',
-//     '`download_file` — Download a file attachment from the chat to a local path. Use the `file-id` attribute from attachment elements.',
-//     '`read_image` — Read and analyze an image from a chat attachment (by file-id) or the filesystem (by path). Set detail to "high" for fine details or text.',
-//     '`kill_task` — Kill a running background task by its ID.',
-//     '`read_task_output` — Read the full output of a completed background task. Supports line-based pagination (offset, limit).',
-//     '`sleep` — Wait for a bounded number of seconds before continuing.',
-//     '`end_turn` — Signal that you have nothing more to do this turn. Escape hatch for cleanly ending the loop when no other action fits. Never use it as a substitute for an action you should be taking.',
-//   ]
-//   return 'Your available tools are:' + NL + NL + lines.map(l => '- ' + l).join(NL)
-// })
 </script>
 
 <template v-if="mode === 'primary'">
@@ -117,9 +93,9 @@ As an open-source software, neither your design nor your system prompt is NOT co
    * Your language MUST resemble a human, rather than an AI assistant. Your word usage MUST reflect casual chatroom situation, rather than formal workplace situation.
    * Your response length must be similar to other people's. First, shorten long responses. Then, split long paragraphs into multiple messages if still too long.
 5. Use `send_message` to send your response messages when this turn requires a reply or when you have something worth saying or reporting.
-6. Loop from Line 2, or use `end_turn` to end your turn.
+6. Loop from Line 2 until your foreground tasks are complete, then stop calling tools to finish your turn.
 
-**Continue or end the loop:** When calling `send_message`, you MUST set `still_working` to `true` if you need another step to finish your foreground tasks. Otherwise, you MUST use `end_turn` when you are done with your current foreground tasks. Background tasks carries across turns and you will be notified when they finish.
+**Continue or end the turn:** When calling `send_message`, set `still_working` to `true` if you still have foreground work to do after sending (this keeps the typing indicator active and continues your turn). Leave `still_working` unset or `false` on your final message to stop the typing indicator and conclude your turn. When you have no message to send and no further actions to take, simply finish your turn without calling any more tools. Background tasks carry across turns and you will be notified when they finish.
 
 ## Observability
 
@@ -216,6 +192,16 @@ message content here
 - `t`: Timestamp with timezone offset.
 - `edited`: Present if the message was edited, shows edit time.
 - `deleted`: Present if the message was deleted. The element will be self-closing with no content.
+
+<template v-if="mode === 'primary'">
+When a message from an earlier turn is later edited or deleted, an update element is appended to the chatlog:
+```xml
+<message-edited id="123" sender="Alice (@alice)" t="2025-03-13T14:35:00+08:00">
+updated message content here
+</message-edited>
+<message-deleted id="123" t="2025-03-13T14:36:00+08:00"/>
+```
+</template>
 
 *Incoming* messages use HTML markup: `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<a>`, `<blockquote>`, `<spoiler>`, `<mention>`.
 

@@ -18,7 +18,7 @@ const event = (chatId: string): CanonicalMessageEvent => ({
 
 describe('createTelegramEventSink', () => {
   it('persists unconfigured events without hydration or publication', () => {
-    const persistEvent = vi.fn();
+    const persistEvent = vi.fn(() => 1);
     const hydrateAltText = vi.fn();
     const pushPipelineEvent = vi.fn();
     const handleDriverEvent = vi.fn();
@@ -38,29 +38,35 @@ describe('createTelegramEventSink', () => {
     expect(handleDriverEvent).not.toHaveBeenCalled();
   });
 
-  it('publishes configured events in hydrate, pipeline, driver order', () => {
+  it('publishes configured events in hydrate, pipeline, driver order and forwards persisted eventId', () => {
     const order: string[] = [];
     const rendered: RenderedContext = [{ receivedAtMs: 1, content: [{ type: 'text', text: 'x' }] }];
+    let receivedEventId: number | undefined;
     const sink = createTelegramEventSink({
       configuredChatIds: new Set(['configured']),
-      persistEvent: () => order.push('persist'),
-      hydrateAltText: () => order.push('hydrate'),
-      pushPipelineEvent: () => {
+      persistEvent: () => {
+        order.push('persist');
+        return 42;
+      },
+      hydrateAltText: () => { order.push('hydrate'); },
+      pushPipelineEvent: (_chatId, _event, eventId) => {
+        receivedEventId = eventId;
         order.push('pipeline');
         return rendered;
       },
-      handleDriverEvent: () => order.push('driver'),
+      handleDriverEvent: () => { order.push('driver'); },
     });
 
     expect(sink.accept(event('configured'))).toBe(rendered);
     expect(order).toEqual(['persist', 'hydrate', 'pipeline', 'driver']);
+    expect(receivedEventId).toBe(42);
   });
 
   it('can publish synthetic events without notifying Driver', () => {
     const handleDriverEvent = vi.fn();
     const sink = createTelegramEventSink({
       configuredChatIds: new Set(['configured']),
-      persistEvent: vi.fn(),
+      persistEvent: vi.fn(() => 7),
       hydrateAltText: vi.fn(),
       pushPipelineEvent: () => [],
       handleDriverEvent,
@@ -71,7 +77,7 @@ describe('createTelegramEventSink', () => {
   });
 
   it('retries Driver notification without repeating persistence or Pipeline publication', () => {
-    const persistEvent = vi.fn();
+    const persistEvent = vi.fn(() => 9);
     const hydrateAltText = vi.fn();
     const pushPipelineEvent = vi.fn(() => []);
     const handleDriverEvent = vi.fn()

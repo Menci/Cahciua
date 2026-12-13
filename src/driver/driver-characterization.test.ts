@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../llm/call', () => ({ callLlm: vi.fn() }));
 
 import { createDriver } from './index';
-import { createRunner } from './runner';
+import { createLlmPrimarySession, createMemoryPrimarySessionStore } from './primary';
 import { createTool } from './tools/create-tool';
 import type { ProbeResponseV2, TurnResponseV2 } from './types';
 import type { ResolvedChatConfig } from '../config/config';
@@ -31,15 +31,27 @@ const toolCallEntries = (callId: string, name: string, args = '{}'): Conversatio
   reasoning: undefined,
 }];
 
+const textEntries = (text: string): ConversationEntry[] => [{
+  kind: 'message',
+  role: 'assistant',
+  parts: [{ kind: 'text', text }],
+  reasoning: undefined,
+}];
+
 const makeChatConfig = (): ResolvedChatConfig => ({
   primary: {
+    kind: 'llm',
     model: { apiBaseUrl: 'mock', apiKey: 'key', model: 'mock-primary', apiFormat: 'openai-chat' },
   },
   systemFiles: [],
   sendTypingAction: false,
   blockedUserIds: [],
   debounce: { initialDelayMs: 1, typingExtendMs: 1, maxDelayMs: 50 },
-  compaction: { maxContextEstTokens: 200000, workingWindowEstTokens: 8000 },
+  compaction: {
+    model: { apiBaseUrl: 'mock', apiKey: 'key', model: 'mock-compact', apiFormat: 'openai-chat' },
+    maxContextEstTokens: 200000,
+    workingWindowEstTokens: 8000,
+  },
   probe: {
     model: { apiBaseUrl: 'mock', apiKey: 'key', model: 'mock-probe', apiFormat: 'openai-chat' },
   },
@@ -116,8 +128,8 @@ beforeEach(() => {
   mockCallLlm.mockReset();
 });
 
-afterEach(() => {
-  for (const driver of activeDrivers) driver.stop();
+afterEach(async () => {
+  await Promise.all(activeDrivers.map(driver => driver.stop()));
   activeDrivers.length = 0;
 });
 
@@ -125,12 +137,7 @@ describe('Driver probe gate characterization', () => {
   const failClosedCases: { name: string; entries: ConversationEntry[] }[] = [
     {
       name: 'no decide call',
-      entries: [{
-        kind: 'message',
-        role: 'assistant',
-        parts: [{ kind: 'text', text: 'I would answer.' }],
-        reasoning: undefined,
-      }],
+      entries: textEntries('I would answer.'),
     },
     {
       name: 'invalid decide arguments',
@@ -226,7 +233,7 @@ describe('Driver probe gate characterization', () => {
     expect(persistedProbes).toHaveLength(1);
   });
 
-  it('wakes primary on decide="any" with typing and forced any-tool choice without requiring send_message', async () => {
+  it('wakes primary on decide="any" with typing and unforced tool loop without requiring send_message', async () => {
     const persistedProbes: ProbeResponseV2[] = [];
     const persistedTurns: TurnResponseV2[] = [];
     const sendTypingAction = vi.fn(async () => {});
@@ -265,7 +272,7 @@ describe('Driver probe gate characterization', () => {
         };
       }
       return {
-        entries: toolCallEntries('end-1', 'end_turn', '{}'),
+        entries: textEntries('Moderation settled; staying silent.'),
         usage: makeUsage(22, 4),
       };
     });
@@ -290,7 +297,7 @@ describe('Driver probe gate characterization', () => {
 
     driver.handleEvent('-100777', buildExternalContext());
 
-    // 1 probe + 2 primary steps (ban_spammer -> end_turn), and NO forced send_message fallback.
+    // 1 probe + 2 primary steps (ban_spammer -> silent completion).
     await vi.waitFor(() => expect(persistedTurns).toHaveLength(2), { timeout: 2000 });
     await new Promise<void>(resolve => setTimeout(resolve, 50));
 
@@ -298,12 +305,12 @@ describe('Driver probe gate characterization', () => {
     expect(persistedProbes[0]).toMatchObject({ isActivated: true });
     expect(sendTypingAction).toHaveBeenCalledWith('-100777');
     expect(banSpammer).toHaveBeenCalledExactlyOnceWith('-100777', 1);
-    expect(mockCallLlm.mock.calls[1]![0].forceToolChoice).toBe('any');
-    expect(mockCallLlm.mock.calls[2]![0].forceToolChoice).toBe('any');
+    expect(mockCallLlm.mock.calls[1]![0].forceToolChoice).toBeUndefined();
+    expect(mockCallLlm.mock.calls[2]![0].forceToolChoice).toBeUndefined();
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
-  it('preserves decide="any" across a cooperative interruption so continuation still omits forced send_message', async () => {
+  it('preserves decide="any" across a cooperative interruption so continuation skips probe', async () => {
     const persistedProbes: ProbeResponseV2[] = [];
     const persistedTurns: TurnResponseV2[] = [];
     const sendMessage = vi.fn(async () => ({ messageId: 1, date: 0 }));
@@ -332,7 +339,7 @@ describe('Driver probe gate characterization', () => {
       }
       await new Promise<void>(resolve => setTimeout(resolve, 5));
       return {
-        entries: toolCallEntries('end-after-int', 'end_turn', '{}'),
+        entries: textEntries('Done reacting; nothing else to say.'),
         usage: makeUsage(18, 4),
       };
     });
@@ -357,7 +364,7 @@ describe('Driver probe gate characterization', () => {
 
     driver.handleEvent('-100778', buildExternalContext(1000));
 
-    // 1 initial probe + step 1 (react, interrupted) + continuation step 1 (end_turn,probe skipped) = 3 LLM calls, 0 fallback.
+    // 1 initial probe + step 1 (react, interrupted) + continuation step 1 (plain text, probe skipped) = 3 LLM calls.
     await vi.waitFor(() => expect(persistedTurns).toHaveLength(2), { timeout: 2000 });
     await new Promise<void>(resolve => setTimeout(resolve, 60));
 
@@ -371,12 +378,7 @@ describe('Driver probe gate characterization', () => {
     async support => {
       const persistedProbes: ProbeResponseV2[] = [];
       const persistedTurns: TurnResponseV2[] = [];
-      const plainText: ConversationEntry[] = [{
-        kind: 'message',
-        role: 'assistant',
-        parts: [{ kind: 'text', text: 'No need to reply here.' }],
-        reasoning: undefined,
-      }];
+      const plainText = textEntries('No need to reply here.');
       mockCallLlm.mockResolvedValue({ entries: plainText, usage: makeUsage(8, 3), forceApplied: false });
 
       const base = makeChatConfig();
@@ -426,20 +428,7 @@ describe('Driver probe gate characterization', () => {
   );
 });
 
-describe('Runner persistence and force-tool characterization', () => {
-  const createTestRunner = () => createRunner({
-    apiBaseUrl: 'mock',
-    apiKey: 'key',
-    model: 'mock-primary',
-    apiFormat: 'openai-chat',
-  });
-
-  const initialEntries: ConversationEntry[] = [{
-    kind: 'message',
-    role: 'user',
-    parts: [{ kind: 'text', text: 'continue' }],
-  }];
-
+describe('Stateful LLM primary persistence and interrupt ordering', () => {
   it('checks a cooperative interrupt only after the completed step is persisted', async () => {
     const order: string[] = [];
     let resolvePersistence!: () => void;
@@ -457,11 +446,7 @@ describe('Runner persistence and force-tool characterization', () => {
     const usage = makeUsage(8, 3);
     mockCallLlm.mockResolvedValue({ entries: modelEntries, usage });
 
-    const onStepComplete = vi.fn(async (
-      _stepEntries: ConversationEntry[],
-      _usage: LlmCallUsage,
-      _requestedAtMs: number,
-    ) => {
+    const persistTurnResponse = vi.fn(async (_tr: TurnResponseV2) => {
       order.push('persist:start');
       await persistence;
       order.push('persist:end');
@@ -471,18 +456,38 @@ describe('Runner persistence and force-tool characterization', () => {
       return true;
     });
 
-    const runPromise = createTestRunner().runStepLoop({
+    const session = createLlmPrimarySession({
       chatId: 'interrupt-order',
-      entries: initialEntries,
-      system: 'system',
-      tools: [continuationTool],
-      maxSteps: 2,
-      onStepComplete,
-      checkInterrupt,
-      log: logger,
+      endpoint: { apiBaseUrl: 'mock', apiKey: 'key', model: 'mock-primary', apiFormat: 'openai-chat' },
+      maxContextEstTokens: 200000,
+      store: createMemoryPrimarySessionStore(),
+      logger,
     });
 
-    await vi.waitFor(() => expect(onStepComplete).toHaveBeenCalledTimes(1));
+    const runPromise = session.runTurn({
+      systemPrompt: 'system',
+      tools: [continuationTool],
+      delta: {
+        pieces: [{ type: 'text', text: '<message id="1" sender="Alice" t="t">continue</message>' }],
+        watermark: { lastFedEventId: 1, lastFedEventMs: 1000 },
+        hasExternalContent: true,
+      },
+      envelopeText: 'Current time: now',
+      compactionCursorMs: 0,
+      getSeedContext: async () => ({
+        rc: buildExternalContext(1000),
+        turnResponses: [],
+        watermark: { lastFedEventId: 1, lastFedEventMs: 1000 },
+        compactionCursorMs: 0,
+      }),
+      hooks: {
+        checkInterrupt,
+        persistTurnResponse,
+        onProcessedAt: () => {},
+      },
+    });
+
+    await vi.waitFor(() => expect(persistTurnResponse).toHaveBeenCalledTimes(1));
     expect(order).toEqual(['tool', 'persist:start']);
     expect(checkInterrupt).not.toHaveBeenCalled();
 
@@ -492,7 +497,7 @@ describe('Runner persistence and force-tool characterization', () => {
     expect(order).toEqual(['tool', 'persist:start', 'persist:end', 'interrupt']);
     expect(checkInterrupt).toHaveBeenCalledTimes(1);
     expect(mockCallLlm).toHaveBeenCalledTimes(1);
-    expect(onStepComplete.mock.calls[0]![0]).toEqual([
+    expect(persistTurnResponse.mock.calls[0]![0].entries).toEqual([
       ...modelEntries,
       {
         kind: 'toolResult',
@@ -501,150 +506,5 @@ describe('Runner persistence and force-tool characterization', () => {
         requiresFollowUp: true,
       },
     ]);
-  });
-
-  it('retries a named force-tool choice without executing or persisting rejected attempts', async () => {
-    const rejectedExecute = vi.fn(() => ({ content: 'ended', requiresFollowUp: false }));
-    const sendExecute = vi.fn(() => ({ content: 'sent', requiresFollowUp: false }));
-    const rejectedTool = createTool({
-      name: 'end_turn',
-      description: 'Test tool.',
-      parameters: { type: 'object', properties: {} },
-      execute: rejectedExecute,
-    });
-    const sendTool = createTool({
-      name: 'send_message',
-      description: 'Test tool.',
-      parameters: { type: 'object', properties: {} },
-      execute: sendExecute,
-    });
-    const rejectedEntries = toolCallEntries('rejected-1', 'end_turn');
-    const acceptedEntries = toolCallEntries('accepted-1', 'send_message');
-    mockCallLlm
-      .mockResolvedValueOnce({ entries: rejectedEntries, usage: makeUsage(1, 2, 3, 4) })
-      .mockResolvedValueOnce({ entries: acceptedEntries, usage: makeUsage(10, 20, 30, 40) });
-    const onStepComplete = vi.fn(async (
-      _stepEntries: ConversationEntry[],
-      _usage: LlmCallUsage,
-      _requestedAtMs: number,
-    ) => {});
-    const checkInterrupt = vi.fn(() => false);
-
-    await createTestRunner().runStepLoop({
-      chatId: 'named-force-tool',
-      entries: initialEntries,
-      system: 'system',
-      tools: [rejectedTool, sendTool],
-      maxSteps: 1,
-      forceToolChoice: { name: 'send_message' },
-      onStepComplete,
-      checkInterrupt,
-      log: logger,
-    });
-
-    expect(mockCallLlm).toHaveBeenCalledTimes(2);
-    expect(mockCallLlm.mock.calls.map(call => call[0].forceToolChoice)).toEqual([
-      { name: 'send_message' },
-      { name: 'send_message' },
-    ]);
-    expect(mockCallLlm.mock.calls.map(call => call[1])).toEqual([
-      initialEntries,
-      initialEntries,
-    ]);
-    expect(rejectedExecute).not.toHaveBeenCalled();
-    expect(sendExecute).toHaveBeenCalledTimes(1);
-    expect(onStepComplete).toHaveBeenCalledTimes(1);
-    expect(onStepComplete.mock.calls[0]![0]).toEqual([
-      ...acceptedEntries,
-      {
-        kind: 'toolResult',
-        callId: 'accepted-1',
-        payload: 'sent',
-        requiresFollowUp: false,
-      },
-    ]);
-    expect(onStepComplete.mock.calls[0]![1]).toEqual(makeUsage(11, 22, 33, 44));
-    expect(checkInterrupt).not.toHaveBeenCalled();
-  });
-
-  it('fails without executing or persisting after force-tool retries are exhausted', async () => {
-    const rejectedExecute = vi.fn((_input: unknown) => ({ content: 'wrong tool', requiresFollowUp: false }));
-    const sendExecute = vi.fn(() => ({ content: 'sent', requiresFollowUp: false }));
-    const rejectedTool = createTool({
-      name: 'end_turn',
-      description: 'Test tool.',
-      parameters: {
-        type: 'object',
-        properties: { attempt: { type: 'number' } },
-        required: ['attempt'],
-      },
-      execute: rejectedExecute,
-    });
-    const sendTool = createTool({
-      name: 'send_message',
-      description: 'Test tool.',
-      parameters: { type: 'object', properties: {} },
-      execute: sendExecute,
-    });
-    let attempt = 0;
-    mockCallLlm.mockImplementation(async () => {
-      attempt++;
-      return {
-        entries: toolCallEntries(`rejected-${attempt}`, 'end_turn', JSON.stringify({ attempt })),
-        usage: makeUsage(1, 1, 1, 1),
-      };
-    });
-    const onStepComplete = vi.fn(async (
-      _stepEntries: ConversationEntry[],
-      _usage: LlmCallUsage,
-      _requestedAtMs: number,
-    ) => {});
-
-    await expect(createTestRunner().runStepLoop({
-      chatId: 'exhausted-force-tool',
-      entries: initialEntries,
-      system: 'system',
-      tools: [rejectedTool, sendTool],
-      maxSteps: 1,
-      forceToolChoice: { name: 'send_message' },
-      onStepComplete,
-      checkInterrupt: () => false,
-      log: logger,
-    })).rejects.toThrow('did not satisfy forced tool choice');
-
-    expect(mockCallLlm).toHaveBeenCalledTimes(4);
-    expect(rejectedExecute).not.toHaveBeenCalled();
-    expect(sendExecute).not.toHaveBeenCalled();
-    expect(onStepComplete).not.toHaveBeenCalled();
-  });
-
-  it('skips force-tool retry enforcement when callLlm reports forceApplied=false', async () => {
-    const plainText: ConversationEntry[] = [{
-      kind: 'message',
-      role: 'assistant',
-      parts: [{ kind: 'text', text: 'unforced reply' }],
-      reasoning: undefined,
-    }];
-    mockCallLlm.mockResolvedValue({
-      entries: plainText,
-      usage: makeUsage(4, 6),
-      forceApplied: false,
-    });
-    const onStepComplete = vi.fn(async () => {});
-
-    await createTestRunner().runStepLoop({
-      chatId: 'unforced-model',
-      entries: initialEntries,
-      system: 'system',
-      tools: [],
-      maxSteps: 1,
-      forceToolChoice: 'any',
-      onStepComplete,
-      checkInterrupt: () => false,
-      log: logger,
-    });
-
-    expect(mockCallLlm).toHaveBeenCalledTimes(1);
-    expect(onStepComplete).toHaveBeenCalledTimes(1);
   });
 });

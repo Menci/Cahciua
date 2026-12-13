@@ -202,3 +202,29 @@ export const backgroundTasks = sqliteTable('background_tasks', {
   index('background_tasks_session_idx').on(table.sessionId),
   index('background_tasks_completed_idx').on(table.completed),
 ]);
+
+export const primarySessions = sqliteTable('primary_sessions', {
+  chatId: text('chat_id').primaryKey(),
+  generation: integer('generation').notNull().default(1),
+  adapterKind: text('adapter_kind').notNull(),
+  modelName: text('model_name').notNull().default(''),
+  systemHash: text('system_hash').notNull().default(''),
+  providerSessionId: text('provider_session_id'),
+  compactionCursorMs: integer('compaction_cursor_ms'),
+  lastFedEventId: integer('last_fed_event_id').notNull().default(0),
+  lastFedEventMs: integer('last_fed_event_ms').notNull().default(0),
+  needsSeed: integer('needs_seed', { mode: 'boolean' }).notNull().default(true),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+export const primarySessionEntries = sqliteTable('primary_session_entries', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: text('chat_id').notNull(),
+  generation: integer('generation').notNull(),
+  seq: integer('seq').notNull(),
+  modelName: text('model_name').notNull().default(''),
+  entry: text('entry').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, table => [
+  index('primary_session_entries_chat_gen_seq_idx').on(table.chatId, table.generation, table.seq),
+]);

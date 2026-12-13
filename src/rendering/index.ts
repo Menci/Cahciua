@@ -4,18 +4,20 @@ import type { RenderParams, RenderedContentPiece, RenderedContext, RenderedConte
 import type { CanonicalAttachment, CanonicalForwardInfo, CanonicalUser, ContentNode } from '../adaptation/types';
 import type { ICMessage, ICRuntimeEvent, ICSystemEvent, IntermediateContext } from '../projection/types';
 
+export { renderPrimaryDelta } from './primary-delta';
+export type { PrimaryDeltaResult, PrimaryWatermark, SequencedPipelineEvent } from './primary-delta';
 export type { RenderParams, RenderedContentPiece, RenderedContext, RenderedContextSegment } from './types';
 
 // --- Helpers ---
 
-const escapeXml = (text: string): string =>
+export const escapeXml = (text: string): string =>
   text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
-const formatSender = (user: CanonicalUser, contactNames?: Map<string, string>): string => {
+export const formatSender = (user: CanonicalUser, contactNames?: Map<string, string>): string => {
   const contactName = contactNames?.get(user.id);
   const displayName = contactName ?? (user.displayName !== '' ? user.displayName : (user.username ?? user.id));
   if (user.username && user.username !== displayName) return `${displayName} (@${user.username})`;
@@ -31,7 +33,7 @@ const formatForwardOrigin = (info: CanonicalForwardInfo, contactNames?: Map<stri
 
 const pad2 = (n: number): string => String(n).padStart(2, '0');
 
-const formatTimestamp = (epochSec: number, utcOffsetMin: number): string => {
+export const formatTimestamp = (epochSec: number, utcOffsetMin: number): string => {
   // Shift to local time by adding offset, then read UTC accessors
   const d = new Date((epochSec + utcOffsetMin * 60) * 1000);
   const date = `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
@@ -82,7 +84,7 @@ const renderContentNode = (node: ContentNode): string => {
   }
 };
 
-const renderContent = (nodes: ContentNode[]): string =>
+export const renderContent = (nodes: ContentNode[]): string =>
   nodes.map(renderContentNode).join('');
 
 const REPLY_PREVIEW_MAX_CHARS = 100;
@@ -103,7 +105,7 @@ const truncateXml = (xml: string, maxLen: number): string => {
 
 // --- Attachment → XML ---
 
-const renderAttachment = (att: CanonicalAttachment, messageId: string, index: number): string => {
+export const renderAttachment = (att: CanonicalAttachment, messageId: string, index: number): string => {
   const attrs: string[] = [`type="${att.type}"`];
   if (att.mimeType) attrs.push(`mime="${escapeXml(att.mimeType)}"`);
   if (att.fileName) attrs.push(`name="${escapeXml(att.fileName)}"`);
@@ -127,7 +129,7 @@ const hasMention = (nodes: ContentNode[], userId: string): boolean =>
 
 // --- ICNode → content pieces ---
 
-const renderMessage = (msg: ICMessage, params: RenderParams): { content: RenderedContentPiece[]; senderId?: string; isMyself: boolean; isSelfSent: boolean; mentionsMe: boolean; repliesToMe: boolean } => {
+export const renderMessage = (msg: ICMessage, params: RenderParams): { content: RenderedContentPiece[]; senderId?: string; isMyself: boolean; isSelfSent: boolean; mentionsMe: boolean; repliesToMe: boolean } => {
   const isMyself = !!(params.botUserId && msg.sender?.id === params.botUserId);
   const isSelfSent = !!msg.isSelfSent;
   const isBlocked = !!(msg.sender?.id && params.blockedUserIds?.has(msg.sender.id));
@@ -209,7 +211,7 @@ const renderMessage = (msg: ICMessage, params: RenderParams): { content: Rendere
   return { content: pieces, senderId: msg.sender?.id, isMyself, isSelfSent, mentionsMe, repliesToMe };
 };
 
-const renderSystemEvent = (event: ICSystemEvent, contactNames?: Map<string, string>): string => {
+export const renderSystemEvent = (event: ICSystemEvent, contactNames?: Map<string, string>): string => {
   const t = formatTimestamp(event.timestampSec, event.utcOffsetMin);
   const actorAttr = 'actor' in event && event.actor ? ` actor="${escapeXml(formatSender(event.actor, contactNames))}"` : '';
 
@@ -252,7 +254,7 @@ const renderSystemEvent = (event: ICSystemEvent, contactNames?: Map<string, stri
 
 // --- RuntimeEvent → XML ---
 
-const renderRuntimeEvent = (event: ICRuntimeEvent): string => {
+export const renderRuntimeEvent = (event: ICRuntimeEvent): string => {
   const t = formatTimestamp(event.timestampSec, event.utcOffsetMin);
   const attrs = [
     `type="${event.kind}"`,

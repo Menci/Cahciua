@@ -10,6 +10,7 @@ vi.mock('../llm/call', async importOriginal => {
 });
 
 import { createDriver } from './index';
+import { createMemoryPrimarySessionStore } from './primary';
 import type { TurnResponseV2 } from './types';
 import type { ResolvedChatConfig } from '../config/config';
 import { callLlm } from '../llm/call';
@@ -21,18 +22,25 @@ const logger = useLogger('probe-vs-primary-test');
 
 const mockCallLlm = vi.mocked(callLlm);
 
-const makeChatConfig = (primarySupport?: 'none'): ResolvedChatConfig => ({
+const makeChatConfig = (): ResolvedChatConfig => ({
   primary: {
+    kind: 'llm',
     model: {
-      apiBaseUrl: 'mock', apiKey: 'k', model: 'mock-primary', apiFormat: 'openai-chat',
-      ...(primarySupport ? { forceToolChoiceSupport: primarySupport } : {}),
+      apiBaseUrl: 'mock',
+      apiKey: 'k',
+      model: 'mock-primary',
+      apiFormat: 'openai-chat',
     },
   },
   systemFiles: [],
   sendTypingAction: false,
   blockedUserIds: [],
   debounce: { initialDelayMs: 1, typingExtendMs: 1, maxDelayMs: 50 },
-  compaction: { maxContextEstTokens: 200000, workingWindowEstTokens: 8000 },
+  compaction: {
+    model: { apiBaseUrl: 'mock', apiKey: 'k', model: 'mock-compact', apiFormat: 'openai-chat' },
+    maxContextEstTokens: 200000,
+    workingWindowEstTokens: 8000,
+  },
   probe: {
     model: { apiBaseUrl: 'mock', apiKey: 'k', model: 'mock-probe', apiFormat: 'openai-chat' },
   },
@@ -128,8 +136,6 @@ describe('probe vs primary view of bot\'s own messages', () => {
         }];
         return { entries: out, usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 } };
       }
-      // primary: returns a send_message tool call so the runner accepts and
-      // exits (send_message defaults to still_working=false, so there is no follow-up).
       const out: ConversationEntry[] = [{
         kind: 'message',
         role: 'assistant',
@@ -182,7 +188,6 @@ describe('probe vs primary view of bot\'s own messages', () => {
 
     driver.handleEvent('-100123', buildRC());
 
-    // Wait for the debounce + probe + primary to play out.
     await vi.waitFor(() => expect(mockCallLlm).toHaveBeenCalledTimes(2), { timeout: 1000, interval: 10 });
 
     const calls = mockCallLlm.mock.calls;
@@ -203,16 +208,12 @@ describe('probe vs primary view of bot\'s own messages', () => {
     // Probe sees non-send-message tool calls as <tool-call> XML elements.
     expect(probeUserText).toContain('<tool-call name="bash"');
     expect(probeUserText).toContain('Mon Jan  1 00:00:02 UTC 2025');
-    // send_message is NOT rendered as <tool-call> — it's already in the chat as <message>.
     expect(probeUserText).not.toContain('<tool-call name="send_message"');
 
     // Primary does NOT see the bot's outgoing message as user-side XML.
-    // (`hi alice` is the bot's sent content — present in probe RC, absent in primary RC.)
     expect(primaryUserText).not.toContain('hi alice');
     expect(primaryUserText).toContain('hello bot');
     expect(primaryUserText).toContain('how are you?');
-    // Primary doesn't see the rendered bash tool-call output either — that's a probe-only synthesis.
-    // (Late-binding mentions the `<tool-call>` markup by name, so we assert on the unique result string.)
     expect(primaryUserText).not.toContain('Mon Jan  1 00:00:02 UTC 2025');
 
     // Primary DOES see the assistant's send_message tool call (real assistant entry).
@@ -220,28 +221,24 @@ describe('probe vs primary view of bot\'s own messages', () => {
     expect(primaryAssistantToolCalls).toContain('send_message');
     expect(primaryAssistantToolCalls).toContain('bash');
 
-    // Primary's late-binding carries the probe's reason, without asserting how
-    // the template phrases the surrounding text.
+    // Primary's per-turn envelope carries the probe's reason and never sets forceToolChoice.
     expect(primaryUserText).toContain('Plausible: (a) react 👀');
+    expect(primaryCall![0]!.forceToolChoice).toBeUndefined();
 
-    // Probe sees no real assistant tool calls in its context — all TRs are
-    // stripped; the only tool-call signal is the <tool-call> XML in user text.
+    // Probe sees no real assistant tool calls in its context.
     const probeAssistantToolCalls = collectAssistantToolCallNames(probeCall![1]);
     expect(probeAssistantToolCalls).toEqual([]);
 
-    driver.stop();
+    await driver.stop();
   });
 
-  it('runs a forced send_message fallback when primary ends loop with end_turn but no send_message', async () => {
+  it('never forces primary tool_choice or fallback when primary finishes silently with plain text, and retains the turn in stateful history', async () => {
     mockCallLlm.mockReset();
 
-    // Track which primary call this is — first call returns end_turn (no
-    // send_message), fallback call must be invoked with forceToolChoice
-    // pointing to send_message.
+    const store = createMemoryPrimarySessionStore();
     let primaryCallCount = 0;
-    let fallbackCall: typeof mockCallLlm.mock.calls[0] | undefined;
 
-    mockCallLlm.mockImplementation(async (config, _entries) => {
+    mockCallLlm.mockImplementation(async config => {
       if (config.model === 'mock-probe') {
         return {
           entries: [{
@@ -254,34 +251,18 @@ describe('probe vs primary view of bot\'s own messages', () => {
           usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
         };
       }
-      // primary
       primaryCallCount++;
-      if (primaryCallCount === 1) {
-        // First primary call: end_turn alone (no send_message).
-        return {
-          entries: [{
-            kind: 'message', role: 'assistant', reasoning: undefined,
-            parts: [{ kind: 'toolCall', callId: 'pr1', name: 'end_turn', args: '{}' }],
-          }],
-          usage: { inputTokens: 20, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
-        };
-      }
-      // Second primary call (the fallback): send_message.
-      fallbackCall = mockCallLlm.mock.calls[mockCallLlm.mock.calls.length - 1];
       return {
         entries: [{
           kind: 'message', role: 'assistant', reasoning: undefined,
-          parts: [{
-            kind: 'toolCall', callId: 'pr2', name: 'send_message',
-            args: JSON.stringify({ text: 'forced fallback message' }),
-          }],
+          parts: [{ kind: 'text', text: 'Decided not to chime in after all.' }],
         }],
         usage: { inputTokens: 20, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
       };
     });
 
     const persistedTRs: TurnResponseV2[] = [];
-    const sendMessageCalls: { text: string }[] = [];
+    const sendMessageCalls: unknown[] = [];
 
     const driver = createDriver(
       { chatIds: ['-100124'], resolveChatConfig: () => makeChatConfig() },
@@ -290,7 +271,7 @@ describe('probe vs primary view of bot\'s own messages', () => {
         persistTurnResponse: async (_, tr) => { persistedTRs.push(tr); },
         persistProbeResponse: async () => {},
         loadLastActivatedProbe: async () => null,
-        sendMessage: async (_chatId, text) => { sendMessageCalls.push({ text }); return { messageId: 999, date: 0 }; },
+        sendMessage: async (_chatId, text) => { sendMessageCalls.push(text); return { messageId: 999, date: 0 }; },
         banSpammer: async () => ({ status: 'rejected' as const, reason: 'unknown_message' as const }),
         setMessageReaction: async () => {},
         sendTypingAction: async () => {},
@@ -306,6 +287,7 @@ describe('probe vs primary view of bot\'s own messages', () => {
         downloadMessageMedia: async () => undefined,
         readOldMessages: () => '',
         resolveModel: () => ({ apiBaseUrl: 'mock', apiKey: 'k', model: 'mock', apiFormat: 'openai-chat' }),
+        primarySessionStore: store,
         backgroundTask: {
           startTask: () => 0,
           killTask: () => ({ ok: true }),
@@ -318,92 +300,25 @@ describe('probe vs primary view of bot\'s own messages', () => {
 
     driver.handleEvent('-100124', buildRC());
 
-    // 1 probe + 1 primary (end_turn) + 1 fallback (send_message) = 3
-    await vi.waitFor(() => expect(mockCallLlm).toHaveBeenCalledTimes(3), { timeout: 1000, interval: 10 });
-
-    expect(primaryCallCount).toBe(2);
-    expect(fallbackCall).toBeDefined();
-    // Fallback call's config carries the specific tool_choice constraint and is
-    // flagged as the last-resort call, which is what lets a
-    // `reasoningDisabledOnly` model trade reasoning for a message.
-    expect(fallbackCall![0]!.forceToolChoice).toEqual({ name: 'send_message' });
-    expect(fallbackCall![0]!.needsForcedOutput).toBe(true);
-    // Actual TG send happened once (the fallback message).
-    expect(sendMessageCalls).toEqual([{ text: 'forced fallback message' }]);
-
-    driver.stop();
-  });
-
-  it('skips the forced fallback when the model cannot force a tool at all', async () => {
-    mockCallLlm.mockReset();
-
-    let primaryCallCount = 0;
-    mockCallLlm.mockImplementation(async config => {
-      if (config.model === 'mock-probe') {
-        return {
-          entries: [{
-            kind: 'message', role: 'assistant', reasoning: undefined,
-            parts: [{ kind: 'toolCall', callId: 'p1', name: 'decide', args: JSON.stringify({ should_act: 'send_message', reason: 'addressed' }) }],
-          }],
-          usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
-          forceApplied: true,
-        };
-      }
-      primaryCallCount++;
-      return {
-        entries: [{
-          kind: 'message', role: 'assistant', reasoning: undefined,
-          parts: [{ kind: 'toolCall', callId: 'pr1', name: 'end_turn', args: '{}' }],
-        }],
-        usage: { inputTokens: 20, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
-        forceApplied: false,
-      };
-    });
-
-    const sendMessageCalls: unknown[] = [];
-    const driver = createDriver(
-      { chatIds: ['-100125'], resolveChatConfig: () => makeChatConfig('none') },
-      {
-        loadTurnResponses: async () => [],
-        persistTurnResponse: async () => {},
-        persistProbeResponse: async () => {},
-        loadLastActivatedProbe: async () => null,
-        sendTypingAction: async () => {},
-        setMessageReaction: async () => {},
-        onDebounceStateChange: () => {},
-        sendMessage: async (_chatId: string, text: string) => {
-          sendMessageCalls.push({ text });
-          return { messageId: 1, date: 1 };
-        },
-        banSpammer: async () => ({ status: 'rejected', reason: 'unknown_message' }),
-        loadCompaction: () => null,
-        loadLastProbeTime: () => 0,
-        persistCompaction: () => {},
-        setCompactCursor: () => buildRC(),
-        getChatTitle: () => 'g',
-        messageExists: () => true,
-        downloadMessageMedia: async () => undefined,
-        readOldMessages: () => '',
-        resolveModel: () => ({ apiBaseUrl: 'mock', apiKey: 'k', model: 'mock', apiFormat: 'openai-chat' }),
-        runtimeConfig: { shell: ['/bin/bash', '-c'], writeFile: ['cat'], readFile: ['cat'], writeFileSizeLimit: 1024, readFileSizeLimit: 1024 },
-        loadMessageAttachments: () => undefined,
-        backgroundTask: {
-          startTask: () => 0,
-          killTask: () => ({ ok: true }),
-          getActiveTasks: () => [],
-          readTaskOutput: async () => ({ content: '', totalLines: 0, truncated: false }),
-        },
-        logger,
-      },
-    );
-
-    driver.handleEvent('-100125', buildRC());
-
-    await vi.waitFor(() => expect(mockCallLlm).toHaveBeenCalledTimes(2), { timeout: 1000, interval: 10 });
+    await vi.waitFor(() => expect(persistedTRs).toHaveLength(1), { timeout: 1000, interval: 10 });
     await new Promise(resolve => setTimeout(resolve, 60));
+
     expect(primaryCallCount).toBe(1);
-    expect(mockCallLlm.mock.calls[1]![0]!.forceToolChoiceSupport).toBe('none');
+    expect(mockCallLlm).toHaveBeenCalledTimes(2);
+    expect(mockCallLlm.mock.calls[1]![0]!.forceToolChoice).toBeUndefined();
+    expect(mockCallLlm.mock.calls[1]![0]!.needsForcedOutput).toBeUndefined();
     expect(sendMessageCalls).toEqual([]);
-    driver.stop();
+
+    // The silent turn and its per-turn envelope remain stored in the primary session ledger.
+    const session = store.loadSession('-100124');
+    expect(session).not.toBeNull();
+    expect(session!.needsSeed).toBe(false);
+    const entries = await store.loadEntries('-100124', session!.generation);
+    expect(entries.some(row =>
+      row.entry.kind === 'message'
+      && row.entry.role === 'assistant'
+      && row.entry.parts.some(p => p.kind === 'text' && p.text.includes('Decided not to chime in')))).toBe(true);
+
+    await driver.stop();
   });
 });

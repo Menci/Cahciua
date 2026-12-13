@@ -4,7 +4,6 @@ export { createBashTool } from './bash';
 export { createDecideTool, extractDecideResult } from './decide';
 export type { DecideAction, DecideArgs } from './decide';
 export { createDownloadFileTool } from './download-file';
-export { createEndTurnTool } from './end-turn';
 export { executeToolCall, extractToolCalls } from './execution';
 export { createKillTaskTool } from './kill-task';
 export { createReactTool } from './react';

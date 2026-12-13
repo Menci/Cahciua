@@ -32,7 +32,7 @@ export interface DriverConfig {
 export interface CompactionConfig {
   maxContextEstTokens: number;
   workingWindowEstTokens: number;
-  model?: LlmEndpoint;
+  model: LlmEndpoint;
 }
 
 export interface DebounceConfig {

@@ -29,6 +29,46 @@ const LlmEndpointSchema = v.pipe(
     'anthropicBetas requires apiFormat="anthropic-messages"'),
 );
 
+export type AcpProviderKind = 'agy';
+
+const AcpEndpointSchema = v.object({
+  provider: v.picklist(['agy']),
+  model: v.optional(v.pipe(v.string(), v.minLength(1))),
+  thoughtLevel: v.optional(v.pipe(v.string(), v.minLength(1))),
+  command: v.optional(v.pipe(v.string(), v.minLength(1)), 'agy'),
+  args: v.optional(v.array(v.string()), []),
+  workspaceDir: v.optional(v.pipe(v.string(), v.minLength(1)), './data/acp-workspace'),
+  turnTimeoutSec: v.optional(v.pipe(v.number(), v.minValue(1)), 300),
+  processPerSession: v.optional(v.boolean(), false),
+});
+
+export interface AcpEndpoint {
+  name: string;
+  provider: AcpProviderKind;
+  model?: string;
+  thoughtLevel?: string;
+  command: string;
+  args: string[];
+  workspaceDir: string;
+  turnTimeoutSec: number;
+  processPerSession: boolean;
+}
+
+export type PrimaryBackendConfig =
+  | { kind: 'llm'; model: LlmEndpoint }
+  | { kind: 'acp'; acp: AcpEndpoint };
+
+const PrimaryTargetSchema = v.pipe(
+  v.object({
+    model: v.optional(v.pipe(v.string(), v.minLength(1))),
+    acp: v.optional(v.pipe(v.string(), v.minLength(1))),
+  }),
+  v.check(
+    primary => !(primary.model !== undefined && primary.acp !== undefined),
+    'primary cannot specify both "model" and "acp"',
+  ),
+);
+
 // --- Runtime config schema (top-level, global) ---
 
 const DEFAULT_FILE_SIZE_LIMIT = 20 * 1024 * 1024; // 20 MB
@@ -44,9 +84,7 @@ const RuntimeSchema = v.object({
 // --- Chat-level config schemas ---
 
 const ChatConfigSchema = v.object({
-  primary: v.optional(v.object({
-    model: v.optional(v.string(), 'primary'),
-  }), {}),
+  primary: v.optional(PrimaryTargetSchema, {}),
   systemFiles: v.optional(v.array(v.string()), []),
   sendTypingAction: v.optional(v.boolean(), true),
   blockedUserIds: v.optional(v.array(v.string()), []),
@@ -100,9 +138,7 @@ const ChatConfigSchema = v.object({
 
 // Per-chat overrides: all fields optional, no defaults
 const ChatOverrideSchema = v.optional(v.partial(v.object({
-  primary: v.partial(v.object({
-    model: v.pipe(v.string(), v.minLength(1)),
-  })),
+  primary: PrimaryTargetSchema,
   systemFiles: v.array(v.string()),
   sendTypingAction: v.boolean(),
   blockedUserIds: v.array(v.string()),
@@ -161,6 +197,7 @@ const BackgroundTasksSchema = v.optional(v.object({
 
 const ConfigSchema = v.object({
   models: v.record(v.string(), LlmEndpointSchema),
+  acp: v.optional(v.record(v.string(), AcpEndpointSchema), {}),
   telegram: v.object({
     botToken: v.string(),
     apiId: v.number(),
@@ -187,7 +224,7 @@ export type RuntimeConfig = Config['runtime'];
 export type BackgroundTasksConfig = Config['backgroundTasks'];
 
 export interface ResolvedChatConfig {
-  primary: { model: LlmEndpoint };
+  primary: PrimaryBackendConfig;
   systemFiles: { filename: string; content: string }[];
   sendTypingAction: boolean;
   blockedUserIds: string[];
@@ -219,6 +256,22 @@ export const resolveModel = (config: Config, name: string): LlmEndpoint => {
   return { ...entry, apiFormat: entry.apiFormat ?? 'openai-chat' };
 };
 
+export const resolveAcp = (config: Config, name: string): AcpEndpoint => {
+  const entry = config.acp[name];
+  if (!entry) throw new Error(`Unknown ACP backend "${name}" — not found in acp registry`);
+  return { name, ...entry };
+};
+
+const resolvePrimary = (config: Config, defaultPrimary: ChatConfig['primary'], overridePrimary?: ChatConfig['primary']): PrimaryBackendConfig => {
+  // Per-chat primary selection replaces the default target cleanly so switching
+  // between `model` and `acp` never leaves both keys populated after merge.
+  const effective = overridePrimary && (overridePrimary.model !== undefined || overridePrimary.acp !== undefined)
+    ? overridePrimary
+    : defaultPrimary;
+  if (effective.acp !== undefined) return { kind: 'acp', acp: resolveAcp(config, effective.acp) };
+  return { kind: 'llm', model: resolveModel(config, effective.model ?? 'primary') };
+};
+
 /** Return whitelisted chat IDs (all keys in chats except "default"). */
 export const getChatIds = (config: Config): string[] =>
   Object.keys(config.chats).filter(k => k !== 'default');
@@ -227,10 +280,27 @@ export const getChatIds = (config: Config): string[] =>
 export const resolveChatConfig = (config: Config, chatId: string): ResolvedChatConfig => {
   const override = config.chats[chatId];
   if (!override) throw new Error(`Unknown chat "${chatId}" — not found in chats registry`);
-  const merged: ChatConfig = merge(structuredClone(config.chats.default), override);
+  const { primary: overridePrimary, ...restOverride } = override;
+  const merged: ChatConfig = merge(structuredClone(config.chats.default), restOverride);
 
-  const primaryModel = resolveModel(config, merged.primary.model);
-  const probeModel = merged.probe.model ? resolveModel(config, merged.probe.model) : primaryModel;
+  const primary = resolvePrimary(config, config.chats.default.primary, overridePrimary);
+  let probeModel: LlmEndpoint;
+  if (merged.probe.model) {
+    probeModel = resolveModel(config, merged.probe.model);
+  } else if (primary.kind === 'llm') {
+    probeModel = primary.model;
+  } else {
+    throw new Error(`Chat ${chatId}: probe.model is required when primary uses ACP`);
+  }
+
+  let compactionModel: LlmEndpoint;
+  if (merged.compaction.model) {
+    compactionModel = resolveModel(config, merged.compaction.model);
+  } else if (primary.kind === 'llm') {
+    compactionModel = primary.model;
+  } else {
+    throw new Error(`Chat ${chatId}: compaction.model is required when primary uses ACP`);
+  }
   const web = merged.tools.web;
   const providers = web.providers;
 
@@ -253,7 +323,7 @@ export const resolveChatConfig = (config: Config, chatId: string): ResolvedChatC
   }
 
   return {
-    primary: { model: primaryModel },
+    primary,
     systemFiles: merged.systemFiles.map(path => ({
       filename: basename(path),
       content: readFileSync(path, 'utf-8').trim(),
@@ -263,7 +333,7 @@ export const resolveChatConfig = (config: Config, chatId: string): ResolvedChatC
     blockedUserIds: merged.blockedUserIds,
     compaction: {
       ...merged.compaction,
-      model: merged.compaction.model ? resolveModel(config, merged.compaction.model) : undefined,
+      model: compactionModel,
     },
     probe: { model: probeModel },
     imageToText: {

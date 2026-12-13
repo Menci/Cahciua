@@ -31,8 +31,8 @@ interface ManagedTask {
 
 interface BackgroundTaskManagerDeps {
   db: DB;
-  persistEvent: (event: RuntimeTaskCompletedEvent) => void;
-  pushPipelineEvent: (chatId: string, event: RuntimeTaskCompletedEvent) => RenderedContext;
+  persistEvent: (event: RuntimeTaskCompletedEvent) => number;
+  pushPipelineEvent: (chatId: string, event: RuntimeTaskCompletedEvent, eventId?: number) => RenderedContext;
   handleDriverEvent: (chatId: string, rc: RenderedContext) => void;
   taskOutputDir: string;
   retentionCount: number;
@@ -71,16 +71,17 @@ export const createBackgroundTaskManager = (deps: BackgroundTaskManagerDeps) => 
   // in a single SQLite transaction. If either fails, neither is committed.
   const persistCompletionAtomically = (managed: ManagedTask, finalSummary: string, fullOutputPath: string | null) => {
     const runtimeEvent = createRuntimeEvent(managed, finalSummary, fullOutputPath != null);
+    let eventId: number;
     deps.db.run(sql`BEGIN`);
     try {
       markBackgroundTaskCompleted(deps.db, managed.id, finalSummary, fullOutputPath);
-      deps.persistEvent(runtimeEvent);
+      eventId = deps.persistEvent(runtimeEvent);
       deps.db.run(sql`COMMIT`);
     } catch (err) {
       deps.db.run(sql`ROLLBACK`);
       throw err;
     }
-    return runtimeEvent;
+    return { eventId, runtimeEvent };
   };
 
   const completionFlow = async (managed: ManagedTask) => {
@@ -99,11 +100,11 @@ export const createBackgroundTaskManager = (deps: BackgroundTaskManagerDeps) => 
     }
 
     // Atomic DB persistence: markCompleted + persistEvent in one transaction
-    const runtimeEvent = persistCompletionAtomically(managed, finalSummary, fullOutputPath);
+    const { eventId, runtimeEvent } = persistCompletionAtomically(managed, finalSummary, fullOutputPath);
     managed.completionFlowDone = true;
 
     // Push through pipeline → trigger LLM call
-    const rc = deps.pushPipelineEvent(sessionId, runtimeEvent);
+    const rc = deps.pushPipelineEvent(sessionId, runtimeEvent, eventId);
     deps.handleDriverEvent(sessionId, rc);
 
     log.withFields({ id, typeName, sessionId }).log('Task completed');

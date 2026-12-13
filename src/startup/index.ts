@@ -77,10 +77,10 @@ export const startApp = async (): Promise<void> => {
     for (const chatId of replayChatIds) {
       const compaction = loadCompaction(db, chatId);
       if (compaction) pipeline.setCompactCursor(chatId, compaction.newCursorMs);
-      const events = loadEventsWithId(db, chatId, compaction?.newCursorMs).map(({ event }) => event);
+      const sequencedEvents = loadEventsWithId(db, chatId, compaction?.newCursorMs);
       const imageResolver = media.imageResolvers.get(chatId);
       if (imageResolver) {
-        await Promise.all(events.flatMap(event =>
+        await Promise.all(sequencedEvents.flatMap(({ event }) =>
           (event.type === 'message' || event.type === 'edit') && event.attachments.length > 0
             ? [imageResolver.hydrateCanonicalAttachments(
                 event.attachments,
@@ -88,8 +88,8 @@ export const startApp = async (): Promise<void> => {
               )]
             : []));
       }
-      for (const event of events) media.hydrateAltText(event);
-      pipeline.replayChat(chatId, events);
+      for (const { event } of sequencedEvents) media.hydrateAltText(event);
+      pipeline.replayChat(chatId, sequencedEvents);
     }
     logger.withFields({ sessions: pipeline.getRenderedChats().length }).log('Cold start complete');
 

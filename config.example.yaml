@@ -27,6 +27,19 @@ models:
     timeoutSec: 60
     maxImagesAllowed: 10
 
+# Optional ACP primary backends (primary only; probe, compaction, and media
+# description always use LLM endpoints from `models`).
+# acp:
+#   agy:
+#     provider: "agy"
+#     model: "gemini-4-neon-high"
+#     # thoughtLevel: "high"
+#     # command: "agy"
+#     # args: []
+#     # workspaceDir: "./data/acp-workspace"
+#     # turnTimeoutSec: 300
+#     # processPerSession: false
+
 telegram:
   botToken: ""
   apiId: 0
@@ -53,9 +66,11 @@ backgroundTasks:
 chats:
   default:
     primary:
+      # Choose either `model:` (from `models`) or `acp:` (from `acp`).
       model: "primary"
+      # acp: "agy"
     probe:
-      # Probe is mandatory. Omit model to reuse the primary endpoint.
+      # Probe is mandatory and always uses an LLM model. Required when primary uses `acp`.
       model: "probe"
     systemFiles:
       - "prompts/IDENTITY.md"
@@ -71,6 +86,7 @@ chats:
     compaction:
       maxContextEstTokens: 200000
       workingWindowEstTokens: 8000
+      # Required when primary uses `acp`.
       # model: "primary"
 
     imageToText:

@@ -21,11 +21,10 @@ export const createTelegramPostStartupTasks = (deps: {
   animationMaxFrames: ReadonlyMap<string, number>;
   hasAltText: (hash: string) => boolean;
   loadCompaction: (chatId: string) => CompactionSessionMeta | null;
-  loadEvents: (chatId: string, afterMs?: number) => PipelineEvent[];
   loadEventsWithId: (chatId: string, afterMs?: number) => PersistedEvent[];
   updateEventAttachments: (eventId: number, attachments: CanonicalAttachment[]) => void;
   hydrateAltText: (event: PipelineEvent) => void;
-  replayChat: (chatId: string, events: PipelineEvent[]) => void;
+  replayChat: (chatId: string, events: PersistedEvent[]) => void;
   logger: Logger;
 }) => {
   const backfillAnimations = async (): Promise<void> => {
@@ -92,9 +91,9 @@ export const createTelegramPostStartupTasks = (deps: {
   const resolveCustomEmoji = async (): Promise<void> => {
     for (const [chatId, customEmojiResolver] of deps.customEmojiResolvers) {
       const compaction = deps.loadCompaction(chatId);
-      const events = deps.loadEvents(chatId, compaction?.newCursorMs);
+      const sequencedEvents = deps.loadEventsWithId(chatId, compaction?.newCursorMs);
       const items = new Map<string, CustomEmojiResolveItem>();
-      for (const event of events) {
+      for (const { event } of sequencedEvents) {
         if (event.type !== 'message' && event.type !== 'edit') continue;
         const collectEmoji = (nodes: typeof event.content | undefined): void => {
           if (!nodes) return;
@@ -117,8 +116,8 @@ export const createTelegramPostStartupTasks = (deps: {
 
       deps.logger.withFields({ chatId, count: items.size }).log('Cold-start: resolving custom emoji descriptions');
       await customEmojiResolver.resolve([...items.values()]);
-      for (const event of events) deps.hydrateAltText(event);
-      deps.replayChat(chatId, events);
+      for (const { event } of sequencedEvents) deps.hydrateAltText(event);
+      deps.replayChat(chatId, sequencedEvents);
     }
   };
 

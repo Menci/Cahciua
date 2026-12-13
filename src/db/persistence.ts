@@ -1,8 +1,8 @@
-import { and, desc, eq, gte, inArray, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lt, or, sql } from 'drizzle-orm';
 
 import type { DB } from './client';
 import { codec } from './codec';
-import { backgroundTasks, compactions, events, imageAltTexts, messages, probeResponsesV2, turnResponsesV2, users } from './schema';
+import { backgroundTasks, compactions, events, imageAltTexts, messages, primarySessionEntries, primarySessions, probeResponsesV2, turnResponsesV2, users } from './schema';
 import { contentToPlainText } from '../adaptation';
 import type {
   CanonicalAttachment,
@@ -133,7 +133,7 @@ export const persistMessageDelete = (db: DB, del: IngressTelegramMessageDelete) 
     .run();
 };
 
-export const persistEvent = (db: DB, event: PipelineEvent) => {
+export const persistEvent = (db: DB, event: PipelineEvent): number => {
   const base = {
     chatId: event.chatId,
     type: event.type,
@@ -151,36 +151,41 @@ export const persistEvent = (db: DB, event: PipelineEvent) => {
       finalSummary: event.finalSummary,
       hasFullOutput: event.hasFullOutput,
     };
-    db.insert(events).values({ ...base, runtimeData }).run();
-  } else if (event.type === 'delete') {
-    db.insert(events).values({
+    const result = db.insert(events).values({ ...base, runtimeData }).run();
+    return Number(result.lastInsertRowid);
+  }
+  if (event.type === 'delete') {
+    const result = db.insert(events).values({
       ...base,
       messageIds: event.messageIds,
     }).run();
-  } else if (event.type === 'service') {
-    db.insert(events).values({
+    return Number(result.lastInsertRowid);
+  }
+  if (event.type === 'service') {
+    const result = db.insert(events).values({
       ...base,
       sender: event.actor ?? null,
       senderId: event.actor?.id ?? null,
       serviceAction: event.action,
     }).run();
-  } else {
-    const plainText = contentToPlainText(event.content);
-    db.insert(events).values({
-      ...base,
-      messageId: event.messageId,
-      senderId: event.sender?.id ?? null,
-      text: plainText || null,
-      sender: event.sender ?? null,
-      content: event.content.length > 0 ? event.content : null,
-      attachments: event.attachments.length > 0 ? event.attachments : null,
-      replyToMessageId: event.type === 'message' ? (event.replyToMessageId ?? null) : null,
-      replyQuoteContent: event.type === 'message' && event.replyQuoteContent && event.replyQuoteContent.length > 0 ? event.replyQuoteContent : null,
-      externalReply: event.type === 'message' ? (event.externalReply ?? null) : null,
-      forwardInfo: event.type === 'message' ? (event.forwardInfo ?? null) : null,
-      isSelfSent: event.type === 'message' ? (event.isSelfSent ?? null) : null,
-    }).run();
+    return Number(result.lastInsertRowid);
   }
+  const plainText = contentToPlainText(event.content);
+  const result = db.insert(events).values({
+    ...base,
+    messageId: event.messageId,
+    senderId: event.sender?.id ?? null,
+    text: plainText || null,
+    sender: event.sender ?? null,
+    content: event.content.length > 0 ? event.content : null,
+    attachments: event.attachments.length > 0 ? event.attachments : null,
+    replyToMessageId: event.type === 'message' ? (event.replyToMessageId ?? null) : null,
+    replyQuoteContent: event.type === 'message' && event.replyQuoteContent && event.replyQuoteContent.length > 0 ? event.replyQuoteContent : null,
+    externalReply: event.type === 'message' ? (event.externalReply ?? null) : null,
+    forwardInfo: event.type === 'message' ? (event.forwardInfo ?? null) : null,
+    isSelfSent: event.type === 'message' ? (event.isSelfSent ?? null) : null,
+  }).run();
+  return Number(result.lastInsertRowid);
 };
 
 type EventRow = typeof events.$inferSelect;
@@ -594,3 +599,128 @@ export const loadCompletedBackgroundTasks = (db: DB, sessionId: string): Backgro
     .where(and(eq(backgroundTasks.sessionId, sessionId), eq(backgroundTasks.completed, true)))
     .orderBy(desc(backgroundTasks.id))
     .all();
+
+// --- Stateful primary session storage ---
+
+export interface PrimarySessionRecord {
+  chatId: string;
+  generation: number;
+  adapterKind: string;
+  modelName: string;
+  systemHash: string;
+  providerSessionId: string | null;
+  compactionCursorMs: number | null;
+  lastFedEventId: number;
+  lastFedEventMs: number;
+  needsSeed: boolean;
+  updatedAt: number;
+}
+
+export interface PrimarySessionEntryRecord {
+  seq: number;
+  modelName: string;
+  entry: ConversationEntry;
+}
+
+export const loadPrimarySession = (db: DB, chatId: string): PrimarySessionRecord | null => {
+  const row = db.select().from(primarySessions)
+    .where(eq(primarySessions.chatId, chatId))
+    .limit(1)
+    .get();
+  if (!row) return null;
+  return {
+    chatId: row.chatId,
+    generation: row.generation,
+    adapterKind: row.adapterKind,
+    modelName: row.modelName,
+    systemHash: row.systemHash,
+    providerSessionId: row.providerSessionId,
+    compactionCursorMs: row.compactionCursorMs,
+    lastFedEventId: row.lastFedEventId,
+    lastFedEventMs: row.lastFedEventMs,
+    needsSeed: row.needsSeed,
+    updatedAt: row.updatedAt,
+  };
+};
+
+export const upsertPrimarySession = (db: DB, record: PrimarySessionRecord): void => {
+  db.insert(primarySessions)
+    .values(record)
+    .onConflictDoUpdate({
+      target: primarySessions.chatId,
+      set: {
+        generation: record.generation,
+        adapterKind: record.adapterKind,
+        modelName: record.modelName,
+        systemHash: record.systemHash,
+        providerSessionId: record.providerSessionId,
+        compactionCursorMs: record.compactionCursorMs,
+        lastFedEventId: record.lastFedEventId,
+        lastFedEventMs: record.lastFedEventMs,
+        needsSeed: record.needsSeed,
+        updatedAt: record.updatedAt,
+      },
+    })
+    .run();
+};
+
+export const loadPrimarySessionEntries = async (
+  db: DB,
+  chatId: string,
+  generation: number,
+): Promise<PrimarySessionEntryRecord[]> => {
+  const rows = db.select().from(primarySessionEntries)
+    .where(and(
+      eq(primarySessionEntries.chatId, chatId),
+      eq(primarySessionEntries.generation, generation),
+    ))
+    .orderBy(primarySessionEntries.seq, primarySessionEntries.id)
+    .all();
+  return await Promise.all(rows.map(async row => ({
+    seq: row.seq,
+    modelName: row.modelName,
+    entry: await codec.parse(row.entry) as ConversationEntry,
+  })));
+};
+
+export const appendPrimarySessionEntries = async (
+  db: DB,
+  chatId: string,
+  generation: number,
+  startSeq: number,
+  entries: Array<{ modelName: string; entry: ConversationEntry }>,
+): Promise<void> => {
+  if (entries.length === 0) return;
+  const serialized = await Promise.all(entries.map(item => codec.stringify(item.entry)));
+  const now = Date.now();
+  db.run(sql`BEGIN`);
+  try {
+    for (let i = 0; i < serialized.length; i++) {
+      db.insert(primarySessionEntries).values({
+        chatId,
+        generation,
+        seq: startSeq + i,
+        modelName: entries[i]!.modelName,
+        entry: serialized[i]!,
+        createdAt: now,
+      }).run();
+    }
+    db.run(sql`COMMIT`);
+  } catch (error) {
+    db.run(sql`ROLLBACK`);
+    throw error;
+  }
+};
+
+export const deletePrimarySessionEntriesBefore = (
+  db: DB,
+  chatId: string,
+  generation: number,
+): void => {
+  db.delete(primarySessionEntries)
+    .where(and(
+      eq(primarySessionEntries.chatId, chatId),
+      lt(primarySessionEntries.generation, generation),
+    ))
+    .run();
+};

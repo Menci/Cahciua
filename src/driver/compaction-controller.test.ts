@@ -42,17 +42,23 @@ describe('createCompactionController', () => {
       .mockImplementationOnce(async () => await first.promise)
       .mockResolvedValueOnce(meta(2));
     const rendered = signal(context(1));
+    const onCompactionComplete = vi.fn();
     const controller = createCompactionController({
       chatId: 'chat',
       chatConfig: {
         primary: {
+          kind: 'llm',
           model: { apiBaseUrl: 'mock', apiKey: 'key', model: 'model', apiFormat: 'openai-chat' },
         },
         systemFiles: [],
         sendTypingAction: false,
         blockedUserIds: [],
         debounce: { initialDelayMs: 1, typingExtendMs: 1, maxDelayMs: 1 },
-        compaction: { maxContextEstTokens: 1, workingWindowEstTokens: 1 },
+        compaction: {
+          model: { apiBaseUrl: 'mock', apiKey: 'key', model: 'compact-model', apiFormat: 'openai-chat' },
+          maxContextEstTokens: 1,
+          workingWindowEstTokens: 1,
+        },
         probe: { model: { apiBaseUrl: 'mock', apiKey: 'key', model: 'probe', apiFormat: 'openai-chat' } },
         imageToText: { enabled: false, maxConcurrency: 1 },
         animationToText: { enabled: false, maxFrames: 1, maxConcurrency: 1 },
@@ -64,6 +70,7 @@ describe('createCompactionController', () => {
       loadTurnResponses: async () => [],
       persistCompaction: vi.fn(),
       setCompactCursor: () => rendered(),
+      onCompactionComplete,
       log: useLogger('compaction-controller-test'),
     });
 
@@ -75,6 +82,9 @@ describe('createCompactionController', () => {
     await Promise.resolve();
     await vi.runOnlyPendingTimersAsync();
     expect(runCompaction).toHaveBeenCalledTimes(2);
+    expect(onCompactionComplete).toHaveBeenCalledTimes(2);
+    expect(onCompactionComplete).toHaveBeenNthCalledWith(1, meta(1));
+    expect(onCompactionComplete).toHaveBeenNthCalledWith(2, meta(2));
     controller.dispose();
   });
 });

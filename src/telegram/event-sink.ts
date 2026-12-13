@@ -15,19 +15,19 @@ export interface TelegramEventSink {
 
 export const createTelegramEventSink = (deps: {
   configuredChatIds: ReadonlySet<string>;
-  persistEvent: (event: CanonicalIMEvent) => void;
+  persistEvent: (event: CanonicalIMEvent) => number;
   hydrateAltText: (event: CanonicalIMEvent) => void;
-  pushPipelineEvent: (chatId: string, event: CanonicalIMEvent) => RenderedContext;
+  pushPipelineEvent: (chatId: string, event: CanonicalIMEvent, eventId?: number) => RenderedContext;
   handleDriverEvent: (chatId: string, context: RenderedContext) => void;
 }): TelegramEventSink => {
-  const persisted = new WeakSet<CanonicalIMEvent>();
+  const persistedIds = new WeakMap<CanonicalIMEvent, number>();
   const published = new WeakMap<CanonicalIMEvent, RenderedContext>();
   const notified = new WeakSet<CanonicalIMEvent>();
 
   const persist = (event: CanonicalIMEvent): void => {
-    if (persisted.has(event)) return;
-    deps.persistEvent(event);
-    persisted.add(event);
+    if (persistedIds.has(event)) return;
+    const id = deps.persistEvent(event);
+    persistedIds.set(event, id);
   };
 
   const publish: TelegramEventSink['publish'] = (event, options = {}) => {
@@ -35,7 +35,7 @@ export const createTelegramEventSink = (deps: {
     let context = published.get(event);
     if (!context) {
       if (options.hydrateAltText !== false) deps.hydrateAltText(event);
-      context = deps.pushPipelineEvent(event.chatId, event);
+      context = deps.pushPipelineEvent(event.chatId, event, persistedIds.get(event));
       published.set(event, context);
     }
     if (options.notifyDriver !== false && !notified.has(event)) {

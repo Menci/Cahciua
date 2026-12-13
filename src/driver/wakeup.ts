@@ -1,14 +1,15 @@
 import type { Logger } from '@guiiai/logg';
+import { effect } from 'alien-signals';
 
-import { composeContext, composeProbeContext, injectLateBindingPrompt, latestExternalEventMs, loopEndedWithoutSendMessage, wasToolLoopInterrupted } from './context';
+import { composeProbeContext, injectLateBindingPrompt, latestExternalEventMs, wasToolLoopInterrupted } from './context';
+import type { PrimarySession, PrimaryTurnDelta } from './primary';
 import { renderLateBindingPrompt, renderSystemPrompt } from './prompt';
-import type { createRunner } from './runner';
 import { createDecideTool, extractDecideResult, toToolSchema } from './tools';
 import type { CahciuaTool } from './tools';
 import type { ProbeResponseV2, ResolvedChatConfig, TurnResponseV2 } from './types';
 import type { ActiveTaskInfo } from '../background-task/types';
 import { callLlm } from '../llm/call';
-import type { RenderedContext } from '../rendering/types';
+import type { PrimaryDeltaResult, PrimaryWatermark, RenderedContext } from '../rendering';
 
 const localTimeNow = (): string => {
   const now = new Date();
@@ -20,6 +21,60 @@ const localTimeNow = (): string => {
     .toISOString()
     .slice(0, 19);
   return `${local}${timezone}`;
+};
+
+const createTypingController = (
+  enabled: boolean,
+  chatId: string,
+  sendTypingAction: (chatId: string) => Promise<void>,
+  log: Logger,
+) => {
+  let interval: ReturnType<typeof setInterval> | undefined;
+  let active = false;
+
+  const fire = (): void => {
+    void sendTypingAction(chatId).catch(error =>
+      log.withError(error).withFields({ chatId }).debug('Typing action failed'));
+  };
+
+  const start = (): void => {
+    if (!enabled || active) return;
+    active = true;
+    fire();
+    interval = setInterval(fire, 5_000);
+  };
+
+  const pause = (): void => {
+    if (!active) return;
+    active = false;
+    if (interval) {
+      clearInterval(interval);
+      interval = undefined;
+    }
+  };
+
+  const resume = (): void => {
+    start();
+  };
+
+  const stop = (): void => {
+    pause();
+  };
+
+  return { start, pause, resume, stop };
+};
+
+const fallbackPrimaryDelta = (rc: RenderedContext, after: PrimaryWatermark): PrimaryTurnDelta => {
+  const newer = rc.filter(seg => !seg.isSelfSent && seg.receivedAtMs > after.lastFedEventMs);
+  const maxMs = rc.reduce((acc, seg) => Math.max(acc, seg.receivedAtMs), after.lastFedEventMs);
+  return {
+    pieces: newer.flatMap(seg => seg.content),
+    watermark: {
+      lastFedEventId: after.lastFedEventId + newer.length,
+      lastFedEventMs: maxMs,
+    },
+    hasExternalContent: newer.some(seg => !seg.isMyself),
+  };
 };
 
 export const executeWakeup = async (params: {
@@ -37,26 +92,14 @@ export const executeWakeup = async (params: {
   getActiveBackgroundTasks: (chatId: string) => ActiveTaskInfo[];
   sendTypingAction: (chatId: string) => Promise<void>;
   createTools: () => CahciuaTool[];
-  runner: Pick<ReturnType<typeof createRunner>, 'runStepLoop'>;
+  primarySession: PrimarySession;
+  getPrimaryDelta?: (chatId: string, after: PrimaryWatermark) => PrimaryDeltaResult;
   getLastProcessedMs: () => number;
   setLastProcessedMs: (value: number) => void;
   log: Logger;
 }): Promise<void> => {
   const turnResponses = await params.loadTurnResponses(params.chatId, params.cursorMs);
-  const primaryContext = composeContext(
-    params.contextAtStart,
-    turnResponses,
-    params.chatConfig.compaction.maxContextEstTokens,
-    params.chatConfig.primary.model.model,
-    params.summary,
-  );
-  if (!primaryContext) return;
-
-  params.log.withFields({
-    chatId: params.chatId,
-    entries: primaryContext.entries.length,
-    estimatedTokens: primaryContext.estimatedTokens,
-  }).log('Triggering LLM call');
+  if (params.contextAtStart.length === 0 && !params.summary) return;
 
   const interrupted = wasToolLoopInterrupted(turnResponses);
   const backgroundTasks = params.getActiveBackgroundTasks(params.chatId);
@@ -148,90 +191,132 @@ export const executeWakeup = async (params: {
   }
   const mustSendMessage = activationAction === 'send_message';
 
-  let typingInterval: ReturnType<typeof setInterval> | undefined;
-  const sendTyping = (): void => {
-    void params.sendTypingAction(params.chatId).catch(error =>
-      params.log.withError(error).withFields({ chatId: params.chatId }).debug('Typing action failed'));
+  const computeDelta = (rc: RenderedContext, watermark: PrimaryWatermark): PrimaryTurnDelta => {
+    if (params.getPrimaryDelta) {
+      const result = params.getPrimaryDelta(params.chatId, watermark);
+      return {
+        pieces: result.pieces,
+        watermark: result.nextWatermark,
+        hasExternalContent: result.hasExternalEvents,
+      };
+    }
+    return fallbackPrimaryDelta(rc, watermark);
   };
-  if (params.chatConfig.sendTypingAction) {
-    sendTyping();
-    typingInterval = setInterval(() => {
-      sendTyping();
-    }, 5000);
-  }
+
+  const typing = createTypingController(
+    params.chatConfig.sendTypingAction,
+    params.chatId,
+    params.sendTypingAction,
+    params.log,
+  );
+  typing.start();
+
+  let disposeSteerEffect: (() => void) | undefined;
+  let steerStopped = false;
 
   try {
-    const system = await renderSystemPrompt({
+    const systemPrompt = await renderSystemPrompt({
       mode: 'primary',
       currentChannel: 'telegram',
-      modelName: params.chatConfig.primary.model.model,
+      modelName: params.primarySession.modelDisplayName,
       chatId: params.chatId,
       chatTitle: params.getChatTitle(params.chatId),
       systemFiles: params.chatConfig.systemFiles,
     });
-    injectLateBindingPrompt(primaryContext.entries, await renderLateBindingPrompt({
+    const envelopeText = await renderLateBindingPrompt({
       mode: 'primary',
       timeNow,
       mustSendMessage,
       isInterrupted: interrupted,
       activeBackgroundTasks: backgroundTasks,
       ...(probeReason ? { probeReason } : {}),
-    }));
-    const tools = params.createTools();
-
-    const persistStep = async (
-      entries: TurnResponseV2['entries'],
-      usage: Pick<TurnResponseV2, 'cacheReadTokens' | 'cacheWriteTokens' | 'inputTokens' | 'outputTokens'>,
-      requestedAtMs: number,
-    ): Promise<void> => {
-      await params.persistTurnResponse(params.chatId, {
-        requestedAtMs,
-        entries,
-        ...usage,
-        modelName: params.chatConfig.primary.model.model,
-      });
-      params.setLastProcessedMs(requestedAtMs);
-    };
-
-    await params.runner.runStepLoop({
-      chatId: params.chatId,
-      entries: primaryContext.entries,
-      system,
-      tools,
-      maxSteps: Infinity,
-      maxImagesAllowed: params.chatConfig.primary.model.maxImagesAllowed,
-      forceToolChoice: 'any',
-      onStepComplete: persistStep,
-      checkInterrupt: () =>
-        params.currentContext() !== params.contextAtStart
-        && latestExternalEventMs(params.currentContext(), params.getLastProcessedMs()) != null,
-      log: params.log,
     });
+    const tools = params.createTools();
+    const initialDelta = computeDelta(params.contextAtStart, params.primarySession.getWatermark());
+    const compactionCursorMs = params.cursorMs ?? 0;
 
-    const latestTurnResponses = await params.loadTurnResponses(params.chatId, params.cursorMs);
-    // A model that cannot force a tool has no way to be made to speak, so the
-    // last-resort call would only burn a request and fail. Ending the turn is the
-    // honest outcome.
-    const canForce = (params.chatConfig.primary.model.forceToolChoiceSupport ?? 'full') !== 'none';
-    if (mustSendMessage && canForce && loopEndedWithoutSendMessage(latestTurnResponses)) {
-      params.log.withFields({ chatId: params.chatId }).log('Loop ended without send_message — running forced fallback');
-      await params.runner.runStepLoop({
-        chatId: params.chatId,
-        entries: primaryContext.entries,
-        system,
-        tools,
-        maxSteps: 1,
-        maxImagesAllowed: params.chatConfig.primary.model.maxImagesAllowed,
-        forceToolChoice: { name: 'send_message' },
-        // The last-resort call is the one place a `reasoningDisabledOnly` model
-        // trades reasoning for a guaranteed message.
-        needsForcedOutput: true,
-        onStepComplete: persistStep,
-        checkInterrupt: () => false,
-        log: params.log,
+    params.log.withFields({
+      chatId: params.chatId,
+      adapter: params.primarySession.adapterKind,
+      model: params.primarySession.modelDisplayName,
+      deltaPieces: initialDelta.pieces.length,
+    }).log('Triggering primary turn');
+
+    // For steering-capable adapters (ACP), observe live RC updates while the
+    // turn is running and forward newly arrived external messages via steer().
+    if (params.primarySession.supportsSteering && params.primarySession.steer) {
+      const steerFn = params.primarySession.steer;
+      let lastSeenRc = params.currentContext();
+      let steeringInFlight = false;
+      let steerQueued = false;
+
+      const drainSteer = async (): Promise<void> => {
+        if (steeringInFlight || steerStopped) return;
+        steeringInFlight = true;
+        try {
+          while (!steerStopped) {
+            steerQueued = false;
+            const latestRc = params.currentContext();
+            const delta = computeDelta(latestRc, params.primarySession.getWatermark());
+            if (delta.hasExternalContent) {
+              const accepted = await steerFn(delta);
+              if (accepted) {
+                params.setLastProcessedMs(
+                  Math.max(params.getLastProcessedMs(), delta.watermark.lastFedEventMs),
+                );
+              }
+            }
+            if (!steerQueued) break;
+          }
+        } catch (error) {
+          params.log.withError(error).withFields({ chatId: params.chatId }).warn('Failed to steer active primary turn');
+        } finally {
+          steeringInFlight = false;
+        }
+      };
+
+      disposeSteerEffect = effect(() => {
+        const latestRc = params.currentContext();
+        if (latestRc === lastSeenRc || steerStopped) return;
+        lastSeenRc = latestRc;
+        if (steeringInFlight) {
+          steerQueued = true;
+          return;
+        }
+        void drainSteer();
       });
     }
+
+    await params.primarySession.runTurn({
+      systemPrompt,
+      tools,
+      delta: initialDelta,
+      envelopeText,
+      compactionCursorMs,
+      getSeedContext: async () => ({
+        summary: params.summary,
+        rc: params.contextAtStart,
+        turnResponses,
+        watermark: initialDelta.watermark,
+        compactionCursorMs,
+      }),
+      hooks: {
+        onToolStart: () => { typing.resume(); },
+        onSendMessageCompleted: stillWorking => {
+          if (!stillWorking) typing.pause();
+        },
+        checkInterrupt: () =>
+          params.currentContext() !== params.contextAtStart
+          && latestExternalEventMs(params.currentContext(), params.getLastProcessedMs()) != null,
+        persistTurnResponse: tr => params.persistTurnResponse(params.chatId, tr),
+        onProcessedAt: timestampMs => {
+          params.setLastProcessedMs(Math.max(params.getLastProcessedMs(), timestampMs));
+        },
+      },
+    });
   } finally {
-    if (typingInterval) clearInterval(typingInterval);
+    steerStopped = true;
+    disposeSteerEffect?.();
+    typing.stop();
   }
 };

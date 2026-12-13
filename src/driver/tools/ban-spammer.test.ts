@@ -77,7 +77,7 @@ describe('ban_spammer tool', () => {
     expect(payload).not.toHaveProperty('announcement');
     expect(payload).not.toHaveProperty('account_link');
     expect(payload.next_action).toContain('Do not send any message');
-    expect(payload.next_action).toContain('end_turn');
+    expect(payload.next_action).toContain('without calling any more tools');
   });
 
   it.each<{ label: string; outcome: BanSpammerResult }>([

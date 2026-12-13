@@ -7,7 +7,6 @@ import {
   createBanSpammerTool,
   createBashTool,
   createDownloadFileTool,
-  createEndTurnTool,
   createKillTaskTool,
   createReactTool,
   createReadImageTool,
@@ -168,7 +167,6 @@ export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[
       deps.backgroundTask.readTaskOutput(taskId, offset, limit)),
     createReadOldMessagesTool(messageIds => deps.readOldMessages(deps.chatId, messageIds)),
     createSleepTool(),
-    createEndTurnTool(),
   );
 
   return tools;

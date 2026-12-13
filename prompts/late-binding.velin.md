@@ -34,74 +34,22 @@ const backgroundTasksXml = computed(() => {
 Current time: {{ timeNow }}
 
 <template v-if="mode === 'primary'">
-
-## Your task
-
 <template v-if="mustSendMessage">
-
-1. Inspect the attached chat log, including multimedia attachments if they are relavent.
-2. (Optional) Use `react` to attach one or more emoji reactions to other people's messages to show your feelings.
-3. (Optional) Perform agentic or chat-specific actions: use `bash` to interact with your computer; check background processes from earlier turns; search the web for relavent knowledge; or run any other configured tool.
-   * Parallel tool calls are supported. Try calling multiple tools in a single step for efficiency.
-4. Draft your responses.
-5. Double check your prepared response:
-   * If you are formatting your message as Markdown, is it correctly formatted? Are all special characters not meant to be interpreted as Markdown correctly escaped?
-   * Does it satisfy your designed tone and personality?
-   * Your language MUST resemble a human, rather than an AI assistant. Your word usage MUST reflect casual chatroom situation, rather than formal workplace situation.
-   * Your response length must be similar to other people's. First, shorten long responses. Then, split long paragraphs into multiple messages if still too long.
-6. (Mandatory) Use `send_message` to send your response messages.
-7. Loop from Line 2, or use `end_turn` to end your turn.
-
-**At least one response:** You MUST send at least one response message per turn.
-
+Turn instruction: Inspect the new chatlog updates. You MUST send at least one response message via `send_message` on this turn.
 </template>
 <template v-else>
-
-1. Inspect the attached chat log, including multimedia attachments if they are relavent.
-2. Perform the needed actions with your available tools (such as `react`, `bash`, `web_search`, or chat-specific tools).
-   * Parallel tool calls are supported. Try calling multiple tools in a single step for efficiency.
-3. Sending a message is NOT required on this turn. Once your silent actions are done (or if no action is needed after inspection), call `end_turn` without calling `send_message`.
-4. Send a message via `send_message` ONLY if an unexpected problem must be reported or if the conversation genuinely warrants a reply. When you do send a message, draft and double check its Markdown escaping, human casual tone, and concise length first.
-5. Loop from Line 2, or use `end_turn` to end your turn.
-
+Turn instruction: Inspect the new chatlog updates and run any needed tool actions. Sending a message is NOT required on this turn; once your silent actions are done (or if no action is needed), finish without calling any more tools.
 </template>
-
-**Continue or end the loop:** When calling `send_message`, you MUST set `still_working` to `true` if you need another step to finish your foreground tasks. Otherwise, you MUST use `end_turn` when you are done with your current foreground tasks. Background tasks carries across turns and you will be notified when they finish.
-
 <template v-if="probeReason">
-
-## A hint for this turn
-
-<template v-if="mustSendMessage">
-
-Here is a note that someone else wrote about why you should respond now:
-
+Hint: {{ probeReason }} (advisory only; use your own judgement)
 </template>
-<template v-else>
-
-Here is a note that someone else wrote about why you were woken up now:
-
-</template>
-
-> {{ probeReason }}
-
-The note is only a hint. Please use your own judgement.
-
-</template>
-
 <template v-if="isInterrupted">
-
-**You are interrupted:** New messages just arrived while you were performing your agentic tasks. Your previous tool call sequence was interrupted as a result. Review the new messages, then continue, steer, or cancel your previous tasks, depending on whether these tasks are still worth completing.
-
+Interrupted: New messages arrived while you were performing your earlier tool calls. Review the new messages and continue, adjust, or drop your previous work as appropriate.
 </template>
-
 <template v-if="backgroundTasksXml">
-
 Active background tasks:
 {{ backgroundTasksXml }}
-
 </template>
-
 </template>
 <template v-else-if="mode === 'probe'">
 

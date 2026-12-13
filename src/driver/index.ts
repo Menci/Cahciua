@@ -3,16 +3,21 @@ import { signal } from 'alien-signals';
 
 import { createCompactionController } from './compaction-controller';
 import { wasToolLoopInterrupted } from './context';
+import { createAcpPrimarySession, createLlmPrimarySession, createMemoryPrimarySessionStore } from './primary';
+import type { PrimarySession, PrimarySessionStore } from './primary';
 import { createPrimaryTools } from './primary-tools';
-import { createRunner } from './runner';
 import { createReplyScheduler } from './scheduler';
 import type { SendMessageAttachment } from './tools';
 import type { CompactionSessionMeta, DriverConfig, ProbeResponseV2, TurnResponseV2 } from './types';
 import { executeWakeup } from './wakeup';
+import { createAcpClientPool } from '../acp';
+import type { AcpClientPool } from '../acp';
 import type { ActiveTaskInfo } from '../background-task/types';
 import type { RuntimeConfig } from '../config/config';
 import type { LlmEndpoint } from '../llm/types';
-import type { RenderedContext } from '../rendering/types';
+import { createLoopbackMcpServer } from '../mcp';
+import type { LoopbackMcpServer } from '../mcp';
+import type { PrimaryDeltaResult, PrimaryWatermark, RenderedContext } from '../rendering';
 import type { Attachment } from '../telegram/message/types';
 import type { BanSpammerResult } from '../telegram/moderation-types';
 
@@ -44,6 +49,10 @@ export const createDriver = (config: DriverConfig, deps: {
   downloadMessageMedia: (chatId: string, messageId: number) => Promise<Buffer | undefined>;
   readOldMessages: (chatId: string, messageIds: string[]) => Promise<string> | string;
   resolveModel: (name: string) => LlmEndpoint;
+  primarySessionStore?: PrimarySessionStore;
+  getPrimaryDelta?: (chatId: string, after: PrimaryWatermark) => PrimaryDeltaResult;
+  acpClientPool?: AcpClientPool;
+  mcpServer?: LoopbackMcpServer;
   backgroundTask: {
     startTask: (typeName: string, sessionId: string, params: unknown, intention: string | undefined, timeoutMs: number) => number;
     killTask: (taskId: number) => { ok: boolean; error?: string };
@@ -55,6 +64,22 @@ export const createDriver = (config: DriverConfig, deps: {
   const { logger } = deps;
   const log = logger.withContext('driver');
   const chatIds = new Set(config.chatIds);
+  const sessionStore = deps.primarySessionStore ?? createMemoryPrimarySessionStore();
+
+  let ownedMcpServer: LoopbackMcpServer | null = null;
+  let ownedAcpPool: AcpClientPool | null = null;
+
+  const getMcpServer = (): LoopbackMcpServer => {
+    if (deps.mcpServer) return deps.mcpServer;
+    ownedMcpServer ??= createLoopbackMcpServer({ logger });
+    return ownedMcpServer;
+  };
+
+  const getAcpPool = (): AcpClientPool => {
+    if (deps.acpClientPool) return deps.acpClientPool;
+    ownedAcpPool ??= createAcpClientPool({ logger });
+    return ownedAcpPool;
+  };
 
   const getLastProcessedTime = async (chatId: string): Promise<number> => {
     const trs = await deps.loadTurnResponses(chatId);
@@ -66,7 +91,7 @@ export const createDriver = (config: DriverConfig, deps: {
   const chatScopes = new Map<string, {
     rc: ReturnType<typeof signal<RenderedContext>>;
     notifyTyping: () => void;
-    cleanup: () => void;
+    cleanup: () => Promise<void>;
   }>();
 
   const getOrCreateScope = (chatId: string) => {
@@ -87,6 +112,23 @@ export const createDriver = (config: DriverConfig, deps: {
       deps.loadCompaction(chatId),
     );
 
+    const primarySession: PrimarySession = chatConfig.primary.kind === 'acp'
+      ? createAcpPrimarySession({
+          chatId,
+          endpoint: chatConfig.primary.acp,
+          client: getAcpPool().getClient(chatConfig.primary.acp),
+          mcpServer: getMcpServer(),
+          store: sessionStore,
+          logger,
+        })
+      : createLlmPrimarySession({
+          chatId,
+          endpoint: chatConfig.primary.model,
+          maxContextEstTokens: chatConfig.compaction.maxContextEstTokens,
+          store: sessionStore,
+          logger,
+        });
+
     const compaction = createCompactionController({
       chatId,
       chatConfig,
@@ -95,10 +137,10 @@ export const createDriver = (config: DriverConfig, deps: {
       loadTurnResponses: deps.loadTurnResponses,
       persistCompaction: deps.persistCompaction,
       setCompactCursor: deps.setCompactCursor,
+      onCompactionComplete: meta => primarySession.reset(meta.newCursorMs),
       log,
     });
     const { cursorMs, summary } = compaction;
-    const runner = createRunner(chatConfig.primary.model);
 
     const createTools = () => createPrimaryTools({
       chatId,
@@ -141,13 +183,14 @@ export const createDriver = (config: DriverConfig, deps: {
             getActiveBackgroundTasks: deps.backgroundTask.getActiveTasks,
             sendTypingAction: deps.sendTypingAction,
             createTools,
-            runner,
+            primarySession,
+            getPrimaryDelta: deps.getPrimaryDelta,
             getLastProcessedMs: lastProcessedMs,
             setLastProcessedMs: lastProcessedMs,
             log,
           });
         } catch (error) {
-          log.withError(error).withFields({ chatId }).error('LLM call failed');
+          log.withError(error).withFields({ chatId }).error('Primary turn failed');
           failedRc(contextAtStart);
         } finally {
           try {
@@ -160,9 +203,10 @@ export const createDriver = (config: DriverConfig, deps: {
       },
     });
 
-    const cleanup = () => {
+    const cleanup = async (): Promise<void> => {
       scheduler.dispose();
       compaction.dispose();
+      await primarySession.dispose();
     };
 
     const entry = { rc, notifyTyping: scheduler.notifyTyping, cleanup };
@@ -180,10 +224,18 @@ export const createDriver = (config: DriverConfig, deps: {
     getOrCreateScope(chatId).notifyTyping();
   };
 
-  const stop = () => {
-    for (const scope of chatScopes.values())
-      scope.cleanup();
+  const stop = async (): Promise<void> => {
+    const scopes = [...chatScopes.values()];
     chatScopes.clear();
+    await Promise.all(scopes.map(scope => scope.cleanup()));
+    if (ownedAcpPool) {
+      await ownedAcpPool.disposeAll();
+      ownedAcpPool = null;
+    }
+    if (ownedMcpServer) {
+      await ownedMcpServer.close();
+      ownedMcpServer = null;
+    }
   };
 
   return { handleEvent, handleTyping, stop };

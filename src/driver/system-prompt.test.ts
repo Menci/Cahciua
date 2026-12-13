@@ -85,6 +85,8 @@ describe('custom XML prompt tags are preserved (regression #62)', () => {
     '<bad-example>', '</bad-example>',
     '<good-example>', '</good-example>',
     '<explanation>', '</explanation>',
+    '<message-edited ', '</message-edited>',
+    '<message-deleted ',
   ];
 
   // XML examples shared by both modes (the "Chatlog format" fences).

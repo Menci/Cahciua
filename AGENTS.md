@@ -10,10 +10,10 @@ Cahciua is a Telegram group-chat bot built around the **Deterministic Context Pi
 
 1. **Telegram adaptation** (`src/telegram/adaptation.ts`) converts Telegram events to `CanonicalIMEvent`.
 2. **Projection** (`src/projection/`) applies the pure reducer `IC' = reduce(IC, event)`.
-3. **Rendering** (`src/rendering/`) serializes IC to provider-independent XML segments (`RC`).
-4. **Driver** (`src/driver/`) merges RC with stored turn responses, runs the probe gate and primary tool loop, schedules wake-ups, and compacts context.
+3. **Rendering** (`src/rendering/`) serializes IC to provider-independent XML segments (`RC`) and renders immutable-prefix incremental deltas (`renderPrimaryDelta`) for stateful primary sessions.
+4. **Driver** (`src/driver/`) runs the probe gate (LLM API), dispatches primary turns through a unified stateful `PrimarySession` adapter (`src/driver/primary/`: Builtin LLM or ACP), schedules wake-ups, and drives external compaction.
 
-LLM calls support `openai-chat`, `anthropic-messages`, and `responses` through direct, non-streaming `fetch`. Provider transports live in `src/llm/`; `src/unified-api/` owns the provider-independent `ConversationEntry[]` representation and wire codecs. Turn responses persist that IR, not provider wire objects.
+LLM calls support `openai-chat`, `anthropic-messages`, and `responses` through direct, non-streaming `fetch`. Provider transports live in `src/llm/`; `src/unified-api/` owns the provider-independent `ConversationEntry[]` representation and wire codecs. ACP primary backends (`src/acp/`, currently AGY `agy acp`) execute chat tools through a loopback HTTP MCP server (`src/mcp/`). Probe, compaction, and media description always run on LLM API endpoints. Turn responses persist the provider-independent IR (`turn_responses_v2`), while stateful primary sessions track metadata and Builtin LLM append-only entries in `primary_sessions` / `primary_session_entries`.
 
 See `docs/dcp-design.md` for rationale and data flow.
 
@@ -31,11 +31,13 @@ Node >=22, TypeScript, pnpm, teleproto, better-sqlite3 + Drizzle, Immer, alien-s
 src/
 ├── adaptation/   Canonical event/content types and platform-neutral content helpers
 ├── projection/   Pure IC reducer
-├── rendering/    IC -> XML RenderedContext
+├── rendering/    IC -> XML RenderedContext and immutable-prefix primary deltas
 ├── unified-api/  Provider-independent LLM conversation IR and codecs
 ├── llm/          Non-streaming provider transports, request prep, request dumps
+├── mcp/          Loopback HTTP MCP server exposing per-chat tools to ACP backends
+├── acp/          ACP stdio JSON-RPC client, subprocess pool, and provider adapters (AGY)
 ├── media/        Thumbnails, frame extraction, alt-text resolvers, media runtime
-├── driver/       Scheduling, probe/primary wake-up, runner, tools, compaction
+├── driver/       Scheduling, probe/primary wake-up, stateful primary sessions, tools, compaction
 ├── telegram/     teleproto clients, manager, adaptation, ingress/egress adapters
 ├── container/    Typed tsyringe tokens and statically imported registrars
 ├── startup/      Replay and application lifecycle orchestration
@@ -104,7 +106,7 @@ Configured chats are the in-memory residency whitelist. Unconfigured chats persi
 
 Moderation uses the bot account for permanent bans and deletion of known accessible messages permitted within Telegram's 48-hour window. Banning and message deletion run independently so an unaddressable target never blocks message cleanup and a failed deletion never invalidates a ban. `src/telegram/moderation.ts` checks current state and executes both parts; `moderation-api.ts` owns MTProto moderation calls; `src/db/moderation.ts` queries the existing event archive. MTProto access hashes are scoped to the authorized account, so `moderation-api.ts` resolves a live bot-scoped hash from the group participant list without reading the evidence message to identify its author, and never reuses userbot ingress hashes. The existing tool call/result history records evidence ID, private reason, target UID, and actual outcomes. Confirmed removals and already-absent messages enter Pipeline as canonical delete events with Driver notification disabled.
 
-Moderation is silent on success and on expected non-actions — including targets who already left or never joined (`ban.status === "unresolved"`) and messages already deleted (`unavailableMessageIds`). Group policy wakes primary through `decide(should_act="any")` when cleanup is the sole reason to act, so primary calls `ban_spammer` and finishes with `end_turn` without speaking. Only operational problems requiring human administrator attention (unexpected RPC failures, missing bot permissions, protected targets, failed message deletions, messages past the 48-hour bot window, or rejected spam floods) warrant a brief error message. Error paths repeat strict confidentiality guidance and, when a target UID is known, supply an anonymous `[spam 账号](tg://user?id=...)` audit link so names, usernames, profile text, spam content, and reasoning are never echoed into chat.
+Moderation is silent on success and on expected non-actions — including targets who already left or never joined (`ban.status === "unresolved"`) and messages already deleted (`unavailableMessageIds`). Group policy wakes primary through `decide(should_act="any")` when cleanup is the sole reason to act, so primary calls `ban_spammer` and finishes silently without calling any more tools. Only operational problems requiring human administrator attention (unexpected RPC failures, missing bot permissions, protected targets, failed message deletions, messages past the 48-hour bot window, or rejected spam floods) warrant a brief error message. Error paths repeat strict confidentiality guidance and, when a target UID is known, supply an anonymous `[spam 账号](tg://user?id=...)` audit link so names, usernames, profile text, spam content, and reasoning are never echoed into chat.
 
 ### Synthetic Self-Events
 
@@ -118,24 +120,29 @@ Output flows Markdown -> Telegram-supported HTML. Plain-compatible markup is sen
 
 Message edits/deletes mutate the target node in place. Entity metadata changes are append-only system events. Existing messages retain their original sender snapshot.
 
-### RC And Turn Responses
+### RC, Stateful Primary Sessions, And Turn Responses
 
-RC uses `receivedAtMs`; turn responses use `requestedAtMs`. Equal timestamps order RC before TR for Anthropic role alternation. Stored TRs contain `ConversationEntry[]`, token totals, cache components, and model identity.
+RC uses `receivedAtMs`; turn responses use `requestedAtMs`. Equal timestamps order RC before TR for Anthropic role alternation. Stored TRs (`turn_responses_v2`) contain `ConversationEntry[]`, token totals, cache components, and model identity (ACP turns persist shadow TRs with `requiresFollowUp: false` so Probe and Compaction stay backend-independent).
 
-The runner performs model-call retries for ignored forced tool choices when `forceApplied` is true, aggregates retry usage, and executes/persists only the selected/final response. A completed step is persisted before `checkInterrupt`; interruption is cooperative at step boundaries, never preemptive during model/tool/persistence work.
+Primary runs behind a unified stateful `PrimarySession` adapter (`src/driver/primary/`) configured per chat with mutually exclusive `primary.model` (Builtin LLM) or `primary.acp` (ACP backend; requires explicit LLM `probe.model` and `compaction.model`):
 
-`send_message.still_working=true` keeps the tool loop open. Without it, `send_message` is terminal unless another parallel tool result requires follow-up.
+- **Immutable prefix + delta updates**: Events targeting messages created after the session watermark fold in-place before emission; edits and deletes targeting messages already fed into primary emit explicit `<message-edited>` and `<message-deleted>` delta elements (`src/rendering/primary-delta.ts`). Activated turns with no side effects and compact per-turn late-binding envelopes stay in primary history across both Builtin LLM and ACP.
+- **Builtin LLM session**: Persists append-only `ConversationEntry[]` per `(chat_id, generation)` in `primary_session_entries`. Switching LLM models within the Builtin LLM adapter continues the stored entries directly, stripping incompatible reasoning on `modelName` mismatch. Each step persists before `checkInterrupt`; interruption is cooperative at step boundaries.
+- **ACP session (AGY)**: Runs `agy acp` in an isolated workspace (`./data/acp-workspace`) with an isolated AGY data directory (`--gemini-dir <workspaceDir>/.agy-data --app-data-dir state`, symlinking host OAuth token files from `~/.gemini/antigravity-cli` so ACP sessions never appear in personal `agy /resume`), a custom stripped `cahciua` agent (`tools: []`, `excludeDefaultComponents: true`), per-chat system instructions and active tool schemas via `_meta.antigravity.systemPrompt.append`, and tools over loopback HTTP MCP (`src/mcp/server.ts`, capping tool text results <= 9,600 bytes and single prompts <= 176,000 bytes). Live external messages arriving mid-turn steer the active ACP turn natively via a handover `session/prompt`, unless `send_message(still_working !== true)` has already settled with no active tools (leaving the new topic for Probe). Same-ACP `model`/`thoughtLevel` edits resume and call `session/set_config_option`; `systemHash` changes or expired sessions (`-32002`) recreate and re-seed.
+- **Cross-adapter switching & compaction reset**: Any cross-adapter switch (`LLM <-> ACP` or `ACP A -> ACP B`) or compaction completion resets the session (`generation++`, closes old ACP session, sets `needs_seed = true`) and lazily re-seeds on the next wake-up from canonical `compactions + RC + turn_responses_v2`.
+
+`send_message.still_working=true` keeps typing active and keeps Builtin LLM's step loop open. Without it, `send_message` immediately pauses typing (resuming if another tool starts), closes Builtin LLM's step loop cleanly unless a parallel tool requires follow-up, and marks an ACP turn as winding down so steering does not intercept the next topic.
 
 ### Mandatory Probe Gate
 
-Every wake-up runs an outside-judge probe before primary except continuation of an interrupted tool loop. Mentions, direct replies, and runtime events still run probe.
+Every wake-up runs an outside-judge probe before primary except continuation of an interrupted Builtin LLM tool loop. Mentions, direct replies, and runtime events still run probe.
 
 Probe receives only `decide(should_act, reason)`. `should_act` is `send_message`, `any`, or `no_action`. Forced tool choice is sent only when the probe model supports it with reasoning intact (`full` or `anyToolOnly`); models with `none` or `reasoningDisabledOnly` run unforced and treat responses without a `decide` call as `no_action`. Missing or malformed decisions always fail closed. Probe output is persisted in `probe_responses_v2` and never enters primary context.
 
-Both `send_message` and `any` activate primary with the typing indicator (when enabled) and `forceToolChoice: "any"` on primary steps:
+Both `send_message` and `any` activate primary with the typing indicator (when enabled) and run primary without `forceToolChoice` or forced fallback retries:
 
-- `send_message` requires at least one `send_message` during the wake-up; if the loop exits cleanly without any send, Driver runs one forced `send_message` fallback.
-- `any` wakes primary for silent or optional-speech tool actions (such as moderation or reactions) and skips the mandatory-send requirement and fallback when the loop closes cleanly via `end_turn`.
+- `send_message` instructs primary via the per-turn envelope to send at least one response via `send_message`.
+- `any` wakes primary for silent or optional-speech tool actions (such as moderation or reactions) and lets primary finish cleanly without calling any more tools.
 
 Interrupted continuations recover the originating activation mode from the latest activated probe row in `probe_responses_v2`.
 
@@ -145,13 +152,13 @@ Each chat owns an alien-signals scheduler. The trigger sender's later messages e
 
 ### Compaction
 
-Compaction is an independent per-chat controller, not a turn feature or TR. Raw RC + TR content after the cursor, excluding the existing summary, triggers at `maxContextEstTokens`. The retained window targets `workingWindowEstTokens`. Summaries are append-only rows in `compactions`; updating the signal applies the new Pipeline cursor.
+Compaction is an independent per-chat controller, not a turn feature or TR, and always uses an explicit LLM API endpoint (`compaction.model`). Raw RC + TR content after the cursor, excluding the existing summary, triggers at `maxContextEstTokens`. The retained window targets `workingWindowEstTokens`. Summaries are append-only rows in `compactions`; on completion Driver resets the chat's `PrimarySession` (closing any live ACP session and setting `needs_seed = true`) and updates the Pipeline render cursor.
 
 ### Provider Boundaries
 
 `src/llm/call.ts` is the common non-streaming call boundary. It enforces `maxImagesAllowed` on every request, converts IR through `src/unified-api/`, normalizes usage, and writes debug request/response JSON under `/tmp/cahciua/`. Per-model `anthropicBetas` applies only to `anthropic-messages`; the transport joins configured names into one `anthropic-beta` request header. The selected model setting reaches probe, primary, compaction, and media-description calls. Provider-specific beta bodies and response shapes still require explicit codec support.
 
-Two per-model fields decide how a forced tool call is expressed and how reasoning is steered. `forceToolChoiceSupport` is `none`, `reasoningDisabledOnly`, `anyToolOnly`, or `full` (default). `none` drops the constraint entirely and also disables the last-resort call that forces a message, since that model could never satisfy it. `reasoningDisabledOnly` keeps reasoning on ordinary calls and forces only that last-resort call, switching reasoning off for it because the two cannot coexist on such models. `anyToolOnly` narrows the offered tools to one and asks for "any" call instead of naming it. `full` names the tool directly. `reasoningEffort` is a single level rendered per protocol — Anthropic `thinking: adaptive` plus `output_config.effort`, Responses `reasoning.effort`, Chat `reasoning_effort` — and merges with, rather than replaces, non-effort reasoning knobs left in `extraBody` such as a summary preference.
+Two per-model fields decide how forced tool choice (used by probe) is expressed and how reasoning is steered. `forceToolChoiceSupport` is `none`, `reasoningDisabledOnly`, `anyToolOnly`, or `full` (default). `reasoningEffort` is a single level rendered per protocol — Anthropic `thinking: adaptive` plus `output_config.effort`, Responses `reasoning.effort`, Chat `reasoning_effort` — and merges with, rather than replaces, non-effort reasoning knobs left in `extraBody` such as a summary preference.
 
 Reasoning survives replay only when the stored model identity is compatible. Tool call IDs remain provider-native in storage and are sanitized only for wire formats that require it.
 

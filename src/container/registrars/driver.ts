@@ -2,8 +2,9 @@ import { createBackgroundTaskManager } from '../../background-task/manager';
 import { shellTaskFactory } from '../../background-task/shell';
 import { resolveChatConfig, resolveModel } from '../../config/config';
 import {
+  appendPrimarySessionEntries,
+  deletePrimarySessionEntriesBefore,
   loadCompaction,
-  loadEvents,
   loadEventsByMessageIds,
   loadEventsWithId,
   loadImageAltTextByHash,
@@ -11,6 +12,8 @@ import {
   loadLastProbeTime,
   loadLatestMessageContent,
   loadMessageAttachments,
+  loadPrimarySession,
+  loadPrimarySessionEntries,
   loadTurnResponses,
   messageExists,
   persistCompaction,
@@ -21,6 +24,7 @@ import {
   persistProbeResponse,
   persistTurnResponse,
   updateEventAttachments,
+  upsertPrimarySession,
 } from '../../db';
 import { findModerationAuthor, loadModerationMessageIds } from '../../db/moderation';
 import { createDriver } from '../../driver';
@@ -47,7 +51,7 @@ export const registerDriver = ({ get, register }: Registrar): void => {
       configuredChatIds: get(TOKENS.CONFIGURED_CHAT_IDS),
       persistEvent: event => persistEvent(db, event),
       hydrateAltText: get(TOKENS.MEDIA_RUNTIME).hydrateAltText,
-      pushPipelineEvent: (chatId, event) => pipeline.pushEvent(chatId, event),
+      pushPipelineEvent: (chatId, event, eventId) => pipeline.pushEvent(chatId, event, eventId),
       handleDriverEvent: get(TOKENS.DRIVER_INPUT_BUS).handleEvent,
     });
   });
@@ -68,8 +72,8 @@ export const registerDriver = ({ get, register }: Registrar): void => {
     const manager = createBackgroundTaskManager({
       db,
       persistEvent: event => persistEvent(db, event),
-      pushPipelineEvent: (chatId, event) =>
-        get(TOKENS.CONFIGURED_CHAT_IDS).has(chatId) ? pipeline.pushEvent(chatId, event) : [],
+      pushPipelineEvent: (chatId, event, eventId) =>
+        get(TOKENS.CONFIGURED_CHAT_IDS).has(chatId) ? pipeline.pushEvent(chatId, event, eventId) : [],
       handleDriverEvent: get(TOKENS.DRIVER_INPUT_BUS).handleEvent,
       taskOutputDir: backgroundConfig.outputDir,
       retentionCount: backgroundConfig.retentionCount,
@@ -141,6 +145,16 @@ export const registerDriver = ({ get, register }: Registrar): void => {
       readOldMessages: (chatId, messageIds) =>
         renderOldMessagesXml(chatId, loadEventsByMessageIds(db, chatId, messageIds), pipeline.getRenderParams(chatId)),
       resolveModel: name => resolveModel(config, name),
+      primarySessionStore: {
+        loadSession: chatId => loadPrimarySession(db, chatId),
+        upsertSession: record => upsertPrimarySession(db, record),
+        loadEntries: (chatId, generation) => loadPrimarySessionEntries(db, chatId, generation),
+        appendEntries: (chatId, generation, startSeq, entries) =>
+          appendPrimarySessionEntries(db, chatId, generation, startSeq, entries),
+        deleteEntriesBefore: (chatId, minGeneration) =>
+          deletePrimarySessionEntriesBefore(db, chatId, minGeneration),
+      },
+      getPrimaryDelta: (chatId, after) => pipeline.getPrimaryDelta(chatId, after),
       backgroundTask: {
         startTask: (typeName, sessionId, params, intention, timeoutMs) =>
           backgroundTasks.startTask(typeName, sessionId, params, intention, timeoutMs),
@@ -179,7 +193,6 @@ export const registerDriver = ({ get, register }: Registrar): void => {
       animationMaxFrames: media.animationMaxFrames,
       hasAltText: hash => loadImageAltTextByHash(db, hash) != null,
       loadCompaction: chatId => loadCompaction(db, chatId),
-      loadEvents: (chatId, afterMs) => loadEvents(db, chatId, afterMs),
       loadEventsWithId: (chatId, afterMs) => loadEventsWithId(db, chatId, afterMs),
       updateEventAttachments: (eventId, attachments) => updateEventAttachments(db, eventId, attachments),
       hydrateAltText: media.hydrateAltText,

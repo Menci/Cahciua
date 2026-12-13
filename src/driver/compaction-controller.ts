@@ -19,6 +19,7 @@ export const createCompactionController = (deps: {
   loadTurnResponses: (chatId: string, afterMs?: number) => Promise<TurnResponseV2[]>;
   persistCompaction: (chatId: string, meta: CompactionSessionMeta) => void;
   setCompactCursor: (chatId: string, cursorMs: number) => RenderedContext;
+  onCompactionComplete?: (meta: CompactionSessionMeta) => void | Promise<void>;
   log: Logger;
 }) => {
   const cursorMs = computed(() => deps.compactionMeta()?.newCursorMs);
@@ -47,7 +48,7 @@ export const createCompactionController = (deps: {
         try {
           const cursor = cursorMs();
           const oldCursorMs = cursor ?? 0;
-          const compactEndpoint = deps.chatConfig.compaction.model ?? deps.chatConfig.primary.model;
+          const compactEndpoint = deps.chatConfig.compaction.model;
           const turnResponses = await deps.loadTurnResponses(deps.chatId, cursor);
           const composed = composeContext(
             deps.context(),
@@ -93,6 +94,7 @@ export const createCompactionController = (deps: {
             newCursorMs,
             summaryLength: meta.summary.length,
           }).log('Compaction complete');
+          await deps.onCompactionComplete?.(meta);
           deps.compactionMeta(meta);
         } catch (error) {
           deps.log.withError(error).withFields({ chatId: deps.chatId }).error('Compaction failed');

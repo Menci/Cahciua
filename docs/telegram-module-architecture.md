@@ -98,7 +98,7 @@ The Driver serializes tool calls per chat. Each invocation queries current state
 
 Confirmed deletions and messages already unavailable to the bot update the platform archive and emit canonical delete events through the event sink without waking Driver. Repeating publication is safe for Projection. A subsequent userbot delete echo is also harmless. No direct IC mutation is allowed.
 
-The tool result requires model follow-up. When cleanup settles without operational problems — including targets already absent from the group and messages already deleted — the tool result omits any public announcement and instructs primary to stay silent and call `end_turn`. Only operational problems blocking cleanup (missing bot permissions, protected targets, failed deletions, messages older than 48 hours, rejected floods, or thrown RPC errors) instruct primary to report the failure briefly, supplying `[spam 账号](tg://user?id=...)` when `userId` is known and enforcing strict confidentiality over names, usernames, message text, and reasoning.
+The tool result requires model follow-up. When cleanup settles without operational problems — including targets already absent from the group and messages already deleted — the tool result omits any public announcement and instructs primary to stay silent and finish without calling any more tools. Only operational problems blocking cleanup (missing bot permissions, protected targets, failed deletions, messages older than 48 hours, rejected floods, or thrown RPC errors) instruct primary to report the failure briefly, supplying `[spam 账号](tg://user?id=...)` when `userId` is known and enforcing strict confidentiality over names, usernames, message text, and reasoning.
 
 ## Downloads
 

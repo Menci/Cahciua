@@ -46,7 +46,7 @@ export const createBanSpammerTool = (
         content: JSON.stringify({
           ...result,
           confidentiality: CONFIDENTIALITY_NOTICE,
-          next_action: 'Moderation was rejected and nothing was changed. If a genuine spam incident could not be handled automatically (for example, message_limit on a flood), send a brief error notice for human administrators without naming or quoting the account; if no human intervention is needed, stay silent and finish with end_turn.',
+          next_action: 'Moderation was rejected and nothing was changed. If a genuine spam incident could not be handled automatically (for example, message_limit on a flood), send a brief error notice for human administrators without naming or quoting the account; if no human intervention is needed, stay silent and finish your turn without calling any more tools.',
         }),
         requiresFollowUp: true,
       };
@@ -56,7 +56,7 @@ export const createBanSpammerTool = (
       return {
         content: JSON.stringify({
           ...result,
-          next_action: 'Moderation settled with no error (including any target already absent from the group or messages already deleted). Do not send any message about this account or its removal; finish with end_turn once no other action remains in this turn.',
+          next_action: 'Moderation settled with no error (including any target already absent from the group or messages already deleted). Do not send any message about this account or its removal; stay silent and finish your turn without calling any more tools once no other action remains.',
         }),
         requiresFollowUp: true,
       };

@@ -122,7 +122,6 @@ describe('createPrimaryTools', () => {
       'read_task_output',
       'read_old_messages',
       'sleep',
-      'end_turn',
     ]);
 
     const webSearch = { provider: 'exa' as const, apiKey: 'exa-key' };
@@ -143,7 +142,6 @@ describe('createPrimaryTools', () => {
       'read_task_output',
       'read_old_messages',
       'sleep',
-      'end_turn',
     ]);
     expect(createWebSearcher).toHaveBeenCalledWith(webSearch);
     expect(createWebFetcher).toHaveBeenCalledWith(webFetch);

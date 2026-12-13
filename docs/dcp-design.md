@@ -95,7 +95,7 @@ The existing summary does not contribute to the raw compaction trigger estimate.
 - `src/llm/messages.ts`
 - `src/llm/responses.ts`
 
-`src/unified-api/` converts between IR and wire objects. Provider-specific reasoning/signature data remains attached to IR output nodes. Request-local image limiting happens before every codec invocation, including probes, fallback turns, compaction, and media/tool-generated images.
+`src/unified-api/` converts between IR and wire objects. Provider-specific reasoning/signature data remains attached to IR output nodes. Request-local image limiting happens before every codec invocation, including probes, primary turns, compaction, and media/tool-generated images.
 
 Usage is normalized at this boundary. OpenAI input totals already include cache hits. Anthropic reports uncached input separately, so cache reads and writes are added to produce total `inputTokens`.
 
@@ -131,40 +131,29 @@ A wake-up normally has two phases:
 
 The only probe bypass is continuation of a persisted interrupted tool loop, which recovers the originating `should_act` mode from the latest activated probe row in `probe_responses_v2`. Mentions, direct replies, and runtime events still use probe.
 
-Both `send_message` and `any` start the typing indicator (when configured) and run primary steps with `forceToolChoice: "any"`. Primary may execute multiple tools over multiple steps; `send_message.still_working=true` marks a send whose wake-up still requires another step, and non-terminal tools return `requiresFollowUp=true`.
+Both `send_message` and `any` start the typing indicator (when configured) and dispatch the primary turn to the chat's stateful `PrimarySession` (`src/driver/primary/`) without `forceToolChoice` or forced fallback retries. `send_message.still_working=true` keeps typing active and keeps Builtin LLM's step loop open; without it, `send_message` pauses typing immediately, ends Builtin LLM's step loop unless a parallel tool requires follow-up, and marks an ACP turn as winding down so new messages wait for Probe.
 
-Only `should_act=send_message` requires the wake-up to contain a successful `send_message`. If a `send_message` wake-up exits cleanly without any send (and the model supports forced tool choice), Driver runs one additional step with named `send_message` tool choice. When `should_act=any`, primary may finish silently with `end_turn` without triggering that fallback. The static system prompt stays identical across both modes to preserve KV cache hits; the turn-specific message requirement lives in the late-binding prompt.
+The static system prompt stays identical across both modes to preserve KV cache hits; the compact turn-specific reply instruction (`mustSendMessage` vs optional-speech `any`) lives in the per-turn late-binding envelope and remains in primary session history.
 
-## Runner And Turn Loop
+## Stateful Primary Sessions (Builtin LLM And ACP)
 
-Runner has two operations:
+Primary sessions follow a unified stateful design backed by `primary_sessions` and `primary_session_entries`:
 
-```text
-callModelStep(entries) -> model entries + usage
-executeToolStep(model entries) -> model entries + tool results
-```
+- **Immutable-prefix deltas**: `renderPrimaryDelta()` (`src/rendering/primary-delta.ts`) folds edits and deletes of post-watermark messages in place before emission, and emits appended `<message-edited>` / `<message-deleted>` deltas for pre-watermark targets so earlier context stays byte-immutable.
+- **Builtin LLM (`src/driver/primary/llm-adapter.ts`)**: Appends each turn's input delta + per-turn envelope and completed model/tool steps to `primary_session_entries`. Each step runs `model -> tools -> persist -> terminal/follow-up check -> cooperative checkInterrupt -> continue`. Switching between Builtin LLM models continues the stored entries directly, stripping incompatible reasoning per entry.
+- **ACP (`src/driver/primary/acp-adapter.ts`, `src/acp/`, `src/mcp/`)**: Runs AGY (`agy acp`) inside an isolated workspace (`./data/acp-workspace`) with an isolated AGY data store (`--gemini-dir <workspaceDir>/.agy-data --app-data-dir state`, symlinking host OAuth tokens so ACP sessions stay separate from personal `agy /resume`) and a stripped custom agent, injects per-chat system instructions and active tool schemas via `_meta.antigravity.systemPrompt.append`, executes tools over a loopback HTTP MCP server (`src/mcp/server.ts`), streams mid-turn steering updates via handover `session/prompt`, and persists shadow `TurnResponseV2` rows (`requiresFollowUp: false`) so Probe and Compaction operate identically across backends.
+- **Re-seeding**: Compaction completion, cross-adapter switches (`LLM <-> ACP` or `ACP A -> ACP B`), ACP `systemHash` changes, and expired ACP sessions (`-32002`) reset the primary session and lazily re-seed on the next wake-up from canonical `compactions + RC + turn_responses_v2`.
 
-Providers may ignore forced tool choice. When the request actually applied a tool constraint (`forceApplied !== false`), Runner retries up to three times after the first attempt, accumulates usage from rejected attempts, and executes only the selected/final output.
-
-The shared turn loop then:
-
-1. calls the model;
-2. executes tool calls sequentially;
-3. persists the completed step;
-4. terminates if no tool requires follow-up;
-5. checks external interruption;
-6. appends the step to working entries and continues.
-
-No AbortController is used for chat interruption. Provider request timeouts remain local to the provider transports.
+No AbortController is used for chat interruption. Provider request timeouts remain local to the provider transports and ACP turn watchdogs.
 
 ## Compaction
 
-Compaction is an independent per-chat controller parallel to reply scheduling.
+Compaction is an independent per-chat controller parallel to reply scheduling, always running on an explicit LLM API endpoint (`compaction.model`).
 
 - High water mark: `maxContextEstTokens` over raw RC + TR content after the cursor.
 - Low water mark: `workingWindowEstTokens`, used to choose the new cursor.
 
-The selected old window is summarized into structured plain text. A new row is appended to `compactions`, then the compaction signal updates Pipeline's render cursor. Compaction is not a turn response and never deletes historical events or TR rows.
+The selected old window is summarized into structured plain text. A new row is appended to `compactions`, Driver resets the chat's `PrimarySession`, and the compaction signal updates Pipeline's render cursor. Compaction is not a turn response and never deletes historical events or TR rows.
 
 ## Telegram Runtime
 
@@ -189,7 +178,7 @@ Driver hooks own outbound sends. teleproto resolves a send only after Telegram a
 
 Spam moderation is a bot-owned side effect enabled per chat through `tools.banSpammer` (default false). Tool exposure and backend authorization share the enabled-chat setting. Group policy is injected into probe and primary through chat `systemFiles`. Deployment-local group policies can identify eligible accounts through sufficient conversational history showing exclusively one-off solicitation. Genuine questions, feedback, and ordinary exchanges establish normal participation. For normal members discussing topics outside the bot's permitted scope, the bot remains silent on that topic and leaves member conduct to human administrators. Archived names and messages serve as internal reference examples interpreted in context. Targets are derived from persisted evidence authors and limited to eligible accounts with fewer than 10 distinct archived message IDs. Counting retains deleted messages and deduplicates edits, with scope limited to observed history.
 
-The existing tool call/result history records the evidence ID, private reason, target UID, and actual moderation outcomes. Each invocation resolves a bot-scoped access hash from current group participants, bans permanently when addressable, and independently deletes known messages permitted within Telegram's 48-hour window. Canonical delete events reconcile confirmed removals and already-absent messages with Driver notification disabled. When cleanup succeeds — including expected non-actions where the target had already left or messages were already gone — primary stays silent and ends the turn via `end_turn`. Only operational problems blocking cleanup are reported to human administrators, using an anonymous `[spam 账号](tg://user?id=...)` link when available while keeping all names, usernames, spam content, and reasoning strictly private.
+The existing tool call/result history records the evidence ID, private reason, target UID, and actual moderation outcomes. Each invocation resolves a bot-scoped access hash from current group participants, bans permanently when addressable, and independently deletes known messages permitted within Telegram's 48-hour window. Canonical delete events reconcile confirmed removals and already-absent messages with Driver notification disabled. When cleanup succeeds — including expected non-actions where the target had already left or messages were already gone — primary stays silent and finishes without calling any more tools. Only operational problems blocking cleanup are reported to human administrators, using an anonymous `[spam 账号](tg://user?id=...)` link when available while keeping all names, usernames, spam content, and reasoning strictly private.
 
 Post-startup tasks backfill missing animation hashes and uncached custom emoji, then replay affected resident chats.
 
