@@ -4,6 +4,7 @@ import type {
   AgentTurnDelta,
   ChatEvent,
   ContextPass,
+  ImageDescriber,
   StoredChatEvent,
 } from '@cahciua/contracts';
 import type {
@@ -25,7 +26,7 @@ import { runProbe } from './probe';
 import { maybeCompactChat } from '../agent/compaction';
 import type { ActiveTaskInfo } from '../background-task';
 import type { ResolvedChatConfig } from '../config/config';
-import { buildContext, formatTimestamp } from '../context';
+import { buildContextWithImageBudget, formatTimestamp } from '../context';
 import type { ContextBuildParams } from '../context';
 import { renderPrimaryLateBindingPrompt, renderPrimarySystemPrompt } from '../prompt';
 import type { CahciuaTool } from '../tools';
@@ -45,6 +46,7 @@ export interface ChatSessionDeps {
   sendTypingAction: () => Promise<void>;
   setTypingPolling: (active: boolean) => void;
   buildContextParams: (cursorMs?: number) => ContextBuildParams;
+  describeImage?: ImageDescriber;
   passes?: readonly ContextPass[];
   logger: Logger;
 }
@@ -100,11 +102,15 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
     sendTypingAction,
     setTypingPolling,
     buildContextParams,
+    describeImage,
     passes,
     logger,
   } = deps;
   const log = logger.withContext(`chat:${chatId}`);
   const blockedUserIds = new Set(chatConfig.blockedUserIds);
+  const primaryMaxImagesAllowed = chatConfig.primary.kind === 'acp'
+    ? chatConfig.primary.acp.maxImagesAllowed
+    : chatConfig.primary.model.maxImagesAllowed;
 
   let phase: ChatPhase = { kind: 'idle' };
   let started = false;
@@ -143,16 +149,21 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
   const loadWindowEvents = (cursorMs: number): StoredChatEvent[] =>
     eventStore.loadEvents(cursorMs > 0 ? cursorMs : undefined);
 
-  const computeDelta = (
+  const computeDelta = async (
     events: readonly StoredChatEvent[],
     afterEventId: number,
     renderParams: ContextBuildParams,
-  ): AgentTurnDelta => {
-    const res = buildContext(events, renderParams, {
+    maxImagesAllowed?: number,
+  ): Promise<AgentTurnDelta> => {
+    const res = await buildContextWithImageBudget(events, renderParams, {
       frozenCheckpoints: afterEventId > 0 ? [afterEventId] : [],
       emitAfterId: afterEventId,
       excludeSelfActions: true,
       ...(passes ? { passes } : {}),
+      imageBudget: {
+        maxImagesAllowed,
+        ...(describeImage ? { describeImage } : {}),
+      },
     });
     return {
       pieces: res.segments.flatMap(s => s.content),
@@ -217,6 +228,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         compactionStore,
         agentSession,
         buildParams: buildContextParams,
+        ...(describeImage ? { describeImage } : {}),
         ...(passes ? { passes } : {}),
         log,
       });
@@ -261,9 +273,65 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
       let fedExternalEventId = 0;
       const getLatestEvents = (): StoredChatEvent[] => loadWindowEvents(turn.cursorMs);
 
-      const getDelta = (): AgentTurnDelta => {
+      let prefetchedDelta: {
+        afterEventId: number;
+        latestExternalEventId: number;
+        delta: AgentTurnDelta;
+      } | null = null;
+
+      if (primaryMaxImagesAllowed !== undefined && agentSession.hasActiveSession()) {
+        const activeImages = agentSession.getActiveImageCount();
+        let shouldReset = activeImages > primaryMaxImagesAllowed;
+        let deltaImages: number | undefined;
+
+        if (!shouldReset && primaryMaxImagesAllowed > 0) {
+          const initialEvents = getLatestEvents();
+          const afterEventId = agentSession.getLastFedEventId();
+          const delta = await computeDelta(initialEvents, afterEventId, turn.renderParams);
+          if (isDisposed()) return;
+          deltaImages = delta.pieces.filter(p => p.type === 'image').length;
+
+          if (activeImages + deltaImages > primaryMaxImagesAllowed) {
+            shouldReset = true;
+          } else {
+            prefetchedDelta = {
+              afterEventId,
+              latestExternalEventId: findLatestExternalEventId(initialEvents, botUserId, blockedUserIds),
+              delta,
+            };
+          }
+        }
+
+        if (shouldReset) {
+          log.withFields({
+            chatId,
+            activeImages,
+            ...(deltaImages !== undefined ? { deltaImages } : {}),
+            maxImagesAllowed: primaryMaxImagesAllowed,
+          }).log('Resetting agent session to re-seed on image budget overflow');
+          await agentSession.reset({
+            cursorMs: turn.cursorMs,
+            ...(turn.summary !== undefined ? { summary: turn.summary } : {}),
+          });
+          if (isDisposed()) return;
+        }
+      }
+
+      const getDelta = async (): Promise<AgentTurnDelta> => {
+        const afterEventId = agentSession.getLastFedEventId();
+        if (prefetchedDelta?.afterEventId === afterEventId) {
+          const hit = prefetchedDelta;
+          prefetchedDelta = null;
+          fedExternalEventId = Math.max(fedExternalEventId, hit.latestExternalEventId);
+          return hit.delta;
+        }
+        prefetchedDelta = null;
+
         const latestEvents = getLatestEvents();
-        const delta = computeDelta(latestEvents, agentSession.getLastFedEventId(), turn.renderParams);
+        const remainingImages = primaryMaxImagesAllowed !== undefined
+          ? Math.max(0, primaryMaxImagesAllowed - agentSession.getActiveImageCount())
+          : undefined;
+        const delta = await computeDelta(latestEvents, afterEventId, turn.renderParams, remainingImages);
         fedExternalEventId = Math.max(
           fedExternalEventId,
           findLatestExternalEventId(latestEvents, botUserId, blockedUserIds),
@@ -272,10 +340,16 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
       };
 
       const getSeedContext = async (): Promise<AgentSeedContext> => {
+        prefetchedDelta = null;
         const latestEvents = getLatestEvents();
-        const built = buildContext(latestEvents, turn.renderParams, {
+        const built = await buildContextWithImageBudget(latestEvents, turn.renderParams, {
           frozenCheckpoints: [],
           ...(passes ? { passes } : {}),
+          imageBudget: {
+            maxImagesAllowed: primaryMaxImagesAllowed,
+            strategy: 'headroom',
+            ...(describeImage ? { describeImage } : {}),
+          },
         });
         fedExternalEventId = Math.max(
           fedExternalEventId,
@@ -380,6 +454,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
             frozenCheckpoints,
             summary,
             buildParams: renderParams,
+            ...(describeImage ? { describeImage } : {}),
             ...(passes ? { passes } : {}),
             timeNow,
             nowMs,

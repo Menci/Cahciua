@@ -1,11 +1,11 @@
-import type { ContextPass, ProbeLogRecord, StoredChatEvent } from '@cahciua/contracts';
+import type { ContextPass, ImageDescriber, ProbeLogRecord, StoredChatEvent } from '@cahciua/contracts';
 import type { ProbeStore } from '@cahciua/db';
 import { callLlm } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
 import type { ActiveTaskInfo } from '../background-task';
 import type { ResolvedChatConfig } from '../config/config';
-import { buildContext, buildFlattenedParts } from '../context';
+import { buildContextWithImageBudget, buildFlattenedParts } from '../context';
 import type { ContextBuildParams } from '../context';
 import { renderProbeLateBindingPrompt, renderProbeSystemPrompt } from '../prompt';
 import { createDecideTool, extractDecideResult, toToolSchema } from '../tools';
@@ -17,9 +17,10 @@ export type ProbeOutcome =
   | { lastFedEventId: number; activated: true; action: 'send_message' | 'any'; reason: string };
 
 /**
- * Uses `frozenCheckpoints` from `probe_logs` so prior Probe history stays
- * byte-immutable for Anthropic 1h prompt caching while same-batch edits/deletes
- * fold in place.
+ * Pairs `frozenCheckpoints` (from `probe_logs`) with `imageBudget.strategy: 'batch'`
+ * so prior Probe prefixes stay byte-immutable for KV prompt caching between
+ * image-budget batch boundaries while edits/deletes within the same checkpoint
+ * bucket fold in place.
  */
 export const runProbe = async (params: {
   chatId: string;
@@ -29,6 +30,7 @@ export const runProbe = async (params: {
   frozenCheckpoints: readonly number[];
   summary?: string;
   buildParams: ContextBuildParams;
+  describeImage?: ImageDescriber;
   passes?: readonly ContextPass[];
   timeNow: string;
   nowMs?: number;
@@ -43,9 +45,14 @@ export const runProbe = async (params: {
     lastProcessedEventId: params.lastProcessedEventId,
   }).log('Running probe');
 
-  const { segments, lastFedEventId } = buildContext(params.events, params.buildParams, {
+  const { segments, lastFedEventId } = await buildContextWithImageBudget(params.events, params.buildParams, {
     frozenCheckpoints: params.frozenCheckpoints,
     ...(params.passes ? { passes: params.passes } : {}),
+    imageBudget: {
+      maxImagesAllowed: params.chatConfig.probe.model.maxImagesAllowed,
+      ...(params.describeImage ? { describeImage: params.describeImage } : {}),
+      strategy: 'batch',
+    },
   });
 
   const historyParts = buildFlattenedParts(segments, params.chatConfig.compaction.maxContextEstTokens, params.summary);

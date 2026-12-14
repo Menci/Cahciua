@@ -1,4 +1,4 @@
-import { emojiCacheKey, imageCacheKey } from '@cahciua/contracts';
+import { emojiCacheKey } from '@cahciua/contracts';
 import type {
   ChatAttachment,
   ChatForwardInfo,
@@ -7,6 +7,7 @@ import type {
   ChatProfile,
   ChatServicePayload,
   ChatUser,
+  ContextPassSegment,
   ContextPiece,
   ContextSegment,
   MessageSnapshot,
@@ -38,14 +39,12 @@ export const estimateSegmentsTokens = (segments: readonly ContextSegment[]): num
   return total;
 };
 
-export type MediaDescriptionKind = 'image' | 'animation' | 'custom_emoji';
-
 export interface MediaDescriptionLookup {
   altText: string;
   stickerSetName?: string;
 }
 
-export type DescriptionLookup = (key: string, kind: MediaDescriptionKind) => MediaDescriptionLookup | null;
+export type DescriptionLookup = (key: string) => MediaDescriptionLookup | null;
 
 export type AvatarLookup = (photoId: string) => ProfileAvatar | null;
 
@@ -87,6 +86,18 @@ export interface EditDeltaRenderInput {
   content: readonly RichTextNode[];
   attachments: readonly ChatAttachment[];
   linkPreviews?: readonly ChatLinkPreview[];
+}
+
+interface BodyImageSlot {
+  bucket: keyof DowngradedBodyAlts;
+  index: number;
+  buffer: Buffer;
+  caption: string;
+}
+
+interface DowngradedBodyAlts {
+  attachments?: ReadonlyMap<number, string>;
+  linkPreviews?: ReadonlyMap<number, string>;
 }
 
 const REPLY_PREVIEW_MAX_CHARS = 100;
@@ -145,16 +156,6 @@ export const formatTimestamp = (epochSec: number, utcOffsetMin: number): string 
 export const nonEmpty = (value?: string): string | undefined =>
   value !== undefined && value !== '' ? value : undefined;
 
-const lookupAttachmentDescription = (
-  att: ChatAttachment,
-  lookup?: DescriptionLookup,
-): MediaDescriptionLookup | null => {
-  if (!lookup) return null;
-  if (att.animationHash) return lookup(att.animationHash, 'animation');
-  if (att.thumbnailWebp) return lookup(imageCacheKey(att.thumbnailWebp), 'image');
-  return null;
-};
-
 const SIMPLE_TAGS = {
   bold: 'b',
   italic: 'i',
@@ -184,7 +185,7 @@ const richTextNodeToXml = (node: RichTextNode, lookup?: DescriptionLookup): XmlC
   case 'mention':
     return el('mention', { uid: nonEmpty(node.uid) }, richTextToXml(node.children, lookup));
   case 'custom_emoji': {
-    const cached = node.id && lookup ? lookup(emojiCacheKey(node.id), 'custom_emoji') : null;
+    const cached = node.id && lookup ? lookup(emojiCacheKey(node.id)) : null;
     if (!cached?.altText) return node.fallback;
     const pack = nonEmpty(node.pack) ?? nonEmpty(cached.stickerSetName);
     return el('custom-emoji', { pack }, cached.altText);
@@ -258,17 +259,48 @@ export const truncateXmlNodes = (
 const truncatePlain = (text: string, max: number): string =>
   text.length <= max ? text : `${safePrefix(text, max)}…`;
 
+export const isMessageSuppressed = (msg: MessageRenderInput, params: ContextBuildParams): boolean =>
+  Boolean(msg.payload.sender?.id && params.blockedUserIds?.has(msg.payload.sender.id)) || Boolean(msg.deleted);
+
+export const collectBodyImageSlots = (
+  attachments: readonly ChatAttachment[],
+  linkPreviews: readonly ChatLinkPreview[] | undefined,
+  caption: string,
+): BodyImageSlot[] => {
+  const slots: BodyImageSlot[] = [];
+  for (let i = 0; i < attachments.length; i++) {
+    const att = attachments[i]!;
+    if (!att.animationHash && att.thumbnailWebp)
+      slots.push({ bucket: 'attachments', index: i, buffer: Buffer.from(att.thumbnailWebp, 'base64'), caption });
+  }
+  if (linkPreviews) {
+    for (let i = 0; i < linkPreviews.length; i++) {
+      const lp = linkPreviews[i]!;
+      if (lp.image?.thumbnailWebp) {
+        slots.push({
+          bucket: 'linkPreviews',
+          index: i,
+          buffer: Buffer.from(lp.image.thumbnailWebp, 'base64'),
+          caption: [lp.title, lp.description].filter(Boolean).join(' — '),
+        });
+      }
+    }
+  }
+  return slots;
+};
+
 const renderAttachments = (
   attachments: readonly ChatAttachment[],
   messageId: string,
   lookup?: DescriptionLookup,
+  downgradedAlts?: ReadonlyMap<number, string>,
 ): { xmlNodes: XmlNode[]; imagePieces: ContextPiece[] } => {
   const xmlNodes: XmlNode[] = [];
   const imagePieces: ContextPiece[] = [];
   for (let i = 0; i < attachments.length; i++) {
     const att = attachments[i]!;
-    const desc = lookupAttachmentDescription(att, lookup);
-    const stickerSetName = att.stickerSetName ?? desc?.stickerSetName;
+    const animDesc = att.animationHash && lookup ? lookup(att.animationHash) : null;
+    const stickerSetName = att.stickerSetName ?? animDesc?.stickerSetName;
     const attrs: XmlAttrs = {
       type: att.type,
       mime: nonEmpty(att.mimeType),
@@ -278,73 +310,127 @@ const renderAttachments = (
       pack: nonEmpty(stickerSetName),
       'file-id': `${messageId}:${i}`,
     };
-    if (desc?.altText) {
-      const tag = att.type === 'sticker' ? 'sticker' : (att.type === 'animation' ? 'animation' : 'image');
-      xmlNodes.push(el(tag, attrs, desc.altText));
+    if (animDesc?.altText) {
+      const tag = att.type === 'sticker' ? 'sticker' : 'animation';
+      xmlNodes.push(el(tag, attrs, animDesc.altText));
+    } else if (!att.animationHash && att.thumbnailWebp) {
+      const downgradedAlt = downgradedAlts?.get(i);
+      if (downgradedAlt !== undefined) {
+        const tag = att.type === 'sticker' ? 'sticker' : 'image';
+        xmlNodes.push(el(tag, attrs, downgradedAlt));
+      } else {
+        xmlNodes.push(el('attachment', attrs));
+        imagePieces.push({ type: 'image', data: Buffer.from(att.thumbnailWebp, 'base64'), mimeType: 'image/webp' });
+      }
     } else {
       xmlNodes.push(el('attachment', attrs));
-      if (att.thumbnailWebp)
-        imagePieces.push({ type: 'image', data: Buffer.from(att.thumbnailWebp, 'base64'), mimeType: 'image/webp' });
     }
   }
   return { xmlNodes, imagePieces };
 };
 
 const renderPhotoThumbnail = (
-  photo: { fileId: string; width?: number; height?: number; thumbnailWebp?: string },
-  lookup?: DescriptionLookup,
+  photo: { fileId: string; width?: number; height?: number; buffer?: Buffer },
+  downgradedAlt?: string,
 ): { xmlNode: XmlNode; imagePiece?: ContextPiece } => {
-  const desc = photo.thumbnailWebp && lookup
-    ? lookup(imageCacheKey(photo.thumbnailWebp), 'image')
-    : null;
   const attrs: XmlAttrs = {
     type: 'photo',
     size: photo.width != null && photo.height != null ? `${photo.width}x${photo.height}` : undefined,
     'file-id': photo.fileId,
   };
-  if (desc?.altText) return { xmlNode: el('image', attrs, desc.altText) };
+  if (photo.buffer && downgradedAlt !== undefined)
+    return { xmlNode: el('image', attrs, downgradedAlt) };
   return {
     xmlNode: el('attachment', attrs),
-    ...(photo.thumbnailWebp
-      ? { imagePiece: { type: 'image', data: Buffer.from(photo.thumbnailWebp, 'base64'), mimeType: 'image/webp' } }
+    ...(photo.buffer
+      ? { imagePiece: { type: 'image', data: photo.buffer, mimeType: 'image/webp' } }
       : {}),
   };
 };
 
-export const renderProfileAvatar = (params: {
+export interface ResolvedProfileAvatar {
+  readonly fileId: string;
+  readonly width: number;
+  readonly height: number;
+  readonly buffer?: Buffer;
+  readonly caption: string;
+}
+
+export const resolveProfileAvatar = (params: {
   fileId: string;
   photoId: string;
+  caption: string;
   lookupAvatar?: AvatarLookup;
-  lookupDescription?: DescriptionLookup;
-}): { xmlNode: XmlNode; imagePiece?: ContextPiece } | null => {
+}): ResolvedProfileAvatar | null => {
   const avatar = params.lookupAvatar?.(params.photoId);
   if (!avatar) return null;
-  return renderPhotoThumbnail({
+  return {
     fileId: params.fileId,
     width: avatar.width,
     height: avatar.height,
-    thumbnailWebp: avatar.thumbnailWebp,
-  }, params.lookupDescription);
+    ...(avatar.thumbnailWebp ? { buffer: Buffer.from(avatar.thumbnailWebp, 'base64') } : {}),
+    caption: params.caption,
+  };
 };
 
 export const diffProfileAvatar = (params: {
   fileIdPrefix: string;
   prevPhotoId?: string;
   nextPhotoId?: string;
+  caption: string;
   lookupAvatar?: AvatarLookup;
-  lookupDescription?: DescriptionLookup;
-}): { renderedAvatar: { xmlNode: XmlNode; imagePiece?: ContextPiece } | null; avatarRemoved: boolean } => {
+}): { avatar: ResolvedProfileAvatar | null; avatarRemoved: boolean } => {
   const avatarChanged = params.prevPhotoId !== params.nextPhotoId;
-  const renderedAvatar = avatarChanged && params.nextPhotoId
-    ? renderProfileAvatar({
+  const avatar = avatarChanged && params.nextPhotoId
+    ? resolveProfileAvatar({
         fileId: `${params.fileIdPrefix}:${params.nextPhotoId}`,
         photoId: params.nextPhotoId,
+        caption: params.caption,
         lookupAvatar: params.lookupAvatar,
-        lookupDescription: params.lookupDescription,
       })
     : null;
   const avatarRemoved = params.prevPhotoId !== undefined && params.nextPhotoId === undefined;
-  return { renderedAvatar, avatarRemoved };
+  return { avatar, avatarRemoved };
+};
+
+export const renderProfileSegment = (params: {
+  tag: string;
+  attrs: XmlAttrs;
+  receivedAtMs: number;
+  avatar: ResolvedProfileAvatar | null;
+  extraChildren?: readonly XmlNode[];
+}): ContextPassSegment => {
+  const renderContent = (downgradedAlt?: string): ContextPiece[] => {
+    const renderedAvatar = params.avatar
+      ? renderPhotoThumbnail({
+          fileId: params.avatar.fileId,
+          width: params.avatar.width,
+          height: params.avatar.height,
+          buffer: params.avatar.buffer,
+        }, downgradedAlt)
+      : null;
+    const children: XmlNode[] = [
+      ...(renderedAvatar ? [renderedAvatar.xmlNode] : []),
+      ...(params.extraChildren ?? []),
+    ];
+    return [
+      { type: 'text', text: renderXml(block(params.tag, params.attrs, children)) },
+      ...(renderedAvatar?.imagePiece ? [renderedAvatar.imagePiece] : []),
+    ];
+  };
+
+  const content = renderContent();
+  if (!params.avatar?.buffer)
+    return { receivedAtMs: params.receivedAtMs, content };
+
+  return {
+    receivedAtMs: params.receivedAtMs,
+    content,
+    imageBudget: {
+      slots: [{ buffer: params.avatar.buffer, caption: params.avatar.caption }],
+      render: downgradedAlts => renderContent(downgradedAlts.get(0)),
+    },
+  };
 };
 
 export const diffScalarFields = (
@@ -364,7 +450,7 @@ export const diffScalarFields = (
 const renderLinkPreviews = (
   linkPreviews: readonly ChatLinkPreview[] | undefined,
   messageId: string,
-  lookup?: DescriptionLookup,
+  downgradedAlts?: ReadonlyMap<number, string>,
 ): { xmlNodes: XmlNode[]; imagePieces: ContextPiece[] } => {
   if (!linkPreviews || linkPreviews.length === 0) return { xmlNodes: [], imagePieces: [] };
   const xmlNodes: XmlNode[] = [];
@@ -385,8 +471,8 @@ const renderLinkPreviews = (
         fileId: `${messageId}:lp:${i}`,
         width: lp.image.width,
         height: lp.image.height,
-        thumbnailWebp: lp.image.thumbnailWebp,
-      }, lookup);
+        buffer: lp.image.thumbnailWebp ? Buffer.from(lp.image.thumbnailWebp, 'base64') : undefined,
+      }, downgradedAlts?.get(i));
       imageNode = rendered.xmlNode;
       if (rendered.imagePiece) imagePieces.push(rendered.imagePiece);
     }
@@ -421,9 +507,10 @@ const renderBodySegment = (
   messageId: string,
   receivedAtMs: number,
   lookup?: DescriptionLookup,
+  downgradedAlts?: DowngradedBodyAlts,
 ): ContextSegment => {
-  const attRendered = renderAttachments(attachments, messageId, lookup);
-  const lpRendered = renderLinkPreviews(linkPreviews, messageId, lookup);
+  const attRendered = renderAttachments(attachments, messageId, lookup, downgradedAlts?.attachments);
+  const lpRendered = renderLinkPreviews(linkPreviews, messageId, downgradedAlts?.linkPreviews);
   return {
     receivedAtMs,
     content: [
@@ -442,7 +529,11 @@ const renderBodySegment = (
   };
 };
 
-export const renderMessageSegment = (msg: MessageRenderInput, params: ContextBuildParams): ContextSegment => {
+export const renderMessageSegment = (
+  msg: MessageRenderInput,
+  params: ContextBuildParams,
+  downgradedAlts?: DowngradedBodyAlts,
+): ContextSegment => {
   const p = msg.payload;
   const isMyself = (p.isSelfSent ?? false) || Boolean(params.botUserId && p.sender?.id === params.botUserId);
   const isBlocked = Boolean(p.sender?.id && params.blockedUserIds?.has(p.sender.id));
@@ -497,10 +588,15 @@ export const renderMessageSegment = (msg: MessageRenderInput, params: ContextBui
     p.messageId,
     msg.receivedAtMs,
     params.lookupDescription,
+    downgradedAlts,
   );
 };
 
-export const renderEditDeltaSegment = (entry: EditDeltaRenderInput, params: ContextBuildParams): ContextSegment =>
+export const renderEditDeltaSegment = (
+  entry: EditDeltaRenderInput,
+  params: ContextBuildParams,
+  downgradedAlts?: DowngradedBodyAlts,
+): ContextSegment =>
   renderBodySegment(
     'message-edited',
     {
@@ -515,6 +611,7 @@ export const renderEditDeltaSegment = (entry: EditDeltaRenderInput, params: Cont
     entry.messageId,
     entry.receivedAtMs,
     params.lookupDescription,
+    downgradedAlts,
   );
 
 export const renderDeleteDeltaXml = (messageId: string, timestampSec: number, utcOffsetMin: number): string =>

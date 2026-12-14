@@ -1,5 +1,6 @@
-import type { InboundBestEffortEnrichTarget, MediaDescriber, ProfileAvatar } from '@cahciua/contracts';
+import type { InboundBestEffortEnrichTarget, ProfileAvatar } from '@cahciua/contracts';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
+import sharp from 'sharp';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createAvatarEnricher } from './avatar-stage';
@@ -7,6 +8,11 @@ import { createInboundEnrichmentPipeline } from './enrichment-pipeline';
 
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('inbound-enrich-test');
+
+const makePng = async (width = 32, height = 32): Promise<Buffer> =>
+  await sharp({
+    create: { width, height, channels: 3, background: { r: 80, g: 120, b: 200 } },
+  }).png().toBuffer();
 
 const makeTarget = (opts: {
   chatId?: string;
@@ -41,22 +47,16 @@ const createDeferred = <T = void>() => {
 };
 
 describe('createAvatarEnricher', () => {
-  it('skips when target has no avatar, skips download on DB cache hit, and passes kind-specific captions for user and chat avatars', async () => {
+  it('skips when target has no avatar, skips download on DB cache hit, and generates WebP thumbnails on cache miss', async () => {
     const dbAvatars = new Map<string, ProfileAvatar>([
       ['p-cached', { photoId: 'p-cached', thumbnailWebp: 'Y2FjaGVk', width: 320, height: 320 }],
     ]);
-    const ensureImageDescription = vi.fn<MediaDescriber['ensureImageDescription']>(async () => {});
-    const enrichImageBuffer = vi.fn<MediaDescriber['enrichImageBuffer']>(async () => ({ thumbnailWebp: 'bmV3', width: 640, height: 640 }));
-    const media: Pick<MediaDescriber, 'enrichImageBuffer' | 'ensureImageDescription'> = {
-      enrichImageBuffer,
-      ensureImageDescription,
-    };
-    const download = vi.fn(async () => Buffer.from('raw-photo'));
+    const png = await makePng(64, 48);
+    const download = vi.fn(async () => png);
 
     const avatarEnricher = createAvatarEnricher({
       loadAvatar: id => dbAvatars.get(id) ?? null,
       persistAvatar: rec => { dbAvatars.set(rec.photoId, rec); },
-      media,
       logger,
     });
     const pipeline = createInboundEnrichmentPipeline({
@@ -74,11 +74,6 @@ describe('createAvatarEnricher', () => {
     const cachedTarget = makeTarget({ chatId: '-1002', avatarPhotoId: 'p-cached', downloadAvatar: download });
     await pipeline.enrichBestEffort(cachedTarget);
     expect(download).not.toHaveBeenCalled();
-    expect(enrichImageBuffer).not.toHaveBeenCalled();
-    expect(ensureImageDescription).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      chatId: '-1002',
-      thumbnailWebp: 'Y2FjaGVk',
-    }));
     expect(cachedTarget.avatarReady).toBe(true);
 
     const chatTarget = makeTarget({
@@ -89,29 +84,25 @@ describe('createAvatarEnricher', () => {
     });
     await pipeline.enrichBestEffort(chatTarget);
     expect(download).toHaveBeenCalledTimes(1);
-    expect(enrichImageBuffer).toHaveBeenCalledWith(expect.objectContaining({
-      chatId: '-1002',
-    }));
-    const userCaption = ensureImageDescription.mock.calls[0]?.[0]?.caption;
-    const chatCaption = enrichImageBuffer.mock.calls[0]?.[0]?.caption;
-    expect(userCaption).toBeTruthy();
-    expect(chatCaption).toBeTruthy();
-    expect(chatCaption).not.toBe(userCaption);
     expect(chatTarget.avatarReady).toBe(true);
+    expect(dbAvatars.get('p-chat-1')).toEqual({
+      photoId: 'p-chat-1',
+      thumbnailWebp: expect.any(String),
+      width: 64,
+      height: 48,
+    });
   });
 
-  it('deduplicates concurrent downloads for the same photoId, bounds concurrency via pLimit(3), and ensures cross-chat descriptions', async () => {
+  it('deduplicates concurrent downloads for the same photoId and bounds concurrency via pLimit(3)', async () => {
     const dbAvatars = new Map<string, ProfileAvatar>();
+    const png = await makePng(40, 40);
     const gate = createDeferred<Buffer>();
     const downloadSame = vi.fn(async () => await gate.promise);
-    const enrichImageBuffer = vi.fn(async () => ({ thumbnailWebp: 'dGh1bWI=', width: 640, height: 640 }));
-    const ensureImageDescription = vi.fn(async () => {});
     const persistAvatar = vi.fn((rec: ProfileAvatar) => { dbAvatars.set(rec.photoId, rec); });
 
     const avatarEnricher = createAvatarEnricher({
       loadAvatar: id => dbAvatars.get(id) ?? null,
       persistAvatar,
-      media: { enrichImageBuffer, ensureImageDescription },
       logger,
     });
     const pipeline = createInboundEnrichmentPipeline({
@@ -127,24 +118,19 @@ describe('createAvatarEnricher', () => {
     const pending = Promise.all([pipeline.enrichBestEffort(t1), pipeline.enrichBestEffort(t2)]);
 
     await vi.waitFor(() => expect(downloadSame).toHaveBeenCalledTimes(1));
-    gate.resolve(Buffer.from('jpeg-bytes'));
+    gate.resolve(png);
     await pending;
 
     expect(downloadSame).toHaveBeenCalledTimes(1);
     expect(persistAvatar).toHaveBeenCalledTimes(1);
     expect(dbAvatars.get('p-shared')).toEqual({
       photoId: 'p-shared',
-      thumbnailWebp: 'dGh1bWI=',
-      width: 640,
-      height: 640,
+      thumbnailWebp: expect.any(String),
+      width: 40,
+      height: 40,
     });
     expect(t1.avatarReady).toBe(true);
     expect(t2.avatarReady).toBe(true);
-    // t1 runs enrichImageBuffer under -1001's policy; only the joining cross-chat waiter (t2) calls ensureImageDescription.
-    expect(ensureImageDescription).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      chatId: '-1002',
-      thumbnailWebp: 'dGh1bWI=',
-    }));
 
     let active = 0;
     let peak = 0;
@@ -163,7 +149,7 @@ describe('createAvatarEnricher', () => {
     const concPending = Promise.all(targets.map(t => pipeline.enrichBestEffort(t)));
     await vi.waitFor(() => expect(active).toBe(3));
     expect(peak).toBe(3);
-    for (const g of gates) g.resolve(Buffer.from('img'));
+    for (const g of gates) g.resolve(png);
     await concPending;
     expect(peak).toBe(3);
     expect(targets.every(t => t.avatarReady === true)).toBe(true);
@@ -171,15 +157,12 @@ describe('createAvatarEnricher', () => {
 
   it('isolates timeouts and errors without stalling sibling best-effort stages and allows retry on subsequent messages', async () => {
     const dbAvatars = new Map<string, ProfileAvatar>();
+    const png = await makePng(24, 24);
     let siblingCompleted = false;
 
     const avatarEnricher = createAvatarEnricher({
       loadAvatar: id => dbAvatars.get(id) ?? null,
       persistAvatar: rec => { dbAvatars.set(rec.photoId, rec); },
-      media: {
-        enrichImageBuffer: async () => ({ thumbnailWebp: 'b2s=', width: 320, height: 320 }),
-        ensureImageDescription: async () => {},
-      },
       logger,
       timeoutMs: 40,
     });
@@ -217,15 +200,15 @@ describe('createAvatarEnricher', () => {
 
     const retryTarget = makeTarget({
       avatarPhotoId: 'p-flaky',
-      downloadAvatar: async () => Buffer.from('recovered'),
+      downloadAvatar: async () => png,
     });
     await pipeline.enrichBestEffort(retryTarget);
     expect(retryTarget.avatarReady).toBe(true);
     expect(dbAvatars.get('p-flaky')).toEqual({
       photoId: 'p-flaky',
-      thumbnailWebp: 'b2s=',
-      width: 320,
-      height: 320,
+      thumbnailWebp: expect.any(String),
+      width: 24,
+      height: 24,
     });
 
     const emptyTarget = makeTarget({
@@ -239,18 +222,14 @@ describe('createAvatarEnricher', () => {
 
   it('enriches standalone avatars via pipeline.enrichAvatar without invoking sibling stages and shares inflight deduplication', async () => {
     const dbAvatars = new Map<string, ProfileAvatar>();
+    const png = await makePng(32, 32);
     const gate = createDeferred<Buffer>();
     const download = vi.fn(async () => await gate.promise);
     const siblingEnrich = vi.fn(async () => {});
-    const ensureImageDescription = vi.fn(async () => {});
 
     const avatarEnricher = createAvatarEnricher({
       loadAvatar: id => dbAvatars.get(id) ?? null,
       persistAvatar: rec => { dbAvatars.set(rec.photoId, rec); },
-      media: {
-        enrichImageBuffer: async () => ({ thumbnailWebp: 'Y2hhdA==', width: 320, height: 320 }),
-        ensureImageDescription,
-      },
       logger,
     });
     const pipeline = createInboundEnrichmentPipeline({
@@ -277,14 +256,13 @@ describe('createAvatarEnricher', () => {
     const stagePromise = pipeline.enrichBestEffort(target);
 
     await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(1));
-    gate.resolve(Buffer.from('chat-avatar'));
+    gate.resolve(png);
     const [ready] = await Promise.all([standalonePromise, stagePromise]);
 
     expect(ready).toBe(true);
     expect(target.avatarReady).toBe(true);
     expect(download).toHaveBeenCalledTimes(1);
     expect(siblingEnrich).toHaveBeenCalledTimes(1);
-    expect(ensureImageDescription).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: '-1002' }));
 
     siblingEnrich.mockClear();
     const failed = await pipeline.enrichAvatar({
@@ -301,10 +279,6 @@ describe('createAvatarEnricher', () => {
     const timeoutEnricher = createAvatarEnricher({
       loadAvatar: id => dbAvatars.get(id) ?? null,
       persistAvatar: rec => { dbAvatars.set(rec.photoId, rec); },
-      media: {
-        enrichImageBuffer: async () => ({ thumbnailWebp: 'Y2hhdA==', width: 320, height: 320 }),
-        ensureImageDescription,
-      },
       logger,
       timeoutMs: 40,
     });

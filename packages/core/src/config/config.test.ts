@@ -67,14 +67,18 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     });
     expect(chat.imageToText).toBeUndefined();
     expect(chat.animationToText).toBeUndefined();
-    expect(chat.customEmojiToText).toBeUndefined();
     expect(chat.tools).toEqual({
       banSpammer: false,
       bash: { defaultWaitMs: 10000 },
     });
 
     const examplePath = resolve(__dirname, '../../../../config.example.yaml');
-    const example = parseConfig(parseYaml(readFileSync(examplePath, 'utf-8')), {
+    const dummyIdentityPath = join(directory, 'IDENTITY.md');
+    writeFileSync(dummyIdentityPath, 'Test identity');
+    const rawExample = parseYaml(
+      readFileSync(examplePath, 'utf-8').replace('prompts/IDENTITY.md', dummyIdentityPath),
+    );
+    const example = parseConfig(rawExample, {
       OPENAI_API_KEY: 'sk-openai',
       ANTHROPIC_API_KEY: 'sk-anthropic',
       TELEGRAM_BOT_TOKEN: '123:bot',
@@ -167,7 +171,6 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
             compaction: { maxContextEstTokens: 120000, workingWindowEstTokens: 12000 },
             imageToText: { model: 'vision', maxConcurrency: 6 },
             animationToText: { model: 'vision', maxFrames: 8, maxConcurrency: 4 },
-            customEmojiToText: { model: 'vision', maxFrames: 7, maxConcurrency: 2 },
             tools: {
               bash: { defaultWaitMs: 25000 },
               web: { search: 'tavily', fetch: 'jina' },
@@ -183,7 +186,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
             debounce: { initialDelayMs: 500 },
             compaction: { workingWindowEstTokens: 4000 },
             imageToText: null,
-            customEmojiToText: { maxFrames: 3 },
+            animationToText: { maxFrames: 3 },
             tools: {
               web: { search: null },
             },
@@ -207,8 +210,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     expect(chat.debounce).toEqual({ initialDelayMs: 500, typingExtendMs: 9000, maxDelayMs: 45000 });
     expect(chat.compaction).toMatchObject({ maxContextEstTokens: 120000, workingWindowEstTokens: 4000 });
     expect(chat.imageToText).toBeUndefined();
-    expect(chat.animationToText).toMatchObject({ model: { model: 'gpt-5-vision' }, maxFrames: 8, maxConcurrency: 4 });
-    expect(chat.customEmojiToText).toMatchObject({ model: { model: 'gpt-5-vision' }, maxFrames: 3, maxConcurrency: 2 });
+    expect(chat.animationToText).toMatchObject({ model: { model: 'gpt-5-vision' }, maxFrames: 3, maxConcurrency: 4 });
     expect(chat.tools).toEqual({
       banSpammer: true,
       bash: { defaultWaitMs: 25000 },
@@ -247,6 +249,75 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       ...baseConfig(),
       chats: { '-1001': { tools: { web: { search: 'tavily' } } } },
     })).toThrow(/web\.tavily\.apiKey is required/);
+  });
+
+  it('requires imageToText whenever primary, probe, or compaction sets maxImagesAllowed and rejects maxImagesAllowed=0 on imageToText.model', () => {
+    const withModels = (overrides: Record<string, unknown>, chatOverride: Record<string, unknown> = {}) => ({
+      ...baseConfig(),
+      models: {
+        ...baseConfig().models,
+        ...overrides,
+      },
+      chats: { '-1001': chatOverride },
+    });
+
+    expect(() => parseConfig(withModels(
+      { primary: { ...baseConfig().models.primary, maxImagesAllowed: 0 } },
+      { probe: { model: 'vision' }, compaction: { model: 'vision' } },
+    ))).toThrow();
+
+    expect(() => parseConfig(withModels(
+      { cappedProbe: { ...baseConfig().models.vision, maxImagesAllowed: 5 } },
+      { probe: { model: 'cappedProbe' } },
+    ))).toThrow();
+
+    expect(() => parseConfig(withModels(
+      { cappedCompact: { ...baseConfig().models.vision, maxImagesAllowed: 0 } },
+      { compaction: { model: 'cappedCompact' } },
+    ))).toThrow();
+
+    const valid = parseConfig(withModels(
+      {
+        primary: { ...baseConfig().models.primary, maxImagesAllowed: 0 },
+        cappedProbe: { ...baseConfig().models.vision, maxImagesAllowed: 5 },
+      },
+      {
+        probe: { model: 'cappedProbe' },
+        imageToText: { model: 'vision', maxConcurrency: 2 },
+      },
+    ));
+    expect(valid.chats.get('-1001')?.imageToText?.model.model).toBe('gpt-5-vision');
+
+    expect(() => parseConfig(withModels(
+      { textOnly: { ...baseConfig().models.vision, maxImagesAllowed: 0 } },
+      { imageToText: { model: 'textOnly' } },
+    ))).toThrow();
+  });
+
+  it('rejects animationToText.model when maxImagesAllowed is below animationToText.maxFrames', () => {
+    const withAnimModel = (maxImagesAllowed: number, maxFrames?: number) => ({
+      ...baseConfig(),
+      models: {
+        ...baseConfig().models,
+        animModel: { ...baseConfig().models.vision, maxImagesAllowed },
+      },
+      chats: {
+        '-1001': {
+          animationToText: {
+            model: 'animModel',
+            ...(maxFrames !== undefined ? { maxFrames } : {}),
+          },
+        },
+      },
+    });
+
+    expect(() => parseConfig(withAnimModel(3))).toThrow();
+
+    const valid = parseConfig(withAnimModel(3, 3));
+    expect(valid.chats.get('-1001')?.animationToText).toMatchObject({
+      model: { model: 'gpt-5-vision', maxImagesAllowed: 3 },
+      maxFrames: 3,
+    });
   });
 
   it('accepts optional contactsPath in root config and rejects empty string', () => {

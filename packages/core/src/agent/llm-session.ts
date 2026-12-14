@@ -1,9 +1,15 @@
-import type { AgentSession, ContextPiece } from '@cahciua/contracts';
+import type { AgentSession, ContextPiece, ImageDescriber } from '@cahciua/contracts';
 import type { AgentSessionEntryRecord, AgentSessionStore } from '@cahciua/db';
 import { getLlmProtocol } from '@cahciua/llm';
 import type { InputPart, LlmCallResult, LlmEndpoint, LlmProtocol, NativeEntry, ProviderFormat } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
+import {
+  enforceInputPartsImageBudget,
+  enforceToolResultsImageBudget,
+  remainingImageBudget,
+  resolveSessionImageBudget,
+} from './image-budget';
 import { createManagedAgentSession } from './managed-session';
 import type { ManagedTurnContext } from './managed-session';
 import { reportToolCallOutcome } from './tool-hooks';
@@ -17,21 +23,24 @@ const LLM_ADAPTER_KIND: Record<ProviderFormat, string> = {
   'openai-chat': 'llm:openai-chat',
 };
 
-const stripForeignModelReasoning = (
-  rows: AgentSessionEntryRecord[],
+const materializeWorkingEntries = (
+  rows: readonly AgentSessionEntryRecord[],
   currentModel: string,
   protocol: LlmProtocol,
 ): NativeEntry[] => {
-  const out: NativeEntry[] = [];
+  let entries: NativeEntry[] = [];
   for (const row of rows) {
     if (row.modelName !== 'input' && row.modelName !== 'tool' && row.modelName !== currentModel) {
       const stripped = protocol.stripReasoning(row.entry);
-      if (stripped) out.push(stripped);
+      if (stripped) entries.push(stripped);
       continue;
     }
-    out.push(row.entry);
+    if (row.modelName === 'input')
+      entries = protocol.appendUserMessage(entries, row.entry);
+    else
+      entries.push(row.entry);
   }
-  return out;
+  return entries;
 };
 
 const buildTurnInputParts = (pieces: ContextPiece[], envelopeText: string): InputPart[] => {
@@ -46,14 +55,33 @@ export interface LlmAgentSessionDeps {
   endpoint: LlmEndpoint;
   maxContextEstTokens: number;
   store: AgentSessionStore;
+  describeImage?: ImageDescriber;
   logger: Logger;
 }
 
 export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<CahciuaTool> => {
+  const imageBudget = resolveSessionImageBudget({
+    chatId: deps.chatId,
+    endpointLabel: `endpoint "${deps.endpoint.model}"`,
+    maxImagesAllowed: deps.endpoint.maxImagesAllowed,
+    describeImage: deps.describeImage,
+  });
+
+  const adapterKind = LLM_ADAPTER_KIND[deps.endpoint.apiFormat];
   const protocol = getLlmProtocol(deps.endpoint.apiFormat);
   const log = deps.logger.withContext('agent-llm');
   let disposed = false;
   let activeAbort: AbortController | null = null;
+  let cachedSessionId: number | null = null;
+  let cachedImageCount = 0;
+
+  const getSessionImageCount = (saved: { id: number }): number => {
+    if (cachedSessionId !== saved.id) {
+      cachedImageCount = protocol.countEntryImages(deps.store.loadEntries(saved.id).map(r => r.entry));
+      cachedSessionId = saved.id;
+    }
+    return cachedImageCount;
+  };
 
   const runTurn = async (ctx: ManagedTurnContext): Promise<void> => {
     if (disposed) return;
@@ -64,11 +92,12 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
     try {
       const { request, warmSession } = ctx;
       let sessionId: number | null;
-      let workingEntries: NativeEntry[];
+      let persistedRows: AgentSessionEntryRecord[];
       let pendingPrefix: AgentSessionEntryRecord[];
       let targetLastFedEventId: number;
       let targetCursorMs: number;
       let targetSummary: string | null;
+      let turnImageCount: number;
 
       if (!warmSession) {
         const seed = await request.getSeedContext();
@@ -81,27 +110,44 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
         targetSummary = seed.summary ?? null;
         targetLastFedEventId = seed.lastFedEventId;
 
-        const seedEntry = protocol.makeUserMessage([
-          ...historyParts,
-          { kind: 'text', text: request.envelopeText },
-        ]);
-        workingEntries = [seedEntry];
-        pendingPrefix = [{ modelName: 'input', entry: seedEntry }];
+        const budgetedSeed = await enforceInputPartsImageBudget(
+          [...historyParts, { kind: 'text', text: request.envelopeText }],
+          imageBudget,
+        );
+        if (disposed) return;
+
+        persistedRows = [];
+        pendingPrefix = [{ modelName: 'input', entry: protocol.makeUserMessage(budgetedSeed.parts) }];
+        turnImageCount = budgetedSeed.keptImages;
       } else {
-        const delta = request.getDelta();
-        const storedRows = ctx.store.loadEntries(warmSession.id);
-        const history = stripForeignModelReasoning(storedRows, deps.endpoint.model, protocol);
-        const turnInput = protocol.makeUserMessage(buildTurnInputParts(delta.pieces, request.envelopeText));
+        const delta = await request.getDelta();
+        if (disposed) return;
+        persistedRows = ctx.store.loadEntries(warmSession.id);
+        const priorImages = protocol.countEntryImages(persistedRows.map(r => r.entry));
+        cachedSessionId = warmSession.id;
+        cachedImageCount = priorImages;
+
+        const budgetedDelta = await enforceInputPartsImageBudget(
+          buildTurnInputParts(delta.pieces, request.envelopeText),
+          remainingImageBudget(imageBudget, priorImages),
+        );
+        if (disposed) return;
+
         sessionId = warmSession.id;
         targetCursorMs = warmSession.cursorMs;
         targetSummary = warmSession.seedSummary;
-        workingEntries = protocol.appendUserMessage(history, turnInput);
-        pendingPrefix = [{ modelName: 'input', entry: turnInput }];
+        pendingPrefix = [{ modelName: 'input', entry: protocol.makeUserMessage(budgetedDelta.parts) }];
         targetLastFedEventId = delta.lastFedEventId;
+        turnImageCount = priorImages + budgetedDelta.keptImages;
       }
 
+      let workingEntries = materializeWorkingEntries(
+        [...persistedRows, ...pendingPrefix],
+        deps.endpoint.model,
+        protocol,
+      );
+
       const toolSchemas = request.tools.map(toToolSchema);
-      let prefixPersisted = false;
 
       for (let step = 1; ; step++) {
         if (disposed) return;
@@ -140,7 +186,14 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
           toolResults.push(toolResult);
         }
 
-        const toolResultEntries = protocol.makeToolResultEntries(toolResults);
+        const budgetedTools = await enforceToolResultsImageBudget(
+          toolResults,
+          remainingImageBudget(imageBudget, turnImageCount),
+        );
+        if (disposed) return;
+        turnImageCount += budgetedTools.keptImages;
+
+        const toolResultEntries = protocol.makeToolResultEntries(budgetedTools.results);
         const hasToolCalls = result.toolCalls.length > 0;
         const anyRequiresFollowUp = toolResults.some(item => item.requiresFollowUp);
 
@@ -151,6 +204,12 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
           usage: result.usage,
         }).log('Step completed');
 
+        const stepNewRows: AgentSessionEntryRecord[] = [
+          ...pendingPrefix,
+          ...result.entries.map(entry => ({ modelName: deps.endpoint.model, entry })),
+          ...toolResultEntries.map(entry => ({ modelName: 'tool', entry })),
+        ];
+
         // Defer session row allocation until step 1 succeeds so a failed step 1
         // neither archives the prior active row nor leaves an empty session.
         sessionId ??= ctx.createNeedsSeedRow({
@@ -158,15 +217,11 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
           seedSummary: targetSummary,
         }).id;
 
-        const toAppend: AgentSessionEntryRecord[] = [];
-        if (!prefixPersisted) toAppend.push(...pendingPrefix);
-        for (const entry of result.entries)
-          toAppend.push({ modelName: deps.endpoint.model, entry });
-        for (const entry of toolResultEntries)
-          toAppend.push({ modelName: 'tool', entry });
-
-        ctx.store.appendEntries(sessionId, toAppend);
-        prefixPersisted = true;
+        ctx.store.appendEntries(sessionId, stepNewRows);
+        persistedRows.push(...stepNewRows);
+        pendingPrefix = [];
+        cachedSessionId = sessionId;
+        cachedImageCount = turnImageCount;
 
         const interruptedNow = hasToolCalls && anyRequiresFollowUp;
         ctx.commitSession({
@@ -189,7 +244,7 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
           break;
         }
 
-        workingEntries = [...workingEntries, ...result.entries, ...toolResultEntries];
+        workingEntries = materializeWorkingEntries(persistedRows, deps.endpoint.model, protocol);
       }
     } finally {
       if (activeAbort === turnAbort) activeAbort = null;
@@ -197,12 +252,19 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
   };
 
   return createManagedAgentSession(deps.store, {
-    adapterKind: LLM_ADAPTER_KIND[deps.endpoint.apiFormat],
+    adapterKind,
     modelDisplayName: deps.endpoint.model,
     modelKey: deps.endpoint.model,
+    getSessionImageCount,
     runTurn,
+    onReset: async () => {
+      cachedSessionId = null;
+      cachedImageCount = 0;
+    },
     dispose: async () => {
       disposed = true;
+      cachedSessionId = null;
+      cachedImageCount = 0;
       activeAbort?.abort();
     },
   });

@@ -131,4 +131,34 @@ describe('ACP primary config parsing and resolution', () => {
       },
     })).toThrow(/Unknown ACP backend "missing"/);
   });
+
+  it('supports maxImagesAllowed on ACP endpoints and requires imageToText when set', () => {
+    const rawWithCap = {
+      ...baseRaw,
+      acp: {
+        agy: {
+          ...baseRaw.acp.agy,
+          maxImagesAllowed: 8,
+        },
+      },
+    };
+
+    expect(() => parseConfig(rawWithCap)).toThrow();
+
+    const valid = parseConfig({
+      ...rawWithCap,
+      chats: {
+        '-1002': {
+          primary: { acp: 'agy' },
+          probe: { model: 'probe' },
+          compaction: { model: 'compact' },
+          imageToText: { model: 'main' },
+        },
+      },
+    });
+    expect(valid.chats.get('-1002')?.primary).toMatchObject({
+      kind: 'acp',
+      acp: { maxImagesAllowed: 8 },
+    });
+  });
 });

@@ -20,35 +20,38 @@ const loadPrompt = (file: string): string =>
 
 const imagePrompt = loadPrompt('image-to-text-system.velin.md');
 const animationPrompt = loadPrompt('animation-to-text-system.velin.md');
-const stickerPrompt = loadPrompt('sticker-animation-to-text-system.velin.md');
-const customEmojiPrompt = loadPrompt('custom-emoji-to-text-system.velin.md');
+
+type AnimationPromptParams =
+  | {
+    kind: 'animation';
+    caption: string;
+    duration?: number;
+    frameCount: number;
+    frameTimestamps?: string;
+  }
+  | {
+    kind: 'sticker';
+    caption: string;
+    emoji?: string;
+    stickerSetName?: string;
+    duration?: number;
+    frameCount: number;
+    frameTimestamps?: string;
+  }
+  | {
+    kind: 'custom_emoji';
+    fallbackEmoji: string;
+    stickerSetName?: string;
+    isAnimated: boolean;
+    frameCount?: number;
+    frameTimestamps?: string;
+  };
 
 export const renderImageToTextSystemPrompt = async (params: {
-  caption: string;
-  detail?: string;
+  caption?: string;
+  detail?: 'low' | 'high';
 }): Promise<string> => (await renderMarkdownString(imagePrompt, params, basePath)).rendered;
 
-export const renderAnimationToTextSystemPrompt = async (params: {
-  caption: string;
-  duration?: number;
-  frameCount: number;
-  frameTimestamps?: string;
-}): Promise<string> => (await renderMarkdownString(animationPrompt, params, basePath)).rendered;
-
-export const renderStickerToTextSystemPrompt = async (params: {
-  caption: string;
-  isStatic: boolean;
-  emoji?: string;
-  stickerSetName?: string;
-  duration?: number;
-  frameCount: number;
-  frameTimestamps?: string;
-}): Promise<string> => (await renderMarkdownString(stickerPrompt, params, basePath)).rendered;
-
-export const renderCustomEmojiToTextSystemPrompt = async (params: {
-  fallbackEmoji: string;
-  stickerSetName?: string;
-  isAnimated: boolean;
-  frameCount?: number;
-  frameTimestamps?: string;
-}): Promise<string> => (await renderMarkdownString(customEmojiPrompt, params, basePath)).rendered;
+export const renderAnimationToTextSystemPrompt = async (
+  params: AnimationPromptParams,
+): Promise<string> => (await renderMarkdownString(animationPrompt, params, basePath)).rendered;

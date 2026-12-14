@@ -10,9 +10,12 @@ export type {
   ToolCallEventRecord,
 } from './agent';
 export type {
+  ContextImageSlot,
   ContextPass,
+  ContextPassSegment,
   ContextPiece,
   ContextSegment,
+  ContextSegmentImageBudget,
   ContextWindowState,
   MessageSnapshot,
 } from './context';
@@ -55,6 +58,7 @@ export { emojiCacheKey, imageCacheKey } from './media';
 export type {
   CustomEmojiItem,
   CustomEmojiMedia,
+  ImageDescriber,
   InboundAttachmentEnrichment,
   InboundMediaAttachment,
   MediaDescriber,

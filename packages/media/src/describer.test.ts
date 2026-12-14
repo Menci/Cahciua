@@ -1,17 +1,18 @@
 import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 
 import { imageCacheKey } from '@cahciua/contracts';
 import type { InboundMediaAttachment, MediaDescription } from '@cahciua/contracts';
-import type { LlmEndpoint } from '@cahciua/llm';
+import { callLlm } from '@cahciua/llm';
+import type { LlmCallResult, LlmEndpoint } from '@cahciua/llm';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import sharp from 'sharp';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createMediaDescriber } from './describer';
-import { callDescriptionLlm } from './llm-description';
 
-vi.mock('./llm-description', () => ({
-  callDescriptionLlm: vi.fn(),
+vi.mock('@cahciua/llm', () => ({
+  callLlm: vi.fn(),
 }));
 
 initLogger(LogLevel.Error, Format.Pretty);
@@ -29,10 +30,18 @@ const makePng = async (r: number, g: number, b: number): Promise<Buffer> =>
     create: { width: 2, height: 2, channels: 3, background: { r, g, b } },
   }).png().toBuffer();
 
+const makeWebp = async (r: number, g: number, b: number): Promise<Buffer> =>
+  await sharp({
+    create: { width: 4, height: 4, channels: 3, background: { r, g, b } },
+  }).webp().toBuffer();
+
 const makeGif = async (r: number, g: number, b: number): Promise<Buffer> =>
   await sharp({
     create: { width: 2, height: 2, channels: 3, background: { r, g, b } },
   }).gif().toBuffer();
+
+const makeTgs = (): Buffer =>
+  gzipSync(Buffer.from(JSON.stringify({ v: '5.5.2', fr: 30, ip: 0, op: 6, w: 64, h: 64, layers: [] })));
 
 const createDeferred = () => {
   let resolve!: () => void;
@@ -40,14 +49,52 @@ const createDeferred = () => {
   return { promise, resolve };
 };
 
+const llmReply = (text: string): LlmCallResult => ({
+  entries: [],
+  text,
+  toolCalls: [],
+  usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  forceApplied: false,
+});
+
 describe('createMediaDescriber', () => {
-  const mockedCallLlm = vi.mocked(callDescriptionLlm);
+  const mockedCallLlm = vi.mocked(callLlm);
 
   beforeEach(() => {
     mockedCallLlm.mockReset();
   });
 
-  it('enforces per-chat maxConcurrency across concurrent image descriptions', async () => {
+  it('skips attachments with existing thumbnails and generates thumbnails for static stickers at ingress', async () => {
+    const describer = createMediaDescriber({
+      policies: new Map([['c1', {}]]),
+      logger,
+      lookupDescription: () => null,
+      persistDescription: () => {},
+      getCustomEmojiInfo: async () => [],
+    });
+
+    const png = await makePng(40, 180, 90);
+    const existingThumbAtt = Object.freeze<InboundMediaAttachment>({
+      type: 'photo',
+      thumbnailWebp: 'existing-thumb',
+    });
+    const staticStickerAtt = Object.freeze<InboundMediaAttachment>({ type: 'sticker', stickerSetName: 'Cats' });
+
+    const enrichments = await describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: Object.freeze([existingThumbAtt, staticStickerAtt]),
+      customEmojis: [],
+      caption: 'hi',
+      downloadMedia: async () => png,
+    });
+
+    expect(enrichments).toEqual([
+      {},
+      { thumbnailWebp: expect.any(String) },
+    ]);
+  });
+
+  it('enforces per-chat maxConcurrency, cross-chat inflight dedup, caching, error recovery, and high-detail support in describeImage', async () => {
     const cache = new Map<string, MediaDescription>();
     const gates = [createDeferred(), createDeferred(), createDeferred()];
     let started = 0;
@@ -60,32 +107,33 @@ describe('createMediaDescriber', () => {
       peak = Math.max(peak, active);
       await gates[idx]!.promise;
       active--;
-      return `image ${idx}`;
+      return llmReply(`image ${idx}`);
     });
 
     const describer = createMediaDescriber({
-      policies: new Map([['c1', { image: { model, maxConcurrency: 1 } }]]),
+      policies: new Map([
+        ['c1', { image: { model, maxConcurrency: 1 } }],
+        ['c2', { image: { model, maxConcurrency: 2 } }],
+        ['c-no-image', {}],
+      ]),
       logger,
       lookupDescription: hash => cache.get(hash) ?? null,
       persistDescription: record => { cache.set(record.hash, record); },
       getCustomEmojiInfo: async () => [],
     });
 
-    const pngs = await Promise.all([
-      makePng(255, 0, 0),
-      makePng(0, 255, 0),
-      makePng(0, 0, 255),
+    const thumbs = await Promise.all([
+      makeWebp(255, 0, 0),
+      makeWebp(0, 255, 0),
+      makeWebp(0, 0, 255),
     ]);
-    const attachments = pngs.map(() => Object.freeze<InboundMediaAttachment>({ type: 'photo' }));
 
-    const pending = Promise.all(pngs.map((buf, i) =>
-      describer.enrichInboundMedia({
-        chatId: 'c1',
-        attachments: Object.freeze([attachments[i]!]),
-        customEmojis: [],
-        caption: '',
-        downloadMedia: async () => buf,
-      })));
+    const pending = Promise.all([
+      describer.describeImage({ chatId: 'c1', buffer: thumbs[0]! }),
+      describer.describeImage({ chatId: 'c2', buffer: thumbs[0]! }),
+      describer.describeImage({ chatId: 'c1', buffer: thumbs[1]! }),
+      describer.describeImage({ chatId: 'c1', buffer: thumbs[2]! }),
+    ]);
 
     await vi.waitFor(() => expect(started).toBe(1));
     expect(active).toBe(1);
@@ -99,187 +147,128 @@ describe('createMediaDescriber', () => {
     expect(peak).toBe(1);
     gates[2]!.resolve();
 
-    const results = await pending;
+    const [d0a, d0b, d1, d2] = await pending;
+    expect(d0a).toBe('image 0');
+    expect(d0b).toBe('image 0');
+    expect(d1).toBe('image 1');
+    expect(d2).toBe('image 2');
     expect(peak).toBe(1);
-    expect(active).toBe(0);
-    expect(cache.size).toBe(3);
-    for (const enrichments of results) {
-      expect(enrichments).toHaveLength(1);
-      expect(enrichments[0]?.thumbnailWebp).toBeTruthy();
-    }
-    for (const att of attachments) expect(att.thumbnailWebp).toBeUndefined();
-  });
-
-  it('deduplicates concurrent cross-chat requests for the same media and reuses cache', async () => {
-    const cache = new Map<string, MediaDescription>();
-    const gate = createDeferred();
-
-    mockedCallLlm.mockImplementation(async () => {
-      await gate.promise;
-      return 'shared image';
+    expect(mockedCallLlm).toHaveBeenCalledTimes(3);
+    expect(cache.get(imageCacheKey(thumbs[0]!))).toEqual({
+      hash: imageCacheKey(thumbs[0]!),
+      altText: 'image 0',
     });
 
-    const describer = createMediaDescriber({
-      policies: new Map([
-        ['c1', { image: { model, maxConcurrency: 2 } }],
-        ['c2', { image: { model, maxConcurrency: 2 } }],
-      ]),
-      logger,
-      lookupDescription: hash => cache.get(hash) ?? null,
-      persistDescription: record => { cache.set(record.hash, record); },
-      getCustomEmojiInfo: async () => [],
-    });
+    expect(await describer.describeImage({ chatId: 'c2', buffer: thumbs[0]! })).toBe('image 0');
+    expect(mockedCallLlm).toHaveBeenCalledTimes(3);
 
-    const png = await makePng(120, 80, 200);
-    const att1 = Object.freeze<InboundMediaAttachment>({ type: 'photo' });
-    const att2 = Object.freeze<InboundMediaAttachment>({ type: 'photo' });
+    mockedCallLlm.mockResolvedValueOnce(llmReply('detailed transcription'));
+    expect(await describer.describeImage({ chatId: 'c1', buffer: thumbs[0]!, detail: 'high' }))
+      .toBe('detailed transcription');
+    expect(mockedCallLlm).toHaveBeenCalledTimes(4);
+    expect(mockedCallLlm.mock.calls[3]![0].system).not.toBe(mockedCallLlm.mock.calls[0]![0].system);
 
-    const firstBatch = Promise.all([
-      describer.enrichInboundMedia({
-        chatId: 'c1',
-        attachments: Object.freeze([att1]),
-        customEmojis: [],
-        caption: '',
-        downloadMedia: async () => png,
-      }),
-      describer.enrichInboundMedia({
-        chatId: 'c2',
-        attachments: Object.freeze([att2]),
-        customEmojis: [],
-        caption: '',
-        downloadMedia: async () => png,
-      }),
-    ]);
-
-    await vi.waitFor(() => expect(mockedCallLlm).toHaveBeenCalledTimes(1));
-    gate.resolve();
-    const [res1, res2] = await firstBatch;
-
-    expect(mockedCallLlm).toHaveBeenCalledTimes(1);
-    expect(res1).toHaveLength(1);
-    expect(res2).toHaveLength(1);
-    expect(res1[0]?.thumbnailWebp).toBeTruthy();
-    expect(res2[0]?.thumbnailWebp).toBe(res1[0]?.thumbnailWebp);
-    expect(att1.thumbnailWebp).toBeUndefined();
-    expect(att2.thumbnailWebp).toBeUndefined();
-    expect(cache.size).toBe(1);
-    expect([...cache.values()][0]).toEqual({ hash: expect.any(String), altText: 'shared image' });
-
-    const att3 = Object.freeze<InboundMediaAttachment>({ type: 'photo' });
-    const res3 = await describer.enrichInboundMedia({
-      chatId: 'c2',
-      attachments: Object.freeze([att3]),
-      customEmojis: [],
-      caption: '',
-      downloadMedia: async () => png,
-    });
-    expect(mockedCallLlm).toHaveBeenCalledTimes(1);
-    expect(res3).toEqual([{ thumbnailWebp: res1[0]!.thumbnailWebp }]);
-    expect(att3.thumbnailWebp).toBeUndefined();
-  });
-
-  it('propagates errors and clears inflight state so subsequent calls retry', async () => {
-    const cache = new Map<string, MediaDescription>();
+    const failingThumb = await makeWebp(10, 20, 30);
     mockedCallLlm
       .mockRejectedValueOnce(new Error('llm failure'))
-      .mockResolvedValueOnce('recovered alt text');
+      .mockResolvedValueOnce(llmReply('recovered alt text'));
+    await expect(describer.describeImage({ chatId: 'c1', buffer: failingThumb }))
+      .rejects.toThrow('llm failure');
+    expect(cache.has(imageCacheKey(failingThumb))).toBe(false);
+    expect(await describer.describeImage({ chatId: 'c1', buffer: failingThumb }))
+      .toBe('recovered alt text');
 
-    const describer = createMediaDescriber({
-      policies: new Map([['c1', { image: { model, maxConcurrency: 1 } }]]),
-      logger,
-      lookupDescription: hash => cache.get(hash) ?? null,
-      persistDescription: record => { cache.set(record.hash, record); },
-      getCustomEmojiInfo: async () => [],
-    });
-
-    const png = await makePng(10, 20, 30);
-    const failedAtt = Object.freeze<InboundMediaAttachment>({ type: 'photo' });
-    await expect(describer.enrichInboundMedia({
-      chatId: 'c1',
-      attachments: Object.freeze([failedAtt]),
-      customEmojis: [],
-      caption: '',
-      downloadMedia: async () => png,
-    })).rejects.toThrow('llm failure');
-    expect(cache.size).toBe(0);
-    expect(failedAtt.thumbnailWebp).toBeUndefined();
-
-    const retryAtt = Object.freeze<InboundMediaAttachment>({ type: 'photo' });
-    const retryRes = await describer.enrichInboundMedia({
-      chatId: 'c1',
-      attachments: Object.freeze([retryAtt]),
-      customEmojis: [],
-      caption: '',
-      downloadMedia: async () => png,
-    });
-    expect(mockedCallLlm).toHaveBeenCalledTimes(2);
-    expect(cache.size).toBe(1);
-    expect(retryRes).toHaveLength(1);
-    expect(retryRes[0]?.thumbnailWebp).toBeTruthy();
-    expect(retryAtt.thumbnailWebp).toBeUndefined();
+    await expect(describer.describeImage({ chatId: 'c-no-image', buffer: failingThumb }))
+      .rejects.toThrow();
   });
 
-  it('returns index-aligned enrichments for images and animations without mutating frozen inputs', async () => {
+  it('shares a single animationToText concurrency queue and merged prompt across animations, animated stickers, and custom emojis', async () => {
     const cache = new Map<string, MediaDescription>();
-    mockedCallLlm.mockResolvedValue('described media');
+    const gates = [createDeferred(), createDeferred(), createDeferred()];
+    let started = 0;
+    let active = 0;
+    let peak = 0;
+    const seenSystems: string[] = [];
 
+    mockedCallLlm.mockImplementation(async params => {
+      const idx = started++;
+      seenSystems.push(params.system);
+      active++;
+      peak = Math.max(peak, active);
+      await gates[idx]!.promise;
+      active--;
+      return llmReply(`desc ${idx}`);
+    });
+
+    const emojiPng = await makePng(100, 150, 200);
     const describer = createMediaDescriber({
       policies: new Map([['c1', {
-        image: { model, maxConcurrency: 2 },
-        animation: { model, maxConcurrency: 2, maxFrames: 3 },
+        animation: { model, maxConcurrency: 1, maxFrames: 3 },
       }]]),
       logger,
       lookupDescription: hash => cache.get(hash) ?? null,
       persistDescription: record => { cache.set(record.hash, record); },
-      getCustomEmojiInfo: async () => [],
+      getCustomEmojiInfo: async () => [{
+        customEmojiId: 'ce-1',
+        format: 'static',
+        download: async () => emojiPng,
+      }],
     });
-
-    const png = await makePng(40, 180, 90);
-    const existingThumbAtt = Object.freeze<InboundMediaAttachment>({
-      type: 'photo',
-      thumbnailWebp: 'existing-thumb',
-    });
-    const docAtt = Object.freeze<InboundMediaAttachment>({ type: 'document' });
-    const photoAtt = Object.freeze<InboundMediaAttachment>({ type: 'photo' });
-
-    const photoResults = await describer.enrichInboundMedia({
-      chatId: 'c1',
-      attachments: Object.freeze([existingThumbAtt, docAtt, photoAtt]),
-      customEmojis: [],
-      caption: '',
-      downloadMedia: async () => png,
-    });
-
-    expect(photoResults).toEqual([
-      {},
-      {},
-      { thumbnailWebp: expect.any(String) },
-    ]);
-    expect(existingThumbAtt.thumbnailWebp).toBe('existing-thumb');
-    expect(docAtt.thumbnailWebp).toBeUndefined();
-    expect(photoAtt.thumbnailWebp).toBeUndefined();
 
     const gif = await makeGif(200, 50, 50);
-    const expectedHash = createHash('sha256').update(gif).digest('hex');
-    const animAtt = Object.freeze<InboundMediaAttachment>({
-      type: 'animation',
-      mimeType: 'image/gif',
-    });
+    const tgs = makeTgs();
+    const gifHash = createHash('sha256').update(gif).digest('hex');
+    const tgsHash = createHash('sha256').update(tgs).digest('hex');
 
-    const animResults = await describer.enrichInboundMedia({
+    const p1 = describer.enrichInboundMedia({
       chatId: 'c1',
-      attachments: Object.freeze([docAtt, animAtt]),
-      customEmojis: [],
-      caption: '',
+      attachments: Object.freeze([
+        Object.freeze<InboundMediaAttachment>({ type: 'animation', mimeType: 'image/gif' }),
+      ]),
+      customEmojis: [{ customEmojiId: 'ce-1', fallbackEmoji: '😎', stickerSetName: 'CoolPack' }],
+      caption: 'look',
       downloadMedia: async () => gif,
     });
+    const p2 = describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: Object.freeze([
+        Object.freeze<InboundMediaAttachment>({
+          type: 'sticker',
+          isAnimatedSticker: true,
+          emoji: '🎉',
+          stickerSetName: 'PartyPack',
+        }),
+      ]),
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => tgs,
+    });
 
-    expect(animResults).toEqual([
-      {},
-      { animationHash: expectedHash },
-    ]);
-    expect(animAtt.animationHash).toBeUndefined();
-    expect(cache.get(expectedHash)).toEqual({ hash: expectedHash, altText: 'described media' });
+    await vi.waitFor(() => expect(started).toBe(1));
+    expect(active).toBe(1);
+    gates[0]!.resolve();
+
+    await vi.waitFor(() => expect(started).toBe(2));
+    expect(peak).toBe(1);
+    gates[1]!.resolve();
+
+    await vi.waitFor(() => expect(started).toBe(3));
+    expect(peak).toBe(1);
+    gates[2]!.resolve();
+
+    const [res1, res2] = await Promise.all([p1, p2]);
+    expect(peak).toBe(1);
+    expect(res1).toEqual([{ animationHash: gifHash }]);
+    expect(res2).toEqual([{ animationHash: tgsHash }]);
+    expect(cache.get(gifHash)?.altText).toBeTruthy();
+    expect(cache.get(tgsHash)).toMatchObject({ hash: tgsHash, stickerSetName: 'PartyPack' });
+    expect(cache.get('emoji:ce-1')).toMatchObject({ hash: 'emoji:ce-1', stickerSetName: 'CoolPack' });
+
+    expect(new Set(seenSystems).size).toBe(3);
+    expect(mockedCallLlm.mock.calls.every(([params]) => params.label === 'animation-to-text')).toBe(true);
+    expect(seenSystems.some(s => s.includes('look'))).toBe(true);
+    expect(seenSystems.some(s => s.includes('PartyPack') && s.includes('🎉'))).toBe(true);
+    expect(seenSystems.some(s => s.includes('CoolPack') && s.includes('😎'))).toBe(true);
   });
 
   it('returns empty enrichments for empty attachments or chats without a policy', async () => {
@@ -330,7 +319,24 @@ describe('createMediaDescriber', () => {
     });
     expect(configuredNoLlmRes).toEqual([{ thumbnailWebp: expect.any(String) }, {}]);
     expect(thumbOnlyPhoto.thumbnailWebp).toBeUndefined();
-    expect(mockedCallLlm).not.toHaveBeenCalled();
+  });
+
+  it('propagates downloadMedia rejections during photo thumbnail generation', async () => {
+    const describer = createMediaDescriber({
+      policies: new Map([['c1', {}]]),
+      logger,
+      lookupDescription: () => null,
+      persistDescription: () => {},
+      getCustomEmojiInfo: async () => [],
+    });
+
+    await expect(describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: Object.freeze([Object.freeze<InboundMediaAttachment>({ type: 'photo' })]),
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => { throw new Error('download failed'); },
+    })).rejects.toThrow('download failed');
   });
 
   it('propagates AbortSignal to downloads and LLM calls without poisoning cache or swallowing aborts', async () => {
@@ -361,6 +367,11 @@ describe('createMediaDescriber', () => {
       downloadMedia: downloadSpy,
       signal: preAborted.signal,
     })).rejects.toThrow('already stopped');
+    await expect(describer.describeImage({
+      chatId: 'c1',
+      buffer: png,
+      signal: preAborted.signal,
+    })).rejects.toThrow('already stopped');
     expect(downloadSpy).not.toHaveBeenCalled();
     expect(mockedCallLlm).not.toHaveBeenCalled();
 
@@ -383,18 +394,15 @@ describe('createMediaDescriber', () => {
     let receivedSignal: AbortSignal | undefined;
     mockedCallLlm.mockImplementationOnce(async ({ signal }) => {
       receivedSignal = signal;
-      return await new Promise<string>((_resolve, reject) => {
+      return await new Promise<LlmCallResult>((_resolve, reject) => {
         signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
-    }).mockResolvedValueOnce('recovered description');
+    }).mockResolvedValueOnce(llmReply('recovered description'));
 
     const llmAbort = new AbortController();
-    const abortedCall = describer.enrichInboundMedia({
+    const abortedCall = describer.describeImage({
       chatId: 'c1',
-      attachments: Object.freeze([{ type: 'photo' }]),
-      customEmojis: [],
-      caption: '',
-      downloadMedia: async () => png,
+      buffer: png,
       signal: llmAbort.signal,
     });
 
@@ -405,14 +413,11 @@ describe('createMediaDescriber', () => {
     expect(receivedSignal!.aborted).toBe(true);
     expect(cache.size).toBe(0);
 
-    const recovered = await describer.enrichInboundMedia({
+    const recovered = await describer.describeImage({
       chatId: 'c1',
-      attachments: Object.freeze([{ type: 'photo' }]),
-      customEmojis: [],
-      caption: '',
-      downloadMedia: async () => png,
+      buffer: png,
     });
-    expect(recovered).toEqual([{ thumbnailWebp: expect.any(String) }]);
+    expect(recovered).toBe('recovered description');
     expect(cache.size).toBe(1);
     expect([...cache.values()][0]?.altText).toBe('recovered description');
   });
@@ -424,7 +429,7 @@ describe('createMediaDescriber', () => {
 
     mockedCallLlm.mockImplementation(async ({ signal }) => {
       signals.push(signal);
-      return await new Promise<string>((resolve, reject) => {
+      return await new Promise<LlmCallResult>((resolve, reject) => {
         const onAbort = (): void => { reject(signal!.reason); };
         if (signal?.aborted) {
           onAbort();
@@ -433,7 +438,7 @@ describe('createMediaDescriber', () => {
         signal?.addEventListener('abort', onAbort, { once: true });
         void gate.promise.then(() => {
           signal?.removeEventListener('abort', onAbort);
-          resolve('shared result');
+          resolve(llmReply('shared result'));
         });
       });
     });
@@ -453,20 +458,14 @@ describe('createMediaDescriber', () => {
     const png1 = await makePng(11, 22, 33);
     const ac1 = new AbortController();
     const ac2 = new AbortController();
-    const p1 = describer.enrichInboundMedia({
+    const p1 = describer.describeImage({
       chatId: 'c1',
-      attachments: Object.freeze([{ type: 'photo' }]),
-      customEmojis: [],
-      caption: '',
-      downloadMedia: async () => png1,
+      buffer: png1,
       signal: ac1.signal,
     });
-    const p2 = describer.enrichInboundMedia({
+    const p2 = describer.describeImage({
       chatId: 'c2',
-      attachments: Object.freeze([{ type: 'photo' }]),
-      customEmojis: [],
-      caption: '',
-      downloadMedia: async () => png1,
+      buffer: png1,
       signal: ac2.signal,
     });
 
@@ -476,37 +475,30 @@ describe('createMediaDescriber', () => {
     expect(signals[0]!.aborted).toBe(false);
 
     gate.resolve();
-    const res2 = await p2;
-    expect(res2).toEqual([{ thumbnailWebp: expect.any(String) }]);
+    expect(await p2).toBe('shared result');
     expect(cache.size).toBe(1);
 
     // Two waiters share work: aborting BOTH aborts the shared LLM call only when the second leaves.
     const gate2 = createDeferred();
     mockedCallLlm.mockImplementationOnce(async ({ signal }) => {
       signals.push(signal);
-      return await new Promise<string>((resolve, reject) => {
+      return await new Promise<LlmCallResult>((resolve, reject) => {
         signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
-        void gate2.promise.then(() => resolve('should not cache'));
+        void gate2.promise.then(() => resolve(llmReply('should not cache')));
       });
     });
 
     const png2 = await makePng(44, 55, 66);
     const ac3 = new AbortController();
     const ac4 = new AbortController();
-    const p3 = describer.enrichInboundMedia({
+    const p3 = describer.describeImage({
       chatId: 'c1',
-      attachments: Object.freeze([{ type: 'photo' }]),
-      customEmojis: [],
-      caption: '',
-      downloadMedia: async () => png2,
+      buffer: png2,
       signal: ac3.signal,
     });
-    const p4 = describer.enrichInboundMedia({
+    const p4 = describer.describeImage({
       chatId: 'c2',
-      attachments: Object.freeze([{ type: 'photo' }]),
-      customEmojis: [],
-      caption: '',
-      downloadMedia: async () => png2,
+      buffer: png2,
       signal: ac4.signal,
     });
 
@@ -527,7 +519,7 @@ describe('createMediaDescriber', () => {
 
     mockedCallLlm.mockImplementation(async () => {
       await firstGate.promise;
-      return 'first image';
+      return llmReply('first image');
     });
 
     const describer = createMediaDescriber({
@@ -541,58 +533,27 @@ describe('createMediaDescriber', () => {
     const png1 = await makePng(1, 1, 1);
     const png2 = await makePng(2, 2, 2);
 
-    const first = describer.enrichInboundMedia({
+    const first = describer.describeImage({
       chatId: 'c1',
-      attachments: Object.freeze([{ type: 'photo' }]),
-      customEmojis: [],
-      caption: '',
-      downloadMedia: async () => png1,
+      buffer: png1,
     });
     await vi.waitFor(() => expect(mockedCallLlm).toHaveBeenCalledTimes(1));
 
     const acQueued = new AbortController();
-    const queued = describer.enrichImageBuffer({
+    const queued = describer.describeImage({
       chatId: 'c1',
       buffer: png2,
-      caption: '',
       signal: acQueued.signal,
     });
 
-    // Wait until queued task is past thumbnail generation and waiting on the concurrency slot.
+    // Wait until queued task is waiting on the concurrency slot.
     await new Promise(resolve => setTimeout(resolve, 15));
     acQueued.abort(new Error('queued cancelled'));
     await expect(queued).rejects.toThrow('queued cancelled');
 
     firstGate.resolve();
-    await first;
+    expect(await first).toBe('first image');
     expect(mockedCallLlm).toHaveBeenCalledTimes(1);
     expect(cache.size).toBe(1);
-  });
-
-  it('populates image-to-text cache for an existing thumbnail via ensureImageDescription when a chat enables imageToText', async () => {
-    const cache = new Map<string, MediaDescription>();
-    mockedCallLlm.mockResolvedValue('smiling avatar');
-
-    const describer = createMediaDescriber({
-      policies: new Map([
-        ['c-vision', {}],
-        ['c-text', { image: { model, maxConcurrency: 1 } }],
-      ]),
-      logger,
-      lookupDescription: hash => cache.get(hash) ?? null,
-      persistDescription: record => { cache.set(record.hash, record); },
-      getCustomEmojiInfo: async () => [],
-    });
-
-    const png = await makePng(80, 120, 200);
-    const enriched = await describer.enrichImageBuffer({ chatId: 'c-vision', buffer: png });
-    expect(mockedCallLlm).not.toHaveBeenCalled();
-
-    await describer.ensureImageDescription({ chatId: 'c-text', thumbnailWebp: enriched.thumbnailWebp, caption: 'User profile avatar' });
-    expect(mockedCallLlm).toHaveBeenCalledTimes(1);
-    expect(cache.get(imageCacheKey(enriched.thumbnailWebp))).toEqual({
-      hash: imageCacheKey(enriched.thumbnailWebp),
-      altText: 'smiling avatar',
-    });
   });
 });

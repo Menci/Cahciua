@@ -1,10 +1,9 @@
-import { imageCacheKey } from '@cahciua/contracts';
 import type { ChatUser, ProfileAvatar, StoredChatEvent } from '@cahciua/contracts';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { createUserProfilePass } from './user-profile';
 import { segmentsToXml } from '../format';
-import { buildContext } from '../project';
+import { buildContext, buildContextWithImageBudget } from '../project';
 
 const makeMsg = (
   id: number,
@@ -72,7 +71,7 @@ describe('createUserProfilePass', () => {
     [avatar2.photoId, avatar2],
   ]);
 
-  it('emits <user-profile> on first appearance with contact-name dedup, optional fields, and native thumbnail vs imageToText mode', () => {
+  it('emits <user-profile> on first appearance with contact-name dedup, optional fields, and native thumbnail vs budget downgrade', async () => {
     const alice: ChatUser = {
       id: '123',
       displayName: 'Alice',
@@ -128,13 +127,16 @@ describe('createUserProfilePass', () => {
       text: '<user-profile uid="456" name="Bob" t="2023-11-15T06:13:30+08:00"/>',
     }]);
 
-    const textModeRes = buildContext(events, {
+    const describeImage = vi.fn(async () => 'A pastel cat portrait');
+    const textModeRes = await buildContextWithImageBudget(events, {
       contactNames,
       lookupAvatar: id => avatars.get(id) ?? null,
-      lookupDescription: (key, kind) =>
-        kind === 'image' && key === imageCacheKey(avatar1.thumbnailWebp)
-          ? { altText: 'A pastel cat portrait' }
-          : null,
+    }, {
+      imageBudget: { maxImagesAllowed: 0, describeImage },
+    });
+    expect(describeImage).toHaveBeenCalledExactlyOnceWith({
+      buffer: thumb1Raw,
+      caption: 'User profile avatar',
     });
     expect(textModeRes.segments[0]!.content).toEqual([{
       type: 'text',
@@ -146,7 +148,7 @@ describe('createUserProfilePass', () => {
     }]);
   });
 
-  it('emits lazy <event type="user_updated"> carrying only changed fields across name, username, rank, role, and avatar updates', () => {
+  it('emits lazy <event type="user_updated"> carrying only changed fields across name, username, rank, role, and avatar updates', async () => {
     const v1: ChatUser = {
       id: '123',
       displayName: 'Alice',
@@ -183,12 +185,14 @@ describe('createUserProfilePass', () => {
       makeMsg(6, '5', 'm5 cleared rank+role+avatar', v4),
     ];
 
-    const res = buildContext(events, {
+    const res = await buildContextWithImageBudget(events, {
       lookupAvatar: id => avatars.get(id) ?? null,
-      lookupDescription: (key, kind) =>
-        kind === 'image' && key === imageCacheKey(avatar2.thumbnailWebp)
-          ? { altText: 'Golden sunset landscape' }
-          : null,
+    }, {
+      imageBudget: {
+        maxImagesAllowed: 0,
+        describeImage: async ({ buffer }) =>
+          buffer.equals(thumb2Raw) ? 'Golden sunset landscape' : 'First avatar',
+      },
     });
     const xml = segmentsToXml(res.segments);
 

@@ -33,6 +33,8 @@ export interface ManagedAgentBackend {
   readonly modelDisplayName: string;
   readonly modelKey: string;
   getActiveLastFedEventId?: () => number | null;
+  getActiveTurnImageCount?: () => number | null;
+  getSessionImageCount: (saved: AgentSessionRecord) => number;
   runTurn: (ctx: ManagedTurnContext) => Promise<void>;
   notifyNewEvents?: () => void;
   onReset?: (saved: AgentSessionRecord | null) => Promise<void>;
@@ -89,13 +91,23 @@ export const createManagedAgentSession = (
     return input.sessionId;
   };
 
+  const isActiveSession = (saved: AgentSessionRecord | null): saved is AgentSessionRecord =>
+    saved !== null && !saved.needsSeed && saved.adapterKind === backend.adapterKind;
+
+  const hasActiveSession = (): boolean => isActiveSession(store.loadActive());
+
   const getLastFedEventId = (): number => {
     const active = backend.getActiveLastFedEventId?.();
     if (active != null) return active;
     const saved = store.loadActive();
-    if (!saved || saved.needsSeed || saved.adapterKind !== backend.adapterKind)
-      return 0;
-    return saved.lastFedEventId;
+    return isActiveSession(saved) ? saved.lastFedEventId : 0;
+  };
+
+  const getActiveImageCount = (): number => {
+    const active = backend.getActiveTurnImageCount?.();
+    if (active != null) return active;
+    const saved = store.loadActive();
+    return isActiveSession(saved) ? backend.getSessionImageCount(saved) : 0;
   };
 
   const reset = async (next: { cursorMs: number; summary?: string }): Promise<AgentSessionRecord> => {
@@ -109,10 +121,7 @@ export const createManagedAgentSession = (
 
   const runTurn = async (request: AgentTurnRequest<CahciuaTool>): Promise<void> => {
     const saved = store.loadActive();
-    const warmSession = saved
-      && !saved.needsSeed
-      && saved.adapterKind === backend.adapterKind
-      && saved.cursorMs === request.cursorMs
+    const warmSession = isActiveSession(saved) && saved.cursorMs === request.cursorMs
       ? saved
       : null;
 
@@ -135,7 +144,9 @@ export const createManagedAgentSession = (
   return {
     adapterKind: backend.adapterKind,
     modelDisplayName: backend.modelDisplayName,
+    hasActiveSession,
     getLastFedEventId,
+    getActiveImageCount,
     runTurn,
     ...(backend.notifyNewEvents ? { notifyNewEvents: backend.notifyNewEvents } : {}),
     reset,

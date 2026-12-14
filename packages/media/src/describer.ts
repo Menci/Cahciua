@@ -8,6 +8,7 @@ import type {
   MediaDescriber,
   MediaDescription,
 } from '@cahciua/contracts';
+import { callLlm } from '@cahciua/llm';
 import type { LlmEndpoint } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 import pLimit from 'p-limit';
@@ -15,21 +16,18 @@ import type { LimitFunction } from 'p-limit';
 import sharp from 'sharp';
 
 import { canExtractFrames, deduplicateFrames, extractFrames } from './frame-extractor';
-import { callDescriptionLlm } from './llm-description';
 import {
   renderAnimationToTextSystemPrompt,
-  renderCustomEmojiToTextSystemPrompt,
   renderImageToTextSystemPrompt,
-  renderStickerToTextSystemPrompt,
 } from './prompts';
 import { canGenerateThumbnail, generateThumbnail } from './thumbnail';
 
 const MEDIA_MAX_EDGE = 512;
+const HIGH_DETAIL_MAX_EDGE = 1024;
 
 export interface ChatMediaPolicy {
   image?: { model: LlmEndpoint; maxConcurrency: number };
   animation?: { model: LlmEndpoint; maxConcurrency: number; maxFrames: number };
-  customEmoji?: { model: LlmEndpoint; maxConcurrency: number; maxFrames: number };
 }
 
 export interface MediaDescriberDeps {
@@ -67,9 +65,9 @@ const raceWithAbort = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
   });
 };
 
-const toPng = async (buffer: Buffer): Promise<Buffer> =>
+const toPng = async (buffer: Buffer, maxEdge = MEDIA_MAX_EDGE): Promise<Buffer> =>
   await sharp(buffer)
-    .resize(MEDIA_MAX_EDGE, MEDIA_MAX_EDGE, { fit: 'inside', withoutEnlargement: true })
+    .resize(maxEdge, maxEdge, { fit: 'inside', withoutEnlargement: true })
     .flatten({ background: '#ffffff' })
     .png()
     .toBuffer();
@@ -80,7 +78,6 @@ const formatTimestamps = (times?: number[]): string | undefined =>
 interface CompiledPolicy {
   image?: { model: LlmEndpoint; limit: LimitFunction };
   animation?: { model: LlmEndpoint; maxFrames: number; limit: LimitFunction };
-  customEmoji?: { model: LlmEndpoint; maxFrames: number; limit: LimitFunction };
 }
 
 interface InflightDescription {
@@ -90,9 +87,10 @@ interface InflightDescription {
 }
 
 /**
- * Cross-chat media-to-text service sharing cached descriptions (by content hash
- * or emoji ID) and in-flight deduplication while applying per-chat model,
- * concurrency, and frame policies.
+ * Cross-chat media service sharing cached descriptions (by content hash or
+ * emoji ID) and in-flight deduplication while applying per-chat model,
+ * concurrency, and frame policies. Static images generate WebP thumbnails at
+ * ingress and are described on demand via `describeImage`.
  */
 export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber => {
   const log = deps.logger.withContext('media');
@@ -103,7 +101,6 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
     compiled.set(chatId, {
       ...(policy.image ? { image: { model: policy.image.model, limit: pLimit(policy.image.maxConcurrency) } } : {}),
       ...(policy.animation ? { animation: { model: policy.animation.model, maxFrames: policy.animation.maxFrames, limit: pLimit(policy.animation.maxConcurrency) } } : {}),
-      ...(policy.customEmoji ? { customEmoji: { model: policy.customEmoji.model, maxFrames: policy.customEmoji.maxFrames, limit: pLimit(policy.customEmoji.maxConcurrency) } } : {}),
     });
   }
 
@@ -136,17 +133,19 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
         if (recheck) return recheck;
         const { system, images, stickerSetName } = await prepare(taskSignal);
         taskSignal.throwIfAborted();
-        const text = await callDescriptionLlm({
-          model,
+        const result = await callLlm({
+          endpoint: model,
           system,
-          userText,
-          images,
+          userParts: [
+            { kind: 'text', text: userText },
+            ...images.map(data => ({ kind: 'image' as const, data, mimeType: 'image/png' })),
+          ],
+          signal: taskSignal,
           log,
           label,
-          signal: taskSignal,
         });
         taskSignal.throwIfAborted();
-        const altText = text.trim();
+        const altText = result.text.trim();
         if (!altText) throw new Error(`${label} model returned empty alt text`);
         const record: MediaDescription = {
           hash,
@@ -209,37 +208,9 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
     });
   };
 
-  const describeImageForChat = async (
-    chatId: string,
-    thumbnailWebp: string,
-    getBuffer: () => Buffer,
-    caption: string,
-    signal?: AbortSignal,
-  ): Promise<void> => {
-    signal?.throwIfAborted();
-    const cfg = compiled.get(chatId)?.image;
-    if (!cfg) return;
-    await describeWithCache(
-      imageCacheKey(thumbnailWebp),
-      cfg.limit,
-      cfg.model,
-      'image-to-text',
-      'Describe this image.',
-      async taskSignal => {
-        taskSignal.throwIfAborted();
-        const system = await renderImageToTextSystemPrompt({ caption });
-        taskSignal.throwIfAborted();
-        const image = await toPng(getBuffer());
-        taskSignal.throwIfAborted();
-        return { system, images: [image] };
-      },
-      signal,
-    );
-  };
-
   const enrichCustomEmojis = async (
     items: readonly CustomEmojiItem[],
-    cfg: NonNullable<CompiledPolicy['customEmoji']>,
+    cfg: NonNullable<CompiledPolicy['animation']>,
     signal?: AbortSignal,
   ): Promise<void> => {
     signal?.throwIfAborted();
@@ -262,7 +233,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
         emojiCacheKey(item.customEmojiId),
         cfg.limit,
         cfg.model,
-        'custom-emoji-to-text',
+        'animation-to-text',
         'Describe this custom emoji.',
         async taskSignal => {
           taskSignal.throwIfAborted();
@@ -288,7 +259,8 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
             images = [await toPng(buffer)];
             taskSignal.throwIfAborted();
           }
-          const system = await renderCustomEmojiToTextSystemPrompt({
+          const system = await renderAnimationToTextSystemPrompt({
+            kind: 'custom_emoji',
             fallbackEmoji: item.fallbackEmoji,
             stickerSetName: item.stickerSetName,
             isAnimated,
@@ -316,40 +288,24 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
     const enrichments: InboundAttachmentEnrichment[] = attachments.map(() => ({}));
     if (!policy) return enrichments;
 
-    if (attachments.length > 0) {
-      const pendingImages = new Map<number, { original: Buffer; thumbBase64: string }>();
+    const tasks: Promise<void>[] = [];
 
-      await Promise.all(attachments.map(async (att, index) => {
+    if (attachments.length > 0) {
+      tasks.push(...attachments.map(async (att, index) => {
         if (att.thumbnailWebp || !canGenerateThumbnail(att)) return;
         signal?.throwIfAborted();
-        try {
-          const buffer = await raceWithAbort(downloadMedia(signal), signal);
+        const buffer = await raceWithAbort(downloadMedia(signal), signal);
+        signal?.throwIfAborted();
+        if (buffer) {
+          const { thumbnailWebp } = await generateThumbnail(buffer);
           signal?.throwIfAborted();
-          if (buffer) {
-            const { thumbnailWebp } = await generateThumbnail(buffer);
-            signal?.throwIfAborted();
-            pendingImages.set(index, { original: buffer, thumbBase64: thumbnailWebp });
-          }
-        } catch (error) {
-          if (signal?.aborted || policy.image) throw error;
-          log.withError(error).warn('Failed to generate thumbnail');
+          enrichments[index]!.thumbnailWebp = thumbnailWebp;
         }
       }));
-
-      if (policy.image) {
-        signal?.throwIfAborted();
-        await Promise.all([...pendingImages.values()].map(async ({ original, thumbBase64 }) => {
-          await describeImageForChat(chatId, thumbBase64, () => original, caption, signal);
-        }));
-      }
-
-      for (const [index, { thumbBase64 }] of pendingImages)
-        enrichments[index]!.thumbnailWebp = thumbBase64;
-
       if (policy.animation) {
         signal?.throwIfAborted();
         const cfg = policy.animation;
-        await Promise.all(attachments.map(async (att, index) => {
+        tasks.push(...attachments.map(async (att, index) => {
           if (!canExtractFrames(att)) return;
           signal?.throwIfAborted();
           const buffer = await raceWithAbort(downloadMedia(signal), signal);
@@ -369,9 +325,9 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
               const unique = isSticker ? deduplicateFrames(frames) : frames;
               const formattedTimestamps = formatTimestamps(frameTimestamps);
               const system = isSticker
-                ? await renderStickerToTextSystemPrompt({
+                ? await renderAnimationToTextSystemPrompt({
+                  kind: 'sticker',
                   caption,
-                  isStatic: unique.length <= 1,
                   emoji: att.emoji,
                   stickerSetName: att.stickerSetName,
                   duration: att.duration,
@@ -379,6 +335,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
                   frameTimestamps: formattedTimestamps,
                 })
                 : await renderAnimationToTextSystemPrompt({
+                  kind: 'animation',
                   caption,
                   duration: att.duration,
                   frameCount: unique.length,
@@ -394,33 +351,44 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
       }
     }
 
-    if (policy.customEmoji && customEmojis.length > 0)
-      await enrichCustomEmojis(customEmojis, policy.customEmoji, signal);
+    if (policy.animation && customEmojis.length > 0)
+      tasks.push(enrichCustomEmojis(customEmojis, policy.animation, signal));
 
+    await Promise.all(tasks);
     return enrichments;
   };
 
-  const enrichImageBuffer: MediaDescriber['enrichImageBuffer'] = async ({
+  const describeImage: MediaDescriber['describeImage'] = async ({
     chatId,
     buffer,
-    caption = '',
+    caption,
+    detail,
     signal,
   }) => {
     signal?.throwIfAborted();
-    const { thumbnailWebp, width, height } = await generateThumbnail(buffer);
-    signal?.throwIfAborted();
-    await describeImageForChat(chatId, thumbnailWebp, () => buffer, caption, signal);
-    return { thumbnailWebp, width, height };
+    const cfg = compiled.get(chatId)?.image;
+    if (!cfg) throw new Error(`Chat ${chatId}: imageToText is not configured`);
+    const baseKey = imageCacheKey(buffer);
+    const cacheKey = detail === 'high' ? `${baseKey}:high` : baseKey;
+    const maxEdge = detail === 'high' ? HIGH_DETAIL_MAX_EDGE : MEDIA_MAX_EDGE;
+    const desc = await describeWithCache(
+      cacheKey,
+      cfg.limit,
+      cfg.model,
+      'image-to-text',
+      'Describe this image.',
+      async taskSignal => {
+        taskSignal.throwIfAborted();
+        const system = await renderImageToTextSystemPrompt({ caption, detail });
+        taskSignal.throwIfAborted();
+        const image = await toPng(buffer, maxEdge);
+        taskSignal.throwIfAborted();
+        return { system, images: [image] };
+      },
+      signal,
+    );
+    return desc.altText;
   };
 
-  const ensureImageDescription: MediaDescriber['ensureImageDescription'] = async ({
-    chatId,
-    thumbnailWebp,
-    caption = '',
-    signal,
-  }) => {
-    await describeImageForChat(chatId, thumbnailWebp, () => Buffer.from(thumbnailWebp, 'base64'), caption, signal);
-  };
-
-  return { enrichInboundMedia, enrichImageBuffer, ensureImageDescription };
+  return { enrichInboundMedia, describeImage };
 };

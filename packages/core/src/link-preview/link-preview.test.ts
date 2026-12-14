@@ -31,19 +31,6 @@ const makePng = async (width: number, height: number): Promise<Buffer> =>
     create: { width, height, channels: 4, background: { r: 20, g: 120, b: 220, alpha: 1 } },
   }).png().toBuffer();
 
-const createStubMedia = (): {
-  enrichImageBuffer: ReturnType<typeof vi.fn<MediaDescriber['enrichImageBuffer']>>;
-} => ({
-  enrichImageBuffer: vi.fn<MediaDescriber['enrichImageBuffer']>(async ({ buffer }) => {
-    const meta = await sharp(buffer).metadata();
-    return {
-      thumbnailWebp: Buffer.from(`thumb:${meta.width}x${meta.height}`).toString('base64'),
-      width: meta.width ?? 0,
-      height: meta.height ?? 0,
-    };
-  }),
-});
-
 describe('SSRF protection', () => {
   it('blocks private, loopback, link-local, CGNAT, ULA, and IPv6 special/embedded addresses', () => {
     for (const ip of [
@@ -207,12 +194,10 @@ describe('URL and HTML metadata parsing', () => {
 
 describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
   it('uses L0 ready preview with photo filtering and skips L1 fetch', async () => {
-    const media = createStubMedia();
     const cover = await makePng(320, 240);
     const fetchFn = vi.fn<typeof fetch>();
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', DEFAULT_LINK_PREVIEW_CONFIG]]),
-      media,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -245,14 +230,13 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
       image: {
         width: 320,
         height: 240,
-        thumbnailWebp: Buffer.from('thumb:320x240').toString('base64'),
+        thumbnailWebp: expect.any(String),
         fromPlatformWebPage: true,
       },
     }]);
   });
 
   it('hedges L1 after nativeWaitMs when L0 stays pending, and short-circuits immediately on WebPageEmpty', async () => {
-    const media = createStubMedia();
     const tinyIcon = await makePng(64, 64);
     const fetchFn = vi.fn<typeof fetch>(async url => {
       if (String(url).endsWith('/icon.png'))
@@ -265,7 +249,6 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
 
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', { ...DEFAULT_LINK_PREVIEW_CONFIG, nativeWaitMs: 30, fetchTimeoutMs: 500, totalTimeoutMs: 1_000 }]]),
-      media,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -290,14 +273,13 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
       url: 'https://example.com/slow',
       title: 'From L1',
       description: 'L1 desc',
+      // 64x64 icon is filtered out before thumbnail emission.
     }]);
-    expect(media.enrichImageBuffer).not.toHaveBeenCalled();
 
     const t0 = Date.now();
     const fastCfg = { ...DEFAULT_LINK_PREVIEW_CONFIG, nativeWaitMs: 5_000, fetchTimeoutMs: 500, totalTimeoutMs: 6_000 };
     const fastPreviewer = createLinkPreviewer({
       configs: new Map([['chat-1', fastCfg]]),
-      media,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -318,7 +300,6 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
   });
 
   it('retries with browser UA when bot UA hits 403 and enforces bounded concurrency with URL caching', async () => {
-    const media = createStubMedia();
     let active = 0;
     let maxObserved = 0;
     const seenUas: string[] = [];
@@ -340,7 +321,6 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
 
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', { ...DEFAULT_LINK_PREVIEW_CONFIG, maxConcurrency: 2 }]]),
-      media,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -369,8 +349,7 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
   it('propagates required stage failures while isolating best-effort stage errors in InboundEnrichmentPipeline', async () => {
     const failingMedia: MediaDescriber = {
       enrichInboundMedia: async () => { throw new Error('media down'); },
-      enrichImageBuffer: async () => { throw new Error('media down'); },
-      ensureImageDescription: async () => { throw new Error('media down'); },
+      describeImage: async () => { throw new Error('media down'); },
     };
     const throwingPreviewer = {
       enrichTarget: async () => { throw new Error('preview boom'); },
@@ -413,8 +392,7 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
         signal?.throwIfAborted();
         return [];
       },
-      enrichImageBuffer: async () => { throw new Error('unused'); },
-      ensureImageDescription: async () => { throw new Error('unused'); },
+      describeImage: async () => { throw new Error('unused'); },
     };
     const signalPipeline = createInboundEnrichmentPipeline({
       requiredStages: [createMediaEnrichStage(signalSpyMedia)],
@@ -429,7 +407,6 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
   });
 
   it('re-throws aborts without poisoning the negative cache across UA retries', async () => {
-    const media = createStubMedia();
     let calls = 0;
     const controller = new AbortController();
 
@@ -449,7 +426,6 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
 
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', DEFAULT_LINK_PREVIEW_CONFIG]]),
-      media,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -473,7 +449,6 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
   });
 
   it('matches redirected native previews only via canonical/displayUrl on multi-URL messages without overwriting slot 0', async () => {
-    const media = createStubMedia();
     const fetchFn = vi.fn<typeof fetch>(async url => {
       if (String(url) === 'https://first.example/a')
         return new Response('<meta property="og:title" content="First Page">', { status: 200, headers: { 'content-type': 'text/html' } });
@@ -484,7 +459,6 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
 
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', DEFAULT_LINK_PREVIEW_CONFIG]]),
-      media,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -561,12 +535,10 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
   });
 
   it('propagates unexpected errors and aborts from pending native hedge instead of swallowing them', async () => {
-    const media = createStubMedia();
     const fetchFn = vi.fn<typeof fetch>(async () => new Response('not found', { status: 404 }));
 
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', { ...DEFAULT_LINK_PREVIEW_CONFIG, nativeWaitMs: 50, fetchTimeoutMs: 500, totalTimeoutMs: 1_000 }]]),
-      media,
       logger,
       lookup: publicLookup,
       fetchFn,

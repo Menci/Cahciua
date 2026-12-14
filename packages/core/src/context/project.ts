@@ -1,12 +1,16 @@
 import { mergeLinkPreviews } from '@cahciua/contracts';
 import type {
   ContextPass,
+  ContextPassSegment,
   ContextSegment,
   ContextWindowState,
+  ImageDescriber,
   StoredChatEvent,
 } from '@cahciua/contracts';
 
 import {
+  collectBodyImageSlots,
+  isMessageSuppressed,
   renderDeleteDeltaXml,
   renderEditDeltaSegment,
   renderMessageSegment,
@@ -18,6 +22,24 @@ import {
 import type { ContextBuildParams, EditDeltaRenderInput, MessageRenderInput } from './format';
 import { createChatProfilePass } from './passes/chat-profile';
 import { createUserProfilePass } from './passes/user-profile';
+
+type ImageBudgetStrategy = 'exact' | 'batch' | 'headroom';
+
+interface ContextImageBudget {
+  maxImagesAllowed?: number;
+  describeImage?: ImageDescriber;
+  /**
+   * Overflow downgrade strategy when images exceed a positive `maxImagesAllowed`
+   * (`0` always downgrades all images; see `computeImageDowngradeCount`):
+   * - `'exact'` (default): keep the newest `maxImagesAllowed` images.
+   * - `'batch'`: downgrade in fixed strides so stateless full-window projections
+   *   (Probe) keep prior prefixes byte-immutable across consecutive images until
+   *   the next batch boundary.
+   * - `'headroom'`: drop to half-cap headroom so a fresh stateful session seed
+   *   can absorb subsequent images before the next re-seed.
+   */
+  strategy?: ImageBudgetStrategy;
+}
 
 export interface ContextBuildOptions {
   /**
@@ -47,6 +69,28 @@ export interface ContextBuildResult {
   hasExternalEvents: boolean;
 }
 
+export const formatImageDescriptionText = (altText: string): string =>
+  `[Image description: ${altText}]`;
+
+export const computeImageDowngradeCount = (
+  totalImages: number,
+  maxImagesAllowed: number,
+  strategy: ImageBudgetStrategy = 'exact',
+): number => {
+  if (totalImages <= maxImagesAllowed)
+    return 0;
+  if (maxImagesAllowed === 0)
+    return totalImages;
+  if (strategy === 'exact')
+    return totalImages - maxImagesAllowed;
+  const keepTarget = Math.max(1, Math.floor(maxImagesAllowed / 2));
+  if (strategy === 'headroom')
+    return totalImages - keepTarget;
+  const stride = maxImagesAllowed - keepTarget + 1;
+  const batches = Math.ceil((totalImages - maxImagesAllowed) / stride);
+  return batches * stride;
+};
+
 interface WorkingMessage extends MessageRenderInput {
   kind: 'message';
   eventId: number;
@@ -55,12 +99,13 @@ interface WorkingMessage extends MessageRenderInput {
 interface WorkingEditedDelta extends EditDeltaRenderInput {
   kind: 'message_edited';
   eventId: number;
+  plainText: string;
 }
 
 type WorkingEntry =
   | WorkingMessage
   | WorkingEditedDelta
-  | { kind: 'segment'; segment: ContextSegment };
+  | { kind: 'segment'; segment: ContextPassSegment };
 
 const freezeBucket = (eventId: number, checkpoints: readonly number[]): number => {
   let bucket = 0;
@@ -80,7 +125,7 @@ export const isExternalActor = (
   && !(actorId && blockedUserIds?.has(actorId));
 
 /**
- * Projects stored chat events into context segments.
+ * Projects stored chat events into working entries before rendering.
  *
  * - `onWindowStart` (when `emitAfterId > 0`) and events with `id <= emitAfterId`
  *   advance window and pass state without emitting.
@@ -91,11 +136,11 @@ export const isExternalActor = (
  *   `message_enrich` is ignored so prior prefixes stay byte-immutable for KV
  *   prompt caching.
  */
-export const buildContext = (
+const projectWorkingEntries = (
   events: readonly StoredChatEvent[],
   params: ContextBuildParams = {},
   options: ContextBuildOptions = {},
-): ContextBuildResult => {
+): { entries: WorkingEntry[]; lastFedEventId: number; hasExternalEvents: boolean } => {
   const frozenCheckpoints = options.frozenCheckpoints ?? [];
   const emitAfterId = options.emitAfterId ?? 0;
   const excludeSelfActions = options.excludeSelfActions ?? false;
@@ -172,6 +217,7 @@ export const buildContext = (
         existingEdit.timestampSec = event.timestampSec;
         existingEdit.utcOffsetMin = event.utcOffsetMin;
         existingEdit.content = p.content;
+        existingEdit.plainText = p.plainText;
         existingEdit.attachments = p.attachments;
         existingEdit.linkPreviews = p.linkPreviews;
       } else {
@@ -184,6 +230,7 @@ export const buildContext = (
           timestampSec: event.timestampSec,
           utcOffsetMin: event.utcOffsetMin,
           content: p.content,
+          plainText: p.plainText,
           attachments: p.attachments,
           ...(p.linkPreviews ? { linkPreviews: p.linkPreviews } : {}),
         };
@@ -379,16 +426,199 @@ export const buildContext = (
     runPasses('afterEvent', stored, afterEmit);
   }
 
-  const segments: ContextSegment[] = entries.map(entry => {
-    if (entry.kind === 'message') return renderMessageSegment(entry, params);
-    if (entry.kind === 'message_edited') return renderEditDeltaSegment(entry, params);
-    return entry.segment;
-  });
-
-  return { segments, lastFedEventId, hasExternalEvents };
+  return { entries, lastFedEventId, hasExternalEvents };
 };
 
-export const renderOldMessagesXml = (events: readonly StoredChatEvent[], params: ContextBuildParams = {}): string => {
+interface EntryDowngrades {
+  attachments?: Map<number, string>;
+  linkPreviews?: Map<number, string>;
+  pieces?: Map<number, string>;
+}
+
+interface ProjectedImageSlot {
+  entryIdx: number;
+  bucket: keyof EntryDowngrades;
+  index: number;
+  buffer: Buffer;
+  caption: string;
+}
+
+const entryReceivedAtMs = (entry: WorkingEntry): number =>
+  entry.kind === 'segment' ? entry.segment.receivedAtMs : entry.receivedAtMs;
+
+const collectImageSlots = (
+  entries: readonly WorkingEntry[],
+  params: ContextBuildParams,
+): ProjectedImageSlot[] => {
+  const slots: ProjectedImageSlot[] = [];
+
+  for (let entryIdx = 0; entryIdx < entries.length; entryIdx++) {
+    const entry = entries[entryIdx]!;
+    if (entry.kind === 'message') {
+      if (isMessageSuppressed(entry, params)) continue;
+      for (const slot of collectBodyImageSlots(entry.payload.attachments, entry.payload.linkPreviews, entry.payload.plainText))
+        slots.push({ entryIdx, ...slot });
+      continue;
+    }
+
+    if (entry.kind === 'message_edited') {
+      for (const slot of collectBodyImageSlots(entry.attachments, entry.linkPreviews, entry.plainText))
+        slots.push({ entryIdx, ...slot });
+      continue;
+    }
+
+    if (entry.segment.imageBudget) {
+      for (let slotIdx = 0; slotIdx < entry.segment.imageBudget.slots.length; slotIdx++) {
+        const slot = entry.segment.imageBudget.slots[slotIdx]!;
+        slots.push({
+          entryIdx,
+          bucket: 'pieces',
+          index: slotIdx,
+          buffer: slot.buffer,
+          caption: slot.caption ?? '',
+        });
+      }
+      continue;
+    }
+
+    for (let pieceIdx = 0; pieceIdx < entry.segment.content.length; pieceIdx++) {
+      const piece = entry.segment.content[pieceIdx]!;
+      if (piece.type === 'image')
+        slots.push({ entryIdx, bucket: 'pieces', index: pieceIdx, buffer: piece.data, caption: '' });
+    }
+  }
+
+  return slots;
+};
+
+const renderWorkingEntries = (
+  entries: readonly WorkingEntry[],
+  params: ContextBuildParams,
+  downgradedByEntry?: ReadonlyMap<number, EntryDowngrades>,
+): ContextSegment[] =>
+  entries.map((entry, entryIdx) => {
+    const downgraded = downgradedByEntry?.get(entryIdx);
+    if (entry.kind === 'message') return renderMessageSegment(entry, params, downgraded);
+    if (entry.kind === 'message_edited') return renderEditDeltaSegment(entry, params, downgraded);
+    const { segment } = entry;
+    const downgradedPieces = downgraded?.pieces;
+    if (!downgradedPieces) {
+      return segment.imageBudget
+        ? { receivedAtMs: segment.receivedAtMs, content: segment.content }
+        : segment;
+    }
+    if (segment.imageBudget) {
+      return {
+        receivedAtMs: segment.receivedAtMs,
+        content: segment.imageBudget.render(downgradedPieces),
+      };
+    }
+    return {
+      receivedAtMs: segment.receivedAtMs,
+      content: segment.content.map((piece, pieceIdx) => {
+        const alt = downgradedPieces.get(pieceIdx);
+        return alt !== undefined ? { type: 'text', text: formatImageDescriptionText(alt) } : piece;
+      }),
+    };
+  });
+
+const renderEntriesWithImageBudget = async (
+  entries: readonly WorkingEntry[],
+  params: ContextBuildParams,
+  budget: ContextImageBudget,
+): Promise<ContextSegment[]> => {
+  if (budget.maxImagesAllowed === undefined)
+    return renderWorkingEntries(entries, params);
+
+  const slots = collectImageSlots(entries, params);
+  const downgradeCount = computeImageDowngradeCount(
+    slots.length,
+    budget.maxImagesAllowed,
+    budget.strategy,
+  );
+  if (downgradeCount === 0)
+    return renderWorkingEntries(entries, params);
+
+  const { describeImage } = budget;
+  if (!describeImage)
+    throw new Error('Cannot downgrade context images: imageToText is not configured');
+
+  const targetSlots = slots.slice(0, downgradeCount);
+  const descriptions = await Promise.all(
+    targetSlots.map(slot => describeImage({
+      buffer: slot.buffer,
+      ...(slot.caption ? { caption: slot.caption } : {}),
+    })),
+  );
+
+  const downgradedByEntry = new Map<number, EntryDowngrades>();
+  for (let i = 0; i < targetSlots.length; i++) {
+    const slot = targetSlots[i]!;
+    let entryDowngrades = downgradedByEntry.get(slot.entryIdx);
+    if (!entryDowngrades) {
+      entryDowngrades = {};
+      downgradedByEntry.set(slot.entryIdx, entryDowngrades);
+    }
+    const map = entryDowngrades[slot.bucket] ?? (entryDowngrades[slot.bucket] = new Map<number, string>());
+    map.set(slot.index, descriptions[i]!);
+  }
+
+  return renderWorkingEntries(entries, params, downgradedByEntry);
+};
+
+export const projectContext = (
+  events: readonly StoredChatEvent[],
+  params: ContextBuildParams = {},
+  options: ContextBuildOptions = {},
+) => {
+  const { entries, lastFedEventId, hasExternalEvents } = projectWorkingEntries(events, params, options);
+  return {
+    segments: renderWorkingEntries(entries, params),
+    lastFedEventId,
+    hasExternalEvents,
+    renderSliceWithImageBudget: async (
+      selectReceivedAtMs: (receivedAtMs: number) => boolean,
+      imageBudget: ContextImageBudget,
+    ): Promise<ContextSegment[]> =>
+      await renderEntriesWithImageBudget(
+        entries.filter(entry => selectReceivedAtMs(entryReceivedAtMs(entry))),
+        params,
+        imageBudget,
+      ),
+  };
+};
+
+export const buildContext = (
+  events: readonly StoredChatEvent[],
+  params: ContextBuildParams = {},
+  options: ContextBuildOptions = {},
+): ContextBuildResult => {
+  const { entries, lastFedEventId, hasExternalEvents } = projectWorkingEntries(events, params, options);
+  return {
+    segments: renderWorkingEntries(entries, params),
+    lastFedEventId,
+    hasExternalEvents,
+  };
+};
+
+export const buildContextWithImageBudget = async (
+  events: readonly StoredChatEvent[],
+  params: ContextBuildParams,
+  options: ContextBuildOptions & { imageBudget: ContextImageBudget },
+): Promise<ContextBuildResult> => {
+  const { entries, lastFedEventId, hasExternalEvents } = projectWorkingEntries(events, params, options);
+  return {
+    segments: await renderEntriesWithImageBudget(entries, params, options.imageBudget),
+    lastFedEventId,
+    hasExternalEvents,
+  };
+};
+
+export const renderOldMessagesXml = async (
+  events: readonly StoredChatEvent[],
+  params: ContextBuildParams = {},
+  describeImage?: ImageDescriber,
+): Promise<string> => {
   const presentMessageIds = new Set<string>();
   for (const stored of events) {
     if (stored.event.payload.type === 'message')
@@ -404,5 +634,12 @@ export const renderOldMessagesXml = (events: readonly StoredChatEvent[], params:
     }
     filtered.push(stored);
   }
-  return segmentsToXml(buildContext(filtered, params, { frozenCheckpoints: [], passes: [] }).segments);
+  const { segments } = describeImage
+    ? await buildContextWithImageBudget(filtered, params, {
+      frozenCheckpoints: [],
+      passes: [],
+      imageBudget: { maxImagesAllowed: 0, describeImage },
+    })
+    : buildContext(filtered, params, { frozenCheckpoints: [], passes: [] });
+  return segmentsToXml(segments);
 };

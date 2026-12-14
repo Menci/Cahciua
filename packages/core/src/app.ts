@@ -1,5 +1,5 @@
 import { createAcpClientPool, createLoopbackMcpServer } from '@cahciua/acp';
-import type { AgentSession } from '@cahciua/contracts';
+import type { AgentSession, ImageDescriber } from '@cahciua/contracts';
 import {
   createAgentSessionStore,
   createCompactionStore,
@@ -31,8 +31,8 @@ import { loadConfig } from './config/config';
 import type { LinkPreviewConfig, ResolvedChatConfig } from './config/config';
 import { useLogger } from './config/logger';
 import { loadContacts } from './contacts';
-import { createDescriptionLookup, renderOldMessagesXml } from './context';
-import type { ContextBuildParams } from './context';
+import { renderOldMessagesXml } from './context';
+import type { ContextBuildParams, DescriptionLookup } from './context';
 import { createAvatarEnricher } from './inbound/avatar-stage';
 import {
   createInboundEnrichmentPipeline,
@@ -78,7 +78,6 @@ const createDisposalStack = (): DisposalStack => {
 const toChatMediaPolicy = (chatConfig: ResolvedChatConfig): ChatMediaPolicy => ({
   ...(chatConfig.imageToText ? { image: chatConfig.imageToText } : {}),
   ...(chatConfig.animationToText ? { animation: chatConfig.animationToText } : {}),
-  ...(chatConfig.customEmojiToText ? { customEmoji: chatConfig.customEmojiToText } : {}),
 });
 
 export const startApp = async (): Promise<void> => {
@@ -136,13 +135,11 @@ export const startApp = async (): Promise<void> => {
     );
     const linkPreviewer = createLinkPreviewer({
       configs: linkPreviewConfigs,
-      media,
       logger,
     });
     const avatarEnricher = createAvatarEnricher({
       loadAvatar: photoId => loadAvatar(db, photoId),
       persistAvatar: record => persistAvatar(db, record),
-      media,
       logger,
     });
     const enricher = createInboundEnrichmentPipeline({
@@ -200,7 +197,12 @@ export const startApp = async (): Promise<void> => {
       const probeStore = createProbeStore(db, chatId);
       const compactionStore = createCompactionStore(db, chatId);
       const blockedUserIds = new Set(chatConfig.blockedUserIds);
-      const lookupDescription = createDescriptionLookup(db, chatConfig);
+      const lookupDescription: DescriptionLookup | undefined = chatConfig.animationToText
+        ? key => loadMediaDescription(db, key)
+        : undefined;
+      const describeImage: ImageDescriber | undefined = chatConfig.imageToText
+        ? params => media.describeImage({ chatId, ...params })
+        : undefined;
       const lookupAvatar = (photoId: string) => loadAvatar(db, photoId);
       const chatLog = logger.withContext(`chat:${chatId}`);
       const buildContextParams = (cursorMs?: number): ContextBuildParams => {
@@ -221,7 +223,7 @@ export const startApp = async (): Promise<void> => {
           botUserId: platform.botUserId,
           contactNames,
           blockedUserIds,
-          lookupDescription,
+          ...(lookupDescription ? { lookupDescription } : {}),
           lookupAvatar,
           lookupMessageSnapshot: eventStore.loadMessageSnapshot,
         };
@@ -229,7 +231,7 @@ export const startApp = async (): Promise<void> => {
 
       const tools = createPrimaryTools({
         chatId,
-        chatConfig,
+        toolsConfig: chatConfig.tools,
         runtimeConfig: config.runtime,
         sendMessage: (text, replyTo, attachments) => platform.sendMessage(chatId, text, replyTo, attachments),
         banSpammer: messageId => platform.banSpammer(chatId, messageId),
@@ -245,7 +247,7 @@ export const startApp = async (): Promise<void> => {
           ? { downloadChatAvatar: photoId => platform.downloadChatAvatar!(chatId, photoId) }
           : {}),
         readOldMessages: messageIds =>
-          renderOldMessagesXml(eventStore.loadEventsByMessageIds(messageIds), buildContextParams()),
+          renderOldMessagesXml(eventStore.loadEventsByMessageIds(messageIds), buildContextParams(), describeImage),
         backgroundTask: {
           runCommand: params => backgroundTasks.runCommand(chatId, params),
           listTasks: () => backgroundTasks.listTasks(chatId),
@@ -263,6 +265,7 @@ export const startApp = async (): Promise<void> => {
               client: acpResources.acpPool.getClient(chatConfig.primary.acp),
               mcpServer: acpResources.mcpServer,
               store: sessionStore,
+              ...(describeImage ? { describeImage } : {}),
               logger,
             });
           })()
@@ -271,6 +274,7 @@ export const startApp = async (): Promise<void> => {
             endpoint: chatConfig.primary.model,
             maxContextEstTokens: chatConfig.compaction.maxContextEstTokens,
             store: sessionStore,
+            ...(describeImage ? { describeImage } : {}),
             logger,
           });
 
@@ -289,6 +293,7 @@ export const startApp = async (): Promise<void> => {
         sendTypingAction: () => platform.sendTypingAction(chatId),
         setTypingPolling: active => platform.setTypingPolling(chatId, active),
         buildContextParams,
+        ...(describeImage ? { describeImage } : {}),
         logger,
       }));
     }

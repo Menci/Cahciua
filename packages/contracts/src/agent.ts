@@ -51,7 +51,7 @@ export interface AgentTurnHooks {
 export interface AgentTurnRequest<TTool = unknown> {
   systemPrompt: string;
   tools: TTool[];
-  getDelta: () => AgentTurnDelta;
+  getDelta: () => Promise<AgentTurnDelta>;
   envelopeText: string;
   cursorMs: number;
   getSeedContext: () => Promise<AgentSeedContext>;
@@ -59,13 +59,15 @@ export interface AgentTurnRequest<TTool = unknown> {
 }
 
 /**
- * Stateful agent session contract; each compaction or adapter switch archives
+ * Stateful agent session contract; each `reset` or adapter switch archives
  * the active record and opens a fresh one.
  */
 export interface AgentSession<TTool = unknown> {
   readonly adapterKind: string;
   readonly modelDisplayName: string;
+  hasActiveSession: () => boolean;
   getLastFedEventId: () => number;
+  getActiveImageCount: () => number;
   runTurn: (request: AgentTurnRequest<TTool>) => Promise<void>;
   notifyNewEvents?: () => void;
   reset: (next: { cursorMs: number; summary?: string }) => Promise<AgentSessionRecord>;

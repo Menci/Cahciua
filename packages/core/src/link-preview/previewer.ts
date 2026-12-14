@@ -3,10 +3,10 @@ import type {
   ChatLinkPreview,
   ChatLinkPreviewImage,
   InboundBestEffortEnrichTarget,
-  MediaDescriber,
   NativeWebPageData,
   NativeWebPageHint,
 } from '@cahciua/contracts';
+import { generateThumbnail } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
 import pLimit from 'p-limit';
 import sharp from 'sharp';
@@ -53,7 +53,6 @@ interface CacheEntry {
 
 interface LinkPreviewerDeps {
   configs: ReadonlyMap<string, LinkPreviewConfig>;
-  media: Pick<MediaDescriber, 'enrichImageBuffer'>;
   logger: Logger;
   lookup?: DnsLookupFn;
   fetchFn?: typeof fetch;
@@ -397,10 +396,9 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
     return await running;
   };
 
-  const enrichPreviewImageBuffer = async (
+  const buildPreviewImage = async (
     chatId: string,
     buffer: Buffer,
-    caption: string,
     meta: { imageUrl?: string; fromPlatformWebPage?: boolean },
     signal?: AbortSignal,
   ): Promise<ChatLinkPreviewImage | undefined> => {
@@ -410,11 +408,12 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
       signal?.throwIfAborted();
       if (dims.width == null || dims.height == null || !isImageAcceptable(dims.width, dims.height))
         return undefined;
-      const enriched = await deps.media.enrichImageBuffer({ chatId, buffer, caption, signal });
+      const { thumbnailWebp, width, height } = await generateThumbnail(buffer);
+      signal?.throwIfAborted();
       return {
-        width: enriched.width,
-        height: enriched.height,
-        thumbnailWebp: enriched.thumbnailWebp,
+        width,
+        height,
+        thumbnailWebp,
         ...(meta.imageUrl ? { imageUrl: meta.imageUrl } : {}),
         ...(meta.fromPlatformWebPage ? { fromPlatformWebPage: true } : {}),
       };
@@ -444,10 +443,8 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
       try {
         const buffer = await params.downloadImage();
         if (params.signal?.aborted) throw createAbortError(params.signal);
-        if (buffer) {
-          const caption = [params.title, params.description].filter(Boolean).join(' — ');
-          image = await enrichPreviewImageBuffer(params.chatId, buffer, caption, params.imageMeta ?? {}, params.signal);
-        }
+        if (buffer)
+          image = await buildPreviewImage(params.chatId, buffer, params.imageMeta ?? {}, params.signal);
       } catch (error) {
         if (params.signal?.aborted || (error instanceof Error && error.name === 'AbortError'))
           throw error;

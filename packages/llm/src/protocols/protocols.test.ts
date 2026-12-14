@@ -279,7 +279,7 @@ describe('openaiResponsesProtocol', () => {
     expect(openaiResponsesProtocol.stripReasoning(fc)).toBe(fc);
   });
 
-  it('preserves assistant output items verbatim, trims images, and rejects incomplete responses', async () => {
+  it('preserves assistant output items verbatim, counts entry images, and rejects incomplete responses', async () => {
     let capturedBody: Record<string, unknown> = {};
     const rawOutput = [
       { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'thinking' }], encrypted_content: 'enc' },
@@ -298,12 +298,16 @@ describe('openaiResponsesProtocol', () => {
     }));
 
     const entries: NativeEntry[] = [
-      openaiResponsesProtocol.makeUserMessage([{ kind: 'image', data: pngBytes, mimeType: 'image/png' }]),
+      openaiResponsesProtocol.makeUserMessage([{ kind: 'image', data: pngBytes, mimeType: 'image/png', detail: 'low' }]),
       ...openaiResponsesProtocol.makeToolResultEntries([
-        { callId: 'c1', payload: [{ kind: 'image', data: jpgBytes, mimeType: 'image/jpeg' }] },
+        { callId: 'c1', payload: [{ kind: 'image', data: jpgBytes, mimeType: 'image/jpeg', detail: 'high' }] },
       ]),
     ];
-    const snapshot = structuredClone(entries);
+
+    expect(openaiResponsesProtocol.countEntryImages(entries)).toBe(2);
+    expect(openaiResponsesProtocol.countEntryImages([
+      openaiResponsesProtocol.makeUserMessage([{ kind: 'text', text: 'text only' }]),
+    ])).toBe(0);
 
     const res = await openaiResponsesProtocol.call({
       endpoint: {
@@ -311,7 +315,6 @@ describe('openaiResponsesProtocol', () => {
         apiKey: 'sk-1',
         model: 'gpt-5',
         apiFormat: 'responses',
-        maxImagesAllowed: 0,
       },
       entries,
       system: 'instructions here',
@@ -319,10 +322,7 @@ describe('openaiResponsesProtocol', () => {
       label: 'resp',
     });
 
-    expect(entries).toEqual(snapshot);
-    const input = capturedBody.input as NativeEntry[];
-    expect(input[0]!.content).toEqual([{ type: 'input_text', text: '[image removed]' }]);
-    expect(input[1]!.output).toBe('[image removed]');
+    expect(capturedBody.input).toEqual(entries);
 
     expect(res.entries).toEqual(rawOutput.slice(0, 3));
     expect(res.text).toBe('Hi!');
@@ -447,7 +447,7 @@ describe('openaiChatProtocol', () => {
     })).toBeNull();
   });
 
-  it('keeps choice.message verbatim, trims images, and reads DeepSeek cache hit usage', async () => {
+  it('keeps choice.message verbatim, counts entry images, and reads DeepSeek cache hit usage', async () => {
     let capturedBody: Record<string, unknown> = {};
     const rawMessage = {
       role: 'assistant',
@@ -466,12 +466,13 @@ describe('openaiChatProtocol', () => {
     }));
 
     const entries: NativeEntry[] = [
-      openaiChatProtocol.makeUserMessage([{ kind: 'image', data: pngBytes, mimeType: 'image/png' }]),
-      openaiChatProtocol.makeUserMessage([
-        { kind: 'text', text: 'keep me' },
-        { kind: 'image', data: jpgBytes, mimeType: 'image/jpeg' },
+      openaiChatProtocol.makeUserMessage([{ kind: 'image', data: pngBytes, mimeType: 'image/png', detail: 'high' }]),
+      ...openaiChatProtocol.makeToolResultEntries([
+        { callId: 'c1', payload: [{ kind: 'image', data: jpgBytes, mimeType: 'image/jpeg' }] },
       ]),
     ];
+
+    expect(openaiChatProtocol.countEntryImages(entries)).toBe(2);
 
     const res = await openaiChatProtocol.call({
       endpoint: {
@@ -479,7 +480,6 @@ describe('openaiChatProtocol', () => {
         apiKey: 'ds-key',
         model: 'deepseek-reasoner',
         apiFormat: 'openai-chat',
-        maxImagesAllowed: 1,
       },
       entries,
       system: 'sys prompt',
@@ -489,8 +489,7 @@ describe('openaiChatProtocol', () => {
 
     const sentMessages = capturedBody.messages as NativeEntry[];
     expect(sentMessages[0]).toEqual({ role: 'system', content: 'sys prompt' });
-    expect(sentMessages[1]!.content).toEqual([{ type: 'text', text: '[image removed]' }]);
-    expect((sentMessages[2]!.content as Record<string, unknown>[]).some(b => b.type === 'image_url')).toBe(true);
+    expect(sentMessages.slice(1)).toEqual(entries);
 
     expect(res.entries).toEqual([rawMessage]);
     expect(res.text).toBe('Answer');

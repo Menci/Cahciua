@@ -48,63 +48,6 @@ const toResponsesToolSchema = (tool: ToolSchema) => ({
   strict: false,
 });
 
-const getImageSlot = (
-  entry: NativeEntry,
-): { field: 'content' | 'output'; blocks: unknown[]; emptyFallback: unknown } | null => {
-  if (entry.type === 'message' && entry.role === 'user' && Array.isArray(entry.content)) {
-    return {
-      field: 'content',
-      blocks: entry.content,
-      emptyFallback: [{ type: 'input_text', text: '[image removed]' }],
-    };
-  }
-  if (entry.type === 'function_call_output' && Array.isArray(entry.output)) {
-    return {
-      field: 'output',
-      blocks: entry.output,
-      emptyFallback: '[image removed]',
-    };
-  }
-  return null;
-};
-
-const countImages = (entries: NativeEntry[]): number => {
-  let count = 0;
-  for (const entry of entries) {
-    const slot = getImageSlot(entry);
-    if (!slot) continue;
-    for (const block of slot.blocks) {
-      if (isRecord(block) && block.type === 'input_image') count++;
-    }
-  }
-  return count;
-};
-
-const trimImages = (entries: NativeEntry[], maxImages: number): NativeEntry[] => {
-  let toDrop = countImages(entries) - maxImages;
-  if (toDrop <= 0) return entries;
-
-  return entries.map(entry => {
-    if (toDrop <= 0) return entry;
-    const slot = getImageSlot(entry);
-    if (!slot) return entry;
-
-    const kept: unknown[] = [];
-    for (const block of slot.blocks) {
-      if (isRecord(block) && block.type === 'input_image' && toDrop > 0) {
-        toDrop--;
-      } else {
-        kept.push(block);
-      }
-    }
-    if (kept.length === slot.blocks.length) return entry;
-    return {
-      ...entry,
-      [slot.field]: kept.length > 0 ? kept : slot.emptyFallback,
-    };
-  });
-};
-
 export const openaiResponsesProtocol: LlmProtocol = {
   makeUserMessage: (parts: InputPart[]): NativeEntry => ({
     type: 'message',
@@ -133,12 +76,25 @@ export const openaiResponsesProtocol: LlmProtocol = {
   stripReasoning: (entry: NativeEntry): NativeEntry | null =>
     entry.type === 'reasoning' ? null : entry,
 
+  countEntryImages: (entries: readonly NativeEntry[]): number => {
+    let count = 0;
+    for (const entry of entries) {
+      const blocks = entry.type === 'message' && entry.role === 'user' && Array.isArray(entry.content)
+        ? entry.content
+        : entry.type === 'function_call_output' && Array.isArray(entry.output)
+          ? entry.output
+          : null;
+      if (!blocks) continue;
+      for (const block of blocks) {
+        if (isRecord(block) && block.type === 'input_image') count++;
+      }
+    }
+    return count;
+  },
+
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
     const { endpoint, entries, system, tools, forceToolChoice: requestedForce, signal, log, label, dumpId } = params;
     const forcing = resolveForcing(endpoint, requestedForce, tools);
-    const prepared = endpoint.maxImagesAllowed != null
-      ? trimImages(entries, endpoint.maxImagesAllowed)
-      : entries;
     const wireTools = forcing.tools?.map(toResponsesToolSchema);
     const rawExtraReasoning = endpoint.extraBody?.reasoning;
     if (endpoint.reasoningEffort && rawExtraReasoning !== undefined && !isRecord(rawExtraReasoning))
@@ -147,7 +103,7 @@ export const openaiResponsesProtocol: LlmProtocol = {
 
     const requestBody: Record<string, unknown> = {
       model: endpoint.model,
-      input: prepared,
+      input: entries,
       ...(system ? { instructions: system } : {}),
       ...(wireTools ? { tools: wireTools } : {}),
       ...(forcing.forceToolChoice && wireTools

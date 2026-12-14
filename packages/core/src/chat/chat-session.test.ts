@@ -1,3 +1,5 @@
+import { createAgyProvider, createLoopbackMcpServer } from '@cahciua/acp';
+import type { AcpClient, AcpContentBlock, AcpEndpoint } from '@cahciua/acp';
 import type { AgentSession, AgentTurnDelta, ChatEvent, ChatPlatform } from '@cahciua/contracts';
 import {
   createAgentSessionStore,
@@ -10,11 +12,12 @@ import {
 import { getLlmProtocol } from '@cahciua/llm';
 import type { LlmCallResult, LlmEndpoint } from '@cahciua/llm';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
+import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createChatSession } from './chat-session';
 import { classifyTrigger, computeDebounceDelayMs } from './phase';
-import { createLlmAgentSession } from '../agent';
+import { createAcpAgentSession, createLlmAgentSession } from '../agent';
 import type { ResolvedChatConfig } from '../config/config';
 import { renderOldMessagesXml } from '../context';
 import { createPrimaryTools } from '../tools';
@@ -76,7 +79,7 @@ const makeTools = (
   eventStore: ReturnType<typeof createEventStore>,
 ): CahciuaTool[] => createPrimaryTools({
   chatId,
-  chatConfig,
+  toolsConfig: chatConfig.tools,
   runtimeConfig: {
     shell: ['sh', '-c'],
     writeFile: ['sh', '-c', 'cat > "$1"', '--'],
@@ -130,6 +133,14 @@ const decideResult = (
   forceApplied: true,
 });
 
+const sendMsgResult = (id: string, text: string): LlmCallResult => ({
+  entries: [{ role: 'assistant', content: [{ type: 'tool_use', id, name: 'send_message', input: { text } }] }],
+  text: '',
+  toolCalls: [{ callId: id, name: 'send_message', args: JSON.stringify({ text }) }],
+  usage,
+  forceApplied: false,
+});
+
 const makeMessageEvent = (
   chatId: string,
   messageId: string,
@@ -149,6 +160,30 @@ const makeMessageEvent = (
     plainText: text,
     attachments: [],
     ...(options?.isSelfSent ? { isSelfSent: true } : {}),
+  },
+});
+
+const makePhotoEvent = (
+  chatId: string,
+  messageId: string,
+  caption: string,
+  thumbnail: string | Buffer,
+  ts: number,
+): ChatEvent => ({
+  chatId,
+  receivedAtMs: ts,
+  timestampSec: Math.floor(ts / 1000),
+  utcOffsetMin: 480,
+  payload: {
+    type: 'message',
+    messageId,
+    sender: { id: 'u1', displayName: 'Alice', isBot: false },
+    content: [{ type: 'text', text: caption }],
+    plainText: caption,
+    attachments: [{
+      type: 'photo',
+      thumbnailWebp: (Buffer.isBuffer(thumbnail) ? thumbnail : Buffer.from(thumbnail)).toString('base64'),
+    }],
   },
 });
 
@@ -465,20 +500,23 @@ describe('ChatSession', () => {
       const turnGate = new Promise<void>(r => { releaseTurn = r; });
       const steered: AgentTurnDelta[] = [];
       let lastFedEventId = 1;
-      let activeGetDelta: (() => AgentTurnDelta) | null = null;
+      let activeGetDelta: (() => Promise<AgentTurnDelta>) | null = null;
       const notifySpy = vi.fn(() => {
         if (!activeGetDelta) return;
-        const delta = activeGetDelta();
-        if (delta.hasExternalContent) {
-          steered.push(delta);
-          lastFedEventId = delta.lastFedEventId;
-        }
+        void activeGetDelta().then(delta => {
+          if (delta.hasExternalContent) {
+            steered.push(delta);
+            lastFedEventId = delta.lastFedEventId;
+          }
+        });
       });
 
       const mockAgent: AgentSession<CahciuaTool> = {
         adapterKind: 'acp:agy:agy',
         modelDisplayName: 'claude',
+        hasActiveSession: () => true,
         getLastFedEventId: () => lastFedEventId,
+        getActiveImageCount: () => 0,
         runTurn: async req => {
           envelope = req.envelopeText;
           activeGetDelta = req.getDelta;
@@ -644,6 +682,613 @@ describe('ChatSession', () => {
       expect(mockCallLlm).toHaveBeenCalledTimes(2);
 
       await session.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('applies independent maxImagesAllowed budgets to Probe and Primary without Probe cache robbing Primary of native thumbnails', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1009';
+      const fake = makeFakePlatform();
+      const chatConfig: ResolvedChatConfig = {
+        ...makeChatConfig(),
+        primary: { kind: 'llm', model: { ...makeEndpoint('primary-model'), maxImagesAllowed: 10 } },
+        probe: { model: { ...makeEndpoint('probe-model'), maxImagesAllowed: 1 } },
+      };
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+      const describeImage = vi.fn(async ({ buffer }: { buffer: Buffer }) => `desc:${buffer.toString('utf8')}`);
+
+      const session = createChatSession({
+        chatId,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, chatConfig, fake.platform, eventStore),
+        agentSession: createLlmAgentSession({
+          chatId,
+          endpoint: chatConfig.primary.kind === 'llm' ? chatConfig.primary.model : makeEndpoint('primary-model'),
+          maxContextEstTokens: 50_000,
+          store: sessionStore,
+          describeImage,
+          logger,
+        }),
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        }),
+        describeImage,
+        logger,
+      });
+
+      const now = Date.now();
+      for (let i = 1; i <= 3; i++)
+        eventStore.persistEvent(makePhotoEvent(chatId, String(i), `photo ${i}`, `thumb-${i}`, now + i * 10));
+
+      mockCallLlm
+        .mockResolvedValueOnce(decideResult('send_message', 'photos'))
+        .mockResolvedValueOnce(sendMsgResult('s1', 'saw all 3!'));
+
+      session.start();
+      await waitUntil(() => fake.sent.length === 1);
+
+      const protocol = getLlmProtocol('anthropic-messages');
+      const probeEntries = mockCallLlm.mock.calls[0]![0].entries;
+      const primaryEntries = mockCallLlm.mock.calls[1]![0].entries;
+
+      expect(protocol.countEntryImages(probeEntries)).toBe(1);
+      expect(JSON.stringify(probeEntries)).toContain('desc:thumb-1');
+      expect(JSON.stringify(probeEntries)).toContain('desc:thumb-2');
+
+      expect(protocol.countEntryImages(primaryEntries)).toBe(3);
+
+      await session.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('keeps warm LLM turns append-only within budget and re-seeds with headroom + captions on overflow (including prior read_image slots)', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1010';
+      const fake = makeFakePlatform();
+      const realWebp = await sharp({
+        create: { width: 2, height: 2, channels: 4, background: { r: 20, g: 120, b: 220, alpha: 1 } },
+      }).webp().toBuffer();
+      fake.platform.downloadMessageMedia = async () => realWebp;
+
+      const chatConfig: ResolvedChatConfig = {
+        ...makeChatConfig(),
+        primary: { kind: 'llm', model: { ...makeEndpoint('primary-model'), maxImagesAllowed: 4 } },
+        probe: { model: makeEndpoint('probe-model') },
+      };
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+      const describeImage = vi.fn(async ({ buffer, caption }: { buffer: Buffer; caption?: string }) =>
+        `desc:${buffer.toString('utf8')}${caption ? `(${caption})` : ''}`);
+
+      const agentSession = createLlmAgentSession({
+        chatId,
+        endpoint: chatConfig.primary.kind === 'llm' ? chatConfig.primary.model : makeEndpoint('primary-model'),
+        maxContextEstTokens: 50_000,
+        store: sessionStore,
+        describeImage,
+        logger,
+      });
+
+      const session = createChatSession({
+        chatId,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, chatConfig, fake.platform, eventStore),
+        agentSession,
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        }),
+        describeImage,
+        logger,
+      });
+
+      const emitPhoto = (messageId: string, caption: string, label: string, ts: number) => {
+        const ev = makePhotoEvent(chatId, messageId, caption, label, ts);
+        const persisted = eventStore.persistEvent(ev);
+        session.onEvent(persisted.id, ev);
+      };
+
+      const protocol = getLlmProtocol('anthropic-messages');
+      const baseTs = Date.now();
+
+      mockCallLlm
+        .mockResolvedValueOnce(decideResult('send_message', 'turn 1'))
+        .mockResolvedValueOnce(sendMsgResult('s1', 'reply 1'));
+      session.start();
+      emitPhoto('1', 'sunset', 'p1', baseTs + 10);
+      emitPhoto('2', 'mountain', 'p2', baseTs + 20);
+      await waitUntil(() => fake.sent.length === 1);
+
+      const s1Id = sessionStore.loadActive()!.id;
+      const turn1Entries = structuredClone(mockCallLlm.mock.calls[1]![0].entries);
+      expect(protocol.countEntryImages(turn1Entries)).toBe(2);
+      expect(agentSession.getActiveImageCount()).toBe(2);
+
+      mockCallLlm
+        .mockResolvedValueOnce(decideResult('send_message', 'turn 2'))
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'ri1', name: 'read_image', input: { file_id: '3:0' } }] }],
+          text: '',
+          toolCalls: [{ callId: 'ri1', name: 'read_image', args: JSON.stringify({ file_id: '3:0' }) }],
+          usage,
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce(sendMsgResult('s2', 'reply 2'));
+      emitPhoto('3', 'ocean', 'p3', baseTs + 100);
+      await waitUntil(() => fake.sent.length === 2);
+
+      expect(sessionStore.loadActive()!.id).toBe(s1Id);
+      expect(agentSession.getActiveImageCount()).toBe(4);
+      const turn2Step1Entries = mockCallLlm.mock.calls[3]![0].entries;
+      expect(turn2Step1Entries.slice(0, turn1Entries.length)).toEqual(turn1Entries);
+      expect(protocol.countEntryImages(mockCallLlm.mock.calls[4]![0].entries)).toBe(4);
+
+      mockCallLlm
+        .mockResolvedValueOnce(decideResult('send_message', 'turn 3'))
+        .mockResolvedValueOnce(sendMsgResult('s3', 'reply 3'));
+      emitPhoto('4', 'forest', 'p4', baseTs + 200);
+      emitPhoto('5', 'desert', 'p5', baseTs + 210);
+      await waitUntil(() => fake.sent.length === 3);
+
+      const s2Id = sessionStore.loadActive()!.id;
+      expect(s2Id).toBeGreaterThan(s1Id);
+      expect(agentSession.getActiveImageCount()).toBe(2);
+
+      const turn3Entries = structuredClone(mockCallLlm.mock.calls[6]![0].entries);
+      expect(protocol.countEntryImages(turn3Entries)).toBe(2);
+      const turn3Json = JSON.stringify(turn3Entries);
+      expect(turn3Json).toContain('<image type=\\"photo\\" file-id=\\"1:0\\">desc:p1(sunset)</image>');
+      expect(turn3Json).toContain('<image type=\\"photo\\" file-id=\\"2:0\\">desc:p2(mountain)</image>');
+      expect(turn3Json).toContain('<image type=\\"photo\\" file-id=\\"3:0\\">desc:p3(ocean)</image>');
+      expect(turn3Json).toContain('<attachment type=\\"photo\\" file-id=\\"4:0\\"/>');
+      expect(turn3Json).toContain('<attachment type=\\"photo\\" file-id=\\"5:0\\"/>');
+      expect(turn3Json).not.toContain('[Image description:');
+
+      await session.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('downgrades ACP mid-turn steer photos inline as XML with captions and re-seeds on turn-boundary overflow', async () => {
+    const db = createDatabase(':memory:', logger);
+    const mcpServer = createLoopbackMcpServer({ logger });
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1011';
+      const fake = makeFakePlatform();
+
+      const makeWebp = (r: number) =>
+        sharp({ create: { width: 1, height: 1, channels: 4, background: { r, g: 30, b: 60, alpha: 1 } } })
+          .webp()
+          .toBuffer();
+      const img1 = await makeWebp(10);
+      const img2 = await makeWebp(20);
+      const img3 = await makeWebp(30);
+      const img4 = await makeWebp(40);
+
+      const labelByHex = new Map([
+        [img1.toString('hex'), 'p1'],
+        [img2.toString('hex'), 'p2'],
+        [img3.toString('hex'), 'p3'],
+        [img4.toString('hex'), 'p4'],
+      ]);
+      const describeImage = vi.fn(async ({ buffer, caption, detail }: { buffer: Buffer; caption?: string; detail?: 'low' | 'high' }) =>
+        `${detail ?? 'low'}:${labelByHex.get(buffer.toString('hex')) ?? 'unknown'}${caption ? `(${caption})` : ''}`);
+
+      const acpEndpoint: AcpEndpoint = {
+        name: 'agy',
+        provider: 'agy',
+        model: 'claude-sonnet',
+        command: 'agy',
+        args: [],
+        workspaceDir: '/tmp/unused',
+        turnTimeoutSec: 30,
+        processPerSession: false,
+        maxImagesAllowed: 2,
+      };
+      const chatConfig: ResolvedChatConfig = {
+        ...makeChatConfig(),
+        primary: { kind: 'acp', acp: acpEndpoint },
+        probe: { model: makeEndpoint('probe-model') },
+      };
+
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+
+      const createdSessions: string[] = [];
+      const closedSessions: string[] = [];
+      const promptsBySession: Array<{ sid: string; blocks: AcpContentBlock[] }> = [];
+      const capturedSteers: AcpContentBlock[][] = [];
+      let turn1Started!: () => void;
+      const turn1StartedP = new Promise<void>(r => { turn1Started = r; });
+      let releaseTurn1!: () => void;
+      const turn1Gate = new Promise<void>(r => { releaseTurn1 = r; });
+
+      const client: AcpClient = {
+        provider: createAgyProvider(),
+        endpoint: acpEndpoint,
+        ensureWorkspace: async () => acpEndpoint.workspaceDir,
+        ensureStarted: async () => { throw new Error('unused'); },
+        createSession: async () => {
+          const sid = `acp-${createdSessions.length + 1}`;
+          createdSessions.push(sid);
+          return sid;
+        },
+        resumeSession: async () => {},
+        closeSession: async sid => { closedSessions.push(sid); },
+        setConfigOption: async () => {},
+        cancelSession: () => {},
+        runTurn: async (sid, blocks) => {
+          promptsBySession.push({ sid, blocks });
+          if (promptsBySession.length === 1) {
+            turn1Started();
+            await turn1Gate;
+          }
+          return {
+            stopReason: 'end_turn',
+            text: '',
+            thoughts: '',
+            usage: { inputTokens: 40, outputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 50 },
+          };
+        },
+        steerTurn: (_sid, blocks) => {
+          capturedSteers.push(blocks);
+          return true;
+        },
+        touchTurnActivity: () => {},
+        dispose: async () => {},
+      };
+
+      const agentSession = createAcpAgentSession({
+        chatId,
+        client,
+        mcpServer,
+        store: sessionStore,
+        describeImage,
+        logger,
+      });
+
+      const session = createChatSession({
+        chatId,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, chatConfig, fake.platform, eventStore),
+        agentSession,
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        }),
+        describeImage,
+        logger,
+      });
+
+      const emitPhoto = (messageId: string, caption: string, buf: Buffer, ts: number) => {
+        const ev = makePhotoEvent(chatId, messageId, caption, buf, ts);
+        const persisted = eventStore.persistEvent(ev);
+        session.onEvent(persisted.id, ev);
+      };
+
+      const baseTs = Date.now();
+      mockCallLlm
+        .mockResolvedValueOnce(decideResult('any', 'turn 1'))
+        .mockResolvedValueOnce(decideResult('any', 'turn 2'));
+
+      session.start();
+      emitPhoto('1', 'cat', img1, baseTs + 10);
+      await turn1StartedP;
+
+      expect(createdSessions).toEqual(['acp-1']);
+      expect(promptsBySession[0]!.blocks.filter(b => b.type === 'image')).toHaveLength(1);
+      expect(agentSession.getActiveImageCount()).toBe(1);
+
+      // Persist both photos before notifying so a single mid-turn steer exceeds the remaining image slot.
+      const ev2 = makePhotoEvent(chatId, '2', 'dog', img2, baseTs + 50);
+      const ev3 = makePhotoEvent(chatId, '3', 'bird', img3, baseTs + 60);
+      eventStore.persistEvent(ev2);
+      const p3 = eventStore.persistEvent(ev3);
+      session.onEvent(p3.id, ev3);
+
+      await waitUntil(() => capturedSteers.length === 1);
+      const steerBlocks = capturedSteers[0]!;
+      expect(steerBlocks.filter(b => b.type === 'image')).toHaveLength(1);
+      const steerText = steerBlocks.find(b => b.type === 'text')?.text ?? '';
+      expect(steerText).toContain('<image type="photo" file-id="2:0">low:p2(dog)</image>');
+      expect(steerText).toContain('<attachment type="photo" file-id="3:0"/>');
+      expect(steerText).not.toContain('[Image description:');
+      expect(agentSession.getActiveImageCount()).toBe(2);
+
+      releaseTurn1();
+      await waitUntil(() => sessionStore.loadActive()?.lastFedEventId === p3.id);
+
+      emitPhoto('4', 'fox', img4, baseTs + 200);
+      await waitUntil(() => promptsBySession.length === 2);
+
+      expect(closedSessions).toEqual(['acp-1']);
+      expect(createdSessions).toEqual(['acp-1', 'acp-2']);
+      const reseedBlocks = promptsBySession[1]!.blocks;
+      expect(reseedBlocks.filter(b => b.type === 'image')).toHaveLength(1);
+      const reseedText = reseedBlocks.find(b => b.type === 'text')?.text ?? '';
+      expect(reseedText).toContain('<image type="photo" file-id="1:0">low:p1(cat)</image>');
+      expect(reseedText).toContain('<image type="photo" file-id="2:0">low:p2(dog)</image>');
+      expect(reseedText).toContain('<image type="photo" file-id="3:0">low:p3(bird)</image>');
+      expect(reseedText).toContain('<attachment type="photo" file-id="4:0"/>');
+      expect(reseedText).not.toContain('[Image description:');
+      expect(agentSession.getActiveImageCount()).toBe(1);
+
+      await session.dispose();
+    } finally {
+      await mcpServer.close();
+      db.$client.close();
+    }
+  });
+
+  it('never resets or sends native images on seed or warm turns under maxImagesAllowed=0', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1012';
+      const fake = makeFakePlatform();
+      const chatConfig: ResolvedChatConfig = {
+        ...makeChatConfig(),
+        primary: { kind: 'llm', model: { ...makeEndpoint('text-only'), maxImagesAllowed: 0 } },
+        probe: { model: makeEndpoint('probe-model') },
+      };
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+      const describeImage = vi.fn(async ({ buffer, caption }: { buffer: Buffer; caption?: string }) =>
+        `alt:${buffer.toString('utf8')}(${caption ?? ''})`);
+
+      const agentSession = createLlmAgentSession({
+        chatId,
+        endpoint: chatConfig.primary.kind === 'llm' ? chatConfig.primary.model : makeEndpoint('text-only'),
+        maxContextEstTokens: 50_000,
+        store: sessionStore,
+        describeImage,
+        logger,
+      });
+
+      const session = createChatSession({
+        chatId,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, chatConfig, fake.platform, eventStore),
+        agentSession,
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        }),
+        describeImage,
+        logger,
+      });
+
+      const emitPhoto = (messageId: string, caption: string, label: string, ts: number) => {
+        const ev = makePhotoEvent(chatId, messageId, caption, label, ts);
+        const persisted = eventStore.persistEvent(ev);
+        session.onEvent(persisted.id, ev);
+      };
+
+      const protocol = getLlmProtocol('anthropic-messages');
+      const baseTs = Date.now();
+
+      mockCallLlm
+        .mockResolvedValueOnce(decideResult('send_message', 'turn 1'))
+        .mockResolvedValueOnce(sendMsgResult('s1', 'ok 1'));
+      session.start();
+      emitPhoto('1', 'first', 'z1', baseTs + 10);
+      await waitUntil(() => fake.sent.length === 1);
+
+      const s1Id = sessionStore.loadActive()!.id;
+      const turn1Entries = mockCallLlm.mock.calls[1]![0].entries;
+      expect(protocol.countEntryImages(turn1Entries)).toBe(0);
+      expect(JSON.stringify(turn1Entries)).toContain('<image type=\\"photo\\" file-id=\\"1:0\\">alt:z1(first)</image>');
+
+      mockCallLlm
+        .mockResolvedValueOnce(decideResult('send_message', 'turn 2'))
+        .mockResolvedValueOnce(sendMsgResult('s2', 'ok 2'));
+      emitPhoto('2', 'second', 'z2', baseTs + 100);
+      await waitUntil(() => fake.sent.length === 2);
+
+      expect(sessionStore.loadActive()!.id).toBe(s1Id);
+      const turn2Entries = mockCallLlm.mock.calls[3]![0].entries;
+      expect(protocol.countEntryImages(turn2Entries)).toBe(0);
+      expect(JSON.stringify(turn2Entries)).toContain('<image type=\\"photo\\" file-id=\\"2:0\\">alt:z2(second)</image>');
+      expect(agentSession.getActiveImageCount()).toBe(0);
+
+      await session.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('resets a persisted session with native images under maxImagesAllowed=0 and stays warm once active images are 0', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1013';
+      const fake = makeFakePlatform();
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+      const describeImage = vi.fn(async ({ buffer, caption }: { buffer: Buffer; caption?: string }) =>
+        `alt:${buffer.toString('utf8')}(${caption ?? ''})`);
+      const protocol = getLlmProtocol('anthropic-messages');
+      const baseTs = Date.now();
+
+      const buildContextParams = (cursorMs?: number) => ({
+        ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+        botUserId: fake.platform.botUserId,
+        lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+      });
+
+      const visionEndpoint = makeEndpoint('vision-model');
+      const visionConfig: ResolvedChatConfig = {
+        ...makeChatConfig(),
+        primary: { kind: 'llm', model: visionEndpoint },
+        probe: { model: makeEndpoint('probe-model') },
+      };
+      const visionAgent = createLlmAgentSession({
+        chatId,
+        endpoint: visionEndpoint,
+        maxContextEstTokens: 50_000,
+        store: sessionStore,
+        logger,
+      });
+      const visionSession = createChatSession({
+        chatId,
+        chatConfig: visionConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, visionConfig, fake.platform, eventStore),
+        agentSession: visionAgent,
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams,
+        logger,
+      });
+
+      mockCallLlm
+        .mockResolvedValueOnce(decideResult('send_message', 'turn 1'))
+        .mockResolvedValueOnce(sendMsgResult('s1', 'vision reply'));
+      visionSession.start();
+      const ev1 = makePhotoEvent(chatId, '1', 'first', 'p1', baseTs + 10);
+      const p1 = eventStore.persistEvent(ev1);
+      visionSession.onEvent(p1.id, ev1);
+      await waitUntil(() => fake.sent.length === 1 && sessionStore.loadActive()?.lastFedEventId === p1.id);
+
+      const s1Id = sessionStore.loadActive()!.id;
+      expect(visionAgent.getActiveImageCount()).toBe(1);
+      await visionSession.dispose();
+
+      const textOnlyEndpoint: LlmEndpoint = { ...makeEndpoint('text-only'), maxImagesAllowed: 0 };
+      const textOnlyConfig: ResolvedChatConfig = {
+        ...makeChatConfig(),
+        primary: { kind: 'llm', model: textOnlyEndpoint },
+        probe: { model: makeEndpoint('probe-model') },
+      };
+      const textOnlyAgent = createLlmAgentSession({
+        chatId,
+        endpoint: textOnlyEndpoint,
+        maxContextEstTokens: 50_000,
+        store: sessionStore,
+        describeImage,
+        logger,
+      });
+      expect(textOnlyAgent.hasActiveSession()).toBe(true);
+      expect(textOnlyAgent.getActiveImageCount()).toBe(1);
+
+      const textOnlySession = createChatSession({
+        chatId,
+        chatConfig: textOnlyConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, textOnlyConfig, fake.platform, eventStore),
+        agentSession: textOnlyAgent,
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams,
+        describeImage,
+        logger,
+      });
+
+      mockCallLlm
+        .mockResolvedValueOnce(decideResult('send_message', 'turn 2'))
+        .mockResolvedValueOnce(sendMsgResult('s2', 'reseeded reply'));
+      textOnlySession.start();
+      const ev2 = makeMessageEvent(chatId, '2', 'follow up', baseTs + 100);
+      const p2 = eventStore.persistEvent(ev2);
+      textOnlySession.onEvent(p2.id, ev2);
+      await waitUntil(() => fake.sent.length === 2 && sessionStore.loadActive()?.lastFedEventId === p2.id);
+
+      const s2Id = sessionStore.loadActive()!.id;
+      expect(s2Id).toBeGreaterThan(s1Id);
+      const turn2Entries = mockCallLlm.mock.calls[3]![0].entries;
+      expect(protocol.countEntryImages(turn2Entries)).toBe(0);
+      expect(JSON.stringify(turn2Entries)).toContain('<image type=\\"photo\\" file-id=\\"1:0\\">alt:p1(first)</image>');
+      expect(textOnlyAgent.getActiveImageCount()).toBe(0);
+
+      mockCallLlm
+        .mockResolvedValueOnce(decideResult('send_message', 'turn 3'))
+        .mockResolvedValueOnce(sendMsgResult('s3', 'warm reply'));
+      const ev3 = makePhotoEvent(chatId, '3', 'third', 'p3', baseTs + 200);
+      const p3 = eventStore.persistEvent(ev3);
+      textOnlySession.onEvent(p3.id, ev3);
+      await waitUntil(() => fake.sent.length === 3 && sessionStore.loadActive()?.lastFedEventId === p3.id);
+
+      expect(sessionStore.loadActive()!.id).toBe(s2Id);
+      const turn3Entries = mockCallLlm.mock.calls[5]![0].entries;
+      expect(protocol.countEntryImages(turn3Entries)).toBe(0);
+      expect(JSON.stringify(turn3Entries)).toContain('<image type=\\"photo\\" file-id=\\"3:0\\">alt:p3(third)</image>');
+      expect(textOnlyAgent.getActiveImageCount()).toBe(0);
+
+      await textOnlySession.dispose();
     } finally {
       db.$client.close();
     }

@@ -44,6 +44,13 @@ export interface InboundAttachmentEnrichment {
   animationHash?: string;
 }
 
+export type ImageDescriber = (params: {
+  buffer: Buffer;
+  caption?: string;
+  detail?: 'low' | 'high';
+  signal?: AbortSignal;
+}) => Promise<string>;
+
 export interface MediaDescriber {
   enrichInboundMedia: (params: {
     chatId: string;
@@ -53,23 +60,18 @@ export interface MediaDescriber {
     downloadMedia: (signal?: AbortSignal) => Promise<Buffer | undefined>;
     signal?: AbortSignal;
   }) => Promise<InboundAttachmentEnrichment[]>;
-  enrichImageBuffer: (params: {
+  describeImage: (params: {
     chatId: string;
     buffer: Buffer;
     caption?: string;
+    detail?: 'low' | 'high';
     signal?: AbortSignal;
-  }) => Promise<{ thumbnailWebp: string; width: number; height: number }>;
-  ensureImageDescription: (params: {
-    chatId: string;
-    thumbnailWebp: string;
-    caption?: string;
-    signal?: AbortSignal;
-  }) => Promise<void>;
+  }) => Promise<string>;
 }
 
 export const emojiCacheKey = (customEmojiId: string): string => `emoji:${customEmojiId}`;
 
-export const imageCacheKey = (thumbnailWebp: string | Buffer): string =>
+export const imageCacheKey = (image: string | Buffer): string =>
   createHash('sha256')
-    .update(typeof thumbnailWebp === 'string' ? Buffer.from(thumbnailWebp, 'base64') : thumbnailWebp)
+    .update(typeof image === 'string' ? Buffer.from(image, 'base64') : image)
     .digest('hex');

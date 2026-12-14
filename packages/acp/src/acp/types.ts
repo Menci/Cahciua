@@ -13,6 +13,7 @@ export interface AcpEndpoint {
   provider: AcpProviderKind;
   model?: string;
   thoughtLevel?: string;
+  maxImagesAllowed?: number;
   command: string;
   args: string[];
   workspaceDir: string;

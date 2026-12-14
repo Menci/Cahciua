@@ -4,7 +4,7 @@ import type {
   ChatProfile,
   ChatUser,
   ContextPass,
-  ContextSegment,
+  ContextPassSegment,
   MessageSnapshot,
 } from '@cahciua/contracts';
 
@@ -14,15 +14,18 @@ import {
   formatSender,
   formatTimestamp,
   nonEmpty,
-  renderProfileAvatar,
+  renderProfileSegment,
+  resolveProfileAvatar,
 } from '../format';
 import type { ContextBuildParams } from '../format';
-import { block, el, renderXml } from '../xml';
+import { el } from '../xml';
 import type { XmlAttrs, XmlNode } from '../xml';
+
+const CHAT_AVATAR_CAPTION = 'Chat profile avatar';
 
 type ChatProfilePassDeps = Pick<
   ContextBuildParams,
-  'initialChatProfile' | 'contactNames' | 'lookupAvatar' | 'lookupDescription'
+  'initialChatProfile' | 'contactNames' | 'lookupAvatar'
 >;
 
 const renderPinnedMessage = (
@@ -48,15 +51,15 @@ const renderChatProfileSegment = (params: {
   utcOffsetMin: number;
   messageSnapshots: ReadonlyMap<string, MessageSnapshot>;
   deps: ChatProfilePassDeps;
-}): ContextSegment | null => {
+}): ContextPassSegment | null => {
   const title = nonEmpty(params.profile.title);
   const avatarPhotoId = params.profile.avatarPhotoId;
-  const renderedAvatar = avatarPhotoId
-    ? renderProfileAvatar({
+  const avatar = avatarPhotoId
+    ? resolveProfileAvatar({
         fileId: `chat-avatar:${params.chatId}:${avatarPhotoId}`,
         photoId: avatarPhotoId,
+        caption: CHAT_AVATAR_CAPTION,
         lookupAvatar: params.deps.lookupAvatar,
-        lookupDescription: params.deps.lookupDescription,
       })
     : null;
   const pinnedNode = params.profile.pinnedMessage
@@ -68,23 +71,20 @@ const renderChatProfileSegment = (params: {
       )
     : null;
 
-  if (!title && !renderedAvatar && !pinnedNode) return null;
+  if (!title && !avatar && !pinnedNode) return null;
 
   const attrs: XmlAttrs = {
     title,
     t: formatTimestamp(params.timestampSec, params.utcOffsetMin),
   };
-  const children: XmlNode[] = [];
-  if (renderedAvatar) children.push(renderedAvatar.xmlNode);
-  if (pinnedNode) children.push(pinnedNode);
 
-  return {
+  return renderProfileSegment({
+    tag: 'chat-profile',
+    attrs,
     receivedAtMs: params.receivedAtMs,
-    content: [
-      { type: 'text', text: renderXml(block('chat-profile', attrs, children)) },
-      ...(renderedAvatar?.imagePiece ? [renderedAvatar.imagePiece] : []),
-    ],
-  };
+    avatar,
+    extraChildren: pinnedNode ? [pinnedNode] : [],
+  });
 };
 
 const renderChatUpdatedSegment = (params: {
@@ -97,19 +97,19 @@ const renderChatUpdatedSegment = (params: {
   utcOffsetMin: number;
   messageSnapshots: ReadonlyMap<string, MessageSnapshot>;
   deps: ChatProfilePassDeps;
-}): ContextSegment | null => {
+}): ContextPassSegment | null => {
   const titleDiff = diffScalarFields([{
     key: 'title',
     prev: nonEmpty(params.prev.title),
     next: nonEmpty(params.current.title),
   }]);
 
-  const { renderedAvatar, avatarRemoved } = diffProfileAvatar({
+  const { avatar, avatarRemoved } = diffProfileAvatar({
     fileIdPrefix: `chat-avatar:${params.chatId}`,
     prevPhotoId: params.prev.avatarPhotoId,
     nextPhotoId: params.current.avatarPhotoId,
+    caption: CHAT_AVATAR_CAPTION,
     lookupAvatar: params.deps.lookupAvatar,
-    lookupDescription: params.deps.lookupDescription,
   });
 
   const pinnedChanged = !chatPinnedMessagesEqual(params.prev.pinnedMessage, params.current.pinnedMessage);
@@ -123,7 +123,7 @@ const renderChatUpdatedSegment = (params: {
       )
     : null;
 
-  if (!titleDiff.changed && !renderedAvatar && !avatarRemoved && !pinnedNode && !pinnedRemoved)
+  if (!titleDiff.changed && !avatar && !avatarRemoved && !pinnedNode && !pinnedRemoved)
     return null;
 
   const attrs: XmlAttrs = {
@@ -134,17 +134,14 @@ const renderChatUpdatedSegment = (params: {
     ...(avatarRemoved ? { avatar: 'removed' } : {}),
     ...(pinnedRemoved ? { pinned: 'removed' } : {}),
   };
-  const children: XmlNode[] = [];
-  if (renderedAvatar) children.push(renderedAvatar.xmlNode);
-  if (pinnedNode) children.push(pinnedNode);
 
-  return {
+  return renderProfileSegment({
+    tag: 'event',
+    attrs,
     receivedAtMs: params.receivedAtMs,
-    content: [
-      { type: 'text', text: renderXml(block('event', attrs, children)) },
-      ...(renderedAvatar?.imagePiece ? [renderedAvatar.imagePiece] : []),
-    ],
-  };
+    avatar,
+    extraChildren: pinnedNode ? [pinnedNode] : [],
+  });
 };
 
 export const createChatProfilePass = (deps: ChatProfilePassDeps): ContextPass => ({

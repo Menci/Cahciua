@@ -3,6 +3,7 @@ import type {
   CompactionMeta,
   ContextPass,
   ContextSegment,
+  ImageDescriber,
 } from '@cahciua/contracts';
 import type { AgentSessionStore, CompactionStore, EventStore } from '@cahciua/db';
 import { callLlm } from '@cahciua/llm';
@@ -11,10 +12,10 @@ import type { Logger } from '@guiiai/logg';
 
 import type { CompactionConfig } from '../config/config';
 import {
-  buildContext,
   buildFlattenedParts,
   estimatePiecesTokens,
   estimateSegmentsTokens,
+  projectContext,
 } from '../context';
 import type { ContextBuildParams } from '../context';
 import { renderCompactionSystemPrompt, renderCompactionUserInstruction } from '../prompt';
@@ -100,6 +101,7 @@ export const maybeCompactChat = async (params: {
   compactionStore: CompactionStore;
   agentSession: Pick<AgentSession, 'reset'>;
   buildParams: (cursorMs?: number) => ContextBuildParams;
+  describeImage?: ImageDescriber;
   passes?: readonly ContextPass[];
   log: Logger;
 }): Promise<boolean> => {
@@ -113,10 +115,12 @@ export const maybeCompactChat = async (params: {
   const events = params.eventStore.loadEvents(oldCursorMs > 0 ? oldCursorMs : undefined);
   if (events.length === 0) return false;
 
-  const { segments } = buildContext(events, params.buildParams(oldCursorMs > 0 ? oldCursorMs : undefined), {
+  const buildParams = params.buildParams(oldCursorMs > 0 ? oldCursorMs : undefined);
+  const projected = projectContext(events, buildParams, {
     frozenCheckpoints: [],
     ...(params.passes ? { passes: params.passes } : {}),
   });
+  const { segments } = projected;
 
   const estimatedTokens = estimateSegmentsTokens(segments);
   // Each compaction starts a new agent_sessions row whose lastInputTokens begins at 0.
@@ -127,8 +131,9 @@ export const maybeCompactChat = async (params: {
     return false;
 
   const newCursorMs = findWorkingWindowCursor(segments, params.compaction.workingWindowEstTokens);
+  const inEvictedWindow = (ts: number): boolean => ts >= oldCursorMs && ts < newCursorMs;
   const segmentsWindow = newCursorMs > oldCursorMs
-    ? segments.filter(seg => seg.receivedAtMs >= oldCursorMs && seg.receivedAtMs < newCursorMs)
+    ? segments.filter(seg => inEvictedWindow(seg.receivedAtMs))
     : [];
 
   let meta: Omit<CompactionMeta, 'createdAt' | 'fromSessionId' | 'toSessionId'>;
@@ -142,10 +147,17 @@ export const maybeCompactChat = async (params: {
       triggerAt: params.compaction.maxContextEstTokens,
     }).log('Triggering compaction');
 
+    const budgetedWindow = params.compaction.model.maxImagesAllowed !== undefined
+      ? await projected.renderSliceWithImageBudget(inEvictedWindow, {
+        maxImagesAllowed: params.compaction.model.maxImagesAllowed,
+        ...(params.describeImage ? { describeImage: params.describeImage } : {}),
+      })
+      : segmentsWindow;
+
     const llmResult = await runCompactionLlm({
       chatId: params.chatId,
       endpoint: params.compaction.model,
-      segmentsWindow,
+      segmentsWindow: budgetedWindow,
       existingSummary,
       log: params.log,
     });

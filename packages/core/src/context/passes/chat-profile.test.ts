@@ -1,10 +1,9 @@
-import { imageCacheKey } from '@cahciua/contracts';
 import type { ChatProfile, ChatUser, ProfileAvatar, StoredChatEvent } from '@cahciua/contracts';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { createChatProfilePass } from './chat-profile';
 import { segmentsToXml } from '../format';
-import { buildContext } from '../project';
+import { buildContext, buildContextWithImageBudget } from '../project';
 
 const alice: ChatUser = { id: 'u1', displayName: 'Alice', username: 'alice', isBot: false };
 const bob: ChatUser = { id: 'u2', displayName: 'Bob', username: 'bob', isBot: false };
@@ -77,7 +76,7 @@ describe('createChatProfilePass', () => {
     [avatar2.photoId, avatar2],
   ]);
 
-  it('emits <chat-profile> on window start with title, avatar (native & imageToText), and full pinned message', () => {
+  it('emits <chat-profile> on window start with title, avatar (native & budget downgrade), and full pinned message', async () => {
     const initialProfile: ChatProfile = {
       title: 'Engineering Lounge',
       avatarPhotoId: avatar1.photoId,
@@ -121,14 +120,17 @@ describe('createChatProfilePass', () => {
       mimeType: 'image/webp',
     });
 
-    const textModeRes = buildContext(events, {
+    const describeImage = vi.fn(async () => 'A minimalist blue gear icon');
+    const textModeRes = await buildContextWithImageBudget(events, {
       compactCursorMs: 1_700_000_050_000,
       initialChatProfile,
       lookupAvatar: id => avatars.get(id) ?? null,
-      lookupDescription: (key, kind) =>
-        kind === 'image' && key === imageCacheKey(avatar1.thumbnailWebp)
-          ? { altText: 'A minimalist blue gear icon' }
-          : null,
+    }, {
+      imageBudget: { maxImagesAllowed: 0, describeImage },
+    });
+    expect(describeImage).toHaveBeenCalledExactlyOnceWith({
+      buffer: thumb1Raw,
+      caption: 'Chat profile avatar',
     });
     expect(textModeRes.segments[0]!.content).toEqual([{
       type: 'text',
@@ -141,7 +143,7 @@ describe('createChatProfilePass', () => {
     }]);
   });
 
-  it('diffs mid-window updates, omits body for in-window pins while restating out-of-window pins, and renders removed flags', () => {
+  it('diffs mid-window updates, omits body for in-window pins while restating out-of-window pins, and renders removed flags', async () => {
     const initial: ChatProfile = { title: 'Initial Group', avatarPhotoId: avatar1.photoId };
     const events: StoredChatEvent[] = [
       makeChatProfile(1, initial, { origin: 'sync' }),
@@ -160,18 +162,19 @@ describe('createChatProfilePass', () => {
       makeChatProfile(7, { title: 'Renamed & Active' }, { actor: alice, origin: 'live' }),
     ];
 
-    const res = buildContext(events, {
+    const res = await buildContextWithImageBudget(events, {
       lookupAvatar: id => avatars.get(id) ?? null,
-      lookupDescription: (key, kind) =>
-        kind === 'image' && key === imageCacheKey(avatar2.thumbnailWebp)
-          ? { altText: 'A glowing campfire emblem' }
-          : null,
+    }, {
+      imageBudget: {
+        maxImagesAllowed: 1,
+        describeImage: async () => 'Old group crest',
+      },
     });
     const xml = segmentsToXml(res.segments);
 
     expect(xml).toContain([
       '<chat-profile title="Initial Group" t="1970-01-01T08:00:01+08:00">',
-      '<attachment type="photo" size="320x320" file-id="chat-avatar:-1001:555001"/>',
+      '<image type="photo" size="320x320" file-id="chat-avatar:-1001:555001">Old group crest</image>',
       '</chat-profile>',
     ].join('\n'));
     expect(xml).toContain([
@@ -181,13 +184,29 @@ describe('createChatProfilePass', () => {
     ].join('\n'));
     expect(xml).toContain([
       '<event type="chat_updated" actor="Bob (@bob)" t="1970-01-01T08:00:05+08:00" from_title="Initial Group" to_title="Renamed &amp; Active">',
-      '<image type="photo" size="640x640" file-id="chat-avatar:-1001:555002">A glowing campfire emblem</image>',
+      '<attachment type="photo" size="640x640" file-id="chat-avatar:-1001:555002"/>',
       '<pinned-message id="5" sender="Bob (@bob)" t="1970-01-01T08:00:01+08:00">Old rules</pinned-message>',
       '</event>',
     ].join('\n'));
     expect(xml).toContain(
       '<event type="chat_updated" actor="Alice (@alice)" t="1970-01-01T08:00:07+08:00" avatar="removed" pinned="removed"/>',
     );
+
+    const zeroRes = await buildContextWithImageBudget(events, {
+      lookupAvatar: id => avatars.get(id) ?? null,
+    }, {
+      imageBudget: {
+        maxImagesAllowed: 0,
+        describeImage: async ({ buffer }) =>
+          buffer.equals(thumb2Raw) ? 'A glowing campfire emblem' : 'Old group crest',
+      },
+    });
+    expect(segmentsToXml(zeroRes.segments)).toContain([
+      '<event type="chat_updated" actor="Bob (@bob)" t="1970-01-01T08:00:05+08:00" from_title="Initial Group" to_title="Renamed &amp; Active">',
+      '<image type="photo" size="640x640" file-id="chat-avatar:-1001:555002">A glowing campfire emblem</image>',
+      '<pinned-message id="5" sender="Bob (@bob)" t="1970-01-01T08:00:01+08:00">Old rules</pinned-message>',
+      '</event>',
+    ].join('\n'));
   });
 
   it('does not duplicate <chat-profile> on warm deltas, preserves frozen prefixes, and folds consecutive unfrozen churn', () => {

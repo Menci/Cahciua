@@ -1,4 +1,3 @@
-export { createDescriptionLookup } from './description-lookup';
 export {
   CHARS_PER_TOKEN,
   estimatePiecesTokens,
@@ -10,13 +9,15 @@ export type {
   ContextBuildParams,
   DescriptionLookup,
   InitialChatProfile,
-  MediaDescriptionKind,
   MediaDescriptionLookup,
 } from './format';
 export { buildFlattenedParts, pieceToInputPart } from './llm-parts';
 export {
   buildContext,
+  buildContextWithImageBudget,
+  formatImageDescriptionText,
   isExternalActor,
+  projectContext,
   renderOldMessagesXml,
 } from './project';
 export type {

@@ -1,14 +1,9 @@
-import { describeImage } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createPrimaryTools } from './primary-tools';
 import type { PrimaryToolsDependencies } from './primary-tools';
 import type { CahciuaTool } from './types';
-
-vi.mock('@cahciua/media', () => ({
-  describeImage: vi.fn(),
-}));
 
 const findTool = (tools: CahciuaTool[], name: string): CahciuaTool => {
   const tool = tools.find(candidate => candidate.name === name);
@@ -35,20 +30,11 @@ const createFixture = () => {
   };
   logger.withFields.mockImplementation(() => logger);
 
-  const endpoint = {
-    apiBaseUrl: 'https://llm.example.test',
-    apiKey: 'secret',
-    model: 'vision-model',
-    apiFormat: 'anthropic-messages' as const,
-    maxImagesAllowed: 3,
-  };
   const deps: PrimaryToolsDependencies = {
     chatId: 'chat-1',
-    chatConfig: {
-      tools: {
-        banSpammer: false,
-        bash: { defaultWaitMs: 5000 },
-      },
+    toolsConfig: {
+      banSpammer: false,
+      bash: { defaultWaitMs: 5000 },
     },
     runtimeConfig: {
       shell: [process.execPath, '-e'],
@@ -88,12 +74,8 @@ const createFixture = () => {
     log: logger as unknown as Logger,
   };
 
-  return { deps, endpoint, logger };
+  return { deps, logger };
 };
-
-beforeEach(() => {
-  vi.mocked(describeImage).mockReset();
-});
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -109,7 +91,7 @@ describe('createPrimaryTools', () => {
 
   it('wires moderation when enabled and preserves its follow-up', async () => {
     const { deps } = createFixture();
-    deps.chatConfig.tools.banSpammer = true;
+    deps.toolsConfig.banSpammer = true;
     deps.banSpammer = vi.fn(async () => ({ status: 'rejected' as const, reason: 'message_limit' as const }));
     const result = await findTool(createPrimaryTools(deps), 'ban_spammer').execute({ message_id: '42', reason: 'unsolicited promotion' });
     expect(deps.banSpammer).toHaveBeenCalledExactlyOnceWith('42');
@@ -139,8 +121,8 @@ describe('createPrimaryTools', () => {
 
     const webSearch = { provider: 'exa' as const, apiKey: 'exa-key' };
     const webFetch = { provider: 'jina' as const, jina: { apiKey: 'jina-key' } };
-    deps.chatConfig.tools.webSearch = webSearch;
-    deps.chatConfig.tools.webFetch = webFetch;
+    deps.toolsConfig.webSearch = webSearch;
+    deps.toolsConfig.webFetch = webFetch;
     const tools = createPrimaryTools(deps);
 
     expect(tools.map(tool => tool.name)).toEqual([
@@ -255,32 +237,6 @@ describe('createPrimaryTools', () => {
     });
   });
 
-  it('uses the configured model through the media description call for read_image', async () => {
-    const { deps, endpoint } = createFixture();
-    const image = await createTinyPng();
-    deps.chatConfig.imageToText = { model: endpoint };
-    vi.mocked(deps.downloadMessageMedia).mockResolvedValue(image);
-    vi.mocked(describeImage).mockResolvedValue('described image');
-
-    const result = await findTool(createPrimaryTools(deps), 'read_image').execute({
-      file_id: '123:0',
-      detail: 'high',
-    });
-
-    expect(describeImage).toHaveBeenCalledOnce();
-    const params = vi.mocked(describeImage).mock.calls[0]![0];
-    expect(params).toMatchObject({
-      model: endpoint,
-      detail: 'high',
-      log: deps.log,
-    });
-    expect(Buffer.isBuffer(params.buffer)).toBe(true);
-    expect(result).toEqual({
-      content: JSON.stringify({ ok: true, description: 'described image' }),
-      requiresFollowUp: true,
-    });
-  });
-
   it('forwards message IDs directly to chat-bound readOldMessages', async () => {
     const { deps } = createFixture();
     vi.mocked(deps.readOldMessages).mockReturnValue('<message id="10">hi</message>');
@@ -297,28 +253,28 @@ describe('createPrimaryTools', () => {
   });
 
   it('resolves link preview image file_ids (messageId:lp:index) for read_image across native and HTTP sources', async () => {
-    const { deps, endpoint } = createFixture();
+    const { deps } = createFixture();
     const image = await createTinyPng();
-    deps.chatConfig.imageToText = { model: endpoint };
     deps.loadMessageLinkPreviews = vi.fn(() => [
       { url: 'https://t.me/post/1', image: { fromPlatformWebPage: true } },
       { url: 'https://example.com/a', resolvedUrl: 'https://example.com/a', image: { imageUrl: 'https://cdn.example/cover.png' } },
     ]);
     deps.downloadWebPagePhoto = vi.fn(async () => image);
     deps.downloadPreviewImage = vi.fn(async () => image);
-    vi.mocked(describeImage).mockResolvedValue('preview cover');
 
     const readImage = findTool(createPrimaryTools(deps), 'read_image');
-    await expect(readImage.execute({ file_id: '55:lp:0', detail: 'high' })).resolves.toEqual({
-      content: JSON.stringify({ ok: true, description: 'preview cover' }),
-      requiresFollowUp: true,
-    });
+    const nativeRes = await readImage.execute({ file_id: '55:lp:0', detail: 'high' });
+    expect(nativeRes.requiresFollowUp).toBe(true);
+    expect(nativeRes.content).toEqual([
+      { kind: 'image', data: expect.any(Buffer), mimeType: 'image/webp', detail: 'high' },
+    ]);
     expect(deps.downloadWebPagePhoto).toHaveBeenCalledExactlyOnceWith('55');
 
-    await expect(readImage.execute({ file_id: '55:lp:1', detail: 'low' })).resolves.toEqual({
-      content: JSON.stringify({ ok: true, description: 'preview cover' }),
-      requiresFollowUp: true,
-    });
+    const httpRes = await readImage.execute({ file_id: '55:lp:1', detail: 'low' });
+    expect(httpRes.requiresFollowUp).toBe(true);
+    expect(httpRes.content).toEqual([
+      { kind: 'image', data: expect.any(Buffer), mimeType: 'image/webp', detail: 'low' },
+    ]);
     expect(deps.downloadPreviewImage).toHaveBeenCalledExactlyOnceWith('https://cdn.example/cover.png', 'https://example.com/a');
   });
 

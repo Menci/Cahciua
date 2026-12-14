@@ -112,75 +112,6 @@ const toAnthropicToolSchema = (tool: ToolSchema) => ({
   input_schema: tool.parameters,
 });
 
-const countImages = (messages: NativeEntry[]): number => {
-  let count = 0;
-  for (const entry of messages) {
-    if (entry.role !== 'user' || !Array.isArray(entry.content)) continue;
-    for (const block of entry.content) {
-      if (!isRecord(block)) continue;
-      if (block.type === 'image') {
-        count++;
-      } else if (block.type === 'tool_result' && Array.isArray(block.content)) {
-        for (const inner of block.content) {
-          if (isRecord(inner) && inner.type === 'image') count++;
-        }
-      }
-    }
-  }
-  return count;
-};
-
-const trimImages = (messages: NativeEntry[], maxImages: number): NativeEntry[] => {
-  let toDrop = countImages(messages) - maxImages;
-  if (toDrop <= 0) return messages;
-
-  return messages.map(entry => {
-    if (toDrop <= 0 || entry.role !== 'user' || !Array.isArray(entry.content)) return entry;
-
-    let entryChanged = false;
-    const keptBlocks: unknown[] = [];
-
-    for (const block of entry.content) {
-      if (isRecord(block) && block.type === 'image' && toDrop > 0) {
-        toDrop--;
-        entryChanged = true;
-        continue;
-      }
-
-      if (isRecord(block) && block.type === 'tool_result' && Array.isArray(block.content) && toDrop > 0) {
-        let innerChanged = false;
-        const keptInner: unknown[] = [];
-        for (const inner of block.content) {
-          if (isRecord(inner) && inner.type === 'image' && toDrop > 0) {
-            toDrop--;
-            innerChanged = true;
-          } else {
-            keptInner.push(inner);
-          }
-        }
-        if (innerChanged) {
-          entryChanged = true;
-          keptBlocks.push({
-            ...block,
-            content: keptInner.length > 0 ? keptInner : '[image removed]',
-          });
-        } else {
-          keptBlocks.push(block);
-        }
-        continue;
-      }
-
-      keptBlocks.push(block);
-    }
-
-    if (!entryChanged) return entry;
-    return {
-      ...entry,
-      content: keptBlocks.length > 0 ? keptBlocks : [{ type: 'text', text: '[image removed]' }],
-    };
-  });
-};
-
 export const anthropicMessagesProtocol: LlmProtocol = {
   makeUserMessage: (parts: InputPart[]): NativeEntry => ({
     role: 'user',
@@ -224,14 +155,29 @@ export const anthropicMessagesProtocol: LlmProtocol = {
     return { ...entry, content: filtered };
   },
 
+  countEntryImages: (entries: readonly NativeEntry[]): number => {
+    let count = 0;
+    for (const entry of entries) {
+      if (entry.role !== 'user' || !Array.isArray(entry.content)) continue;
+      for (const block of entry.content) {
+        if (!isRecord(block)) continue;
+        if (block.type === 'image') {
+          count++;
+        } else if (block.type === 'tool_result' && Array.isArray(block.content)) {
+          for (const inner of block.content) {
+            if (isRecord(inner) && inner.type === 'image') count++;
+          }
+        }
+      }
+    }
+    return count;
+  },
+
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
     const { endpoint, entries, system, tools, forceToolChoice: requestedForce, signal, log, label, dumpId } = params;
     const forcing = resolveForcing(endpoint, requestedForce, tools);
-    const prepared = endpoint.maxImagesAllowed != null
-      ? trimImages(entries, endpoint.maxImagesAllowed)
-      : entries;
     const wireTools = forcing.tools?.map(toAnthropicToolSchema);
-    const tagged = applyAnthropicCachePointsForTesting(system || undefined, prepared);
+    const tagged = applyAnthropicCachePointsForTesting(system || undefined, entries);
 
     const requestBody: Record<string, unknown> = {
       model: endpoint.model,

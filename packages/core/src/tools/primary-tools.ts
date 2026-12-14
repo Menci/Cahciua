@@ -1,5 +1,4 @@
 import type { BanSpammerResult, ChatAttachment, ChatLinkPreview, SendMessageAttachment } from '@cahciua/contracts';
-import { describeImage } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
 
 import { createAttachmentDownloader } from './attachment-downloader';
@@ -18,16 +17,9 @@ import { createWebFetchTool, createWebSearchTool } from './web';
 import type { ResolvedChatConfig, RuntimeConfig } from '../config/config';
 import { createWorkspaceFileReader } from '../runtime-file';
 
-type ImageDetail = 'low' | 'high';
-
-export interface PrimaryToolsConfig {
-  imageToText?: Pick<NonNullable<ResolvedChatConfig['imageToText']>, 'model'>;
-  tools: ResolvedChatConfig['tools'];
-}
-
 export interface PrimaryToolsDependencies {
   chatId: string;
-  chatConfig: PrimaryToolsConfig;
+  toolsConfig: ResolvedChatConfig['tools'];
   runtimeConfig: RuntimeConfig;
   sendMessage: (
     text: string,
@@ -48,14 +40,6 @@ export interface PrimaryToolsDependencies {
   backgroundTask: Pick<BashToolDeps, 'runCommand'> & ManageTaskToolDeps;
   log: Logger;
 }
-
-const createImageToTextResolver = (
-  deps: PrimaryToolsDependencies,
-): ((buffer: Buffer, detail: ImageDetail) => Promise<string>) | undefined => {
-  const model = deps.chatConfig.imageToText?.model;
-  if (!model) return undefined;
-  return async (buffer, detail) => await describeImage({ model, buffer, detail, log: deps.log });
-};
 
 export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[] => {
   const sendMessageTool = createSendMessageTool(async (text, replyTo, attachments) => {
@@ -82,20 +66,20 @@ export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[
 
   const tools: CahciuaTool[] = [
     sendMessageTool,
-    ...(deps.chatConfig.tools.banSpammer
+    ...(deps.toolsConfig.banSpammer
       ? [createBanSpammerTool(deps.banSpammer)]
       : []),
     createReactTool(deps.setMessageReaction, deps.messageExists),
     createBashTool({
       runCommand: deps.backgroundTask.runCommand,
-      defaultWaitMs: deps.chatConfig.tools.bash.defaultWaitMs,
+      defaultWaitMs: deps.toolsConfig.bash.defaultWaitMs,
     }),
   ];
 
-  if (deps.chatConfig.tools.webSearch)
-    tools.push(createWebSearchTool(deps.chatConfig.tools.webSearch));
-  if (deps.chatConfig.tools.webFetch)
-    tools.push(createWebFetchTool(deps.chatConfig.tools.webFetch));
+  if (deps.toolsConfig.webSearch)
+    tools.push(createWebSearchTool(deps.toolsConfig.webSearch));
+  if (deps.toolsConfig.webFetch)
+    tools.push(createWebFetchTool(deps.toolsConfig.webFetch));
 
   tools.push(
     createDownloadFileTool({
@@ -105,7 +89,6 @@ export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[
     createReadImageTool({
       downloadAttachment,
       readFile: createWorkspaceFileReader(deps.runtimeConfig),
-      resolveImageToText: createImageToTextResolver(deps),
     }),
     createManageTaskTool(deps.backgroundTask),
     createReadOldMessagesTool(deps.readOldMessages),

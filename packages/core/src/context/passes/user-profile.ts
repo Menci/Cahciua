@@ -1,17 +1,25 @@
 import type {
   ChatUser,
   ContextPass,
-  ContextSegment,
+  ContextPassSegment,
 } from '@cahciua/contracts';
 
-import { diffProfileAvatar, diffScalarFields, formatTimestamp, nonEmpty, renderProfileAvatar } from '../format';
+import {
+  diffProfileAvatar,
+  diffScalarFields,
+  formatTimestamp,
+  nonEmpty,
+  renderProfileSegment,
+  resolveProfileAvatar,
+} from '../format';
 import type { ContextBuildParams } from '../format';
-import { block, renderXml } from '../xml';
 import type { XmlAttrs } from '../xml';
+
+const USER_AVATAR_CAPTION = 'User profile avatar';
 
 type UserProfilePassDeps = Pick<
   ContextBuildParams,
-  'botUserId' | 'contactNames' | 'blockedUserIds' | 'lookupAvatar' | 'lookupDescription'
+  'botUserId' | 'contactNames' | 'blockedUserIds' | 'lookupAvatar'
 >;
 
 const resolveOriginalName = (user: ChatUser): string =>
@@ -23,7 +31,7 @@ const renderUserProfileSegment = (params: {
   timestampSec: number;
   utcOffsetMin: number;
   deps: UserProfilePassDeps;
-}): ContextSegment => {
+}): ContextPassSegment => {
   const { user, deps } = params;
   const originalName = resolveOriginalName(user);
   const rawContactName = deps.contactNames?.get(user.id);
@@ -38,25 +46,21 @@ const renderUserProfileSegment = (params: {
     t: formatTimestamp(params.timestampSec, params.utcOffsetMin),
   };
 
-  const renderedAvatar = user.avatarPhotoId
-    ? renderProfileAvatar({
+  const avatar = user.avatarPhotoId
+    ? resolveProfileAvatar({
         fileId: `user-avatar:${user.id}:${user.avatarPhotoId}`,
         photoId: user.avatarPhotoId,
+        caption: USER_AVATAR_CAPTION,
         lookupAvatar: deps.lookupAvatar,
-        lookupDescription: deps.lookupDescription,
       })
     : null;
 
-  return {
+  return renderProfileSegment({
+    tag: 'user-profile',
+    attrs,
     receivedAtMs: params.receivedAtMs,
-    content: [
-      {
-        type: 'text',
-        text: renderXml(block('user-profile', attrs, renderedAvatar ? [renderedAvatar.xmlNode] : [])),
-      },
-      ...(renderedAvatar?.imagePiece ? [renderedAvatar.imagePiece] : []),
-    ],
-  };
+    avatar,
+  });
 };
 
 const renderUserUpdatedSegment = (params: {
@@ -66,7 +70,7 @@ const renderUserUpdatedSegment = (params: {
   timestampSec: number;
   utcOffsetMin: number;
   deps: UserProfilePassDeps;
-}): ContextSegment | null => {
+}): ContextPassSegment | null => {
   const { prev, current, deps } = params;
   const fieldDiff = diffScalarFields([
     { key: 'name', prev: resolveOriginalName(prev), next: resolveOriginalName(current) },
@@ -75,15 +79,15 @@ const renderUserUpdatedSegment = (params: {
     { key: 'role', prev: prev.role, next: current.role },
   ]);
 
-  const { renderedAvatar, avatarRemoved } = diffProfileAvatar({
+  const { avatar, avatarRemoved } = diffProfileAvatar({
     fileIdPrefix: `user-avatar:${current.id}`,
     prevPhotoId: prev.avatarPhotoId,
     nextPhotoId: current.avatarPhotoId,
+    caption: USER_AVATAR_CAPTION,
     lookupAvatar: deps.lookupAvatar,
-    lookupDescription: deps.lookupDescription,
   });
 
-  if (!fieldDiff.changed && !renderedAvatar && !avatarRemoved)
+  if (!fieldDiff.changed && !avatar && !avatarRemoved)
     return null;
 
   const attrs: XmlAttrs = {
@@ -94,16 +98,12 @@ const renderUserUpdatedSegment = (params: {
     ...(avatarRemoved ? { avatar: 'removed' } : {}),
   };
 
-  return {
+  return renderProfileSegment({
+    tag: 'event',
+    attrs,
     receivedAtMs: params.receivedAtMs,
-    content: [
-      {
-        type: 'text',
-        text: renderXml(block('event', attrs, renderedAvatar ? [renderedAvatar.xmlNode] : [])),
-      },
-      ...(renderedAvatar?.imagePiece ? [renderedAvatar.imagePiece] : []),
-    ],
-  };
+    avatar,
+  });
 };
 
 export const createUserProfilePass = (deps: UserProfilePassDeps): ContextPass => ({

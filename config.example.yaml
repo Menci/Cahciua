@@ -46,6 +46,7 @@ models:
 #     provider: "agy"
 #     model: "gemini-4-neon-high"
 #     # thoughtLevel: "high"
+#     # maxImagesAllowed: 10
 #     # command: "agy"
 #     # args: []
 #     # workspaceDir: "./data/acp-workspace"
@@ -109,15 +110,17 @@ chats:
         # Required when primary uses `acp`.
         # model: "primary"
 
-      # Media-to-text sections are enabled when present and disabled when omitted or null.
-      # imageToText:
-      #   model: "primary"
-      #   maxConcurrency: 3
+      # Fallback vision model used lazily when images exceed a referenced
+      # endpoint's `maxImagesAllowed` (including `0`) or when `read_old_messages`
+      # renders images. Required whenever the endpoint used by `primary`, `probe`,
+      # or `compaction` sets `maxImagesAllowed`.
+      imageToText:
+        model: "primary"
+        maxConcurrency: 3
+
+      # Covers animations (GIFs), animated/video stickers, and custom emojis.
+      # Enabled when present and disabled when omitted or null.
       # animationToText:
-      #   model: "primary"
-      #   maxFrames: 5
-      #   maxConcurrency: 3
-      # customEmojiToText:
       #   model: "primary"
       #   maxFrames: 5
       #   maxConcurrency: 3

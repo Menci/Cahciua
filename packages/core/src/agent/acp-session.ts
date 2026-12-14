@@ -18,11 +18,20 @@ import type {
   AgentTurnDelta,
   AgentTurnHooks,
   ContextPiece,
+  ImageDescriber,
 } from '@cahciua/contracts';
 import type { AgentSessionStore } from '@cahciua/db';
 import type { Logger } from '@guiiai/logg';
 import sharp from 'sharp';
 
+import {
+  countImageParts,
+  enforceContextPiecesImageBudget,
+  enforceToolResultsImageBudget,
+  remainingImageBudget,
+  resolveSessionImageBudget,
+} from './image-budget';
+import type { SessionImageBudget } from './image-budget';
 import { createManagedAgentSession } from './managed-session';
 import type { ManagedTurnContext } from './managed-session';
 import { reportToolCallOutcome } from './tool-hooks';
@@ -30,7 +39,6 @@ import { executeToolCall } from '../tools';
 import type { CahciuaTool, ExecutedToolResult } from '../tools';
 
 const MCP_SERVER_NAME = 'cahciua';
-const MAX_ACP_PROMPT_IMAGES = 8;
 
 const computeSystemHash = (meta: Record<string, unknown> | undefined): string =>
   createHash('sha256').update(JSON.stringify(meta ?? null)).digest('hex');
@@ -50,22 +58,18 @@ const piecesToAcpBlocks = async (
   headerText: string | undefined,
   trailerText: string | undefined,
   maxBytes: number,
-): Promise<AcpContentBlock[]> => {
-  const imageIndices: number[] = [];
-  for (let i = 0; i < pieces.length; i++) {
-    if (pieces[i]!.type === 'image') imageIndices.push(i);
-  }
-  const keepImages = new Set(imageIndices.slice(-MAX_ACP_PROMPT_IMAGES));
+  imageBudget?: SessionImageBudget,
+): Promise<{ blocks: AcpContentBlock[]; keptImages: number }> => {
+  const { pieces: budgetedPieces, keptImages } = await enforceContextPiecesImageBudget(pieces, imageBudget);
 
   const rawTextParts: string[] = [];
   if (headerText) rawTextParts.push(headerText);
 
   const imageBlocks: AcpContentBlock[] = [];
-  for (let i = 0; i < pieces.length; i++) {
-    const piece = pieces[i]!;
+  for (const piece of budgetedPieces) {
     if (piece.type === 'text') {
       rawTextParts.push(piece.text);
-    } else if (keepImages.has(i)) {
+    } else {
       const png = piece.mimeType === 'image/png' ? piece.data : await sharp(piece.data).png().toBuffer();
       imageBlocks.push({ type: 'image', mimeType: 'image/png', data: png.toString('base64') });
     }
@@ -76,14 +80,18 @@ const piecesToAcpBlocks = async (
   const blocks: AcpContentBlock[] = [];
   if (combinedText.trim().length > 0) blocks.push({ type: 'text', text: combinedText });
   blocks.push(...imageBlocks);
-  return blocks.length > 0 ? blocks : [{ type: 'text', text: '[No new chatlog updates]' }];
+  return {
+    blocks: blocks.length > 0 ? blocks : [{ type: 'text', text: '[No new chatlog updates]' }],
+    keptImages,
+  };
 };
 
 const buildAcpSeedBlocks = async (
   seed: AgentSeedContext,
   envelopeText: string,
   maxBytes: number,
-): Promise<AcpContentBlock[]> => {
+  imageBudget?: SessionImageBudget,
+): Promise<{ blocks: AcpContentBlock[]; keptImages: number }> => {
   const summaryBlock = seed.summary ? `[Conversation summary]\n${seed.summary}` : '';
   const historyHeader = '[Conversation history before this session]';
   const overhead = (summaryBlock ? Buffer.byteLength(summaryBlock, 'utf8') + 2 : 0)
@@ -114,6 +122,7 @@ const buildAcpSeedBlocks = async (
     headerParts.length > 0 ? headerParts.join('\n\n') : undefined,
     envelopeText,
     maxBytes,
+    imageBudget,
   );
 };
 
@@ -121,7 +130,7 @@ interface ActiveTurnRuntime {
   providerSessionId: string;
   tools: CahciuaTool[];
   hooks: AgentTurnHooks;
-  getDelta: () => AgentTurnDelta;
+  getDelta: () => Promise<AgentTurnDelta>;
   lastFedEventId: number;
   inFlightTools: number;
   turnWindingDown: boolean;
@@ -133,11 +142,19 @@ export interface AcpAgentSessionDeps {
   client: AcpClient;
   mcpServer: LoopbackMcpServer;
   store: AgentSessionStore;
+  describeImage?: ImageDescriber;
   logger: Logger;
 }
 
 export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<CahciuaTool> => {
   const { endpoint } = deps.client;
+  const imageBudget = resolveSessionImageBudget({
+    chatId: deps.chatId,
+    endpointLabel: `ACP endpoint "${endpoint.name}"`,
+    maxImagesAllowed: endpoint.maxImagesAllowed,
+    describeImage: deps.describeImage,
+  });
+
   const adapterKind = `acp:${endpoint.provider}:${endpoint.name}`;
   const modelDisplayName = endpoint.model ?? `acp:${endpoint.provider}`;
   const modelKey = formatModelKey(endpoint);
@@ -147,9 +164,33 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
   let currentTools: CahciuaTool[] = [];
   let activeProviderSessionId: string | null = null;
   let activeTurn: ActiveTurnRuntime | null = null;
+  let activeImageCount = 0;
+  let sessionEpoch = 0;
   let steerInFlight = false;
   let steerQueued = false;
   let disposed = false;
+
+  const resetActiveImageCount = (nextCount: number): void => {
+    sessionEpoch++;
+    activeImageCount = nextCount;
+  };
+
+  const reserveImageSlots = (requested: number): number => {
+    if (requested === 0) return 0;
+    if (!imageBudget) {
+      activeImageCount += requested;
+      return requested;
+    }
+    const remaining = Math.max(0, imageBudget.maxImagesAllowed - activeImageCount);
+    const granted = Math.min(requested, remaining);
+    activeImageCount += granted;
+    return granted;
+  };
+
+  const releaseImageSlots = (count: number, epoch: number): void => {
+    if (count > 0 && epoch === sessionEpoch)
+      activeImageCount -= count;
+  };
 
   const drainSteer = async (): Promise<void> => {
     if (!activeTurn || steerInFlight || disposed) return;
@@ -159,22 +200,36 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
         const turn: ActiveTurnRuntime = activeTurn;
         steerQueued = false;
         if (turn.turnWindingDown) break;
-        const delta = turn.getDelta();
+        const delta = await turn.getDelta();
+        if (activeTurn !== turn || turn.turnWindingDown || disposed) break;
         if (delta.hasExternalContent) {
-          const blocks = await piecesToAcpBlocks(
-            delta.pieces,
-            '[New messages arrived while you were working. Review them and adjust your current response or work as needed.]',
-            undefined,
-            deps.client.provider.maxPromptBytes,
-          );
-          if (activeTurn !== turn || turn.turnWindingDown || disposed) break;
-          if (deps.client.steerTurn(turn.providerSessionId, blocks)) {
-            turn.lastFedEventId = delta.lastFedEventId;
-            turn.hooks.onProcessedEventId(delta.lastFedEventId);
-            log.withFields({
-              providerSessionId: turn.providerSessionId,
-              lastFedEventId: delta.lastFedEventId,
-            }).log('Steered active ACP turn with new messages');
+          const requestedImages = delta.pieces.filter(p => p.type === 'image').length;
+          const epoch = sessionEpoch;
+          const grantedImages = reserveImageSlots(requestedImages);
+          let steered = false;
+          try {
+            const steerBudget = imageBudget
+              ? { maxImagesAllowed: grantedImages, describeImage: imageBudget.describeImage }
+              : undefined;
+            const { blocks } = await piecesToAcpBlocks(
+              delta.pieces,
+              '[New messages arrived while you were working. Review them and adjust your current response or work as needed.]',
+              undefined,
+              deps.client.provider.maxPromptBytes,
+              steerBudget,
+            );
+            if (activeTurn !== turn || turn.turnWindingDown || disposed) break;
+            if (deps.client.steerTurn(turn.providerSessionId, blocks)) {
+              steered = true;
+              turn.lastFedEventId = delta.lastFedEventId;
+              turn.hooks.onProcessedEventId(delta.lastFedEventId);
+              log.withFields({
+                providerSessionId: turn.providerSessionId,
+                lastFedEventId: delta.lastFedEventId,
+              }).log('Steered active ACP turn with new messages');
+            }
+          } finally {
+            if (!steered) releaseImageSlots(grantedImages, epoch);
           }
         }
         if (!steerQueued) break;
@@ -207,18 +262,38 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
     let result: ExecutedToolResult | undefined;
     try {
       result = await executeToolCall(callId, name, argsJson, turn.tools, log);
-      if (!disposed) {
-        reportToolCallOutcome(turn.hooks, {
-          requestedAtMs: calledAtMs,
-          callId,
-          name,
-          args: argsJson,
-          result,
-        });
+      if (disposed || activeTurn !== turn)
+        throw new Error(`MCP tool call "${name}" aborted: turn is no longer active`);
+
+      reportToolCallOutcome(turn.hooks, {
+        requestedAtMs: calledAtMs,
+        callId,
+        name,
+        args: argsJson,
+        result,
+      });
+      if (!Array.isArray(result.payload)) return result;
+      const requestedImages = countImageParts(result.payload);
+      if (requestedImages === 0) return result;
+      const epoch = sessionEpoch;
+      const grantedImages = reserveImageSlots(requestedImages);
+      if (!imageBudget) return result;
+      let committed = false;
+      try {
+        const { results } = await enforceToolResultsImageBudget(
+          [result],
+          { maxImagesAllowed: grantedImages, describeImage: imageBudget.describeImage },
+        );
+        if (disposed || activeTurn !== turn)
+          throw new Error(`MCP tool call "${name}" aborted: turn is no longer active`);
+        committed = true;
+        return results[0]!;
+      } finally {
+        if (!committed) releaseImageSlots(grantedImages, epoch);
       }
-      return result;
     } finally {
-      deps.client.touchTurnActivity(turn.providerSessionId);
+      if (!disposed && activeTurn === turn)
+        deps.client.touchTurnActivity(turn.providerSessionId);
       turn.inFlightTools = Math.max(0, turn.inFlightTools - 1);
       if (name === 'send_message' && result && !result.requiresFollowUp && turn.inFlightTools === 0)
         turn.turnWindingDown = true;
@@ -242,6 +317,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
   };
 
   const onReset = async (saved: AgentSessionRecord | null): Promise<void> => {
+    resetActiveImageCount(0);
     const oldProviderId = activeProviderSessionId ?? (saved?.adapterKind === adapterKind ? saved.providerSessionId : null);
     activeProviderSessionId = null;
     if (oldProviderId) await deps.client.closeSession(oldProviderId);
@@ -290,6 +366,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
         }
         log.withFields({ providerSessionId: reusableSession.providerSessionId }).warn('Persisted ACP session not found (-32002); creating fresh session');
         activeProviderSessionId = null;
+        resetActiveImageCount(0);
         resumeClearedOld = true;
         reusableSession = null;
       }
@@ -308,15 +385,22 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       if (!resumeClearedOld) {
         const oldProviderId = activeProviderSessionId ?? (saved?.adapterKind === adapterKind ? saved.providerSessionId : null);
         activeProviderSessionId = null;
+        resetActiveImageCount(0);
         if (oldProviderId) await deps.client.closeSession(oldProviderId);
       }
 
       const seed = await request.getSeedContext();
       if (disposed) return;
       const createdProviderId = await deps.client.createSession({ cwd, mcpServers, meta: sessionMeta });
+      let seeded: { blocks: AcpContentBlock[]; keptImages: number };
       try {
         await applyConfigOptions(createdProviderId);
-        promptBlocks = await buildAcpSeedBlocks(seed, request.envelopeText, deps.client.provider.maxPromptBytes);
+        seeded = await buildAcpSeedBlocks(
+          seed,
+          request.envelopeText,
+          deps.client.provider.maxPromptBytes,
+          imageBudget,
+        );
       } catch (setupError) {
         await deps.client.closeSession(createdProviderId);
         throw setupError;
@@ -327,23 +411,29 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       }
       providerSessionId = createdProviderId;
       activeProviderSessionId = createdProviderId;
+      promptBlocks = seeded.blocks;
+      resetActiveImageCount(seeded.keptImages);
       initialLastFedEventId = seed.lastFedEventId;
       targetCursorMs = seed.cursorMs;
       targetSummary = seed.summary ?? null;
       dbSessionId = ctx.resolvePendingSeedRowId(targetCursorMs);
     } else {
-      const delta = request.getDelta();
+      const delta = await request.getDelta();
+      if (disposed) return;
       providerSessionId = reusableSession.providerSessionId;
       dbSessionId = reusableSession.id;
       targetCursorMs = reusableSession.cursorMs;
       targetSummary = reusableSession.seedSummary;
-      promptBlocks = await piecesToAcpBlocks(
+      const budgeted = await piecesToAcpBlocks(
         delta.pieces,
         undefined,
         request.envelopeText,
         deps.client.provider.maxPromptBytes,
+        remainingImageBudget(imageBudget, activeImageCount),
       );
       if (disposed) return;
+      promptBlocks = budgeted.blocks;
+      activeImageCount += budgeted.keptImages;
       initialLastFedEventId = delta.lastFedEventId;
     }
 
@@ -367,6 +457,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
           timeoutMs: endpoint.turnTimeoutSec * 1000,
         });
       } catch (error) {
+        resetActiveImageCount(0);
         activeProviderSessionId = null;
         if (disposed) throw error;
         await deps.client.closeSession(providerSessionId);
@@ -407,6 +498,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
 
   const dispose = async (): Promise<void> => {
     disposed = true;
+    resetActiveImageCount(0);
     if (activeTurn) deps.client.cancelSession(activeTurn.providerSessionId);
     activeProviderSessionId = null;
     activeTurn = null;
@@ -421,6 +513,8 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
     modelDisplayName,
     modelKey,
     getActiveLastFedEventId: () => (activeTurn ? activeTurn.lastFedEventId : null),
+    getActiveTurnImageCount: () => (activeTurn ? activeImageCount : null),
+    getSessionImageCount: () => activeImageCount,
     runTurn,
     notifyNewEvents,
     onReset,

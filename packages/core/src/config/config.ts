@@ -210,6 +210,7 @@ const AcpEndpointSchema = v.strictObject({
   provider: v.picklist(['agy']),
   model: v.optional(nonEmptyString),
   thoughtLevel: v.optional(nonEmptyString),
+  maxImagesAllowed: v.optional(nonNegativeInt),
   command: v.optional(nonEmptyString, 'agy'),
   args: v.optional(v.array(v.string()), () => []),
   workspaceDir: v.optional(nonEmptyString, './data/acp-workspace'),
@@ -316,7 +317,6 @@ const ChatSchema = v.strictObject({
   probe: v.optional(v.strictObject({ model: v.optional(nonEmptyString) }), () => ({})),
   imageToText: ImageMediaSchema,
   animationToText: FrameMediaSchema,
-  customEmojiToText: FrameMediaSchema,
   linkPreview: LinkPreviewSchema,
   tools: v.optional(ChatToolsSchema, () => ({ banSpammer: false, bash: { defaultWaitMs: 10000 } })),
 });
@@ -361,7 +361,6 @@ export interface ResolvedChatConfig {
   probe: { model: LlmEndpoint };
   imageToText?: ImageMediaConfig;
   animationToText?: FrameMediaConfig;
-  customEmojiToText?: FrameMediaConfig;
   linkPreview?: LinkPreviewConfig;
   tools: {
     banSpammer: boolean;
@@ -464,6 +463,44 @@ export const parseConfig = (
 
     const probeModel = resolveFallbackModel('probe.model', chat.probe.model);
     const compactionModel = resolveFallbackModel('compaction.model', chat.compaction.model);
+    const imageToText = chat.imageToText
+      ? { model: requireModel(models, chat.imageToText.model), maxConcurrency: chat.imageToText.maxConcurrency }
+      : undefined;
+
+    if (imageToText?.model.maxImagesAllowed === 0) {
+      throw new Error(
+        `Chat ${chatId}: imageToText.model "${chat.imageToText!.model}" cannot have maxImagesAllowed=0`,
+      );
+    }
+
+    const animationToText = chat.animationToText
+      ? {
+          model: requireModel(models, chat.animationToText.model),
+          maxFrames: chat.animationToText.maxFrames,
+          maxConcurrency: chat.animationToText.maxConcurrency,
+        }
+      : undefined;
+
+    if (
+      animationToText?.model.maxImagesAllowed !== undefined
+      && animationToText.model.maxImagesAllowed < animationToText.maxFrames
+    ) {
+      throw new Error(
+        `Chat ${chatId}: animationToText.model "${chat.animationToText!.model}" maxImagesAllowed=${animationToText.model.maxImagesAllowed} cannot be less than animationToText.maxFrames=${animationToText.maxFrames}`,
+      );
+    }
+
+    const cappedRoles: string[] = [];
+    const primaryMaxImages = primary.kind === 'acp' ? primary.acp.maxImagesAllowed : primary.model.maxImagesAllowed;
+    if (primaryMaxImages !== undefined) cappedRoles.push(`primary (maxImagesAllowed=${primaryMaxImages})`);
+    if (probeModel.maxImagesAllowed !== undefined) cappedRoles.push(`probe (maxImagesAllowed=${probeModel.maxImagesAllowed})`);
+    if (compactionModel.maxImagesAllowed !== undefined) cappedRoles.push(`compaction (maxImagesAllowed=${compactionModel.maxImagesAllowed})`);
+    if (cappedRoles.length > 0 && !imageToText) {
+      throw new Error(
+        `Chat ${chatId}: imageToText must be configured when referenced endpoints set maxImagesAllowed (${cappedRoles.join(', ')})`,
+      );
+    }
+
     const webTools = resolveWebTools(chatId, chat.tools.web, parsed.web);
 
     chats.set(chatId, {
@@ -481,27 +518,8 @@ export const parseConfig = (
         model: compactionModel,
       },
       probe: { model: probeModel },
-      ...(chat.imageToText
-        ? { imageToText: { model: requireModel(models, chat.imageToText.model), maxConcurrency: chat.imageToText.maxConcurrency } }
-        : {}),
-      ...(chat.animationToText
-        ? {
-            animationToText: {
-              model: requireModel(models, chat.animationToText.model),
-              maxFrames: chat.animationToText.maxFrames,
-              maxConcurrency: chat.animationToText.maxConcurrency,
-            },
-          }
-        : {}),
-      ...(chat.customEmojiToText
-        ? {
-            customEmojiToText: {
-              model: requireModel(models, chat.customEmojiToText.model),
-              maxFrames: chat.customEmojiToText.maxFrames,
-              maxConcurrency: chat.customEmojiToText.maxConcurrency,
-            },
-          }
-        : {}),
+      ...(imageToText ? { imageToText } : {}),
+      ...(animationToText ? { animationToText } : {}),
       ...(chat.linkPreview ? { linkPreview: chat.linkPreview } : {}),
       tools: {
         banSpammer: chat.tools.banSpammer,

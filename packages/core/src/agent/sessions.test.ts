@@ -11,6 +11,7 @@ import {
 import { getLlmProtocol } from '@cahciua/llm';
 import type { LlmCallResult, LlmEndpoint, ProviderFormat } from '@cahciua/llm';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
+import sharp from 'sharp';
 import * as v from 'valibot';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -29,11 +30,16 @@ const mcpServers: ReturnType<typeof createLoopbackMcpServer>[] = [];
 
 const usage = { inputTokens: 100, outputTokens: 20, cacheReadTokens: 5, cacheWriteTokens: 0 };
 
-const makeLlmEndpoint = (model = 'model-a', apiFormat: ProviderFormat = 'anthropic-messages'): LlmEndpoint => ({
+const makeLlmEndpoint = (
+  model = 'model-a',
+  apiFormat: ProviderFormat = 'anthropic-messages',
+  overrides: Partial<LlmEndpoint> = {},
+): LlmEndpoint => ({
   apiBaseUrl: 'https://llm.example',
   apiKey: 'key',
   model,
   apiFormat,
+  ...overrides,
 });
 
 const makeAcpEndpoint = (overrides: Partial<AcpEndpoint> = {}): AcpEndpoint => ({
@@ -120,7 +126,7 @@ describe('createLlmAgentSession', () => {
       const req = (deltaText: string, id: number, ms: number): AgentTurnRequest<CahciuaTool> => ({
         systemPrompt: 'sys',
         tools: [makeSendTool(), makeBashTool(), makeImageTool()],
-        getDelta: () => ({ pieces: [{ type: 'text', text: deltaText }], lastFedEventId: id, hasExternalContent: true }),
+        getDelta: async () => ({ pieces: [{ type: 'text', text: deltaText }], lastFedEventId: id, hasExternalContent: true }),
         envelopeText: `ENV_${id}`,
         cursorMs: 0,
         getSeedContext: async () => ({
@@ -248,7 +254,7 @@ describe('createLlmAgentSession', () => {
       const makeReq = (id: number): AgentTurnRequest<CahciuaTool> => ({
         systemPrompt: 'sys',
         tools: [],
-        getDelta: () => ({ pieces: [{ type: 'text', text: `delta-${id}` }], lastFedEventId: id, hasExternalContent: true }),
+        getDelta: async () => ({ pieces: [{ type: 'text', text: `delta-${id}` }], lastFedEventId: id, hasExternalContent: true }),
         envelopeText: `ENV_${id}`,
         cursorMs: 0,
         getSeedContext: async () => {
@@ -331,7 +337,7 @@ describe('createLlmAgentSession', () => {
       const makeReq = (id: number): AgentTurnRequest<CahciuaTool> => ({
         systemPrompt: 'sys',
         tools: [],
-        getDelta: () => ({ pieces: [{ type: 'text', text: `msg-${id}` }], lastFedEventId: id, hasExternalContent: true }),
+        getDelta: async () => ({ pieces: [{ type: 'text', text: `msg-${id}` }], lastFedEventId: id, hasExternalContent: true }),
         envelopeText: `ENV_${id}`,
         cursorMs: 0,
         getSeedContext: async () => ({
@@ -387,6 +393,283 @@ describe('createLlmAgentSession', () => {
       expect(store.loadEntries(before.id)).toHaveLength(entriesBefore.length);
       expect(processedIds).toEqual([1]);
       expect(anthropicCall).toHaveBeenCalledTimes(2);
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('keeps persisted entries append-only, initializes getActiveImageCount on SQLite reload, and downgrades only overflowing read_image results with detail preserved', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1010');
+      const describeImage = vi.fn(async ({ buffer, detail }: { buffer: Buffer; detail?: 'low' | 'high' }) =>
+        `${detail ?? 'low'}:${buffer.toString('utf8')}`);
+      const anthropicProtocol = getLlmProtocol('anthropic-messages');
+
+      const session = createLlmAgentSession({
+        chatId: '-1010',
+        endpoint: makeLlmEndpoint('claude-main', 'anthropic-messages', { maxImagesAllowed: 2 }),
+        maxContextEstTokens: 100_000,
+        store,
+        describeImage,
+        logger,
+      });
+
+      expect(session.hasActiveSession()).toBe(false);
+      expect(session.getActiveImageCount()).toBe(0);
+
+      const readImageTool = createTool({
+        name: 'read_image',
+        description: 'read high-res image',
+        schema: v.object({ label: v.string() }),
+        execute: ({ label }) => ({
+          content: [{ kind: 'image', data: Buffer.from(label), mimeType: 'image/png', detail: 'high' }],
+          requiresFollowUp: true,
+        }),
+      });
+
+      const imgPiece = (name: string) => ({ type: 'image' as const, data: Buffer.from(name), mimeType: 'image/webp' });
+      const hooks = {
+        onToolStart: () => {},
+        onSendMessageCompleted: () => {},
+        checkInterrupt: () => false,
+        onToolCall: () => {},
+        onProcessedEventId: () => {},
+      };
+      const okReply = (text: string): LlmCallResult => ({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text }] }],
+        text,
+        toolCalls: [],
+        usage,
+        forceApplied: false,
+      });
+
+      anthropicCall.mockResolvedValueOnce(okReply('r1'));
+      await session.runTurn({
+        systemPrompt: 'sys',
+        tools: [readImageTool],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV1',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{
+            receivedAtMs: 1000,
+            content: [{ type: 'text', text: 'm1' }, imgPiece('seed-img')],
+          }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks,
+      });
+      expect(describeImage).not.toHaveBeenCalled();
+      expect(session.hasActiveSession()).toBe(true);
+      expect(session.getActiveImageCount()).toBe(1);
+
+      const sessionId = store.loadActive()!.id;
+      const rowsAfterTurn1 = structuredClone(store.loadEntries(sessionId));
+
+      const reloaded = createLlmAgentSession({
+        chatId: '-1010',
+        endpoint: makeLlmEndpoint('claude-main', 'anthropic-messages', { maxImagesAllowed: 2 }),
+        maxContextEstTokens: 100_000,
+        store,
+        describeImage,
+        logger,
+      });
+      expect(reloaded.hasActiveSession()).toBe(true);
+      expect(reloaded.getActiveImageCount()).toBe(1);
+
+      anthropicCall
+        .mockResolvedValueOnce({
+          entries: [{
+            role: 'assistant',
+            content: [
+              { type: 'tool_use', id: 'ri-1', name: 'read_image', input: { label: 'img-a' } },
+              { type: 'tool_use', id: 'ri-2', name: 'read_image', input: { label: 'img-b' } },
+            ],
+          }],
+          text: '',
+          toolCalls: [
+            { callId: 'ri-1', name: 'read_image', args: '{"label":"img-a"}' },
+            { callId: 'ri-2', name: 'read_image', args: '{"label":"img-b"}' },
+          ],
+          usage,
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce(okReply('done'));
+
+      await reloaded.runTurn({
+        systemPrompt: 'sys',
+        tools: [readImageTool],
+        getDelta: async () => ({
+          pieces: [{ type: 'text', text: 'inspect both' }],
+          lastFedEventId: 2,
+          hasExternalContent: true,
+        }),
+        envelopeText: 'ENV2',
+        cursorMs: 0,
+        getSeedContext: async () => ({ segments: [], lastFedEventId: 0, cursorMs: 0 }),
+        hooks,
+      });
+
+      expect(describeImage).toHaveBeenCalledTimes(1);
+      expect(describeImage).toHaveBeenCalledWith({
+        buffer: Buffer.from('img-b'),
+        detail: 'high',
+      });
+      expect(reloaded.getActiveImageCount()).toBe(2);
+
+      const step2Entries = anthropicCall.mock.calls[2]![0].entries;
+      expect(anthropicProtocol.countEntryImages(step2Entries)).toBe(2);
+      const toolResultBlocks = (step2Entries.at(-1)!.content as Array<{ tool_use_id: string; content: unknown[] }>);
+      expect(toolResultBlocks[0]!.content).toEqual([expect.objectContaining({ type: 'image' })]);
+      expect(toolResultBlocks[1]!.content).toEqual([{ type: 'text', text: expect.stringContaining('high:img-b') }]);
+
+      const rowsAfterTurn2 = store.loadEntries(sessionId);
+      expect(rowsAfterTurn2.slice(0, rowsAfterTurn1.length)).toEqual(rowsAfterTurn1);
+      expect(anthropicProtocol.countEntryImages(rowsAfterTurn2.map(r => r.entry))).toBe(2);
+
+      await reloaded.reset({ cursorMs: 0 });
+      expect(reloaded.hasActiveSession()).toBe(false);
+      expect(reloaded.getActiveImageCount()).toBe(0);
+
+      // OpenAI Chat: overflowing read_image downgrades before makeToolResultEntries,
+      // leaving zero hoisted user-message scaffolding.
+      describeImage.mockClear();
+      const chatStore = createAgentSessionStore(db, '-1011');
+      const chatSession = createLlmAgentSession({
+        chatId: '-1011',
+        endpoint: makeLlmEndpoint('gpt-chat', 'openai-chat', { maxImagesAllowed: 1 }),
+        maxContextEstTokens: 100_000,
+        store: chatStore,
+        describeImage,
+        logger,
+      });
+      openaiChatCall
+        .mockResolvedValueOnce({
+          entries: [{
+            role: 'assistant',
+            content: null,
+            tool_calls: [{ id: 'tc-1', type: 'function', function: { name: 'read_image', arguments: '{"label":"chat-hi"}' } }],
+          }],
+          text: '',
+          toolCalls: [{ callId: 'tc-1', name: 'read_image', args: '{"label":"chat-hi"}' }],
+          usage,
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: 'saw description' }],
+          text: 'saw description',
+          toolCalls: [],
+          usage,
+          forceApplied: false,
+        });
+
+      await chatSession.runTurn({
+        systemPrompt: 'sys',
+        tools: [readImageTool],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{ receivedAtMs: 1000, content: [{ type: 'text', text: 'p1' }, imgPiece('chat-seed')] }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks,
+      });
+
+      const chatStep2Entries = openaiChatCall.mock.calls[1]![0].entries;
+      expect(getLlmProtocol('openai-chat').countEntryImages(chatStep2Entries)).toBe(1);
+      expect(chatStep2Entries.map(entry => entry.role)).toEqual(['user', 'assistant', 'tool']);
+      expect(chatStep2Entries.at(-1)).toEqual({
+        role: 'tool',
+        tool_call_id: 'tc-1',
+        content: expect.stringContaining('high:chat-hi'),
+      });
+      expect(chatSession.getActiveImageCount()).toBe(1);
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('downgrades seed input images to text under maxImagesAllowed=0', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1020');
+      const describeImage = vi.fn(async ({ buffer, detail }: { buffer: Buffer; detail?: 'low' | 'high' }) =>
+        `${detail ?? 'low'}:${buffer.toString('utf8')}`);
+      const protocol = getLlmProtocol('anthropic-messages');
+
+      const session = createLlmAgentSession({
+        chatId: '-1020',
+        endpoint: makeLlmEndpoint('text-only', 'anthropic-messages', { maxImagesAllowed: 0 }),
+        maxContextEstTokens: 100_000,
+        store,
+        describeImage,
+        logger,
+      });
+
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'done' }] }],
+        text: 'done',
+        toolCalls: [],
+        usage,
+        forceApplied: false,
+      });
+
+      await session.runTurn({
+        systemPrompt: 'sys',
+        tools: [],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{
+            receivedAtMs: 1000,
+            content: [
+              { type: 'text', text: 'see photo' },
+              { type: 'image', data: Buffer.from('thumb-1'), mimeType: 'image/webp' },
+            ],
+          }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks: {
+          onToolStart: () => {},
+          onSendMessageCompleted: () => {},
+          checkInterrupt: () => false,
+          onToolCall: () => {},
+          onProcessedEventId: () => {},
+        },
+      });
+
+      expect(describeImage).toHaveBeenCalledTimes(1);
+      const step1Entries = anthropicCall.mock.calls[0]![0].entries;
+      expect(protocol.countEntryImages(step1Entries)).toBe(0);
+      expect(JSON.stringify(step1Entries)).toContain('low:thumb-1');
+      expect(protocol.countEntryImages(store.loadEntries(store.loadActive()!.id).map(r => r.entry))).toBe(0);
+      expect(session.getActiveImageCount()).toBe(0);
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('throws eagerly at factory time when maxImagesAllowed is set without describeImage', () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1021');
+
+      expect(() => createLlmAgentSession({
+        chatId: '-1021',
+        endpoint: makeLlmEndpoint('capped-llm', 'anthropic-messages', { maxImagesAllowed: 0 }),
+        maxContextEstTokens: 100_000,
+        store,
+        logger,
+      })).toThrow();
     } finally {
       db.$client.close();
     }
@@ -488,7 +771,7 @@ describe('createAcpAgentSession', () => {
       const runP = session.runTurn({
         systemPrompt: 'sys',
         tools,
-        getDelta: () => pendingDelta,
+        getDelta: async () => pendingDelta,
         envelopeText: 'ENV',
         cursorMs: 0,
         getSeedContext: async () => ({
@@ -548,7 +831,7 @@ describe('createAcpAgentSession', () => {
       await expect(sessionErr.runTurn({
         systemPrompt: 'sys',
         tools,
-        getDelta: () => ({ pieces: [{ type: 'text', text: 'x' }], lastFedEventId: 3, hasExternalContent: true }),
+        getDelta: async () => ({ pieces: [{ type: 'text', text: 'x' }], lastFedEventId: 3, hasExternalContent: true }),
         envelopeText: 'ENV',
         cursorMs: 0,
         getSeedContext: async () => ({ segments: [], lastFedEventId: 0, cursorMs: 0 }),
@@ -568,7 +851,7 @@ describe('createAcpAgentSession', () => {
       await session2.runTurn({
         systemPrompt: 'sys',
         tools,
-        getDelta: () => ({ pieces: [{ type: 'text', text: '<message id="4">after expiry</message>' }], lastFedEventId: 4, hasExternalContent: true }),
+        getDelta: async () => ({ pieces: [{ type: 'text', text: '<message id="4">after expiry</message>' }], lastFedEventId: 4, hasExternalContent: true }),
         envelopeText: 'ENV',
         cursorMs: 0,
         getSeedContext: async () => ({
@@ -600,7 +883,7 @@ describe('createAcpAgentSession', () => {
       const cancelP = session2.runTurn({
         systemPrompt: 'sys',
         tools,
-        getDelta: () => (session2.getLastFedEventId() < 5
+        getDelta: async () => (session2.getLastFedEventId() < 5
           ? { pieces: [{ type: 'text', text: '<message id="5">mid-shutdown</message>' }], lastFedEventId: 5, hasExternalContent: true }
           : { pieces: [], lastFedEventId: 5, hasExternalContent: false }),
         envelopeText: 'ENV',
@@ -620,6 +903,511 @@ describe('createAcpAgentSession', () => {
       await cancelP;
       expect(store.loadActive()?.lastFedEventId).toBe(4);
       expect(cancelProcessedIds).toEqual([]);
+      await session.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('enforces AcpEndpoint.maxImagesAllowed on seed prompts under maxImagesAllowed=0', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1012');
+      const mcpServer = createLoopbackMcpServer({ logger });
+      mcpServers.push(mcpServer);
+
+      const describeImage = vi.fn(async ({ buffer, detail }: { buffer: Buffer; detail?: 'low' | 'high' }) =>
+        `${detail ?? 'low'}:${buffer.toString('utf8')}`);
+
+      const endpoint = makeAcpEndpoint({ maxImagesAllowed: 0 });
+      const capturedPrompts: AcpContentBlock[][] = [];
+
+      const client: AcpClient = {
+        provider: createAgyProvider(),
+        endpoint,
+        ensureWorkspace: async () => endpoint.workspaceDir,
+        ensureStarted: async () => { throw new Error('unused'); },
+        createSession: async () => 'acp-zero',
+        resumeSession: async () => {},
+        closeSession: async () => {},
+        setConfigOption: async () => {},
+        cancelSession: () => {},
+        runTurn: async (_sid, blocks) => {
+          capturedPrompts.push(blocks);
+          return {
+            stopReason: 'end_turn',
+            text: '',
+            thoughts: '',
+            usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 15 },
+          };
+        },
+        steerTurn: () => true,
+        touchTurnActivity: () => {},
+        dispose: async () => {},
+      };
+
+      const session = createAcpAgentSession({
+        chatId: '-1012',
+        client,
+        mcpServer,
+        store,
+        describeImage,
+        logger,
+      });
+
+      await session.runTurn({
+        systemPrompt: 'sys',
+        tools: [],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{
+            receivedAtMs: 1000,
+            content: [
+              { type: 'text', text: '<message id="1">hi</message>' },
+              { type: 'image', data: Buffer.from('seed-thumb'), mimeType: 'image/webp' },
+            ],
+          }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks: { onToolStart: () => {}, onSendMessageCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} },
+      });
+
+      expect(capturedPrompts[0]!.some(b => b.type === 'image')).toBe(false);
+      expect(JSON.stringify(capturedPrompts[0])).toContain('low:seed-thumb');
+      expect(session.getActiveImageCount()).toBe(0);
+
+      await session.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('tracks activeImageCount symmetrically on ACP and caps MCP read_image and steer against remaining budget', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1014');
+      const mcpServer = createLoopbackMcpServer({ logger });
+      mcpServers.push(mcpServer);
+
+      const makePng = (r: number) =>
+        sharp({ create: { width: 1, height: 1, channels: 4, background: { r, g: 10, b: 20, alpha: 1 } } })
+          .png()
+          .toBuffer();
+      const seedPng = await makePng(10);
+      const steerRejectedPng = await makePng(20);
+      const steerOverflowPng = await makePng(30);
+      const toolPng1 = await makePng(40);
+      const toolPng2 = await makePng(50);
+
+      const labelByHex = new Map([
+        [seedPng.toString('hex'), 'seed-png'],
+        [steerRejectedPng.toString('hex'), 'steer-rejected'],
+        [steerOverflowPng.toString('hex'), 'steer-overflow'],
+        [toolPng1.toString('hex'), 'tool-1'],
+        [toolPng2.toString('hex'), 'tool-2'],
+      ]);
+      const describeImage = vi.fn(async ({ buffer, detail }: { buffer: Buffer; detail?: 'low' | 'high' }) =>
+        `${detail ?? 'low'}:${labelByHex.get(buffer.toString('hex')) ?? 'unknown'}`);
+
+      const endpoint = makeAcpEndpoint({ maxImagesAllowed: 2 });
+      const mcpUrls = new Map<string, string>();
+      const capturedSteers: AcpContentBlock[][] = [];
+      let acceptSteer = false;
+      const mcpResponses: Array<{ result: { content: Array<{ type: string; text?: string }> } }> = [];
+      let releaseTurn!: () => void;
+      const turnGate = new Promise<void>(r => { releaseTurn = r; });
+      let readyForSteer!: () => void;
+      const readyForSteerP = new Promise<void>(r => { readyForSteer = r; });
+      let proceedTools!: () => void;
+      const proceedToolsP = new Promise<void>(r => { proceedTools = r; });
+
+      const callMcpReadImage = async (url: string, idx: number) => {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: idx, method: 'tools/call', params: { name: 'read_image', arguments: { idx } } }),
+        });
+        return await resp.json() as { result: { content: Array<{ type: string; text?: string }> } };
+      };
+
+      const client: AcpClient = {
+        provider: createAgyProvider(),
+        endpoint,
+        ensureWorkspace: async () => endpoint.workspaceDir,
+        ensureStarted: async () => { throw new Error('unused'); },
+        createSession: async p => {
+          mcpUrls.set('acp-budget', p.mcpServers[0]!.url);
+          return 'acp-budget';
+        },
+        resumeSession: async () => {},
+        closeSession: async () => {},
+        setConfigOption: async () => {},
+        cancelSession: () => {},
+        runTurn: async sid => {
+          readyForSteer();
+          await proceedToolsP;
+          mcpResponses.push(await callMcpReadImage(mcpUrls.get(sid)!, 1));
+          mcpResponses.push(await callMcpReadImage(mcpUrls.get(sid)!, 2));
+          await turnGate;
+          return {
+            stopReason: 'end_turn',
+            text: '',
+            thoughts: '',
+            usage: { inputTokens: 20, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 25 },
+          };
+        },
+        steerTurn: (_sid, blocks) => {
+          if (!acceptSteer) return false;
+          capturedSteers.push(blocks);
+          return true;
+        },
+        touchTurnActivity: () => {},
+        dispose: async () => {},
+      };
+
+      const readImageTool = createTool({
+        name: 'read_image',
+        description: 'read image',
+        schema: v.object({ idx: v.number() }),
+        execute: ({ idx }) => ({
+          content: [{ kind: 'image', data: idx === 1 ? toolPng1 : toolPng2, mimeType: 'image/png', detail: 'high' }],
+          requiresFollowUp: true,
+        }),
+      });
+
+      const session = createAcpAgentSession({
+        chatId: '-1014',
+        client,
+        mcpServer,
+        store,
+        describeImage,
+        logger,
+      });
+
+      let pendingDelta: AgentTurnDelta = { pieces: [], lastFedEventId: 1, hasExternalContent: false };
+      const turnP = session.runTurn({
+        systemPrompt: 'sys',
+        tools: [readImageTool],
+        getDelta: async () => pendingDelta,
+        envelopeText: 'ENV',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{
+            receivedAtMs: 1000,
+            content: [
+              { type: 'text', text: '<message id="1">hi</message>' },
+              { type: 'image', data: seedPng, mimeType: 'image/png' },
+            ],
+          }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks: { onToolStart: () => {}, onSendMessageCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} },
+      });
+
+      await readyForSteerP;
+      expect(session.getActiveImageCount()).toBe(1);
+
+      // Rejected steerTurn releases its reserved image slot.
+      pendingDelta = {
+        pieces: [{ type: 'image', data: steerRejectedPng, mimeType: 'image/png' }],
+        lastFedEventId: 2,
+        hasExternalContent: true,
+      };
+      session.notifyNewEvents!();
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(session.getActiveImageCount()).toBe(1);
+
+      pendingDelta = { pieces: [], lastFedEventId: 1, hasExternalContent: false };
+      proceedTools();
+      await waitUntil(() => mcpResponses.length === 2);
+      expect(mcpResponses[0]!.result.content).toEqual([expect.objectContaining({ type: 'image' })]);
+      expect(mcpResponses[1]!.result.content).toEqual([{ type: 'text', text: expect.stringContaining('high:tool-2') }]);
+      expect(session.getActiveImageCount()).toBe(2);
+
+      acceptSteer = true;
+      pendingDelta = {
+        pieces: [{ type: 'image', data: steerOverflowPng, mimeType: 'image/png' }],
+        lastFedEventId: 3,
+        hasExternalContent: true,
+      };
+      session.notifyNewEvents!();
+      await waitUntil(() => capturedSteers.length === 1);
+      expect(capturedSteers[0]!.some(b => b.type === 'image')).toBe(false);
+      expect(JSON.stringify(capturedSteers[0])).toContain('low:steer-overflow');
+      expect(session.getActiveImageCount()).toBe(2);
+
+      releaseTurn();
+      await turnP;
+      expect(session.hasActiveSession()).toBe(true);
+      expect(session.getActiveImageCount()).toBe(2);
+
+      await session.reset({ cursorMs: 0 });
+      expect(session.hasActiveSession()).toBe(false);
+      expect(session.getActiveImageCount()).toBe(0);
+
+      await session.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('throws eagerly at factory time when ACP endpoint sets maxImagesAllowed without describeImage', () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1013');
+      const mcpServer = createLoopbackMcpServer({ logger });
+      mcpServers.push(mcpServer);
+
+      const endpoint = makeAcpEndpoint({ maxImagesAllowed: 0 });
+      const client: AcpClient = {
+        provider: createAgyProvider(),
+        endpoint,
+        ensureWorkspace: async () => endpoint.workspaceDir,
+        ensureStarted: async () => { throw new Error('unused'); },
+        createSession: async () => 'unused',
+        resumeSession: async () => {},
+        closeSession: async () => {},
+        setConfigOption: async () => {},
+        cancelSession: () => {},
+        runTurn: async () => { throw new Error('unused'); },
+        steerTurn: () => false,
+        touchTurnActivity: () => {},
+        dispose: async () => {},
+      };
+
+      expect(() => createAcpAgentSession({
+        chatId: '-1013',
+        client,
+        mcpServer,
+        store,
+        logger,
+      })).toThrow();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('ignores post-dispose MCP read_image completion without mutating activeImageCount or calling describeImage', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1016');
+      const mcpServer = createLoopbackMcpServer({ logger });
+      mcpServers.push(mcpServer);
+
+      const describeImage = vi.fn(async () => 'should-not-run');
+      const endpoint = makeAcpEndpoint({ maxImagesAllowed: 1 });
+      const mcpUrls = new Map<string, string>();
+      let turnCalls = 0;
+      let toolStarted!: () => void;
+      const toolStartedP = new Promise<void>(r => { toolStarted = r; });
+      let releaseTool!: () => void;
+      const toolGate = new Promise<void>(r => { releaseTool = r; });
+      let releaseTurn2!: () => void;
+      const turn2Gate = new Promise<void>(r => { releaseTurn2 = r; });
+      let mcpFetchP: Promise<Response> | null = null;
+
+      const client: AcpClient = {
+        provider: createAgyProvider(),
+        endpoint,
+        ensureWorkspace: async () => endpoint.workspaceDir,
+        ensureStarted: async () => { throw new Error('unused'); },
+        createSession: async p => {
+          mcpUrls.set('acp-dispose', p.mcpServers[0]!.url);
+          return 'acp-dispose';
+        },
+        resumeSession: async () => {},
+        closeSession: async () => {},
+        setConfigOption: async () => {},
+        cancelSession: () => {},
+        runTurn: async sid => {
+          turnCalls++;
+          if (turnCalls === 2) {
+            mcpFetchP = fetch(mcpUrls.get(sid)!, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_image', arguments: {} } }),
+            });
+            await turn2Gate;
+          }
+          return {
+            stopReason: 'end_turn',
+            text: '',
+            thoughts: '',
+            usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 15 },
+          };
+        },
+        steerTurn: () => true,
+        touchTurnActivity: () => {},
+        dispose: async () => {},
+      };
+
+      const deferredReadImage = createTool({
+        name: 'read_image',
+        description: 'read two images',
+        schema: v.object({}),
+        execute: async () => {
+          toolStarted();
+          await toolGate;
+          return {
+            content: [
+              { kind: 'image', data: Buffer.from('img-1'), mimeType: 'image/png', detail: 'high' },
+              { kind: 'image', data: Buffer.from('img-2'), mimeType: 'image/png', detail: 'high' },
+            ],
+            requiresFollowUp: true,
+          };
+        },
+      });
+
+      const session = createAcpAgentSession({
+        chatId: '-1016',
+        client,
+        mcpServer,
+        store,
+        describeImage,
+        logger,
+      });
+
+      const hooks = { onToolStart: () => {}, onSendMessageCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} };
+      await session.runTurn({
+        systemPrompt: 'sys',
+        tools: [deferredReadImage],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV1',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{ receivedAtMs: 1000, content: [{ type: 'text', text: 'turn 1' }] }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks,
+      });
+      expect(session.hasActiveSession()).toBe(true);
+      expect(session.getActiveImageCount()).toBe(0);
+
+      const turn2P = session.runTurn({
+        systemPrompt: 'sys',
+        tools: [deferredReadImage],
+        getDelta: async () => ({ pieces: [{ type: 'text', text: 'turn 2' }], lastFedEventId: 2, hasExternalContent: true }),
+        envelopeText: 'ENV2',
+        cursorMs: 0,
+        getSeedContext: async () => ({ segments: [], lastFedEventId: 0, cursorMs: 0 }),
+        hooks,
+      });
+
+      await toolStartedP;
+      await session.dispose();
+      releaseTool();
+
+      const mcpResp = await mcpFetchP!;
+      const mcpJson = await mcpResp.json() as { error?: { message: string }; result?: { isError?: boolean } };
+      expect(mcpJson.error != null || mcpJson.result?.isError === true).toBe(true);
+
+      releaseTurn2();
+      await turn2P;
+
+      expect(session.getActiveImageCount()).toBe(0);
+      expect(describeImage).not.toHaveBeenCalled();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('resets activeImageCount immediately when discarding an old ACP session before re-seed setup fails', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1017');
+      const mcpServer = createLoopbackMcpServer({ logger });
+      mcpServers.push(mcpServer);
+
+      const png = await sharp({
+        create: { width: 1, height: 1, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } },
+      }).png().toBuffer();
+
+      const endpoint = makeAcpEndpoint({ maxImagesAllowed: 2 });
+      const closedSessions: string[] = [];
+      let nextSid = 1;
+
+      const client: AcpClient = {
+        provider: createAgyProvider(),
+        endpoint,
+        ensureWorkspace: async () => endpoint.workspaceDir,
+        ensureStarted: async () => { throw new Error('unused'); },
+        createSession: async () => `acp-${nextSid++}`,
+        resumeSession: async () => {},
+        closeSession: async sid => { closedSessions.push(sid); },
+        setConfigOption: async sid => {
+          if (sid === 'acp-2') throw new Error('config setup failed');
+        },
+        cancelSession: () => {},
+        runTurn: async () => ({
+          stopReason: 'end_turn',
+          text: '',
+          thoughts: '',
+          usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 15 },
+        }),
+        steerTurn: () => true,
+        touchTurnActivity: () => {},
+        dispose: async () => {},
+      };
+
+      const session = createAcpAgentSession({
+        chatId: '-1017',
+        client,
+        mcpServer,
+        store,
+        describeImage: async () => 'unused',
+        logger,
+      });
+
+      const hooks = { onToolStart: () => {}, onSendMessageCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} };
+      await session.runTurn({
+        systemPrompt: 'sys-v1',
+        tools: [],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV1',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{
+            receivedAtMs: 1000,
+            content: [
+              { type: 'text', text: 'seed' },
+              { type: 'image', data: png, mimeType: 'image/png' },
+            ],
+          }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks,
+      });
+      expect(session.hasActiveSession()).toBe(true);
+      expect(session.getActiveImageCount()).toBe(1);
+
+      await expect(session.runTurn({
+        systemPrompt: 'sys-v2',
+        tools: [],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 2, hasExternalContent: false }),
+        envelopeText: 'ENV2',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{ receivedAtMs: 2000, content: [{ type: 'text', text: 'reseed' }] }],
+          lastFedEventId: 2,
+          cursorMs: 0,
+        }),
+        hooks,
+      })).rejects.toThrow('config setup failed');
+
+      expect(closedSessions).toEqual(['acp-1', 'acp-2']);
+      expect(session.getActiveImageCount()).toBe(0);
+
       await session.dispose();
     } finally {
       db.$client.close();
@@ -731,6 +1519,101 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
       expect(resetOnly).toBe(true);
       expect(sessionStore.loadActive()!.needsSeed).toBe(true);
       expect(sessionStore.loadActive()!.lastInputTokens).toBe(0);
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('enforces compaction.model.maxImagesAllowed only on evicted window images when compaction triggers', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1015';
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+      const describeImage = vi.fn(async ({ buffer }: { buffer: Buffer }) => `compact-alt:${buffer.toString('utf8')}`);
+
+      eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 1000,
+        timestampSec: 1,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: '1',
+          content: [{ type: 'text', text: 'A'.repeat(200) }],
+          plainText: 'A'.repeat(200),
+          attachments: [{ type: 'photo', thumbnailWebp: Buffer.from('old-img').toString('base64') }],
+        },
+      });
+      eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 2000,
+        timestampSec: 2,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: '2',
+          content: [{ type: 'text', text: 'recent' }],
+          plainText: 'recent',
+          attachments: [{ type: 'photo', thumbnailWebp: Buffer.from('recent-img').toString('base64') }],
+        },
+      });
+
+      const agentSession = createLlmAgentSession({
+        chatId,
+        endpoint: makeLlmEndpoint('primary'),
+        maxContextEstTokens: 500,
+        store: sessionStore,
+        logger,
+      });
+
+      const skipped = await maybeCompactChat({
+        chatId,
+        compaction: {
+          model: makeLlmEndpoint('compact-text-only', 'anthropic-messages', { maxImagesAllowed: 0 }),
+          maxContextEstTokens: 10_000,
+          workingWindowEstTokens: 40,
+        },
+        eventStore,
+        sessionStore,
+        compactionStore,
+        agentSession,
+        buildParams: cursorMs => (cursorMs ? { compactCursorMs: cursorMs } : {}),
+        describeImage,
+        log: logger,
+      });
+      expect(skipped).toBe(false);
+      expect(describeImage).not.toHaveBeenCalled();
+
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'summary with old-img' }] }],
+        text: 'summary with old-img',
+        toolCalls: [],
+        usage,
+        forceApplied: false,
+      });
+      const triggered = await maybeCompactChat({
+        chatId,
+        compaction: {
+          model: makeLlmEndpoint('compact-text-only', 'anthropic-messages', { maxImagesAllowed: 0 }),
+          maxContextEstTokens: 150,
+          workingWindowEstTokens: 200,
+        },
+        eventStore,
+        sessionStore,
+        compactionStore,
+        agentSession,
+        buildParams: cursorMs => (cursorMs ? { compactCursorMs: cursorMs } : {}),
+        describeImage,
+        log: logger,
+      });
+      expect(triggered).toBe(true);
+      expect(describeImage).toHaveBeenCalledTimes(1);
+      const sentEntries = anthropicCall.mock.calls[0]![0].entries;
+      expect(getLlmProtocol('anthropic-messages').countEntryImages(sentEntries)).toBe(0);
+      expect(JSON.stringify(sentEntries)).toContain('compact-alt:old-img');
     } finally {
       db.$client.close();
     }

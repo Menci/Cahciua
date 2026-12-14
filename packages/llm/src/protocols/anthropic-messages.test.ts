@@ -253,18 +253,10 @@ describe('anthropicMessagesProtocol', () => {
     expect(anthropicMessagesProtocol.stripReasoning(thinkingOnly)).toBeNull();
   });
 
-  it('trims oldest images across user messages and tool_result blocks without mutating input', async () => {
-    let capturedBody: Record<string, unknown> | undefined;
-    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
-      capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
-      return new Response(JSON.stringify({
-        content: [{ type: 'text', text: 'ok' }],
-        usage: { input_tokens: 10, output_tokens: 5 },
-      }), { status: 200 });
-    }));
-
+  it('counts native image blocks across user messages and nested tool_result blocks', () => {
     const entries: NativeEntry[] = [
       anthropicMessagesProtocol.makeUserMessage([
+        { kind: 'text', text: 'first' },
         { kind: 'image', data: pngBytes, mimeType: 'image/png' },
       ]),
       { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'snap', input: {} }] },
@@ -276,29 +268,8 @@ describe('anthropicMessagesProtocol', () => {
         { kind: 'image', data: pngBytes, mimeType: 'image/png' },
       ]),
     ];
-    const snapshot = structuredClone(entries);
 
-    await anthropicMessagesProtocol.call({
-      endpoint: {
-        apiBaseUrl: 'https://api.example.com/',
-        apiKey: 'secret',
-        model: 'claude-test',
-        apiFormat: 'anthropic-messages',
-        maxImagesAllowed: 1,
-      },
-      entries,
-      system: 'sys',
-      log: createNoopLogger(),
-      label: 'test',
-    });
-
-    expect(entries).toEqual(snapshot);
-    const messages = capturedBody?.messages as NativeEntry[];
-    expect(messages[0]!.content).toEqual([{ type: 'text', text: '[image removed]' }]);
-    const toolResultBlock = (messages[2]!.content as Record<string, unknown>[])[0]!;
-    expect(toolResultBlock.content).toBe('[image removed]');
-    const latestBlocks = messages[3]!.content as Record<string, unknown>[];
-    expect(latestBlocks.some(b => b.type === 'image')).toBe(true);
+    expect(anthropicMessagesProtocol.countEntryImages(entries)).toBe(3);
   });
 
   it('sends Anthropic headers/body and preserves raw assistant content verbatim', async () => {

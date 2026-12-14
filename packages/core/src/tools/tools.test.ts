@@ -87,23 +87,29 @@ describe('createTool and toToolSchema', () => {
 });
 
 describe('createReadImageTool', () => {
-  it('resolves image-to-text description via attachment file_id', async () => {
+  it('returns native WebP buffer InputPart via attachment file_id', async () => {
     const tinyPng = await createTinyPng();
     const downloadAttachment = vi.fn(async () => tinyPng);
-    const resolveImageToText = vi.fn(async () => 'tiny image');
     const readFile = vi.fn(async () => tinyPng);
-    const tool = createReadImageTool({ downloadAttachment, readFile, resolveImageToText });
+    const tool = createReadImageTool({ downloadAttachment, readFile });
 
     expect(tool.description).toContain('filesystem');
     expect((tool.parameters.properties as Record<string, unknown>).path).toMatchObject({ type: 'string' });
 
     const result = await tool.execute({ file_id: '1:0' });
     expect(downloadAttachment).toHaveBeenCalledWith('1:0');
-    expect(resolveImageToText).toHaveBeenCalled();
-    expect(result).toEqual({
-      content: JSON.stringify({ ok: true, description: 'tiny image' }),
-      requiresFollowUp: true,
-    });
+    expect(result.requiresFollowUp).toBe(true);
+    const parts = result.content as InputPart[];
+    expect(parts).toHaveLength(1);
+    const imagePart = parts[0]!;
+    expect(imagePart.kind).toBe('image');
+    if (imagePart.kind === 'image') {
+      expect(Buffer.isBuffer(imagePart.data)).toBe(true);
+      expect(imagePart.data.subarray(0, 4).toString('ascii')).toBe('RIFF');
+      expect(imagePart.data.subarray(8, 12).toString('ascii')).toBe('WEBP');
+      expect(imagePart.mimeType).toBe('image/webp');
+      expect(imagePart.detail).toBe('low');
+    }
   });
 
   it('rejects when both file_id and path are provided', async () => {

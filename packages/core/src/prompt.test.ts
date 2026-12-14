@@ -128,12 +128,22 @@ describe.each([
   'compaction-system.velin.md',
   'compaction-late-binding.velin.md',
   'image-to-text-system.velin.md',
-  'animation-to-text-system.velin.md',
-  'sticker-animation-to-text-system.velin.md',
-  'custom-emoji-to-text-system.velin.md',
 ])('%s', name => {
   it('compiles', async () => {
     expectCompiled(await renderTemplate(name));
+  });
+});
+
+describe('animation-to-text-system.velin.md', () => {
+  it('compiles across animation, sticker, and static/animated custom_emoji kinds', async () => {
+    for (const props of [
+      { kind: 'animation', frameCount: 4, duration: 3, frameTimestamps: '0.0s, 1.0s', caption: 'funny cat' },
+      { kind: 'sticker', frameCount: 3, stickerSetName: 'CatsPack', emoji: '🐱', duration: 2 },
+      { kind: 'custom_emoji', isAnimated: false, fallbackEmoji: '😎', stickerSetName: 'CoolPack' },
+      { kind: 'custom_emoji', isAnimated: true, frameCount: 5, fallbackEmoji: '🎉', frameTimestamps: '0.0s, 0.5s' },
+    ]) {
+      expectCompiled(await renderTemplate('animation-to-text-system.velin.md', props));
+    }
   });
 });
 

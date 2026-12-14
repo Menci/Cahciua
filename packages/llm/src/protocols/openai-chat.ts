@@ -61,40 +61,6 @@ const toChatToolSchema = (tool: ToolSchema) => ({
   },
 });
 
-const countImages = (entries: NativeEntry[]): number => {
-  let count = 0;
-  for (const entry of entries) {
-    if (entry.role !== 'user' || !Array.isArray(entry.content)) continue;
-    for (const block of entry.content) {
-      if (isRecord(block) && block.type === 'image_url') count++;
-    }
-  }
-  return count;
-};
-
-const trimImages = (entries: NativeEntry[], maxImages: number): NativeEntry[] => {
-  let toDrop = countImages(entries) - maxImages;
-  if (toDrop <= 0) return entries;
-
-  return entries.map(entry => {
-    if (toDrop <= 0 || entry.role !== 'user' || !Array.isArray(entry.content)) return entry;
-
-    const kept: unknown[] = [];
-    for (const block of entry.content) {
-      if (isRecord(block) && block.type === 'image_url' && toDrop > 0) {
-        toDrop--;
-      } else {
-        kept.push(block);
-      }
-    }
-    if (kept.length === entry.content.length) return entry;
-    return {
-      ...entry,
-      content: kept.length > 0 ? kept : [{ type: 'text', text: '[image removed]' }],
-    };
-  });
-};
-
 const extractAssistantText = (content: unknown): string => {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -188,19 +154,27 @@ export const openaiChatProtocol: LlmProtocol = {
     return cleaned;
   },
 
+  countEntryImages: (entries: readonly NativeEntry[]): number => {
+    let count = 0;
+    for (const entry of entries) {
+      if (entry.role !== 'user' || !Array.isArray(entry.content)) continue;
+      for (const block of entry.content) {
+        if (isRecord(block) && block.type === 'image_url') count++;
+      }
+    }
+    return count;
+  },
+
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
     const { endpoint, entries, system, tools, forceToolChoice: requestedForce, signal, log, label, dumpId } = params;
     const forcing = resolveForcing(endpoint, requestedForce, tools);
-    const prepared = endpoint.maxImagesAllowed != null
-      ? trimImages(entries, endpoint.maxImagesAllowed)
-      : entries;
     const wireTools = forcing.tools?.map(toChatToolSchema);
 
     const requestBody: Record<string, unknown> = {
       model: endpoint.model,
       messages: [
         ...(system ? [{ role: 'system', content: system }] : []),
-        ...prepared,
+        ...entries,
       ],
       ...(wireTools ? { tools: wireTools } : {}),
       ...(endpoint.reasoningEffort ? { reasoning_effort: endpoint.reasoningEffort } : {}),

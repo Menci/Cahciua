@@ -9,6 +9,20 @@ export interface ContextSegment {
   content: ContextPiece[];
 }
 
+export interface ContextImageSlot {
+  buffer: Buffer;
+  caption?: string;
+}
+
+export interface ContextSegmentImageBudget {
+  readonly slots: readonly ContextImageSlot[];
+  render: (downgradedAlts: ReadonlyMap<number, string>) => ContextPiece[];
+}
+
+export interface ContextPassSegment extends ContextSegment {
+  readonly imageBudget?: ContextSegmentImageBudget;
+}
+
 export interface MessageSnapshot {
   sender?: ChatUser;
   content: RichTextNode[];
@@ -34,15 +48,15 @@ export interface ContextPass {
   onWindowStart?: (
     state: ContextWindowState,
     emit: boolean,
-  ) => ContextSegment[];
+  ) => ContextPassSegment[];
   beforeEvent?: (
     stored: StoredChatEvent,
     state: ContextWindowState,
     emit: boolean,
-  ) => ContextSegment[];
+  ) => ContextPassSegment[];
   afterEvent?: (
     stored: StoredChatEvent,
     state: ContextWindowState,
     emit: boolean,
-  ) => ContextSegment[];
+  ) => ContextPassSegment[];
 }

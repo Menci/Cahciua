@@ -16,7 +16,6 @@ const prepareImage = async (buffer: Buffer, detail: 'low' | 'high'): Promise<Buf
 export const createReadImageTool = (deps: {
   downloadAttachment: (fileId: string) => Promise<Buffer>;
   readFile: (path: string) => Promise<Buffer>;
-  resolveImageToText?: (buffer: Buffer, detail: 'low' | 'high') => Promise<string>;
 }): CahciuaTool => createTool({
   name: 'read_image',
   description: 'Read and analyze an image from either a chat attachment or the filesystem.',
@@ -51,11 +50,6 @@ export const createReadImageTool = (deps: {
     }
 
     const resizedBuffer = await prepareImage(buffer, detail);
-
-    if (deps.resolveImageToText) {
-      const description = await deps.resolveImageToText(resizedBuffer, detail);
-      return { content: JSON.stringify({ ok: true, description }), requiresFollowUp: true };
-    }
 
     return {
       content: [{ kind: 'image', data: resizedBuffer, mimeType: 'image/webp', detail }] satisfies InputPart[],

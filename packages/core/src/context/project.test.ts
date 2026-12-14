@@ -1,10 +1,12 @@
-import type { ChatExternalReply, ChatUser, ContextPass, ContextSegment, RichTextNode, StoredChatEvent } from '@cahciua/contracts';
-import { describe, expect, it } from 'vitest';
+import type { ChatExternalReply, ChatProfile, ChatUser, ContextPass, ContextSegment, ProfileAvatar, RichTextNode, StoredChatEvent } from '@cahciua/contracts';
+import { describe, expect, it, vi } from 'vitest';
 
 import { estimateSegmentsTokens } from './format';
 import { createUserProfilePass } from './passes/user-profile';
 import {
   buildContext,
+  buildContextWithImageBudget,
+  computeImageDowngradeCount,
   renderOldMessagesXml,
 } from './project';
 
@@ -46,6 +48,8 @@ const msg = (
     isSelfSent?: boolean;
     animationHash?: string;
     thumbnailWebp?: string;
+    attachmentType?: 'photo' | 'sticker';
+    stickerSetName?: string;
     replyToMessageId?: string;
     replyQuote?: RichTextNode[];
     externalReply?: ChatExternalReply;
@@ -68,7 +72,11 @@ const msg = (
         attachments: opts.animationHash
           ? [{ type: 'animation', animationHash: opts.animationHash }]
           : opts.thumbnailWebp
-            ? [{ type: 'photo', thumbnailWebp: opts.thumbnailWebp }]
+            ? [{
+                type: opts.attachmentType ?? 'photo',
+                thumbnailWebp: opts.thumbnailWebp,
+                ...(opts.stickerSetName ? { stickerSetName: opts.stickerSetName } : {}),
+              }]
             : [],
         ...(opts.isSelfSent ? { isSelfSent: true } : {}),
         ...(opts.replyToMessageId ? { replyToMessageId: opts.replyToMessageId } : {}),
@@ -159,7 +167,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     expect(xml).toContain('<message-deleted id="10"');
   });
 
-  it('hydrates custom emojis without double-escaping pack names, gates descriptions by media kind, and preserves native thumbnail buffers', () => {
+  it('hydrates custom emojis and animations without double-escaping pack names and preserves native thumbnail buffers', () => {
     const rawWebp = Buffer.from('fake-webp-thumbnail');
     const webp = rawWebp.toString('base64');
 
@@ -172,9 +180,9 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     ];
 
     const res = buildContext(events, {
-      lookupDescription: (key, kind) => {
-        if (kind === 'custom_emoji' && key === 'emoji:555') return { altText: 'sunglasses grin', stickerSetName: 'Cats & Dogs' };
-        if (kind === 'animation' && key === 'anim1') return { altText: 'dancing cat' };
+      lookupDescription: key => {
+        if (key === 'emoji:555') return { altText: 'sunglasses grin', stickerSetName: 'Cats & Dogs' };
+        if (key === 'anim1') return { altText: 'dancing cat' };
         return null;
       },
     });
@@ -193,7 +201,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     ])).toBe(104);
   });
 
-  it('renders inline tool_call events, composes pluggable ContextPass hooks with isolated passState across compaction cursors, and renders old messages', () => {
+  it('renders inline tool_call events, composes pluggable ContextPass hooks with isolated passState across compaction cursors, and renders old messages', async () => {
     const markerPass: ContextPass = {
       name: 'test-marker',
       afterEvent(stored, state, emit) {
@@ -244,7 +252,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     expect(deltaXml).toContain('<marker count="3"/>');
     expect(deltaXml).not.toContain('<tool-call');
 
-    const oldXml = renderOldMessagesXml([events[0]!, edit(5, '1', 'revised'), del(6, ['1', '999'])]);
+    const oldXml = await renderOldMessagesXml([events[0]!, edit(5, '1', 'revised'), del(6, ['1', '999'])]);
     expect(oldXml).toContain('deleted="true"');
     expect(oldXml).not.toContain('999');
     expect(oldXml).not.toContain('<user-profile');
@@ -334,8 +342,8 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     ];
 
     const xml = segmentsToXml(buildContext(events, {
-      lookupDescription: (key, kind) =>
-        kind === 'custom_emoji' && key === 'emoji:77' ? { altText: 'long cat description' } : null,
+      lookupDescription: key =>
+        key === 'emoji:77' ? { altText: 'long cat description' } : null,
     }).segments);
 
     expect(xml).toContain(
@@ -383,8 +391,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     ];
 
     const res = buildContext([msg(1, '40', body)], {
-      lookupDescription: (key, kind) => {
-        if (kind !== 'custom_emoji') return null;
+      lookupDescription: key => {
         if (key === 'emoji:555') return { altText: 'sunglasses & grin', stickerSetName: 'Ignored Pack' };
         if (key === 'emoji:a&b') return { altText: 'cat <happy>', stickerSetName: 'Kittens & Co' };
         return null;
@@ -491,7 +498,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     );
   });
 
-  it('folds message_enrich in-place within unfrozen bucket, drops cross-bucket enrich, and renders <link-preview> with image modes', () => {
+  it('folds message_enrich in-place within unfrozen bucket, drops cross-bucket enrich, and renders <link-preview> with image budgets', async () => {
     const thumb = Buffer.from('preview-thumb').toString('base64');
     const events: StoredChatEvent[] = [
       {
@@ -555,19 +562,16 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       mimeType: 'image/webp',
     });
 
-    const textModeRes = buildContext(
-      events,
-      { lookupDescription: () => ({ altText: 'Cover illustration' }) },
-      { frozenCheckpoints: [] },
-    );
-    expect(textModeRes.segments[1]!.content).toHaveLength(1);
-    expect(segmentsToXml(textModeRes.segments)).toContain(
-      '<image type="photo" size="640x400" file-id="200:lp:0">Cover illustration</image>',
-    );
-
+    // Probe already saw id=10 (frozenCheckpoints=[10]) -> cross-bucket enrich is ignored, prefix stays byte-immutable.
     const probeRes = buildContext(events, {}, { frozenCheckpoints: [10] });
     expect(probeRes.segments).toHaveLength(2);
     expect(segmentsToXml(probeRes.segments)).not.toContain('<link-preview');
+
+    // Historical lookup (renderOldMessagesXml uses frozenCheckpoints=[]) folds enrich cleanly.
+    expect(await renderOldMessagesXml(events)).toContain('<link-preview url="https://b23.tv/abc"');
+    const describedOldXml = await renderOldMessagesXml(events, {}, async () => 'Old cover art');
+    expect(describedOldXml).toContain('<image type="photo" size="640x400" file-id="200:lp:0">Old cover art</image>');
+    expect(describedOldXml).not.toContain('[thumbnail]');
   });
 
   it('does not mark hasExternalEvents for service events authored by blocked users or the bot', () => {
@@ -592,5 +596,157 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     expect(buildContext([makeService(2, bot)], params).hasExternalEvents).toBe(false);
     expect(buildContext([makeService(3, alice)], params).hasExternalEvents).toBe(true);
     expect(buildContext([makeService(4)], params).hasExternalEvents).toBe(true);
+  });
+
+  it('enforces maxImagesAllowed (unlimited, 0, N, and Probe hysteresis) across photos and static stickers', async () => {
+    const thumbBuf = (label: string) => Buffer.from(label).toString('base64');
+    const describe = vi.fn(async ({ buffer, caption }: { buffer: Buffer; caption?: string }) =>
+      `desc:${buffer.toString('utf8')}${caption ? `(${caption})` : ''}`);
+
+    const events: StoredChatEvent[] = [
+      msg(1, '1', 'first photo', { thumbnailWebp: thumbBuf('img-1') }),
+      msg(2, '2', '', { thumbnailWebp: thumbBuf('sticker-2'), attachmentType: 'sticker', stickerSetName: 'Cats' }),
+      msg(3, '3', 'third photo', { thumbnailWebp: thumbBuf('img-1') }), // Intentional duplicate of msg 1 bytes to verify slot-indexed downgrading.
+      msg(4, '4', 'fourth photo', { thumbnailWebp: thumbBuf('img-4') }),
+    ];
+
+    const unlimited = await buildContextWithImageBudget(events, {}, {
+      imageBudget: { maxImagesAllowed: undefined, describeImage: describe },
+    });
+    expect(unlimited.segments.flatMap(s => s.content).filter(p => p.type === 'image')).toHaveLength(4);
+    expect(describe).not.toHaveBeenCalled();
+
+    const capped = await buildContextWithImageBudget(events, {}, {
+      imageBudget: { maxImagesAllowed: 2, describeImage: describe },
+    });
+    expect(capped.segments.flatMap(s => s.content).filter(p => p.type === 'image')).toHaveLength(2);
+    const cappedXml = segmentsToXml(capped.segments);
+    expect(cappedXml).toContain('<image type="photo" file-id="1:0">desc:img-1(first photo)</image>');
+    expect(cappedXml).toContain('<sticker type="sticker" pack="Cats" file-id="2:0">desc:sticker-2</sticker>');
+    expect(cappedXml).toContain('<attachment type="photo" file-id="3:0"/>');
+    expect(cappedXml).toContain('<attachment type="photo" file-id="4:0"/>');
+    expect(describe).toHaveBeenCalledTimes(2);
+
+    await expect(buildContextWithImageBudget(events, {}, {
+      imageBudget: { maxImagesAllowed: 1 },
+    })).rejects.toThrow();
+
+    expect(computeImageDowngradeCount(10, 10, 'batch')).toBe(0);
+    expect(computeImageDowngradeCount(11, 10, 'batch')).toBe(6);
+    expect(computeImageDowngradeCount(16, 10, 'batch')).toBe(6);
+    expect(computeImageDowngradeCount(17, 10, 'batch')).toBe(12);
+    expect(computeImageDowngradeCount(2, 1, 'batch')).toBe(1);
+    expect(computeImageDowngradeCount(5, 0, 'batch')).toBe(5);
+    expect(computeImageDowngradeCount(16, 10, 'headroom')).toBe(11);
+  });
+
+  it('integrates ChatProfilePass and UserProfilePass avatars into the unified chronological image budget', async () => {
+    const chatAvatarBuf = Buffer.from('chat-avatar-bytes');
+    const aliceAvatarBuf = Buffer.from('alice-avatar-bytes');
+    const msgPhotoBuf = Buffer.from('msg-photo-bytes');
+    const avatars = new Map<string, ProfileAvatar>([
+      ['chat-p1', { photoId: 'chat-p1', thumbnailWebp: chatAvatarBuf.toString('base64'), width: 320, height: 320 }],
+      ['user-p1', { photoId: 'user-p1', thumbnailWebp: aliceAvatarBuf.toString('base64'), width: 256, height: 256 }],
+    ]);
+    const initialProfile: ChatProfile = { title: 'Lounge', avatarPhotoId: 'chat-p1' };
+    const aliceWithAvatar: ChatUser = { ...alice, avatarPhotoId: 'user-p1' };
+
+    const params = {
+      compactCursorMs: 500,
+      initialChatProfile: {
+        chatId: '-1001',
+        profile: initialProfile,
+        cursorMs: 500,
+        utcOffsetMin: 0,
+      },
+      lookupAvatar: (id: string) => avatars.get(id) ?? null,
+    };
+    const events: StoredChatEvent[] = [
+      msg(1, '10', 'look at this', { sender: aliceWithAvatar, thumbnailWebp: msgPhotoBuf.toString('base64') }),
+    ];
+
+    const describe = vi.fn(async ({ buffer, caption }: { buffer: Buffer; caption?: string }) =>
+      `desc:${buffer.toString('utf8')}${caption ? `(${caption})` : ''}`);
+
+    // Total 3 images in chronological order: chat avatar -> user avatar -> message photo.
+    const withinBudget = await buildContextWithImageBudget(events, params, {
+      imageBudget: { maxImagesAllowed: 3, describeImage: describe },
+    });
+    expect(withinBudget.segments.flatMap(s => s.content).filter(p => p.type === 'image')).toHaveLength(3);
+    expect(describe).not.toHaveBeenCalled();
+
+    // Budget 1 keeps only the newest image (message photo) and downgrades both avatars inline.
+    const capped = await buildContextWithImageBudget(events, params, {
+      imageBudget: { maxImagesAllowed: 1, describeImage: describe },
+    });
+    expect(capped.segments.flatMap(s => s.content).filter(p => p.type === 'image')).toHaveLength(1);
+    expect(describe).toHaveBeenCalledTimes(2);
+    expect(describe).toHaveBeenNthCalledWith(1, { buffer: chatAvatarBuf, caption: 'Chat profile avatar' });
+    expect(describe).toHaveBeenNthCalledWith(2, { buffer: aliceAvatarBuf, caption: 'User profile avatar' });
+    const cappedXml = segmentsToXml(capped.segments);
+    expect(cappedXml).toContain(
+      '<image type="photo" size="320x320" file-id="chat-avatar:-1001:chat-p1">desc:chat-avatar-bytes(Chat profile avatar)</image>',
+    );
+    expect(cappedXml).toContain(
+      '<image type="photo" size="256x256" file-id="user-avatar:u1:user-p1">desc:alice-avatar-bytes(User profile avatar)</image>',
+    );
+    expect(cappedXml).toContain('<attachment type="photo" file-id="10:0"/>');
+    expect(cappedXml).not.toContain('[Image description:');
+
+    // Budget 0 downgrades all 3 images (chat avatar, user avatar, message photo).
+    describe.mockClear();
+    const zeroBudget = await buildContextWithImageBudget(events, params, {
+      imageBudget: { maxImagesAllowed: 0, describeImage: describe },
+    });
+    expect(zeroBudget.segments.flatMap(s => s.content).filter(p => p.type === 'image')).toHaveLength(0);
+    expect(describe).toHaveBeenCalledTimes(3);
+    const zeroXml = segmentsToXml(zeroBudget.segments);
+    expect(zeroXml).toContain('<image type="photo" size="320x320" file-id="chat-avatar:-1001:chat-p1">');
+    expect(zeroXml).toContain('<image type="photo" size="256x256" file-id="user-avatar:u1:user-p1">');
+    expect(zeroXml).toContain('<image type="photo" file-id="10:0">desc:msg-photo-bytes(look at this)</image>');
+  });
+
+  it('falls back to text placeholders for custom ContextPass segments emitting raw image pieces without imageBudget', async () => {
+    const avatarBytes = Buffer.from('alice-avatar-webp');
+    const avatarSegment: ContextSegment = {
+      receivedAtMs: 1000,
+      content: [
+        { type: 'text', text: '<user-profile id="u1"/>' },
+        { type: 'image', data: avatarBytes, mimeType: 'image/webp' },
+      ],
+    };
+    const avatarPass: ContextPass = {
+      name: 'raw-avatar-pass',
+      beforeEvent(stored, state, emit) {
+        if (!emit || stored.event.payload.type !== 'message' || !stored.event.payload.sender) return [];
+        if (state.seenUsers.has(stored.event.payload.sender.id)) return [];
+        return [avatarSegment];
+      },
+    };
+    const describe = vi.fn(async ({ buffer }: { buffer: Buffer; caption?: string }) =>
+      `desc:${buffer.toString('utf8')}`);
+    const events: StoredChatEvent[] = [
+      msg(1, '1', 'photo message', { thumbnailWebp: Buffer.from('msg-photo').toString('base64') }),
+    ];
+
+    const withinBudget = await buildContextWithImageBudget(events, {}, {
+      passes: [avatarPass],
+      imageBudget: { maxImagesAllowed: 2, describeImage: describe },
+    });
+    expect(withinBudget.segments.flatMap(s => s.content).filter(p => p.type === 'image')).toHaveLength(2);
+    expect(describe).not.toHaveBeenCalled();
+
+    const capped = await buildContextWithImageBudget(events, {}, {
+      passes: [avatarPass],
+      imageBudget: { maxImagesAllowed: 1, describeImage: describe },
+    });
+    expect(describe).toHaveBeenCalledTimes(1);
+    expect(describe).toHaveBeenCalledWith({ buffer: avatarBytes });
+    expect(capped.segments[0]!.content).toEqual([
+      { type: 'text', text: '<user-profile id="u1"/>' },
+      { type: 'text', text: '[Image description: desc:alice-avatar-webp]' },
+    ]);
+    expect(capped.segments[1]!.content.filter(p => p.type === 'image')).toHaveLength(1);
+    expect(avatarSegment.content[1]).toEqual({ type: 'image', data: avatarBytes, mimeType: 'image/webp' });
   });
 });
