@@ -1,7 +1,7 @@
 import type { Logger } from '@guiiai/logg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { callLlm } from './index';
+import { callLlm, getLlmProtocol } from './index';
 import { openaiChatProtocol } from './openai-chat';
 import { openaiResponsesProtocol } from './openai-responses';
 import { postJson } from '../http';
@@ -688,5 +688,55 @@ describe('postJson HTTP transport', () => {
     const assertion = expect(pending).rejects.toThrow('Chat Completions API request timed out after 5s');
     await vi.advanceTimersByTimeAsync(5000);
     await assertion;
+  });
+});
+
+describe('formatEntriesAsText across all protocols', () => {
+  it('renders plain text, image placeholders, tool calls/results, skips reasoning, and truncates long payloads', () => {
+    const anthropic = getLlmProtocol('anthropic-messages');
+    expect(anthropic.formatEntriesAsText([{
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'secret' },
+        { type: 'text', text: 'checking logs' },
+        { type: 'tool_use', id: 'tu_1', name: 'bash', input: { command: 'ls' } },
+      ],
+    }])).toBe('assistant: checking logs\n[tool_call bash({"command":"ls"})]');
+    expect(anthropic.formatEntriesAsText([{
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'tu_1', content: [{ type: 'text', text: 'ok' }, { type: 'image', source: {} }] },
+      ],
+    }])).toBe('user: [tool_result tu_1]: ok\n[image]');
+    expect(anthropic.formatEntriesAsText([{
+      role: 'assistant',
+      content: [{ type: 'redacted_thinking', data: 'opaque' }],
+    }])).toBe('');
+
+    const chat = getLlmProtocol('openai-chat');
+    expect(chat.formatEntriesAsText([{
+      role: 'assistant',
+      content: null,
+      tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'bash', arguments: '{"command":"pwd"}' } }],
+    }])).toBe('assistant: [tool_call bash({"command":"pwd"})]');
+    expect(chat.formatEntriesAsText([{
+      role: 'tool',
+      tool_call_id: 'tc_1',
+      content: 'a'.repeat(40),
+    }], { maxEntryChars: 20 })).toContain('[truncated 20 chars]');
+
+    const responses = getLlmProtocol('responses');
+    expect(responses.formatEntriesAsText([{ type: 'reasoning', summary: [] }])).toBe('');
+    expect(responses.formatEntriesAsText([{
+      type: 'function_call',
+      call_id: 'fc_1',
+      name: 'bash',
+      arguments: '{"command":"id"}',
+    }])).toBe('assistant: [tool_call bash({"command":"id"})]');
+    expect(responses.formatEntriesAsText([{
+      type: 'function_call_output',
+      call_id: 'fc_1',
+      output: [{ type: 'input_text', text: 'uid=0' }, { type: 'input_image', image_url: 'data:...' }],
+    }])).toBe('tool(fc_1): uid=0\n[image]');
   });
 });

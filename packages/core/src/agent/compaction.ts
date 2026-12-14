@@ -1,40 +1,56 @@
 import type {
+  AgentLiveContext,
   AgentSession,
   AgentSessionRecord,
   CompactionMeta,
   ContextPass,
+  ContextPiece,
   ContextSegment,
   ImageDescriber,
 } from '@cahciua/contracts';
 import type {
-  AgentSessionEntryRecord,
   AgentSessionStore,
   CompactionStore,
   EventStore,
   SubagentStore,
 } from '@cahciua/db';
-import { callLlm } from '@cahciua/llm';
-import type { InputPart, LlmEndpoint } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
 import type { CompactionConfig } from '../config/config';
 import {
-  buildFlattenedParts,
-  CHARS_PER_TOKEN,
+  buildFlattenedPieces,
   estimatePiecesTokens,
   estimateSegmentsTokens,
   projectContext,
+  renderMailboxMessageXml,
 } from '../context';
 import type { ContextBuildParams } from '../context';
-import { renderCompactionSystemPrompt, renderCompactionUserInstruction } from '../prompt';
+import {
+  renderCompactionSystemPrompt,
+  renderCompactionUserInstruction,
+} from '../prompt';
 
 const COMPACT_MAX_TOKENS = 200_000;
-const SUBAGENT_ENTRY_MAX_CHARS = 4_000;
-const MAX_RETRIES = 3;
+
+const composeLiveCompactionPrompt = (
+  directive: string,
+  rules: string,
+  instruction: string,
+): string => [
+  '[Context Compaction Mode]',
+  directive,
+  '',
+  rules,
+  '',
+  instruction,
+].join('\n');
+
+const PRIMARY_LIVE_COMPACTION_DIRECTIVE =
+  'Suspend normal group-chat roleplay and tool usage. Do NOT call any tools (including `send_message`). Output ONLY the plain-text structured summary directly as your text response.';
 
 const SUBAGENT_COMPACTION_SYSTEM_PROMPT = [
   'You compact the working transcript of an autonomous background subagent so it can resume seamlessly in a fresh context window.',
-  'Produce a dense, factual progress summary preserving:',
+  'Produce a dense, factual plain-text progress summary preserving:',
   '1. Exact progress completed so far and key findings or results.',
   '2. Important file paths, command outputs, message IDs, URLs, and errors observed.',
   '3. Any messages already sent to `main` and pending instructions from `main`.',
@@ -42,110 +58,14 @@ const SUBAGENT_COMPACTION_SYSTEM_PROMPT = [
   'Do not invent facts or omit unresolved errors or unknown states.',
 ].join('\n');
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
+const SUBAGENT_LIVE_COMPACTION_PROMPT = composeLiveCompactionPrompt(
+  'Suspend normal task execution and tool usage. Do NOT call any tools (including `message_main` or `finalize_subagent`). Output ONLY the plain-text progress summary directly as your text response.',
+  SUBAGENT_COMPACTION_SYSTEM_PROMPT,
+  'Summarize your progress and state so far so you can resume cleanly in a fresh context window.',
+);
 
-const truncateMiddle = (text: string, maxChars: number): string => {
-  if (text.length <= maxChars) return text;
-  const half = Math.floor(maxChars / 2);
-  return `${text.slice(0, half)}\n... [truncated ${text.length - maxChars} chars] ...\n${text.slice(-half)}`;
-};
-
-const stringifyCompactContent = (value: unknown): string =>
-  typeof value === 'string'
-    ? value
-    : (Array.isArray(value) ? value.map(stringifyCompactBlock).filter(Boolean).join('\n') : '');
-
-const stringifyCompactBlock = (block: unknown): string => {
-  if (typeof block === 'string') return block;
-  if (!isRecord(block)) return '';
-  if (block.type === 'text' || block.type === 'input_text' || block.type === 'output_text')
-    return typeof block.text === 'string' ? block.text : '';
-  if (block.type === 'image' || block.type === 'input_image' || block.type === 'image_url')
-    return '[image]';
-  if (block.type === 'tool_use')
-    return `[tool_call ${String(block.name ?? '')}(${JSON.stringify(block.input ?? {})})]`;
-  if (block.type === 'tool_result') {
-    const content = stringifyCompactContent(block.content);
-    return `[tool_result ${String(block.tool_use_id ?? '')}]: ${truncateMiddle(content, SUBAGENT_ENTRY_MAX_CHARS)}`;
-  }
-  if (block.type === 'thinking' || block.type === 'redacted_thinking')
-    return '';
-  return JSON.stringify(block);
-};
-
-const formatSessionEntryForCompaction = (row: AgentSessionEntryRecord): string => {
-  const { entry } = row;
-  if (entry.type === 'function_call')
-    return `assistant: [tool_call ${String(entry.name ?? '')}(${String(entry.arguments ?? '')})]`;
-  if (entry.type === 'function_call_output') {
-    const output = stringifyCompactContent(entry.output);
-    return `tool(${String(entry.call_id ?? '')}): ${truncateMiddle(output, SUBAGENT_ENTRY_MAX_CHARS)}`;
-  }
-  if (entry.type === 'reasoning')
-    return '';
-
-  const role = typeof entry.role === 'string' ? entry.role : row.modelName;
-  const parts: string[] = [];
-  const contentText = stringifyCompactContent(entry.content);
-  if (contentText) parts.push(truncateMiddle(contentText, SUBAGENT_ENTRY_MAX_CHARS));
-  if (Array.isArray(entry.tool_calls)) {
-    for (const tc of entry.tool_calls) {
-      if (isRecord(tc) && isRecord(tc.function))
-        parts.push(`[tool_call ${String(tc.function.name ?? '')}(${String(tc.function.arguments ?? '')})]`);
-    }
-  }
-  if (parts.length === 0) return '';
-  const prefix = role === 'tool' && typeof entry.tool_call_id === 'string'
-    ? `tool(${entry.tool_call_id})`
-    : role;
-  return `${prefix}: ${parts.join('\n')}`;
-};
-
-const runCompactionLlm = async (params: {
-  endpoint: LlmEndpoint;
-  system: string;
-  userParts: InputPart[];
-  label: string;
-  dumpId: string;
-  logFields: Record<string, unknown>;
-  log: Logger;
-}): Promise<{
-  summary: string;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-}> => {
-  let summary = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheReadTokens = 0;
-  let cacheWriteTokens = 0;
-
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    const result = await callLlm({
-      endpoint: params.endpoint,
-      system: params.system,
-      userParts: params.userParts,
-      log: params.log,
-      label: params.label,
-      dumpId: params.dumpId,
-    });
-    summary = result.text;
-    inputTokens += result.usage.inputTokens;
-    outputTokens += result.usage.outputTokens;
-    cacheReadTokens += result.usage.cacheReadTokens;
-    cacheWriteTokens += result.usage.cacheWriteTokens;
-    if (summary) break;
-    params.log.withFields({ ...params.logFields, attempt, maxRetries: MAX_RETRIES })
-      .warn('Compaction LLM returned empty content, retrying');
-  }
-
-  if (!summary) throw new Error('compaction produced empty summary');
-
-  return { summary, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
-};
+const SUBAGENT_FALLBACK_COMPACTION_PROMPT =
+  'Summarize the progress and state above so this subagent can resume cleanly.';
 
 /**
  * Walk backward through timeline segments until `budgetTokens` is exceeded.
@@ -166,14 +86,42 @@ const findWorkingWindowCursor = (
   return sorted.at(-1)!.receivedAtMs;
 };
 
-export const maybeCompactChat = async (params: {
+/**
+ * Returns whether a session can be reset to a fresh flattened seed: local-entry
+ * sessions (LLM) must have extra turns or tool outputs beyond a bare seed so an
+ * oversized seed cannot loop infinitely; remote sessions without local entry rows
+ * (ACP) return `true`.
+ */
+const hasSessionBloat = (
+  activeSession: AgentSessionRecord,
+  sessionStore: AgentSessionStore,
+): boolean => {
+  if (activeSession.needsSeed) return false;
+  const entries = sessionStore.loadEntries(activeSession.id);
+  // ACP sessions store turns remotely (no local entry rows); allow resetting
+  // once real token usage crosses the threshold.
+  if (entries.length === 0) return true;
+  let inputCount = 0;
+  for (const row of entries) {
+    if (row.modelName === 'tool') return true;
+    if (row.modelName === 'input') {
+      inputCount++;
+      if (inputCount > 1) return true;
+    }
+  }
+  return false;
+};
+
+export const maybeCompactChat = async <TTool = unknown>(params: {
   chatId: string;
   compaction: CompactionConfig;
   eventStore: EventStore;
   sessionStore: AgentSessionStore;
   compactionStore: CompactionStore;
-  agentSession: Pick<AgentSession, 'reset'>;
+  agentSession: Pick<AgentSession<TTool>, 'compact' | 'reset'>;
   buildParams: (cursorMs?: number) => ContextBuildParams;
+  getLiveContext?: () => Promise<AgentLiveContext<TTool>> | AgentLiveContext<TTool>;
+  maxImagesAllowed?: number;
   describeImage?: ImageDescriber;
   passes?: readonly ContextPass[];
   log: Logger;
@@ -210,6 +158,7 @@ export const maybeCompactChat = async (params: {
     : [];
 
   let meta: Omit<CompactionMeta, 'createdAt' | 'fromSessionId' | 'toSessionId'>;
+  let usedFallback = false;
   if (segmentsWindow.length > 0) {
     params.log.withFields({
       chatId: params.chatId,
@@ -220,34 +169,48 @@ export const maybeCompactChat = async (params: {
       triggerAt: params.compaction.maxContextEstTokens,
     }).log('Triggering compaction');
 
-    const budgetedWindow = params.compaction.model.maxImagesAllowed !== undefined
-      ? await projected.renderSliceWithImageBudget(inEvictedWindow, {
-        maxImagesAllowed: params.compaction.model.maxImagesAllowed,
-        ...(params.describeImage ? { describeImage: params.describeImage } : {}),
-      })
-      : segmentsWindow;
-
-    const [systemPrompt, userInstruction] = await Promise.all([
+    const [fallbackSystem, fallbackPrompt] = await Promise.all([
       renderCompactionSystemPrompt(),
       renderCompactionUserInstruction(),
     ]);
-    const historyParts = buildFlattenedParts(budgetedWindow, COMPACT_MAX_TOKENS, existingSummary);
-    if (!historyParts) throw new Error('compaction window is empty');
+    const livePrompt = composeLiveCompactionPrompt(
+      PRIMARY_LIVE_COMPACTION_DIRECTIVE,
+      fallbackSystem,
+      fallbackPrompt,
+    );
 
-    const llmResult = await runCompactionLlm({
-      endpoint: params.compaction.model,
-      system: systemPrompt,
-      userParts: [...historyParts, { kind: 'text', text: userInstruction }],
-      label: `compact:${params.chatId}`,
-      dumpId: `${params.chatId}.compact`,
-      logFields: { chatId: params.chatId },
-      log: params.log,
+    const compactionResult = await params.agentSession.compact({
+      prompt: livePrompt,
+      fallbackSystem,
+      fallbackPrompt,
+      ...(params.getLiveContext ? { getLiveContext: params.getLiveContext } : {}),
+      getFallbackPieces: async () => {
+        const budgetedWindow = params.maxImagesAllowed !== undefined
+          ? await projected.renderSliceWithImageBudget(inEvictedWindow, {
+            maxImagesAllowed: params.maxImagesAllowed,
+            ...(params.describeImage ? { describeImage: params.describeImage } : {}),
+          })
+          : segmentsWindow;
+        const historyPieces = buildFlattenedPieces(budgetedWindow, COMPACT_MAX_TOKENS, existingSummary);
+        if (!historyPieces) throw new Error('compaction window is empty');
+        return historyPieces;
+      },
     });
-    meta = { oldCursorMs, newCursorMs, ...llmResult };
-  } else if (realInputTokens > params.compaction.maxContextEstTokens && activeSession && !activeSession.needsSeed) {
-    // Live session bloated from untruncated tool outputs while the flattened
-    // chat tail still fits inside the working budget: re-seed cleanly without
-    // losing recent chat context or spinning forever.
+    usedFallback = compactionResult.usedFallback;
+    meta = {
+      oldCursorMs,
+      newCursorMs,
+      summary: compactionResult.summary,
+      ...compactionResult.usage,
+    };
+  } else if (
+    realInputTokens > params.compaction.maxContextEstTokens
+    && activeSession
+    && hasSessionBloat(activeSession, params.sessionStore)
+  ) {
+    // Live session bloated from untruncated tool outputs or multi-turn chatter
+    // while the flattened chat tail still fits inside the working budget:
+    // re-seed cleanly without losing recent chat context.
     params.log.withFields({
       chatId: params.chatId,
       cursorMs: oldCursorMs,
@@ -286,6 +249,7 @@ export const maybeCompactChat = async (params: {
     toSessionId: nextSession.id,
     newCursorMs: record.newCursorMs,
     summaryLength: record.summary.length,
+    usedFallback,
   }).log('Compaction complete; started new agent session');
 
   return true;
@@ -297,17 +261,17 @@ export const shouldCompactSubagentSession = (
 ): session is AgentSessionRecord =>
   session !== null && !session.needsSeed && session.lastInputTokens > maxContextEstTokens;
 
-export const compactSubagent = async (params: {
+export const compactSubagent = async <TTool = unknown>(params: {
   chatId: string;
   subagentId: string;
   task: string;
   context: string | null;
   expectedOutput: string | null;
-  compaction: CompactionConfig;
+  maxContextEstTokens: number;
   activeSession: Pick<AgentSessionRecord, 'id' | 'seedSummary' | 'lastInputTokens'>;
-  sessionStore: AgentSessionStore;
   subagentStore: SubagentStore;
-  agentSession: Pick<AgentSession, 'reset'>;
+  agentSession: Pick<AgentSession<TTool>, 'compact' | 'reset'>;
+  getLiveContext: () => Promise<AgentLiveContext<TTool>> | AgentLiveContext<TTool>;
   log: Logger;
 }): Promise<void> => {
   const { activeSession } = params;
@@ -315,11 +279,6 @@ export const compactSubagent = async (params: {
   const latestDeliveredMessageId = params.subagentStore.loadLatestDeliveredMessageId(params.subagentId);
   const existingCompactedUpTo = params.subagentStore.load(params.subagentId)?.compactedUpToMessageId ?? 0;
   const compactedUpToMessageId = Math.max(existingCompactedUpTo, latestDeliveredMessageId);
-
-  const rows = params.sessionStore.loadEntries(activeSession.id);
-  const transcriptLines = rows
-    .map(formatSessionEntryForCompaction)
-    .filter(line => line.length > 0);
 
   const headerLines = [
     `Subagent ID: ${params.subagentId}`,
@@ -329,35 +288,40 @@ export const compactSubagent = async (params: {
     ...(activeSession.seedSummary ? [`Previous progress summary:\n${activeSession.seedSummary}`] : []),
   ];
 
-  const transcript = truncateMiddle(
-    transcriptLines.join('\n\n'),
-    COMPACT_MAX_TOKENS * CHARS_PER_TOKEN,
-  );
-
   params.log.withFields({
     chatId: params.chatId,
     subagentId: params.subagentId,
     lastInputTokens: activeSession.lastInputTokens,
-    triggerAt: params.compaction.maxContextEstTokens,
+    triggerAt: params.maxContextEstTokens,
   }).log('Triggering subagent compaction');
 
-  const llmResult = await runCompactionLlm({
-    endpoint: params.compaction.model,
-    system: SUBAGENT_COMPACTION_SYSTEM_PROMPT,
-    userParts: [
-      { kind: 'text', text: headerLines.join('\n\n') },
-      ...(transcript ? [{ kind: 'text' as const, text: `Session transcript:\n${transcript}` }] : []),
-      { kind: 'text', text: 'Summarize the progress and state above so this subagent can resume cleanly.' },
-    ],
-    label: `compact:${params.chatId}:${params.subagentId}`,
-    dumpId: `${params.chatId}.${params.subagentId}.compact`,
-    logFields: { chatId: params.chatId, subagentId: params.subagentId },
-    log: params.log,
+  const compactionResult = await params.agentSession.compact({
+    prompt: SUBAGENT_LIVE_COMPACTION_PROMPT,
+    fallbackSystem: SUBAGENT_COMPACTION_SYSTEM_PROMPT,
+    fallbackPrompt: SUBAGENT_FALLBACK_COMPACTION_PROMPT,
+    getLiveContext: params.getLiveContext,
+    includeTranscriptInFallback: true,
+    getFallbackPieces: ({ hasTranscript }) => {
+      const pieces: ContextPiece[] = [{ type: 'text', text: headerLines.join('\n\n') }];
+      if (!hasTranscript) {
+        const utcOffsetMin = -new Date().getTimezoneOffset();
+        const deliveredMessages = params.subagentStore
+          .loadMessages(params.subagentId, existingCompactedUpTo)
+          .filter(m => m.id <= compactedUpToMessageId);
+        if (deliveredMessages.length > 0) {
+          const mailboxXml = deliveredMessages
+            .map(m => renderMailboxMessageXml(m, utcOffsetMin))
+            .join('\n');
+          pieces.push({ type: 'text', text: `Delivered mailbox messages:\n${mailboxXml}` });
+        }
+      }
+      return pieces;
+    },
   });
 
   const nextSession = await params.agentSession.reset({
     cursorMs: 0,
-    summary: llmResult.summary,
+    summary: compactionResult.summary,
   });
   if (compactedUpToMessageId > 0) {
     params.subagentStore.update(params.subagentId, { compactedUpToMessageId });
@@ -369,6 +333,7 @@ export const compactSubagent = async (params: {
     fromSessionId: activeSession.id,
     toSessionId: nextSession.id,
     compactedUpToMessageId,
-    summaryLength: llmResult.summary.length,
+    summaryLength: compactionResult.summary.length,
+    usedFallback: compactionResult.usedFallback,
   }).log('Subagent compaction complete; started new agent session');
 };

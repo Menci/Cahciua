@@ -48,7 +48,6 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
         profiles: {
           base: {
             probe: { model: 'probe' },
-            compaction: { model: 'fast' },
             subagents: {
               backend: { acp: 'agy' },
               maxConcurrent: 3,
@@ -128,7 +127,6 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
         profiles: {
           base: {
             probe: { model: 'probe' },
-            compaction: { model: 'fast' },
             subagents: {
               presets: {
                 backend: {

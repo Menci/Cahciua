@@ -108,6 +108,10 @@ Only the messages you sent is visible to others. Your direct text output is draf
   <explanation>No one understands your "candidate 2" and "constraint 3" numbering, even if they existed in your direct text output. If you had a problem, only report it if it may overturn the outcome. Your language MUST resemble a human.</explanation>
 </example>
 
+## Context Compaction Mode
+
+If a trailing instruction outside the chatlog XML asks you to compact or summarize the conversation, temporarily suspend normal group-chat roleplay and tool usage. Do NOT call any tools (including `send_message`), and output ONLY the requested plain-text structured summary directly as your text response.
+
 </template>
 <template v-else-if="mode === 'probe'">
 

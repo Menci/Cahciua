@@ -20,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAcpAgentSession } from './acp-session';
 import { createSubagentManager } from './subagent-manager';
 import { createBackgroundCommandManager, parseSubagentOwnerKey } from '../background-task';
-import type { CompactionConfig, ResolvedSubagentsConfig } from '../config/config';
+import type { ResolvedSubagentsConfig } from '../config/config';
 import type { CahciuaTool } from '../tools';
 import { createBashTool } from '../tools/bash';
 import { createTool } from '../tools/create-tool';
@@ -38,12 +38,6 @@ const makeLlmEndpoint = (model = 'sub-model'): LlmEndpoint => ({
   apiKey: 'key',
   model,
   apiFormat: 'anthropic-messages',
-});
-
-const makeCompaction = (maxContextEstTokens = 50_000): CompactionConfig => ({
-  model: makeLlmEndpoint('compact-model'),
-  maxContextEstTokens,
-  workingWindowEstTokens: 8_000,
 });
 
 const makeAcpEndpoint = (name = 'agy'): AcpEndpoint => ({
@@ -140,7 +134,7 @@ describe('createSubagentManager', () => {
       const manager1 = createSubagentManager({
         chatId,
         config,
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models,
         createInternalTools: () => mixedTools,
         subagentStore,
@@ -202,7 +196,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 1,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models,
         createInternalTools: () => mixedTools,
         subagentStore,
@@ -290,7 +284,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 2,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models,
         createInternalTools: () => [],
         subagentStore,
@@ -335,7 +329,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 1,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models,
         createInternalTools: () => [],
         subagentStore,
@@ -411,7 +405,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 2,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models: new Map([['default', defaultModel]]),
         createInternalTools: () => [makeDummyTool('bash')],
         subagentStore,
@@ -461,7 +455,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 2,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models: new Map([['default', defaultModel]]),
         createInternalTools: () => [],
         subagentStore,
@@ -474,22 +468,27 @@ describe('createSubagentManager', () => {
     }
   });
 
-  it('compacts LLM subagent context mid-turn when inputTokens exceed compaction threshold and resumes with seedSummary', async () => {
+  it('compacts LLM subagent context mid-turn via cache-friendly live prefix when inputTokens exceed threshold and resumes with seedSummary', async () => {
     const db = createDatabase(':memory:', logger);
     try {
       runMigrations(db, logger);
       const chatId = '-1004';
       const subagentStore = createSubagentStore(db, chatId);
       const subModel = makeLlmEndpoint('sub-m');
-      const compactModel = makeLlmEndpoint('compact-m');
 
+      let firstTurnSystem = '';
+      let firstTurnTools: string[] = [];
+      let compactionCallSystem = '';
+      let compactionCallTools: string[] = [];
       let compactionPrompt = '';
       let postCompactionEntries = '';
       let postFollowUpEntries = '';
       let subCalls = 0;
 
       anthropicCall.mockImplementation(async params => {
-        if (params.endpoint.model === 'compact-m') {
+        if (params.label.includes(':live')) {
+          compactionCallSystem = params.system;
+          compactionCallTools = params.tools?.map(t => t.name) ?? [];
           compactionPrompt = JSON.stringify(params.entries);
           return {
             entries: [{ role: 'assistant', content: [{ type: 'text', text: 'Progress: step 1 ran bash and found marker-xyz.' }] }],
@@ -501,6 +500,8 @@ describe('createSubagentManager', () => {
         }
         subCalls++;
         if (subCalls === 1) {
+          firstTurnSystem = params.system;
+          firstTurnTools = params.tools?.map(t => t.name) ?? [];
           return toolUseResult('b1', 'bash', {}, {
             inputTokens: 500,
             outputTokens: 20,
@@ -524,11 +525,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 2,
           presets: new Map(),
         },
-        compaction: {
-          model: compactModel,
-          maxContextEstTokens: 200,
-          workingWindowEstTokens: 50,
-        },
+        maxContextEstTokens: 200,
         models: new Map([['sub-m', subModel]]),
         createInternalTools: () => [makeDummyTool('bash', 'found marker-xyz in logs')],
         subagentStore,
@@ -547,6 +544,8 @@ describe('createSubagentManager', () => {
 
       const initialMessageId = subagentStore.loadMessages('sa-1')[0]!.id;
       expect(subagentStore.load('sa-1')?.compactedUpToMessageId).toBe(initialMessageId);
+      expect(compactionCallSystem).toBe(firstTurnSystem);
+      expect(compactionCallTools).toEqual(firstTurnTools);
       expect(compactionPrompt).toContain('Analyze huge build output');
       expect(compactionPrompt).toContain('found marker-xyz in logs');
       // Post-compaction seed uses summary cleanly with 0 new inbox messages and does NOT re-inject compacted message #1.
@@ -566,6 +565,140 @@ describe('createSubagentManager', () => {
         fromAgentId: 'sa-1',
         messageType: 'result',
         content: 'Finished after compaction',
+        final: true,
+      });
+
+      await manager.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('compacts ACP subagent context via live ACP session when inputTokens exceed threshold and resumes with seedSummary', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1004b';
+      const subagentStore = createSubagentStore(db, chatId);
+      const mcpServer = createLoopbackMcpServer({ logger });
+      mcpServers.push(mcpServer);
+      const endpoint = makeAcpEndpoint('agy');
+
+      let nextSid = 1;
+      const mcpUrls = new Map<string, string>();
+      const closed: string[] = [];
+      let postCompactionSeedText = '';
+      let sa1Call = 0;
+
+      const callMcp = async (url: string, name: string, args: Record<string, unknown>) => {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+        });
+        expect(res.ok).toBe(true);
+        return await res.json();
+      };
+
+      const client: AcpClient = {
+        provider: createAgyProvider(),
+        endpoint,
+        ensureWorkspace: async () => endpoint.workspaceDir,
+        ensureStarted: async () => { throw new Error('unused'); },
+        createSession: async p => {
+          const sid = `acp-${nextSid++}`;
+          if (p.mcpServers[0]) mcpUrls.set(sid, p.mcpServers[0].url);
+          return sid;
+        },
+        resumeSession: async (sid, p) => {
+          if (p.mcpServers[0]) mcpUrls.set(sid, p.mcpServers[0].url);
+        },
+        closeSession: async sid => { closed.push(sid); },
+        setConfigOption: async () => {},
+        cancelSession: () => {},
+        runTurn: async (sid, blocks) => {
+          const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('\n');
+          if (sid === 'acp-1') {
+            sa1Call++;
+            if (sa1Call === 1) {
+              await callMcp(mcpUrls.get(sid)!, 'message_main', { type: 'question', message: 'Need approval?' });
+              return {
+                stopReason: 'end_turn',
+                text: '',
+                thoughts: '',
+                usage: { inputTokens: 500, outputTokens: 20, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 520 },
+              };
+            }
+            return {
+              stopReason: 'end_turn',
+              text: 'ACP progress summary: asked main for approval.',
+              thoughts: '',
+              usage: { inputTokens: 520, outputTokens: 30, cachedReadTokens: 480, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 1030 },
+            };
+          }
+          expect(sid).toBe('acp-2');
+          postCompactionSeedText = text;
+          await callMcp(mcpUrls.get(sid)!, 'finalize_subagent', { message: 'ACP done after compaction' });
+          return {
+            stopReason: 'end_turn',
+            text: '',
+            thoughts: '',
+            usage: { inputTokens: 80, outputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 90 },
+          };
+        },
+        steerTurn: () => false,
+        touchTurnActivity: () => {},
+        dispose: async () => {},
+      };
+
+      const acpPool: AcpClientPool = {
+        getClient: () => client,
+        disposeAll: async () => {},
+      };
+
+      const emitted: ChatEvent<AgentMessagePayload>[] = [];
+      const manager = createSubagentManager({
+        chatId,
+        config: {
+          backend: { kind: 'acp', acp: endpoint },
+          maxConcurrent: 2,
+          presets: new Map(),
+        },
+        maxContextEstTokens: 200,
+        models: new Map(),
+        acp: { endpoints: new Map([['agy', endpoint]]), acpPool, mcpServer },
+        createInternalTools: () => [makeDummyTool('bash', 'ok')],
+        subagentStore,
+        createSessionStore: role => createAgentSessionStore(db, chatId, role),
+        onAgentMessageEvent: event => { emitted.push(event); },
+        logger,
+      });
+      manager.start();
+
+      expect(manager.startSubagent({
+        task: 'Large ACP investigation',
+      })).toMatchObject({ ok: true, subagentId: 'sa-1' });
+
+      await waitUntil(() => subagentStore.load('sa-1')?.status === 'idle' && manager.getLoadedRuntimeIdsForTesting().length === 0);
+
+      const initialMessageId = subagentStore.loadMessages('sa-1')[0]!.id;
+      expect(subagentStore.load('sa-1')?.compactedUpToMessageId).toBe(initialMessageId);
+      expect(closed).toContain('acp-1');
+
+      expect(await manager.messageSubagent({
+        subagentId: 'sa-1',
+        type: 'instruction',
+        message: 'Approved, finish up',
+      })).toEqual({ ok: true, subagentId: 'sa-1', status: 'running' });
+
+      await waitUntil(() => subagentStore.load('sa-1')?.status === 'finalized');
+      expect(postCompactionSeedText).toContain('ACP progress summary: asked main for approval.');
+      expect(postCompactionSeedText).toContain('Approved, finish up');
+      expect(postCompactionSeedText).not.toContain('Large ACP investigation');
+      expect(emitted.at(-1)?.payload).toMatchObject({
+        fromAgentId: 'sa-1',
+        messageType: 'result',
+        content: 'ACP done after compaction',
         final: true,
       });
 
@@ -665,7 +798,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 2,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models: new Map(),
         acp: { endpoints: new Map([['agy', endpoint]]), acpPool, mcpServer },
         createInternalTools: () => [makeDummyTool('bash', 'acp-bash-ok')],
@@ -805,7 +938,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 1,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models,
         createInternalTools: () => [],
         subagentStore,
@@ -871,7 +1004,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 2,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models,
         retryDelaysMs: [5, 10],
         createInternalTools: () => [],
@@ -945,7 +1078,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 2,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models,
         retryDelaysMs: [60_000],
         createInternalTools: () => [],
@@ -1018,7 +1151,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 2,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models,
         createInternalTools: ownerKey => [
           createBashTool({
@@ -1236,7 +1369,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 2,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models: new Map(),
         retryDelaysMs: [5],
         acp: { endpoints: new Map([['agy', endpoint]]), acpPool, mcpServer: guardedMcpServer },
@@ -1310,7 +1443,7 @@ describe('createSubagentManager', () => {
           maxConcurrent: 1,
           presets: new Map(),
         },
-        compaction: makeCompaction(),
+        maxContextEstTokens: 50_000,
         models: new Map(),
         acp: { endpoints: new Map([['agy', endpoint]]), acpPool, mcpServer: guardedMcpServer },
         createInternalTools: () => [],

@@ -62,4 +62,21 @@ describe('createAgyProvider session isolation', () => {
     expect(spec.args.filter(a => a.startsWith('--gemini-dir'))).toEqual(['--gemini-dir=/custom/dir']);
     expect(spec.args.filter(a => a === '--app-data-dir')).toHaveLength(1);
   });
+
+  it('omits MCP tool guide from buildSessionMeta when tools is empty', () => {
+    const provider = createAgyProvider();
+    const meta = provider.buildSessionMeta('Compact only.', [], 'cahciua') as {
+      antigravity: { systemPrompt: { append: string } };
+    };
+    expect(meta.antigravity.systemPrompt.append).toBe('Compact only.');
+
+    const withTool = provider.buildSessionMeta('Normal mode.', [{
+      name: 'bash',
+      description: 'run shell',
+      parameters: { type: 'object', properties: {} },
+    }], 'cahciua') as {
+      antigravity: { systemPrompt: { append: string } };
+    };
+    expect(withTool.antigravity.systemPrompt.append).toContain('`bash`');
+  });
 });

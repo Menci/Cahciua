@@ -290,7 +290,7 @@ export const startApp = async (): Promise<void> => {
         ? createSubagentManager({
             chatId,
             config: chatConfig.subagents,
-            compaction: chatConfig.compaction,
+            maxContextEstTokens: chatConfig.compaction.maxContextEstTokens,
             models: config.models,
             acp: { endpoints: config.acp, ...acpResources },
             ...(describeImage ? { describeImage } : {}),

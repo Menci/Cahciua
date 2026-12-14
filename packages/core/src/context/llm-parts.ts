@@ -1,15 +1,12 @@
 import type { ContextPiece, ContextSegment } from '@cahciua/contracts';
 import type { InputPart } from '@cahciua/llm';
 
-import { CHARS_PER_TOKEN, IMAGE_TOKENS } from './format';
+import { buildFlattenedPieces } from './format';
 
 export const pieceToInputPart = (piece: ContextPiece): InputPart =>
   piece.type === 'text'
     ? { kind: 'text', text: piece.text }
     : { kind: 'image', data: piece.data, mimeType: piece.mimeType, detail: 'low' };
-
-const partTokens = (part: InputPart): number =>
-  part.kind === 'image' ? IMAGE_TOKENS : Math.ceil(part.text.length / CHARS_PER_TOKEN);
 
 /**
  * Flattens context segments into a single InputPart array with one part per
@@ -20,17 +17,6 @@ export const buildFlattenedParts = (
   maxTokens: number,
   summary?: string,
 ): InputPart[] | null => {
-  const kept = segments.flatMap(seg => seg.content.map(pieceToInputPart));
-  if (kept.length === 0 && !summary) return null;
-
-  const summaryPart: InputPart | undefined = summary
-    ? { kind: 'text', text: `[Conversation summary]\n${summary}` }
-    : undefined;
-
-  let total = (summaryPart ? partTokens(summaryPart) : 0)
-    + kept.reduce((acc, p) => acc + partTokens(p), 0);
-  while (total > maxTokens && kept.length > 1)
-    total -= partTokens(kept.shift()!);
-
-  return summaryPart ? [summaryPart, ...kept] : kept;
+  const pieces = buildFlattenedPieces(segments, maxTokens, summary);
+  return pieces ? pieces.map(pieceToInputPart) : null;
 };

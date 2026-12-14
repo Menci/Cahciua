@@ -39,8 +39,8 @@ models:
       # How a forced tool call is requested: none | anyToolOnly | full.
       # forceToolChoiceSupport: full
 
-# Optional ACP backends (supported for primary and subagents; probe, compaction,
-# and media description always use LLM endpoints from `models`).
+# Optional ACP backends (supported for primary and subagents; probe and media
+# description always use LLM endpoints from `models`).
 # acp:
 #   agy:
 #     provider: "agy"
@@ -107,13 +107,11 @@ chats:
       compaction:
         maxContextEstTokens: 200000
         workingWindowEstTokens: 8000
-        # Required when primary uses `acp`.
-        # model: "primary"
 
       # Fallback vision model used lazily when images exceed a referenced
       # endpoint's `maxImagesAllowed` (including `0`) or when `read_old_messages`
       # renders images. Required whenever an endpoint referenced by `primary`,
-      # `probe`, `compaction`, or `subagents` sets `maxImagesAllowed`.
+      # `probe`, or `subagents` sets `maxImagesAllowed`.
       imageToText:
         model: "primary"
         maxConcurrency: 3

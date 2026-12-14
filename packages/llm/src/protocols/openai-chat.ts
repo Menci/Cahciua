@@ -1,3 +1,4 @@
+import { extractContentBlocksText, formatEntryList, truncateMiddle } from '../entry-format';
 import { postJson } from '../http';
 import { resolveForcing } from '../tool-choice';
 import type {
@@ -140,6 +141,27 @@ const normalizeChatEntries = (entries: NativeEntry[]): NativeEntry[] => {
   return out;
 };
 
+const CHAT_TEXT_BLOCK_TYPES = new Set(['text']);
+const CHAT_IMAGE_BLOCK_TYPES = new Set(['image_url']);
+
+const formatChatEntry = (entry: NativeEntry, maxChars: number): string => {
+  const role = typeof entry.role === 'string' ? entry.role : 'entry';
+  const parts: string[] = [];
+  const text = extractContentBlocksText(entry.content, CHAT_TEXT_BLOCK_TYPES, CHAT_IMAGE_BLOCK_TYPES);
+  if (text) parts.push(truncateMiddle(text, maxChars));
+  if (Array.isArray(entry.tool_calls)) {
+    for (const tc of entry.tool_calls) {
+      if (isRecord(tc) && isRecord(tc.function))
+        parts.push(`[tool_call ${String(tc.function.name ?? '')}(${String(tc.function.arguments ?? '')})]`);
+    }
+  }
+  if (parts.length === 0) return '';
+  const prefix = role === 'tool' && typeof entry.tool_call_id === 'string'
+    ? `tool(${entry.tool_call_id})`
+    : role;
+  return `${prefix}: ${parts.join('\n')}`;
+};
+
 export const openaiChatProtocol: LlmProtocol = {
   makeUserMessage: (parts: InputPart[]): NativeEntry => ({
     role: 'user',
@@ -257,6 +279,8 @@ export const openaiChatProtocol: LlmProtocol = {
     }
     return count;
   },
+
+  formatEntriesAsText: (entries, options) => formatEntryList(entries, formatChatEntry, options),
 
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
     const { endpoint, entries, system, tools, forceToolChoice: requestedForce, signal, log, label, dumpId } = params;

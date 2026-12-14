@@ -1,3 +1,4 @@
+import { extractContentBlocksText, formatEntryList, truncateMiddle } from '../entry-format';
 import { postJson } from '../http';
 import { resolveForcing } from '../tool-choice';
 import type {
@@ -153,6 +154,35 @@ const coalesceAdjacentUserEntries = (entries: NativeEntry[]): NativeEntry[] => {
   return out;
 };
 
+const ANTHROPIC_TEXT_BLOCK_TYPES = new Set(['text']);
+const ANTHROPIC_IMAGE_BLOCK_TYPES = new Set(['image']);
+
+const formatAnthropicBlock = (block: unknown, maxChars: number): string => {
+  if (typeof block === 'string') return truncateMiddle(block, maxChars);
+  if (!isRecord(block)) return '';
+  if (isThinkingBlock(block)) return '';
+  if (block.type === 'text')
+    return typeof block.text === 'string' ? truncateMiddle(block.text, maxChars) : '';
+  if (block.type === 'image') return '[image]';
+  if (block.type === 'tool_use')
+    return `[tool_call ${String(block.name ?? '')}(${JSON.stringify(block.input ?? {})})]`;
+  if (block.type === 'tool_result') {
+    const content = extractContentBlocksText(block.content, ANTHROPIC_TEXT_BLOCK_TYPES, ANTHROPIC_IMAGE_BLOCK_TYPES);
+    return `[tool_result ${String(block.tool_use_id ?? '')}]: ${truncateMiddle(content, maxChars)}`;
+  }
+  return truncateMiddle(JSON.stringify(block), maxChars);
+};
+
+const formatAnthropicEntry = (entry: NativeEntry, maxChars: number): string => {
+  const role = typeof entry.role === 'string' ? entry.role : 'entry';
+  const content = typeof entry.content === 'string'
+    ? truncateMiddle(entry.content, maxChars)
+    : Array.isArray(entry.content)
+      ? entry.content.map(block => formatAnthropicBlock(block, maxChars)).filter(Boolean).join('\n')
+      : '';
+  return content ? `${role}: ${content}` : '';
+};
+
 export const anthropicMessagesProtocol: LlmProtocol = {
   makeUserMessage: (parts: InputPart[]): NativeEntry => ({
     role: 'user',
@@ -245,6 +275,8 @@ export const anthropicMessagesProtocol: LlmProtocol = {
     }
     return count;
   },
+
+  formatEntriesAsText: (entries, options) => formatEntryList(entries, formatAnthropicEntry, options),
 
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
     const { endpoint, entries, system, tools, forceToolChoice: requestedForce, signal, log, label, dumpId } = params;

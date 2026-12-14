@@ -44,3 +44,7 @@ Task description, optional context, and expected output.
 3. Do not assume hidden background context that was not supplied to you; ask `main` via `message_main(type="question")` if critical requirements are missing.
 4. Keep reports to `main` concise, factual, and aligned with the requested output format.
 5. Call `finalize_subagent` as soon as the task is complete.
+
+## Context Compaction Mode
+
+If a trailing instruction outside `<mailbox-message>` XML asks you to compact or summarize your session progress, temporarily suspend normal task execution and tool usage. Do NOT call any tools (including `message_main` or `finalize_subagent`), and output ONLY the requested plain-text progress summary directly as your text response.

@@ -40,12 +40,18 @@ const makeEndpoint = (model = 'model'): LlmEndpoint => ({
 const makeChatConfig = (debounce = { initialDelayMs: 10, typingExtendMs: 10, maxDelayMs: 50 }): ResolvedChatConfig => ({
   primary: { kind: 'llm', modelKey: 'primary', model: makeEndpoint('primary-model') },
   probe: { model: makeEndpoint('probe-model') },
-  compaction: { model: makeEndpoint('compact-model'), maxContextEstTokens: 50_000, workingWindowEstTokens: 10_000 },
+  compaction: { maxContextEstTokens: 50_000, workingWindowEstTokens: 10_000 },
   debounce,
   systemFiles: [],
   blockedUserIds: [],
   sendTypingAction: true,
   tools: { bash: { defaultWaitMs: 5000 }, banSpammer: false },
+});
+
+const stubCompact: AgentSession<CahciuaTool>['compact'] = async () => ({
+  summary: '',
+  usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  usedFallback: false,
 });
 
 const makeFakePlatform = () => {
@@ -536,6 +542,7 @@ describe('ChatSession', () => {
           sessionStore.update(interruptedRow.id, { interrupted: false, lastFedEventId });
           req.hooks.onProcessedEventId(lastFedEventId);
         },
+        compact: stubCompact,
         notifyNewEvents: notifySpy,
         reset: async next => sessionStore.create({
           adapterKind: 'acp:agy:agy',
@@ -1359,7 +1366,7 @@ describe('ChatSession', () => {
           maxConcurrent: 2,
           presets: new Map(),
         },
-        compaction: chatConfig.compaction,
+        maxContextEstTokens: chatConfig.compaction.maxContextEstTokens,
         models: new Map([['subagent', subagentModel]]),
         createInternalTools: () => createInternalTools(internalDeps),
         subagentStore,
@@ -1537,6 +1544,7 @@ describe('ChatSession', () => {
           req.hooks.onProcessedEventId(lastFed2);
           completedRuns++;
         },
+        compact: stubCompact,
         notifyNewEvents: notifySpy,
         reset: async next => sessionStore2.create({
           adapterKind: 'acp:agy:agy',
@@ -1670,6 +1678,7 @@ describe('ChatSession', () => {
             lastFed3 = seed.lastFedEventId;
             req.hooks.onProcessedEventId(lastFed3);
           },
+          compact: stubCompact,
           reset: async next => sessionStore3.create({
             adapterKind: 'acp:agy:agy',
             modelName: 'claude',
@@ -1790,6 +1799,7 @@ describe('ChatSession', () => {
           getLastFedEventId: () => persistedReport.id,
           getActiveImageCount: () => 0,
           runTurn: noReplayRuns,
+          compact: stubCompact,
           reset: async next => sessionStore.create({
             adapterKind: 'llm:anthropic-messages',
             modelName: 'primary-model',
@@ -1883,6 +1893,7 @@ describe('ChatSession', () => {
             sessionStore2.update(interruptedRow.id, { interrupted: false, activationAction: null });
             req.hooks.onProcessedEventId((await req.getDelta()).lastFedEventId);
           },
+          compact: stubCompact,
           reset: async next => sessionStore2.create({
             adapterKind: 'llm:anthropic-messages',
             modelName: 'primary-model',
@@ -1928,6 +1939,94 @@ describe('ChatSession', () => {
       expect(mockCallLlm).not.toHaveBeenCalled();
 
       await recoverySession.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('runs primary cache-friendly compaction end-to-end reusing exact primary systemPrompt and tools on the live prefix', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1099';
+      const fake = makeFakePlatform();
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+      const chatConfig: ResolvedChatConfig = {
+        ...makeChatConfig(),
+        compaction: { maxContextEstTokens: 200, workingWindowEstTokens: 40 },
+      };
+
+      eventStore.persistEvent(makeMessageEvent(chatId, '1', 'A'.repeat(240), 1_000));
+      const ev2 = makeMessageEvent(chatId, '2', 'short question', 2_000);
+      const p2 = eventStore.persistEvent(ev2);
+
+      mockCallLlm.mockResolvedValueOnce(decideResult('send_message', 'answer question'));
+      mockCallLlm.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'sm_1', name: 'send_message', input: { text: 'got it' } }] }],
+        text: '',
+        toolCalls: [{ callId: 'sm_1', name: 'send_message', args: JSON.stringify({ text: 'got it' }) }],
+        usage: { inputTokens: 350, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        forceApplied: false,
+      });
+      mockCallLlm.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: '## Topics\nCompacted summary (ref: msg#1)' }] }],
+        text: '## Topics\nCompacted summary (ref: msg#1)',
+        toolCalls: [],
+        usage: { inputTokens: 380, outputTokens: 40, cacheReadTokens: 340, cacheWriteTokens: 0 },
+        forceApplied: false,
+      });
+
+      const agentSession = createLlmAgentSession({
+        chatId,
+        endpoint: chatConfig.primary.kind === 'llm' ? chatConfig.primary.model : makeEndpoint('primary-model'),
+        maxContextEstTokens: chatConfig.compaction.maxContextEstTokens,
+        store: sessionStore,
+        logger,
+      });
+
+      const chatSession = createChatSession({
+        chatId,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, chatConfig, fake.platform, eventStore),
+        agentSession,
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        }),
+        logger,
+      });
+
+      chatSession.start();
+      chatSession.onEvent(p2.id, ev2);
+
+      await waitUntil(() => compactionStore.loadLatest() !== null);
+
+      const primaryCall = mockCallLlm.mock.calls[1]![0];
+      const compactionCall = mockCallLlm.mock.calls[2]![0];
+      expect(compactionCall.endpoint.model).toBe('primary-model');
+      expect(compactionCall.system).toBe(primaryCall.system);
+      expect(compactionCall.tools).toEqual(primaryCall.tools);
+
+      const latest = compactionStore.loadLatest()!;
+      expect(latest.summary).toBe('## Topics\nCompacted summary (ref: msg#1)');
+      expect(latest.cacheReadTokens).toBe(340);
+      expect(sessionStore.loadActive()?.needsSeed).toBe(true);
+      expect(sessionStore.loadActive()?.seedSummary).toBe('## Topics\nCompacted summary (ref: msg#1)');
+
+      await chatSession.dispose();
     } finally {
       db.$client.close();
     }

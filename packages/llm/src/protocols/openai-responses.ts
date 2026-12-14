@@ -1,3 +1,4 @@
+import { extractContentBlocksText, formatEntryList, truncateMiddle } from '../entry-format';
 import { postJson } from '../http';
 import { resolveForcing } from '../tool-choice';
 import type {
@@ -63,6 +64,22 @@ const requireFunctionCall = (entry: NativeEntry): ToolCall => {
   };
 };
 
+const RESPONSES_TEXT_BLOCK_TYPES = new Set(['input_text', 'output_text', 'text']);
+const RESPONSES_IMAGE_BLOCK_TYPES = new Set(['input_image', 'image']);
+
+const formatResponsesEntry = (entry: NativeEntry, maxChars: number): string => {
+  if (entry.type === 'reasoning') return '';
+  if (entry.type === 'function_call')
+    return `assistant: [tool_call ${String(entry.name ?? '')}(${String(entry.arguments ?? '')})]`;
+  if (entry.type === 'function_call_output') {
+    const output = extractContentBlocksText(entry.output, RESPONSES_TEXT_BLOCK_TYPES, RESPONSES_IMAGE_BLOCK_TYPES);
+    return `tool(${String(entry.call_id ?? '')}): ${truncateMiddle(output, maxChars)}`;
+  }
+  const role = typeof entry.role === 'string' ? entry.role : 'entry';
+  const text = extractContentBlocksText(entry.content, RESPONSES_TEXT_BLOCK_TYPES, RESPONSES_IMAGE_BLOCK_TYPES);
+  return text ? `${role}: ${truncateMiddle(text, maxChars)}` : '';
+};
+
 export const openaiResponsesProtocol: LlmProtocol = {
   makeUserMessage: (parts: InputPart[]): NativeEntry => ({
     type: 'message',
@@ -123,6 +140,8 @@ export const openaiResponsesProtocol: LlmProtocol = {
     }
     return count;
   },
+
+  formatEntriesAsText: (entries, options) => formatEntryList(entries, formatResponsesEntry, options),
 
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
     const { endpoint, entries, system, tools, forceToolChoice: requestedForce, signal, log, label, dumpId } = params;

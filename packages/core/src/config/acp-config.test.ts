@@ -11,7 +11,6 @@ const baseRaw = {
   models: {
     main: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k1', model: 'gpt-5', apiFormat: 'openai-chat' },
     probe: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k2', model: 'gpt-5-mini', apiFormat: 'openai-chat' },
-    compact: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k3', model: 'gpt-5-nano', apiFormat: 'openai-chat' },
   },
   acp: {
     agy: {
@@ -29,7 +28,6 @@ const baseRaw = {
       default: {
         primary: { model: 'main' },
         probe: { model: 'probe' },
-        compaction: { model: 'compact' },
       },
     },
     entries: {
@@ -48,7 +46,6 @@ describe('ACP primary config parsing and resolution', () => {
       kind: 'llm',
       model: { model: 'gpt-5' },
     });
-    expect(llmChat.compaction.model.model).toBe('gpt-5-nano');
 
     const acpChat = config.chats.get('-1002')!;
     expect(acpChat.primary).toEqual({
@@ -66,7 +63,6 @@ describe('ACP primary config parsing and resolution', () => {
       },
     });
     expect(acpChat.probe.model.model).toBe('gpt-5-mini');
-    expect(acpChat.compaction.model.model).toBe('gpt-5-nano');
   });
 
   it('replaces inherited ACP primary whole when a chat overrides back to an LLM model', () => {
@@ -77,7 +73,6 @@ describe('ACP primary config parsing and resolution', () => {
           default: {
             primary: { acp: 'agy' },
             probe: { model: 'probe' },
-            compaction: { model: 'compact' },
           },
         },
         entries: {
@@ -103,20 +98,13 @@ describe('ACP primary config parsing and resolution', () => {
     })).toThrow();
   });
 
-  it('requires probe.model and compaction.model when primary uses ACP', () => {
+  it('requires probe.model when primary uses ACP', () => {
     expect(() => parseConfig({
       ...baseRaw,
       chats: {
-        '-1001': { primary: { acp: 'agy' }, compaction: { model: 'compact' } },
+        '-1001': { primary: { acp: 'agy' } },
       },
     })).toThrow(/probe\.model is required/);
-
-    expect(() => parseConfig({
-      ...baseRaw,
-      chats: {
-        '-1001': { primary: { acp: 'agy' }, probe: { model: 'probe' } },
-      },
-    })).toThrow(/compaction\.model is required/);
   });
 
   it('throws when referencing an undefined ACP endpoint', () => {
@@ -126,7 +114,6 @@ describe('ACP primary config parsing and resolution', () => {
         '-1001': {
           primary: { acp: 'missing' },
           probe: { model: 'probe' },
-          compaction: { model: 'compact' },
         },
       },
     })).toThrow(/Unknown ACP backend "missing"/);
@@ -151,7 +138,6 @@ describe('ACP primary config parsing and resolution', () => {
         '-1002': {
           primary: { acp: 'agy' },
           probe: { model: 'probe' },
-          compaction: { model: 'compact' },
           imageToText: { model: 'main' },
         },
       },

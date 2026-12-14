@@ -20,7 +20,6 @@ export interface DebounceConfig {
 export interface CompactionConfig {
   maxContextEstTokens: number;
   workingWindowEstTokens: number;
-  model: LlmEndpoint;
 }
 
 export interface ImageMediaConfig {
@@ -284,7 +283,6 @@ const DebounceSchema = v.strictObject({
 const CompactionSchema = v.strictObject({
   maxContextEstTokens: v.optional(positiveInt, 200000),
   workingWindowEstTokens: v.optional(positiveInt, 8000),
-  model: v.optional(nonEmptyString),
 });
 
 const ImageMediaSchema = v.nullish(v.strictObject({
@@ -538,14 +536,11 @@ export const parseConfig = (
   for (const [chatId, chat] of Object.entries(parsed.chats)) {
     const primary = resolveBackendTarget(chat.primary, models, acp);
 
-    const resolveFallbackModel = (field: 'probe.model' | 'compaction.model', name?: string): LlmEndpoint => {
-      if (name) return requireModel(models, name);
+    const probeModel = (() => {
+      if (chat.probe.model) return requireModel(models, chat.probe.model);
       if (primary.kind === 'llm') return primary.model;
-      throw new Error(`Chat ${chatId}: ${field} is required when primary uses ACP`);
-    };
-
-    const probeModel = resolveFallbackModel('probe.model', chat.probe.model);
-    const compactionModel = resolveFallbackModel('compaction.model', chat.compaction.model);
+      throw new Error(`Chat ${chatId}: probe.model is required when primary uses ACP`);
+    })();
     const imageToText = chat.imageToText
       ? { model: requireModel(models, chat.imageToText.model), maxConcurrency: chat.imageToText.maxConcurrency }
       : undefined;
@@ -582,7 +577,6 @@ export const parseConfig = (
     const primaryMaxImages = backendMaxImages(primary);
     if (primaryMaxImages !== undefined) cappedRoles.push(`primary (maxImagesAllowed=${primaryMaxImages})`);
     if (probeModel.maxImagesAllowed !== undefined) cappedRoles.push(`probe (maxImagesAllowed=${probeModel.maxImagesAllowed})`);
-    if (compactionModel.maxImagesAllowed !== undefined) cappedRoles.push(`compaction (maxImagesAllowed=${compactionModel.maxImagesAllowed})`);
     if (subagents) {
       const subagentMaxImages = backendMaxImages(subagents.backend);
       if (subagentMaxImages !== undefined) cappedRoles.push(`subagents.backend (maxImagesAllowed=${subagentMaxImages})`);
@@ -606,11 +600,7 @@ export const parseConfig = (
       sendTypingAction: chat.sendTypingAction,
       blockedUserIds: chat.blockedUserIds,
       debounce: chat.debounce,
-      compaction: {
-        maxContextEstTokens: chat.compaction.maxContextEstTokens,
-        workingWindowEstTokens: chat.compaction.workingWindowEstTokens,
-        model: compactionModel,
-      },
+      compaction: chat.compaction,
       probe: { model: probeModel },
       ...(imageToText ? { imageToText } : {}),
       ...(animationToText ? { animationToText } : {}),

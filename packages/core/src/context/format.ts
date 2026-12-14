@@ -27,10 +27,13 @@ export const CHARS_PER_TOKEN = 2;
 // Thumbnail images <= 75,000 px -> ~100 tokens under Claude's formula.
 export const IMAGE_TOKENS = 100;
 
+const estimatePieceTokens = (piece: ContextPiece): number =>
+  piece.type === 'text' ? Math.ceil(piece.text.length / CHARS_PER_TOKEN) : IMAGE_TOKENS;
+
 export const estimatePiecesTokens = (pieces: readonly ContextPiece[]): number => {
   let total = 0;
   for (const piece of pieces)
-    total += piece.type === 'text' ? Math.ceil(piece.text.length / CHARS_PER_TOKEN) : IMAGE_TOKENS;
+    total += estimatePieceTokens(piece);
   return total;
 };
 
@@ -39,6 +42,26 @@ export const estimateSegmentsTokens = (segments: readonly ContextSegment[]): num
   for (const seg of segments)
     total += estimatePiecesTokens(seg.content);
   return total;
+};
+
+export const buildFlattenedPieces = (
+  segments: readonly ContextSegment[],
+  maxTokens: number,
+  summary?: string,
+): ContextPiece[] | null => {
+  const kept = segments.flatMap(seg => seg.content);
+  if (kept.length === 0 && !summary) return null;
+
+  const summaryPiece: ContextPiece | undefined = summary
+    ? { type: 'text', text: `[Conversation summary]\n${summary}` }
+    : undefined;
+
+  let total = (summaryPiece ? estimatePieceTokens(summaryPiece) : 0)
+    + estimatePiecesTokens(kept);
+  while (total > maxTokens && kept.length > 1)
+    total -= estimatePieceTokens(kept.shift()!);
+
+  return summaryPiece ? [summaryPiece, ...kept] : kept;
 };
 
 export interface MediaDescriptionLookup {

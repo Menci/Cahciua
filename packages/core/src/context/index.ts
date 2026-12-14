@@ -1,4 +1,5 @@
 export {
+  buildFlattenedPieces,
   CHARS_PER_TOKEN,
   estimatePiecesTokens,
   estimateSegmentsTokens,

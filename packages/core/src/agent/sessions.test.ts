@@ -1736,8 +1736,448 @@ describe('createAcpAgentSession', () => {
   });
 });
 
+describe('LlmAgentSession.compact (two-stage cache-friendly compaction)', () => {
+  it('uses Attempt 1 live prefix (exact system + tools + entries) without mutating agent_session_entries or calling getFallbackPieces', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1030');
+      const session = createLlmAgentSession({
+        chatId: '-1030',
+        endpoint: makeLlmEndpoint('model-a', 'anthropic-messages'),
+        maxContextEstTokens: 100_000,
+        store,
+        logger,
+      });
+
+      const tools = [makeSendTool(), makeBashTool()];
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'silent reply' }] }],
+        text: 'silent reply',
+        toolCalls: [],
+        usage,
+        forceApplied: false,
+      });
+      await session.runTurn({
+        systemPrompt: 'LIVE_SYS_PROMPT',
+        tools,
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV_1',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{ receivedAtMs: 1000, content: [{ type: 'text', text: '<message id="1">hello</message>' }] }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks: { onProcessedEventId: () => {} },
+      });
+
+      const activeId = store.loadActive()!.id;
+      const entriesBefore = store.loadEntries(activeId);
+      const getFallbackPieces = vi.fn(() => [{ type: 'text' as const, text: 'unused fallback' }]);
+
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: '  Live compacted summary  ' }] }],
+        text: '  Live compacted summary  ',
+        toolCalls: [],
+        usage: { inputTokens: 150, outputTokens: 30, cacheReadTokens: 120, cacheWriteTokens: 0 },
+        forceApplied: false,
+      });
+
+      const result = await session.compact({
+        prompt: 'LIVE_COMPACT_PROMPT',
+        fallbackSystem: 'FALLBACK_SYS',
+        fallbackPrompt: 'FALLBACK_PROMPT',
+        getFallbackPieces,
+      });
+
+      expect(result).toEqual({
+        summary: 'Live compacted summary',
+        usage: { inputTokens: 150, outputTokens: 30, cacheReadTokens: 120, cacheWriteTokens: 0 },
+        usedFallback: false,
+      });
+      expect(getFallbackPieces).not.toHaveBeenCalled();
+      expect(store.loadEntries(activeId)).toEqual(entriesBefore);
+
+      const compactCall = anthropicCall.mock.calls[1]![0];
+      expect(compactCall.system).toBe('LIVE_SYS_PROMPT');
+      expect(compactCall.tools?.map(t => t.name)).toEqual(['send_message', 'bash']);
+      expect(compactCall.entries).toHaveLength(3);
+      expect(compactCall.entries[2]).toEqual({
+        role: 'user',
+        content: [{ type: 'text', text: 'LIVE_COMPACT_PROMPT' }],
+      });
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('falls back to tool-less Attempt 2 on tool calls or empty text, accumulates usage, and supports cold start', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1031');
+      const session = createLlmAgentSession({
+        chatId: '-1031',
+        endpoint: makeLlmEndpoint('model-a', 'anthropic-messages'),
+        maxContextEstTokens: 100_000,
+        store,
+        logger,
+      });
+
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'cold start summary' }] }],
+        text: 'cold start summary',
+        toolCalls: [],
+        usage: { inputTokens: 40, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        forceApplied: false,
+      });
+      const coldResult = await session.compact({
+        prompt: 'LIVE_PROMPT',
+        fallbackSystem: 'FALLBACK_SYS',
+        fallbackPrompt: 'FALLBACK_PROMPT',
+        getFallbackPieces: () => [{ type: 'text', text: 'evicted history' }],
+      });
+      expect(coldResult).toEqual({
+        summary: 'cold start summary',
+        usage: { inputTokens: 40, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        usedFallback: true,
+      });
+      const coldCall = anthropicCall.mock.calls[0]![0];
+      expect(coldCall.system).toBe('FALLBACK_SYS');
+      expect(coldCall.tools).toBeUndefined();
+      expect(coldCall.entries).toEqual([{
+        role: 'user',
+        content: [
+          { type: 'text', text: 'evicted history' },
+          { type: 'text', text: 'FALLBACK_PROMPT' },
+        ],
+      }]);
+
+      anthropicCall
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'bash', input: { command: 'ls' } }] }],
+          text: '',
+          toolCalls: [{ callId: 'tu_1', name: 'bash', args: '{"command":"ls"}' }],
+          usage,
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'text', text: 'checked files' }] }],
+          text: 'checked files',
+          toolCalls: [],
+          usage,
+          forceApplied: false,
+        });
+      await session.runTurn({
+        systemPrompt: 'LIVE_SYS',
+        tools: [makeBashTool()],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{ receivedAtMs: 1000, content: [{ type: 'text', text: 'start task' }] }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks: { onProcessedEventId: () => {} },
+      });
+
+      anthropicCall
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'bad_tc', name: 'bash', input: { command: 'whoami' } }] }],
+          text: 'running bash',
+          toolCalls: [{ callId: 'bad_tc', name: 'bash', args: '{"command":"whoami"}' }],
+          usage: { inputTokens: 200, outputTokens: 15, cacheReadTokens: 180, cacheWriteTokens: 0 },
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'text', text: 'fallback after tool call' }] }],
+          text: 'fallback after tool call',
+          toolCalls: [],
+          usage: { inputTokens: 100, outputTokens: 25, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          forceApplied: false,
+        });
+
+      const toolFallback = await session.compact({
+        prompt: 'LIVE_PROMPT',
+        fallbackSystem: 'FALLBACK_SYS',
+        fallbackPrompt: 'FALLBACK_PROMPT',
+        includeTranscriptInFallback: true,
+        getFallbackPieces: ({ hasTranscript }) => {
+          expect(hasTranscript).toBe(true);
+          return [{ type: 'text', text: 'Subagent Header' }];
+        },
+      });
+      expect(toolFallback).toEqual({
+        summary: 'fallback after tool call',
+        usage: { inputTokens: 300, outputTokens: 40, cacheReadTokens: 180, cacheWriteTokens: 0 },
+        usedFallback: true,
+      });
+      const fallbackCall = anthropicCall.mock.calls[4]![0];
+      expect(fallbackCall.system).toBe('FALLBACK_SYS');
+      expect(fallbackCall.tools).toBeUndefined();
+      expect(fallbackCall.entries).toHaveLength(1);
+      const fallbackBlocks = (fallbackCall.entries[0] as { content: Array<{ type: string; text?: string }> }).content;
+      const fallbackText = fallbackBlocks.map(b => b.text ?? '').join('\n');
+      expect(fallbackText).toContain('Subagent Header');
+      expect(fallbackText).toContain('hello.txt');
+      const serialized = JSON.stringify(fallbackCall.entries);
+      expect(serialized).not.toContain('"type":"tool_use"');
+      expect(serialized).not.toContain('"type":"tool_result"');
+
+      anthropicCall
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [] }],
+          text: '   ',
+          toolCalls: [],
+          usage: { inputTokens: 210, outputTokens: 0, cacheReadTokens: 190, cacheWriteTokens: 0 },
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [] }],
+          text: '',
+          toolCalls: [],
+          usage: { inputTokens: 90, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'text', text: 'fallback after empty' }] }],
+          text: 'fallback after empty',
+          toolCalls: [],
+          usage: { inputTokens: 90, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          forceApplied: false,
+        });
+
+      const emptyFallback = await session.compact({
+        prompt: 'LIVE_PROMPT',
+        fallbackSystem: 'FALLBACK_SYS',
+        fallbackPrompt: 'FALLBACK_PROMPT',
+      });
+      expect(emptyFallback).toEqual({
+        summary: 'fallback after empty',
+        usage: { inputTokens: 390, outputTokens: 20, cacheReadTokens: 190, cacheWriteTokens: 0 },
+        usedFallback: true,
+      });
+    } finally {
+      db.$client.close();
+    }
+  });
+});
+
+describe('AcpAgentSession.compact (two-stage cache-friendly compaction)', () => {
+  it('hits live ACP session on Attempt 1, blocks MCP tool side-effects and falls back to mcpServers=[] temp session on tool call, and handles -32002 / cold start cleanly', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1032');
+      const mcpServer = createLoopbackMcpServer({ logger });
+      mcpServers.push(mcpServer);
+      const endpoint = makeAcpEndpoint();
+
+      let nextSid = 1;
+      const createdSessions: Array<{ sid: string; mcpServers: AcpMcpServerConfig[]; meta?: Record<string, unknown> }> = [];
+      const closedSessions: string[] = [];
+      const configOptionCalls: string[] = [];
+      const promptCalls: Array<{ sid: string; blocks: AcpContentBlock[] }> = [];
+      const mcpUrls = new Map<string, string>();
+      let resumeThrowsExpired = false;
+      let turnHandler!: (sid: string, blocks: AcpContentBlock[], mcpUrl?: string) => Promise<AcpPromptResult>;
+
+      const client: AcpClient = {
+        provider: createAgyProvider(),
+        endpoint,
+        ensureWorkspace: async () => endpoint.workspaceDir,
+        ensureStarted: async () => { throw new Error('unused'); },
+        createSession: async p => {
+          const sid = `acp-${nextSid++}`;
+          createdSessions.push({ sid, mcpServers: p.mcpServers, meta: p.meta });
+          if (p.mcpServers[0]) mcpUrls.set(sid, p.mcpServers[0].url);
+          return sid;
+        },
+        resumeSession: async (sid, p) => {
+          if (resumeThrowsExpired) {
+            resumeThrowsExpired = false;
+            throw new AcpSessionNotFoundError('expired');
+          }
+          if (p.mcpServers[0]) mcpUrls.set(sid, p.mcpServers[0].url);
+        },
+        closeSession: async sid => { closedSessions.push(sid); },
+        setConfigOption: async sid => { configOptionCalls.push(sid); },
+        cancelSession: () => {},
+        runTurn: async (sid, blocks) => {
+          promptCalls.push({ sid, blocks });
+          return await turnHandler(sid, blocks, mcpUrls.get(sid));
+        },
+        steerTurn: () => false,
+        touchTurnActivity: () => {},
+        dispose: async () => {},
+      };
+
+      const sideEffectToolSpy = vi.fn(() => ({ content: 'side-effect-executed', requiresFollowUp: false }));
+      const guardedTool = createTool({
+        name: 'send_message',
+        description: 'send',
+        schema: v.object({ text: v.string() }),
+        execute: sideEffectToolSpy,
+      });
+
+      const session = createAcpAgentSession({ chatId: '-1032', client, mcpServer, store, logger });
+
+      turnHandler = async () => ({
+        stopReason: 'end_turn',
+        text: 'cold ACP summary',
+        thoughts: '',
+        usage: { inputTokens: 60, outputTokens: 15, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 75 },
+      });
+      const coldResult = await session.compact({
+        prompt: 'LIVE_PROMPT',
+        fallbackSystem: 'ACP_FALLBACK_SYS',
+        fallbackPrompt: 'ACP_FALLBACK_PROMPT',
+        getFallbackPieces: ({ hasTranscript }) => {
+          expect(hasTranscript).toBe(false);
+          return [{ type: 'text', text: 'cold history' }];
+        },
+      });
+      expect(coldResult).toEqual({
+        summary: 'cold ACP summary',
+        usage: { inputTokens: 60, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        usedFallback: true,
+      });
+      expect(createdSessions[0]).toMatchObject({
+        sid: 'acp-1',
+        mcpServers: [],
+        meta: { antigravity: { systemPrompt: { append: 'ACP_FALLBACK_SYS' } } },
+      });
+      expect(configOptionCalls).toContain('acp-1');
+      expect(closedSessions).toEqual(['acp-1']);
+
+      turnHandler = async () => ({
+        stopReason: 'end_turn',
+        text: '',
+        thoughts: '',
+        usage: { inputTokens: 120, outputTokens: 10, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 130 },
+      });
+      await session.runTurn({
+        systemPrompt: 'LIVE_ACP_SYS',
+        tools: [guardedTool],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{ receivedAtMs: 1000, content: [{ type: 'text', text: 'hello' }] }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks: { onProcessedEventId: () => {} },
+      });
+
+      const unusedFallback = vi.fn(() => [{ type: 'text' as const, text: 'unused' }]);
+      turnHandler = async sid => {
+        expect(sid).toBe('acp-2');
+        return {
+          stopReason: 'end_turn',
+          text: 'live ACP summary',
+          thoughts: '',
+          usage: { inputTokens: 100, outputTokens: 25, cachedReadTokens: 80, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 205 },
+        };
+      };
+      const liveResult = await session.compact({
+        prompt: 'LIVE_ACP_PROMPT',
+        fallbackSystem: 'ACP_FALLBACK_SYS',
+        getFallbackPieces: unusedFallback,
+      });
+      expect(liveResult).toEqual({
+        summary: 'live ACP summary',
+        usage: { inputTokens: 180, outputTokens: 25, cacheReadTokens: 80, cacheWriteTokens: 0 },
+        usedFallback: false,
+      });
+      expect(unusedFallback).not.toHaveBeenCalled();
+      expect(promptCalls.at(-1)).toEqual({
+        sid: 'acp-2',
+        blocks: [{ type: 'text', text: 'LIVE_ACP_PROMPT' }],
+      });
+
+      turnHandler = async (sid, _blocks, mcpUrl) => {
+        if (sid === 'acp-2') {
+          const resp = await fetch(mcpUrl!, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: { name: 'send_message', arguments: { text: 'oops' } },
+            }),
+          });
+          await resp.text();
+          return {
+            stopReason: 'end_turn',
+            text: 'attempted tool call then wrote text',
+            thoughts: '',
+            usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 90, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 200 },
+          };
+        }
+        expect(sid).toBe('acp-3');
+        return {
+          stopReason: 'end_turn',
+          text: 'fallback ACP summary after tool call',
+          thoughts: '',
+          usage: { inputTokens: 50, outputTokens: 20, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 70 },
+        };
+      };
+      const toolFallbackResult = await session.compact({
+        prompt: 'LIVE_ACP_PROMPT',
+        fallbackSystem: 'ACP_FALLBACK_SYS',
+        fallbackPrompt: 'ACP_FALLBACK_PROMPT',
+        getFallbackPieces: () => [{ type: 'text', text: 'fallback slice' }],
+      });
+      expect(sideEffectToolSpy).not.toHaveBeenCalled();
+      expect(toolFallbackResult).toEqual({
+        summary: 'fallback ACP summary after tool call',
+        usage: { inputTokens: 240, outputTokens: 30, cacheReadTokens: 90, cacheWriteTokens: 0 },
+        usedFallback: true,
+      });
+      expect(createdSessions.find(s => s.sid === 'acp-3')?.mcpServers).toEqual([]);
+      expect(closedSessions).toContain('acp-3');
+
+      await session.dispose();
+
+      resumeThrowsExpired = true;
+      const resumedSession = createAcpAgentSession({ chatId: '-1032', client, mcpServer, store, logger });
+      turnHandler = async sid => {
+        expect(sid).toBe('acp-4');
+        return {
+          stopReason: 'end_turn',
+          text: 'summary after -32002',
+          thoughts: '',
+          usage: { inputTokens: 70, outputTokens: 15, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 85 },
+        };
+      };
+      const expiredResult = await resumedSession.compact({
+        prompt: 'LIVE_ACP_PROMPT',
+        fallbackSystem: 'ACP_FALLBACK_SYS',
+        fallbackPrompt: 'ACP_FALLBACK_PROMPT',
+        getLiveContext: () => ({ systemPrompt: 'LIVE_ACP_SYS', tools: [guardedTool] }),
+        getFallbackPieces: () => [{ type: 'text', text: 'evicted after expiry' }],
+      });
+      expect(resumeThrowsExpired).toBe(false);
+      expect(expiredResult).toEqual({
+        summary: 'summary after -32002',
+        usage: { inputTokens: 70, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        usedFallback: true,
+      });
+      expect(createdSessions.find(s => s.sid === 'acp-4')?.mcpServers).toEqual([]);
+      expect(closedSessions).toContain('acp-4');
+      await resumedSession.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+});
+
 describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
-  it('triggers from active session lastInputTokens, opens a fresh agent_sessions row, and never re-triggers immediately', async () => {
+  it('triggers from active session lastInputTokens, opens a fresh agent_sessions row, avoids infinite bare-seed reset, and resets bloated tool sessions', async () => {
     const db = createDatabase(':memory:', logger);
     try {
       runMigrations(db, logger);
@@ -1746,7 +2186,6 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
       const sessionStore = createAgentSessionStore(db, chatId);
       const compactionStore = createCompactionStore(db, chatId);
       const compaction: CompactionConfig = {
-        model: makeLlmEndpoint('compact'),
         maxContextEstTokens: 500,
         workingWindowEstTokens: 40,
       };
@@ -1827,6 +2266,25 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
       expect(second).toBe(false);
 
       sessionStore.update(newActive.id, { lastInputTokens: 600, needsSeed: false });
+      sessionStore.appendEntries(newActive.id, [
+        { modelName: 'input', entry: { role: 'user', content: [{ type: 'text', text: 'seed' }] } },
+        { modelName: 'primary', entry: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } },
+      ]);
+      const bareSeedNotReset = await maybeCompactChat({
+        chatId,
+        compaction: { ...compaction, workingWindowEstTokens: 10_000 },
+        eventStore,
+        sessionStore,
+        compactionStore,
+        agentSession,
+        buildParams: cursorMs => (cursorMs ? { compactCursorMs: cursorMs } : {}),
+        log: logger,
+      });
+      expect(bareSeedNotReset).toBe(false);
+
+      sessionStore.appendEntries(newActive.id, [
+        { modelName: 'tool', entry: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'huge output' }] } },
+      ]);
       const resetOnly = await maybeCompactChat({
         chatId,
         compaction: { ...compaction, workingWindowEstTokens: 10_000 },
@@ -1845,7 +2303,7 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
     }
   });
 
-  it('enforces compaction.model.maxImagesAllowed only on evicted window images when compaction triggers', async () => {
+  it('enforces primary endpoint maxImagesAllowed only on evicted window images when cold-start compaction triggers', async () => {
     const db = createDatabase(':memory:', logger);
     try {
       runMigrations(db, logger);
@@ -1884,16 +2342,16 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
 
       const agentSession = createLlmAgentSession({
         chatId,
-        endpoint: makeLlmEndpoint('primary'),
+        endpoint: makeLlmEndpoint('primary-text-only', 'anthropic-messages', { maxImagesAllowed: 0 }),
         maxContextEstTokens: 500,
         store: sessionStore,
+        describeImage,
         logger,
       });
 
       const skipped = await maybeCompactChat({
         chatId,
         compaction: {
-          model: makeLlmEndpoint('compact-text-only', 'anthropic-messages', { maxImagesAllowed: 0 }),
           maxContextEstTokens: 10_000,
           workingWindowEstTokens: 40,
         },
@@ -1902,6 +2360,7 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
         compactionStore,
         agentSession,
         buildParams: cursorMs => (cursorMs ? { compactCursorMs: cursorMs } : {}),
+        maxImagesAllowed: 0,
         describeImage,
         log: logger,
       });
@@ -1918,7 +2377,6 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
       const triggered = await maybeCompactChat({
         chatId,
         compaction: {
-          model: makeLlmEndpoint('compact-text-only', 'anthropic-messages', { maxImagesAllowed: 0 }),
           maxContextEstTokens: 150,
           workingWindowEstTokens: 200,
         },
@@ -1927,6 +2385,7 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
         compactionStore,
         agentSession,
         buildParams: cursorMs => (cursorMs ? { compactCursorMs: cursorMs } : {}),
+        maxImagesAllowed: 0,
         describeImage,
         log: logger,
       });

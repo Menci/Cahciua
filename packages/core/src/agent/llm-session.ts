@@ -1,7 +1,20 @@
-import type { AgentSession, ContextPiece, ImageDescriber } from '@cahciua/contracts';
+import type {
+  AgentCompactionResult,
+  AgentSession,
+  ContextPiece,
+  ImageDescriber,
+  TokenUsage,
+} from '@cahciua/contracts';
 import type { AgentSessionEntryRecord, AgentSessionStore } from '@cahciua/db';
 import { getLlmProtocol } from '@cahciua/llm';
-import type { InputPart, LlmCallResult, LlmEndpoint, LlmProtocol, NativeEntry, ProviderFormat } from '@cahciua/llm';
+import type {
+  InputPart,
+  LlmCallResult,
+  LlmEndpoint,
+  LlmProtocol,
+  NativeEntry,
+  ProviderFormat,
+} from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
 import {
@@ -10,10 +23,14 @@ import {
   remainingImageBudget,
   resolveSessionImageBudget,
 } from './image-budget';
-import { createManagedAgentSession } from './managed-session';
-import type { ManagedTurnContext } from './managed-session';
+import {
+  createEmptyTokenUsage,
+  createManagedAgentSession,
+  MAX_COMPACTION_RETRIES,
+} from './managed-session';
+import type { ManagedCompactionContext, ManagedTurnContext } from './managed-session';
 import { reportToolCallOutcome } from './tool-hooks';
-import { buildFlattenedParts, pieceToInputPart } from '../context';
+import { buildFlattenedParts, CHARS_PER_TOKEN, pieceToInputPart } from '../context';
 import { executeToolCall, toToolSchema } from '../tools';
 import type { CahciuaTool, ExecutedToolResult } from '../tools';
 
@@ -22,6 +39,8 @@ const LLM_ADAPTER_KIND: Record<ProviderFormat, string> = {
   'responses': 'llm:openai-responses',
   'openai-chat': 'llm:openai-chat',
 };
+
+const COMPACT_TRANSCRIPT_MAX_CHARS = 200_000 * CHARS_PER_TOKEN;
 
 const INTERRUPTED_TOOL_RESULT_ERROR =
   'Tool execution was interrupted by a process restart before completion; side effects and final state are unknown. Inspect current state before retrying.';
@@ -81,6 +100,10 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
   let activeAbort: AbortController | null = null;
   let cachedSessionId: number | null = null;
   let cachedImageCount = 0;
+
+  const assertNotDisposed = (): void => {
+    if (disposed) throw new Error(`LLM agent session for chat ${deps.chatId} has been disposed`);
+  };
 
   const getSessionImageCount = (saved: { id: number }): number => {
     if (cachedSessionId !== saved.id) {
@@ -302,12 +325,132 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
     }
   };
 
+  const compact = async (ctx: ManagedCompactionContext): Promise<AgentCompactionResult> => {
+    assertNotDisposed();
+    if (activeAbort)
+      throw new Error(`LLM agent session for chat ${deps.chatId} already has an in-flight operation`);
+
+    const compactAbort = new AbortController();
+    activeAbort = compactAbort;
+
+    try {
+      const { request, activeSession, store } = ctx;
+      const usage = createEmptyTokenUsage();
+      const addUsage = (delta: TokenUsage): void => {
+        usage.inputTokens += delta.inputTokens;
+        usage.outputTokens += delta.outputTokens;
+        usage.cacheReadTokens += delta.cacheReadTokens;
+        usage.cacheWriteTokens += delta.cacheWriteTokens;
+      };
+      const logScope = {
+        chatId: deps.chatId,
+        ...(deps.subagentId ? { subagentId: deps.subagentId } : {}),
+      };
+      const labelBase = deps.subagentId ? `compact:${deps.chatId}:${deps.subagentId}` : `compact:${deps.chatId}`;
+      const compactDumpId = `${dumpId}.compact`;
+
+      const persistedRows = activeSession ? store.loadEntries(activeSession.id) : [];
+      const liveEntries = materializeWorkingEntries(persistedRows, deps.endpoint.model, protocol);
+
+      // Live compaction preserves the KV-cache prefix (matching system, tools, and
+      // persisted entries) while keeping the compaction prompt in memory so the store stays untouched.
+      if (liveEntries.length > 0) {
+        const pendingCalls = protocol.findPendingToolCalls(liveEntries);
+        if (pendingCalls.length > 0) {
+          log.withFields({ ...logScope, pendingToolCalls: pendingCalls.length })
+            .warn('Skipping live-prefix compaction due to pending tool calls; using fallback');
+        } else {
+          const liveContext = await ctx.resolveLiveContext();
+          assertNotDisposed();
+          if (liveContext) {
+            const attempt1Entries = protocol.appendUserMessage(
+              liveEntries,
+              protocol.makeUserMessage([{ kind: 'text', text: request.prompt }]),
+            );
+            const result = await protocol.call({
+              endpoint: deps.endpoint,
+              entries: attempt1Entries,
+              system: liveContext.systemPrompt,
+              tools: liveContext.tools.map(toToolSchema),
+              signal: compactAbort.signal,
+              log,
+              label: `${labelBase}:live`,
+              dumpId: compactDumpId,
+            });
+            assertNotDisposed();
+            addUsage(result.usage);
+            const summary = result.text.trim();
+            if (result.toolCalls.length === 0 && summary.length > 0)
+              return { summary, usage, usedFallback: false };
+
+            const reason = result.toolCalls.length > 0 ? 'tool_calls' : 'empty_output';
+            log.withFields({
+              ...logScope,
+              reason,
+              ...(result.toolCalls.length > 0 ? { tools: result.toolCalls.map(tc => tc.name) } : {}),
+            }).warn('Live-prefix compaction rejected; falling back to tool-less compaction');
+          }
+        }
+      }
+
+      // Tool-less fallback & cold-start path: Anthropic rejects 400 when raw
+      // `tool_use`/`tool_result` entries appear without `tools`, so send plain user parts only.
+      const fallbackPrompt = request.fallbackPrompt ?? request.prompt;
+      const hasTranscript = liveEntries.length > 0;
+      const fallbackPieces = (await request.getFallbackPieces?.({ hasTranscript })) ?? [];
+      assertNotDisposed();
+
+      const fallbackParts: InputPart[] = [];
+      if (fallbackPieces.length > 0) {
+        const budgeted = await enforceInputPartsImageBudget(
+          fallbackPieces.map(pieceToInputPart),
+          imageBudget,
+        );
+        assertNotDisposed();
+        fallbackParts.push(...budgeted.parts);
+      }
+      if (hasTranscript && (request.includeTranscriptInFallback || fallbackPieces.length === 0)) {
+        const transcript = protocol.formatEntriesAsText(liveEntries, {
+          maxTotalChars: COMPACT_TRANSCRIPT_MAX_CHARS,
+        });
+        if (transcript)
+          fallbackParts.push({ kind: 'text', text: `Session transcript:\n${transcript}` });
+      }
+      fallbackParts.push({ kind: 'text', text: fallbackPrompt });
+
+      const fallbackEntry = protocol.makeUserMessage(fallbackParts);
+      for (let attempt = 1; attempt <= MAX_COMPACTION_RETRIES; attempt++) {
+        const result = await protocol.call({
+          endpoint: deps.endpoint,
+          entries: [fallbackEntry],
+          system: request.fallbackSystem,
+          signal: compactAbort.signal,
+          log,
+          label: `${labelBase}:fallback`,
+          dumpId: compactDumpId,
+        });
+        assertNotDisposed();
+        addUsage(result.usage);
+        const summary = result.text.trim();
+        if (summary.length > 0)
+          return { summary, usage, usedFallback: true };
+        log.withFields({ ...logScope, attempt, maxRetries: MAX_COMPACTION_RETRIES })
+          .warn('Fallback LLM compaction returned empty content, retrying');
+      }
+
+      throw new Error('compaction produced empty summary');
+    } finally {
+      if (activeAbort === compactAbort) activeAbort = null;
+    }
+  };
+
   return createManagedAgentSession(deps.store, {
     adapterKind,
     modelDisplayName: deps.endpoint.model,
     modelKey: deps.endpoint.model,
     getSessionImageCount,
     runTurn,
+    compact,
     onReset: async () => {
       cachedSessionId = null;
       cachedImageCount = 0;

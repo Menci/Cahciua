@@ -12,6 +12,7 @@ import type {
   RegisteredMcpEndpoint,
 } from '@cahciua/acp';
 import type {
+  AgentCompactionResult,
   AgentDisposeOptions,
   AgentSeedContext,
   AgentSession,
@@ -20,6 +21,7 @@ import type {
   AgentTurnHooks,
   ContextPiece,
   ImageDescriber,
+  TokenUsage,
 } from '@cahciua/contracts';
 import type { AgentSessionStore } from '@cahciua/db';
 import type { Logger } from '@guiiai/logg';
@@ -33,13 +35,24 @@ import {
   resolveSessionImageBudget,
 } from './image-budget';
 import type { SessionImageBudget } from './image-budget';
-import { createManagedAgentSession } from './managed-session';
-import type { ManagedTurnContext } from './managed-session';
+import {
+  createEmptyTokenUsage,
+  createManagedAgentSession,
+  MAX_COMPACTION_RETRIES,
+} from './managed-session';
+import type { ManagedCompactionContext, ManagedTurnContext } from './managed-session';
 import { reportToolCallOutcome } from './tool-hooks';
 import { executeToolCall } from '../tools';
 import type { CahciuaTool, ExecutedToolResult } from '../tools';
 
 const MCP_SERVER_NAME = 'cahciua';
+
+const addAcpUsageToTokenUsage = (target: TokenUsage, delta: AcpUsage): void => {
+  target.inputTokens += normalizeAcpInputTokens(delta);
+  target.outputTokens += delta.outputTokens;
+  target.cacheReadTokens += delta.cachedReadTokens;
+  target.cacheWriteTokens += delta.cachedWriteTokens;
+};
 
 const computeSystemHash = (meta: Record<string, unknown> | undefined): string =>
   createHash('sha256').update(JSON.stringify(meta ?? null)).digest('hex');
@@ -139,6 +152,12 @@ interface ActiveTurnRuntime {
   callSeq: number;
 }
 
+interface ActiveCompactionRuntime {
+  providerSessionId: string;
+  attemptedTools: string[];
+  callSeq: number;
+}
+
 export interface AcpAgentSessionDeps {
   chatId: string;
   subagentId?: string;
@@ -170,12 +189,19 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
   let currentTools: CahciuaTool[] = [];
   let activeProviderSessionId: string | null = null;
   let activeTurn: ActiveTurnRuntime | null = null;
+  let activeCompaction: ActiveCompactionRuntime | null = null;
+  let activeCompactionProviderSessionId: string | null = null;
+  let compacting = false;
   let activeImageCount = 0;
   let sessionEpoch = 0;
   let steerInFlight = false;
   let steerQueued = false;
   let disposed = false;
   let remoteClosed = false;
+
+  const assertNotDisposed = (): void => {
+    if (disposed) throw new Error(`ACP agent session for chat ${deps.chatId} has been disposed`);
+  };
 
   const resolveRemoteProviderSessionId = (saved: AgentSessionRecord | null): string | null =>
     activeProviderSessionId ?? (saved?.adapterKind === adapterKind ? saved.providerSessionId : null);
@@ -259,6 +285,17 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
   };
 
   const handleMcpToolCall = async (name: string, args: Record<string, unknown>): Promise<ExecutedToolResult> => {
+    if (activeCompaction) {
+      activeCompaction.attemptedTools.push(name);
+      deps.client.touchTurnActivity(activeCompaction.providerSessionId);
+      return {
+        callId: `acp-compact-${Date.now()}-${++activeCompaction.callSeq}`,
+        payload: JSON.stringify({
+          error: 'Tool calls are disabled during Context Compaction Mode. Do NOT call any tools; output ONLY the requested plain-text summary directly as text.',
+        }),
+        requiresFollowUp: false,
+      };
+    }
     const turn = activeTurn;
     if (!turn) throw new Error(`MCP tool call "${name}" arrived outside an active turn`);
     const callId = `acp-${Date.now()}-${++turn.callSeq}`;
@@ -314,11 +351,18 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
   const ensureMcpBinding = async (tools: CahciuaTool[]): Promise<AcpMcpServerConfig[]> => {
     currentTools = tools;
     const instructions = deps.client.provider.buildMcpInstructions(tools, MCP_SERVER_NAME);
-    mcpEndpoint ??= await deps.mcpServer.registerChat(mcpKey, {
-      get tools() { return currentTools; },
-      callTool: handleMcpToolCall,
-      instructions,
-    });
+    if (!mcpEndpoint) {
+      const registered = await deps.mcpServer.registerChat(mcpKey, {
+        get tools() { return currentTools; },
+        callTool: handleMcpToolCall,
+        instructions,
+      });
+      if (disposed) {
+        registered.unregister();
+        return [];
+      }
+      mcpEndpoint = registered;
+    }
     return [{ type: 'http', name: MCP_SERVER_NAME, url: mcpEndpoint.url, headers: [] }];
   };
 
@@ -341,13 +385,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
     const cwd = await deps.client.ensureWorkspace();
     if (disposed) return;
     const mcpServers = await ensureMcpBinding(request.tools);
-    if (disposed) {
-      if (mcpEndpoint) {
-        mcpEndpoint.unregister();
-        mcpEndpoint = null;
-      }
-      return;
-    }
+    if (disposed) return;
     const sessionMeta = deps.client.provider.buildSessionMeta(request.systemPrompt, request.tools, MCP_SERVER_NAME);
     const systemHash = computeSystemHash(sessionMeta);
 
@@ -522,6 +560,162 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
     request.hooks.onProcessedEventId(turnRuntime.lastFedEventId);
   };
 
+  const compact = async (ctx: ManagedCompactionContext): Promise<AgentCompactionResult> => {
+    assertNotDisposed();
+    if (activeTurn || compacting)
+      throw new Error(`ACP agent session for chat ${deps.chatId} already has an active turn or compaction`);
+
+    compacting = true;
+    try {
+      const { request, activeSession } = ctx;
+      const usage = createEmptyTokenUsage();
+      const logScope = {
+        chatId: deps.chatId,
+        ...(deps.subagentId ? { subagentId: deps.subagentId } : {}),
+      };
+
+      const cwd = await deps.client.ensureWorkspace();
+      assertNotDisposed();
+
+      // Live compaction reuses the remote ACP session's KV-cache prefix while handleMcpToolCall intercepts tool calls.
+      if (activeSession?.providerSessionId) {
+        let liveProviderId: string | null = activeSession.providerSessionId;
+        if (activeProviderSessionId !== liveProviderId) {
+          const liveContext = await ctx.resolveLiveContext();
+          assertNotDisposed();
+          if (!liveContext) {
+            liveProviderId = null;
+          } else {
+            const liveTools = [...liveContext.tools];
+            const resumeMeta = deps.client.provider.buildSessionMeta(liveContext.systemPrompt, liveTools, MCP_SERVER_NAME);
+            const systemHash = computeSystemHash(resumeMeta);
+            if (activeSession.systemHash !== systemHash) {
+              log.withFields({ ...logScope, providerSessionId: liveProviderId })
+                .warn('Persisted ACP session systemHash changed; falling back to tool-less compaction');
+              liveProviderId = null;
+            } else {
+              const resumeMcpServers = await ensureMcpBinding(liveTools);
+              assertNotDisposed();
+              try {
+                await deps.client.resumeSession(liveProviderId, {
+                  cwd,
+                  mcpServers: resumeMcpServers,
+                  meta: resumeMeta,
+                });
+                assertNotDisposed();
+                activeProviderSessionId = liveProviderId;
+                if (activeSession.modelName !== modelKey)
+                  await applyConfigOptions(liveProviderId);
+              } catch (error) {
+                if (!(error instanceof AcpSessionNotFoundError)) {
+                  activeProviderSessionId = null;
+                  throw error;
+                }
+                log.withFields({ ...logScope, providerSessionId: liveProviderId })
+                  .warn('Persisted ACP session not found (-32002) during compaction; falling back to tool-less compaction');
+                activeProviderSessionId = null;
+                liveProviderId = null;
+              }
+            }
+          }
+        }
+
+        if (liveProviderId) {
+          assertNotDisposed();
+          const compactionRuntime: ActiveCompactionRuntime = {
+            providerSessionId: liveProviderId,
+            attemptedTools: [],
+            callSeq: 0,
+          };
+          activeCompaction = compactionRuntime;
+          activeCompactionProviderSessionId = liveProviderId;
+          let attempt1Result: AcpPromptResult | null = null;
+          try {
+            attempt1Result = await deps.client.runTurn(
+              liveProviderId,
+              [{ type: 'text', text: request.prompt }],
+              { timeoutMs: endpoint.turnTimeoutSec * 1000 },
+            );
+          } catch (error) {
+            activeProviderSessionId = null;
+            if (error instanceof AcpSessionNotFoundError) {
+              log.withFields({ ...logScope, providerSessionId: liveProviderId })
+                .warn('Active ACP session not found (-32002) during compaction; falling back to tool-less compaction');
+            } else {
+              throw error;
+            }
+          } finally {
+            activeCompaction = null;
+            activeCompactionProviderSessionId = null;
+          }
+
+          assertNotDisposed();
+          if (attempt1Result) {
+            addAcpUsageToTokenUsage(usage, attempt1Result.usage);
+            const summary = attempt1Result.text.trim();
+            const emittedToolCall = compactionRuntime.attemptedTools.length > 0;
+            if (!emittedToolCall && summary.length > 0)
+              return { summary, usage, usedFallback: false };
+
+            const reason = emittedToolCall ? 'tool_calls' : 'empty_output';
+            log.withFields({
+              ...logScope,
+              providerSessionId: liveProviderId,
+              reason,
+              ...(emittedToolCall ? { tools: compactionRuntime.attemptedTools } : {}),
+            }).warn('Live ACP compaction rejected; falling back to tool-less compaction');
+          }
+        }
+      }
+
+      const fallbackPrompt = request.fallbackPrompt ?? request.prompt;
+      const fallbackPieces = (await request.getFallbackPieces?.({ hasTranscript: false })) ?? [];
+      assertNotDisposed();
+
+      const tempMeta = deps.client.provider.buildSessionMeta(request.fallbackSystem, [], MCP_SERVER_NAME);
+      const { blocks: promptBlocks } = await piecesToAcpBlocks(
+        [...fallbackPieces],
+        undefined,
+        fallbackPrompt,
+        deps.client.provider.maxPromptBytes,
+        imageBudget,
+      );
+      assertNotDisposed();
+
+      for (let attempt = 1; attempt <= MAX_COMPACTION_RETRIES; attempt++) {
+        assertNotDisposed();
+        const tempSessionId = await deps.client.createSession({
+          cwd,
+          mcpServers: [],
+          meta: tempMeta,
+        });
+        activeCompactionProviderSessionId = tempSessionId;
+        try {
+          assertNotDisposed();
+          await applyConfigOptions(tempSessionId);
+          assertNotDisposed();
+          const result = await deps.client.runTurn(tempSessionId, promptBlocks, {
+            timeoutMs: endpoint.turnTimeoutSec * 1000,
+          });
+          assertNotDisposed();
+          addAcpUsageToTokenUsage(usage, result.usage);
+          const summary = result.text.trim();
+          if (summary.length > 0)
+            return { summary, usage, usedFallback: true };
+          log.withFields({ ...logScope, attempt, maxRetries: MAX_COMPACTION_RETRIES })
+            .warn('Fallback ACP compaction returned empty content, retrying');
+        } finally {
+          activeCompactionProviderSessionId = null;
+          await deps.client.closeSession(tempSessionId);
+        }
+      }
+
+      throw new Error('compaction produced empty summary');
+    } finally {
+      compacting = false;
+    }
+  };
+
   const dispose = async (options?: AgentDisposeOptions): Promise<void> => {
     disposed = true;
     resetActiveImageCount(0);
@@ -529,8 +723,11 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       ? (activeProviderSessionId ?? resolveRemoteProviderSessionId(deps.store.loadActive()))
       : null;
     if (activeTurn) deps.client.cancelSession(activeTurn.providerSessionId);
+    if (activeCompactionProviderSessionId) deps.client.cancelSession(activeCompactionProviderSessionId);
     activeProviderSessionId = null;
     activeTurn = null;
+    activeCompaction = null;
+    activeCompactionProviderSessionId = null;
     if (mcpEndpoint) {
       mcpEndpoint.unregister();
       mcpEndpoint = null;
@@ -549,6 +746,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
     getActiveTurnImageCount: () => (activeTurn ? activeImageCount : null),
     getSessionImageCount: () => activeImageCount,
     runTurn,
+    compact,
     notifyNewEvents,
     onReset,
     dispose,

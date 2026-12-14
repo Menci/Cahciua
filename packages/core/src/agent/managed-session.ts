@@ -1,9 +1,13 @@
 import type {
   AgentActivationAction,
+  AgentCompactionRequest,
+  AgentCompactionResult,
   AgentDisposeOptions,
+  AgentLiveContext,
   AgentSession,
   AgentSessionRecord,
   AgentTurnRequest,
+  TokenUsage,
 } from '@cahciua/contracts';
 import type { AgentSessionStore } from '@cahciua/db';
 
@@ -35,6 +39,22 @@ export interface ManagedTurnContext {
   store: AgentSessionStore;
 }
 
+export const MAX_COMPACTION_RETRIES = 3;
+
+export const createEmptyTokenUsage = (): TokenUsage => ({
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+});
+
+export interface ManagedCompactionContext {
+  request: AgentCompactionRequest<CahciuaTool>;
+  activeSession: AgentSessionRecord | null;
+  resolveLiveContext: () => Promise<AgentLiveContext<CahciuaTool> | null>;
+  store: AgentSessionStore;
+}
+
 export interface ManagedAgentBackend {
   readonly adapterKind: string;
   readonly modelDisplayName: string;
@@ -43,6 +63,7 @@ export interface ManagedAgentBackend {
   getActiveTurnImageCount?: () => number | null;
   getSessionImageCount: (saved: AgentSessionRecord) => number;
   runTurn: (ctx: ManagedTurnContext) => Promise<void>;
+  compact: (ctx: ManagedCompactionContext) => Promise<AgentCompactionResult>;
   notifyNewEvents?: () => void;
   onReset?: (saved: AgentSessionRecord | null) => Promise<void>;
   dispose: (options?: AgentDisposeOptions) => Promise<void>;
@@ -50,13 +71,14 @@ export interface ManagedAgentBackend {
 
 /**
  * Shared stateful `AgentSession` shell owning `agent_sessions` cursor/seed
- * lifecycle so LLM and ACP backends only implement turn execution and provider
- * state transitions.
+ * lifecycle so LLM and ACP backends only implement turn execution, compaction,
+ * and provider state transitions.
  */
 export const createManagedAgentSession = (
   store: AgentSessionStore,
   backend: ManagedAgentBackend,
 ): AgentSession<CahciuaTool> => {
+  let lastLiveContext: AgentLiveContext<CahciuaTool> | null = null;
   const createNeedsSeedRow = (params: {
     cursorMs: number;
     seedSummary: string | null;
@@ -129,6 +151,7 @@ export const createManagedAgentSession = (
   };
 
   const runTurn = async (request: AgentTurnRequest<CahciuaTool>): Promise<void> => {
+    lastLiveContext = { systemPrompt: request.systemPrompt, tools: request.tools };
     const saved = store.loadActive();
     const warmSession = isActiveSession(saved) && saved.cursorMs === request.cursorMs
       ? saved
@@ -150,6 +173,17 @@ export const createManagedAgentSession = (
     });
   };
 
+  const compact = async (request: AgentCompactionRequest<CahciuaTool>): Promise<AgentCompactionResult> => {
+    const saved = store.loadActive();
+    const activeSession = isActiveSession(saved) ? saved : null;
+    return await backend.compact({
+      request,
+      activeSession,
+      resolveLiveContext: async () => (request.getLiveContext ? await request.getLiveContext() : lastLiveContext),
+      store,
+    });
+  };
+
   return {
     adapterKind: backend.adapterKind,
     modelDisplayName: backend.modelDisplayName,
@@ -157,6 +191,7 @@ export const createManagedAgentSession = (
     getLastFedEventId,
     getActiveImageCount,
     runTurn,
+    compact,
     ...(backend.notifyNewEvents ? { notifyNewEvents: backend.notifyNewEvents } : {}),
     reset,
     dispose: backend.dispose,

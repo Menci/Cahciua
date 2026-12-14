@@ -26,7 +26,6 @@ import { formatSubagentOwnerKey } from '../background-task';
 import type { BackgroundTaskCompletion } from '../background-task';
 import type {
   AgentBackendConfig,
-  CompactionConfig,
   ResolvedSubagentPresetConfig,
   ResolvedSubagentsConfig,
 } from '../config/config';
@@ -100,7 +99,7 @@ export type KillSubagentResult =
 export interface SubagentManagerDeps {
   chatId: string;
   config: ResolvedSubagentsConfig;
-  compaction: CompactionConfig;
+  maxContextEstTokens: number;
   models: ReadonlyMap<string, LlmEndpoint>;
   acp?: { endpoints: ReadonlyMap<string, AcpEndpoint> } & AcpRuntimeResources;
   describeImage?: ImageDescriber;
@@ -402,10 +401,6 @@ export const createSubagentManager = (deps: SubagentManagerDeps): SubagentManage
     return { ok: true, backend: { kind: 'acp', acp } };
   };
 
-  const needsSubagentCompaction = (runtime: LoadedSubagentRuntime): boolean =>
-    runtime.backend.kind === 'llm'
-    && shouldCompactSubagentSession(runtime.sessionStore.loadActive(), deps.compaction.maxContextEstTokens);
-
   const archiveActiveSessionRow = (sessionStore: AgentSessionStore): void => {
     const saved = sessionStore.loadActive();
     if (saved) sessionStore.update(saved.id, { active: false, interrupted: false, activationAction: null });
@@ -536,7 +531,7 @@ export const createSubagentManager = (deps: SubagentManagerDeps): SubagentManage
                 readRuntimeStatus(runtime) === 'finalized'
                 || readRuntimeStatus(runtime) === 'killed'
                 || deps.subagentStore.loadPendingMessages(runtime.subagentId).some(m => m.id > fedMessageId)
-                || needsSubagentCompaction(runtime),
+                || shouldCompactSubagentSession(runtime.sessionStore.loadActive(), deps.maxContextEstTokens),
               onProcessedEventId: processedId => {
                 deps.subagentStore.markMessagesDeliveredUpTo(runtime.subagentId, processedId);
               },
@@ -554,21 +549,18 @@ export const createSubagentManager = (deps: SubagentManagerDeps): SubagentManage
 
           const activeSession = runtime.sessionStore.loadActive();
           const wasInterrupted = activeSession?.interrupted ?? false;
-          if (
-            runtime.backend.kind === 'llm'
-            && shouldCompactSubagentSession(activeSession, deps.compaction.maxContextEstTokens)
-          ) {
+          if (shouldCompactSubagentSession(activeSession, deps.maxContextEstTokens)) {
             await compactSubagent({
               chatId: deps.chatId,
               subagentId: runtime.subagentId,
               task: runtime.task,
               context: runtime.context,
               expectedOutput: runtime.expectedOutput,
-              compaction: deps.compaction,
+              maxContextEstTokens: deps.maxContextEstTokens,
               activeSession,
-              sessionStore: runtime.sessionStore,
               subagentStore: deps.subagentStore,
               agentSession: runtime.session,
+              getLiveContext: () => ({ systemPrompt, tools: runtime.tools }),
               log,
             });
             if (disposed || readRuntimeStatus(runtime) === 'killed')
@@ -738,7 +730,7 @@ export const createSubagentManager = (deps: SubagentManagerDeps): SubagentManage
       chatId: deps.chatId,
       subagentId: record.subagentId,
       backend,
-      maxContextEstTokens: deps.compaction.maxContextEstTokens,
+      maxContextEstTokens: deps.maxContextEstTokens,
       store: sessionStore,
       ...(deps.acp ? { acpResources: deps.acp } : {}),
       ...(deps.describeImage ? { describeImage: deps.describeImage } : {}),

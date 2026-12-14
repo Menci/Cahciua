@@ -1,6 +1,10 @@
 export type {
   AgentActivationAction,
+  AgentCompactionFallbackContext,
+  AgentCompactionRequest,
+  AgentCompactionResult,
   AgentDisposeOptions,
+  AgentLiveContext,
   AgentSeedContext,
   AgentSession,
   AgentSessionRecord,
@@ -9,6 +13,7 @@ export type {
   AgentTurnRequest,
   CompactionMeta,
   ProbeLogRecord,
+  TokenUsage,
   ToolCallEventRecord,
 } from './agent';
 export type {

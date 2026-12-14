@@ -160,7 +160,9 @@ export const createAgyProvider = (options: CreateAgyProviderOptions = {}): AcpPr
     ): Record<string, unknown> => ({
       antigravity: {
         systemPrompt: {
-          append: `${systemPrompt.trim()}\n\n${buildToolGuide(tools, mcpServerName)}`,
+          append: tools.length > 0
+            ? `${systemPrompt.trim()}\n\n${buildToolGuide(tools, mcpServerName)}`
+            : systemPrompt.trim(),
         },
       },
     }),

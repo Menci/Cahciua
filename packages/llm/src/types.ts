@@ -86,6 +86,10 @@ export interface LlmProtocol {
   findPendingToolCalls: (entries: NativeEntry[]) => ToolCall[];
   stripReasoning: (entry: NativeEntry) => NativeEntry | null;
   countEntryImages: (entries: readonly NativeEntry[]) => number;
+  formatEntriesAsText: (
+    entries: readonly NativeEntry[],
+    options?: { maxEntryChars?: number; maxTotalChars?: number },
+  ) => string;
   call: (params: LlmProtocolCallParams) => Promise<LlmCallResult>;
 }
 

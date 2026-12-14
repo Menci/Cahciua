@@ -229,6 +229,14 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
     enterDebounce(pending?.triggerSenderId, pending?.triggerLatestMs ?? nowMs, nowMs);
   };
 
+  const renderSystemPrompt = (): Promise<string> =>
+    renderPrimarySystemPrompt({
+      currentChannel: channelName,
+      modelName: agentSession.modelDisplayName,
+      chatId,
+      systemFiles: chatConfig.systemFiles,
+    });
+
   const runCompactionPhase = async (): Promise<void> => {
     if (isDisposed()) return;
     setPhase({ kind: 'compacting' });
@@ -241,6 +249,11 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         compactionStore,
         agentSession,
         buildParams: buildContextParams,
+        getLiveContext: async () => ({
+          systemPrompt: await renderSystemPrompt(),
+          tools,
+        }),
+        ...(primaryMaxImagesAllowed !== undefined ? { maxImagesAllowed: primaryMaxImagesAllowed } : {}),
         ...(describeImage ? { describeImage } : {}),
         ...(passes ? { passes } : {}),
         log,
@@ -266,12 +279,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
     typing.start();
 
     try {
-      const systemPrompt = await renderPrimarySystemPrompt({
-        currentChannel: channelName,
-        modelName: agentSession.modelDisplayName,
-        chatId,
-        systemFiles: chatConfig.systemFiles,
-      });
+      const systemPrompt = await renderSystemPrompt();
       if (isDisposed()) return;
 
       const envelopeText = await renderPrimaryLateBindingPrompt({

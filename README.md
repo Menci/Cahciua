@@ -8,7 +8,7 @@ ingress and `bot` outbound via `teleproto`) and a SQLite-backed unified event
 log. A mandatory Probe/Primary gate drives immutable-prefix stateful
 `AgentSession` backends, supporting builtin LLM APIs (OpenAI Chat Completions,
 Responses, Anthropic Messages) and ACP agents such as AGY. Shared
-content-addressed media-to-text descriptions and external context compaction
+content-addressed media-to-text descriptions and context compaction
 keep long-running group conversations bounded.
 
 ## Setup

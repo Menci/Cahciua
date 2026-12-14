@@ -60,10 +60,9 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     const chat = loaded.chats.get('-1001')!;
     expect(chat.primary).toMatchObject({ kind: 'llm', model: { model: 'gpt-5', apiFormat: 'responses' } });
     expect(chat.probe.model.model).toBe('gpt-5');
-    expect(chat.compaction).toMatchObject({
+    expect(chat.compaction).toEqual({
       maxContextEstTokens: 200000,
       workingWindowEstTokens: 8000,
-      model: { model: 'gpt-5' },
     });
     expect(chat.imageToText).toBeUndefined();
     expect(chat.animationToText).toBeUndefined();
@@ -251,7 +250,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     })).toThrow(/web\.tavily\.apiKey is required/);
   });
 
-  it('requires imageToText whenever primary, probe, or compaction sets maxImagesAllowed and rejects maxImagesAllowed=0 on imageToText.model', () => {
+  it('requires imageToText whenever primary or probe sets maxImagesAllowed, rejects maxImagesAllowed=0 on imageToText.model, and rejects removed compaction.model', () => {
     const withModels = (overrides: Record<string, unknown>, chatOverride: Record<string, unknown> = {}) => ({
       ...baseConfig(),
       models: {
@@ -263,7 +262,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
 
     expect(() => parseConfig(withModels(
       { primary: { ...baseConfig().models.primary, maxImagesAllowed: 0 } },
-      { probe: { model: 'vision' }, compaction: { model: 'vision' } },
+      { probe: { model: 'vision' } },
     ))).toThrow();
 
     expect(() => parseConfig(withModels(
@@ -272,8 +271,8 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     ))).toThrow();
 
     expect(() => parseConfig(withModels(
-      { cappedCompact: { ...baseConfig().models.vision, maxImagesAllowed: 0 } },
-      { compaction: { model: 'cappedCompact' } },
+      {},
+      { compaction: { model: 'vision' } },
     ))).toThrow();
 
     const valid = parseConfig(withModels(

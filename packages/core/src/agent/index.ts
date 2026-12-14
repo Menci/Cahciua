@@ -5,6 +5,7 @@ export type { LlmAgentSessionDeps } from './llm-session';
 export { createManagedAgentSession } from './managed-session';
 export type {
   ManagedAgentBackend,
+  ManagedCompactionContext,
   ManagedTurnContext,
   SessionCommitInput,
 } from './managed-session';
