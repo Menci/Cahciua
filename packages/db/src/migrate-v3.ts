@@ -266,6 +266,26 @@ export interface MigrationStats {
  * One-shot migration from the v2 schema into a fresh v3 SQLite database.
  * Never modifies the source database file.
  */
+const findMaxEventIdAtOrBefore = (
+  timeline: ReadonlyArray<{ receivedAtMs: number; id: number }> | undefined,
+  targetMs: number,
+): number => {
+  if (!timeline || timeline.length === 0) return 0;
+  let lo = 0;
+  let hi = timeline.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (timeline[mid]!.receivedAtMs <= targetMs) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best >= 0 ? timeline[best]!.id : 0;
+};
+
 export const migrateV2ToV3 = (
   oldDbPath: string,
   newDbPath: string,
@@ -452,15 +472,18 @@ export const migrateV2ToV3 = (
             ...(actor ? { actor } : {}),
             action,
           };
-        } else if (type === 'task_completed') {
+        } else if (type === 'task_completed' || type === 'runtime') {
           const rt = parseJson<{
+            kind?: string;
             taskId: number;
             taskType: string;
             intention?: string;
             finalSummary: string;
             hasFullOutput: boolean;
           }>(r.runtime_data as string | null);
-          if (!rt) throw new Error(`Legacy task_completed event ${oldId} has no runtime_data`);
+          if (!rt) throw new Error(`Legacy ${type} event ${oldId} has no runtime_data`);
+          if (type === 'runtime' && rt.kind !== undefined && rt.kind !== 'task_completed')
+            throw new Error(`Unknown legacy runtime event kind "${rt.kind}" on event ${oldId}`);
           payload = {
             type: 'task_completed',
             taskId: rt.taskId,
@@ -492,7 +515,7 @@ export const migrateV2ToV3 = (
 
     const lastTurnStatsByChat = new Map<string, { requestedAt: number; inputTokens: number }>();
     if (tableExists(src, 'turn_responses_v2')) {
-      const rows = src.prepare('SELECT * FROM turn_responses_v2 ORDER BY requested_at ASC, id ASC').all() as Array<Record<string, unknown>>;
+      const rows = src.prepare('SELECT * FROM turn_responses_v2 ORDER BY requested_at ASC, id ASC').iterate() as Iterable<Record<string, unknown>>;
       let toolSeq = 0;
       for (const r of rows) {
         const chatId = String(r.chat_id);
@@ -542,6 +565,7 @@ export const migrateV2ToV3 = (
       || a.sourceOrder - b.sourceOrder);
 
     const eventIdMap = new Map<number, number>();
+    const chatEventTimeline = new Map<string, Array<{ receivedAtMs: number; id: number }>>();
     dst.$client.transaction(() => {
       for (let i = 0; i < combinedEvents.length; i++) {
         const row = combinedEvents[i]!;
@@ -558,6 +582,12 @@ export const migrateV2ToV3 = (
           isSelfSent: row.isSelfSent,
           payload: row.payload,
         }).run();
+        let timeline = chatEventTimeline.get(row.chatId);
+        if (!timeline) {
+          timeline = [];
+          chatEventTimeline.set(row.chatId, timeline);
+        }
+        timeline.push({ receivedAtMs: row.receivedAtMs, id: newId });
         if (row.oldEventId != null) {
           eventIdMap.set(row.oldEventId, newId);
           stats.events++;
@@ -596,50 +626,42 @@ export const migrateV2ToV3 = (
     }
 
     if (tableExists(src, 'probe_responses_v2')) {
-      const rows = src.prepare('SELECT * FROM probe_responses_v2 ORDER BY id ASC').all() as Array<Record<string, unknown>>;
-      const findFedEventStmt = dst.$client.prepare(
-        'SELECT MAX(id) AS maxId FROM events WHERE chat_id = ? AND received_at <= ?',
-      );
-      const prepared: Array<typeof probeLogs.$inferInsert> = [];
-      for (const r of rows) {
-        const chatId = String(r.chat_id);
-        const requestedAtMs = requireNumber(r.requested_at, 'probe_responses_v2.requested_at');
-        let decision: 'send_message' | 'any' | 'no_action' | 'invalid' = r.is_activated ? 'send_message' : 'no_action';
-        let reason: string | null = null;
-        const entries = parseLegacyEntries(String(r.entries));
-        for (const e of entries) {
-          if (e.kind !== 'message' || e.role !== 'assistant') continue;
-          for (const p of e.parts) {
-            if (p.kind !== 'toolCall' || p.name !== 'decide') continue;
-            try {
-              const args = JSON.parse(p.args) as { should_act?: string; reason?: string };
-              if (args.should_act === 'send_message' || args.should_act === 'any' || args.should_act === 'no_action')
-                decision = args.should_act;
-              if (typeof args.reason === 'string') reason = args.reason;
-            } catch (error) {
-              // Historical model tool args may be malformed JSON; keep fallback from is_activated column.
-              logger.withError(error).withFields({ chatId, requestedAtMs }).warn('Malformed legacy probe decide args');
+      const rows = src.prepare('SELECT * FROM probe_responses_v2 ORDER BY id ASC').iterate() as Iterable<Record<string, unknown>>;
+      dst.$client.transaction(() => {
+        for (const r of rows) {
+          const chatId = String(r.chat_id);
+          const requestedAtMs = requireNumber(r.requested_at, 'probe_responses_v2.requested_at');
+          let decision: 'send_message' | 'any' | 'no_action' | 'invalid' = r.is_activated ? 'send_message' : 'no_action';
+          let reason: string | null = null;
+          const entries = parseLegacyEntries(String(r.entries));
+          for (const e of entries) {
+            if (e.kind !== 'message' || e.role !== 'assistant') continue;
+            for (const p of e.parts) {
+              if (p.kind !== 'toolCall' || p.name !== 'decide') continue;
+              try {
+                const args = JSON.parse(p.args) as { should_act?: string; reason?: string };
+                if (args.should_act === 'send_message' || args.should_act === 'any' || args.should_act === 'no_action')
+                  decision = args.should_act;
+                if (typeof args.reason === 'string') reason = args.reason;
+              } catch (error) {
+                // Historical model tool args may be malformed JSON; keep fallback from is_activated column.
+                logger.withError(error).withFields({ chatId, requestedAtMs }).warn('Malformed legacy probe decide args');
+              }
             }
           }
-        }
-        const fedRow = findFedEventStmt.get(chatId, requestedAtMs) as { maxId: number | null };
-        prepared.push({
-          chatId,
-          requestedAtMs,
-          fedUpToEventId: fedRow.maxId ?? 0,
-          decision,
-          reason,
-          modelName: String(r.model_name ?? ''),
-          inputTokens: requireNumber(r.input_tokens, 'probe_responses_v2.input_tokens'),
-          outputTokens: requireNumber(r.output_tokens, 'probe_responses_v2.output_tokens'),
-          cacheReadTokens: requireNumber(r.cache_read_tokens ?? 0, 'probe_responses_v2.cache_read_tokens'),
-          cacheWriteTokens: requireNumber(r.cache_write_tokens ?? 0, 'probe_responses_v2.cache_write_tokens'),
-          createdAt: requireNumber(r.created_at, 'probe_responses_v2.created_at'),
-        });
-      }
-      dst.$client.transaction(() => {
-        for (const row of prepared) {
-          dst.insert(probeLogs).values(row).run();
+          dst.insert(probeLogs).values({
+            chatId,
+            requestedAtMs,
+            fedUpToEventId: findMaxEventIdAtOrBefore(chatEventTimeline.get(chatId), requestedAtMs),
+            decision,
+            reason,
+            modelName: String(r.model_name ?? ''),
+            inputTokens: requireNumber(r.input_tokens, 'probe_responses_v2.input_tokens'),
+            outputTokens: requireNumber(r.output_tokens, 'probe_responses_v2.output_tokens'),
+            cacheReadTokens: requireNumber(r.cache_read_tokens ?? 0, 'probe_responses_v2.cache_read_tokens'),
+            cacheWriteTokens: requireNumber(r.cache_write_tokens ?? 0, 'probe_responses_v2.cache_write_tokens'),
+            createdAt: requireNumber(r.created_at, 'probe_responses_v2.created_at'),
+          }).run();
           stats.probeLogs++;
         }
       })();

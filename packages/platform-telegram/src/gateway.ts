@@ -785,13 +785,18 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     const reconnectedAtMs = Date.now();
     await userbot.start();
     const recovered = await recoverMissedMessages(reconnectedAtMs);
-    const liveHeld = heldInbound;
-    heldInbound = undefined;
+    // Start the bot client before enriching recovered messages so bot-backed
+    // lookups (e.g. custom emoji metadata) are ready, and drain recovered
+    // commits before releasing held live updates so ChatSessions never probe
+    // partial/stale pre-recovery tails.
+    await bot.start();
 
     for (const item of recovered) enqueueChat(item.chatId, item, activeHandlers);
-    for (const item of liveHeld) enqueueChat(item.chatId, item, activeHandlers);
+    await Promise.all([...commitQueues.values()].map(queue => queue.onIdle()));
 
-    await bot.start();
+    const liveHeld = heldInbound;
+    heldInbound = undefined;
+    for (const item of liveHeld) enqueueChat(item.chatId, item, activeHandlers);
   };
 
   const stop = async (): Promise<void> => {

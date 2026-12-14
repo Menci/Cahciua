@@ -9,7 +9,7 @@ const prepareImage = async (buffer: Buffer, detail: 'low' | 'high'): Promise<Buf
   const maxEdge = detail === 'high' ? 1024 : 512;
   return await sharp(buffer)
     .resize(maxEdge, maxEdge, { fit: 'inside', withoutEnlargement: true })
-    .png()
+    .webp({ quality: 85 })
     .toBuffer();
 };
 
@@ -23,7 +23,7 @@ export const createReadImageTool = (deps: {
   schema: v.object({
     file_id: v.optional(v.pipe(
       v.string(),
-      v.description('The `file-id` from an `<attachment>` element. (Typical format: `number:number`)'),
+      v.description('The `file-id` from an `<attachment>`, `<image>`, or `<sticker>` element. (Typical format: `number:number` or `number:lp:number`)'),
     )),
     path: v.optional(v.pipe(
       v.string(),
@@ -58,7 +58,7 @@ export const createReadImageTool = (deps: {
     }
 
     return {
-      content: [{ kind: 'image', data: resizedBuffer, mimeType: 'image/png', detail }] satisfies InputPart[],
+      content: [{ kind: 'image', data: resizedBuffer, mimeType: 'image/webp', detail }] satisfies InputPart[],
       requiresFollowUp: true,
     };
   },

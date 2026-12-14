@@ -26,6 +26,6 @@ Key points:
 
 ## Bot Self-Summary
 
-[What the bot said/did (quote verbatim), how users reacted — corrections, praise, complaints. Note patterns in how users interact with the bot. Add (ref: msg#ID) for each.]
+[ONLY for messages marked myself="true" (and your own tool calls) — never attribute other bots' messages to yourself. What you said/did (quote verbatim), how users reacted — corrections, praise, complaints. Note patterns in how users interact with you. Add (ref: msg#ID) for each. If no myself="true" messages occurred in this window, state that you did not speak during this period and carry forward only still-relevant points from the previous self-summary.]
 
 Remember: plain text only, no XML tags, no code fences. Write in the conversation's language. Quote original words. Add (ref: msg#ID) everywhere. Be detailed — this summary replaces the original messages. If a previous summary was provided, merge its content into your output (do not discard it). Keep at most 10 topics — drop the oldest if needed.

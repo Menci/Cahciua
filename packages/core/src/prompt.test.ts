@@ -4,7 +4,12 @@ import { resolve } from 'node:path';
 import { renderMarkdownString } from '@velin-dev/core-vue';
 import { describe, expect, it } from 'vitest';
 
-import { renderPrimaryLateBindingPrompt, renderProbeLateBindingPrompt } from './prompt';
+import {
+  renderPrimaryLateBindingPrompt,
+  renderPrimarySystemPrompt,
+  renderProbeLateBindingPrompt,
+  renderProbeSystemPrompt,
+} from './prompt';
 
 // Static prompt templates (`system.velin.md`, etc.) are intentionally flexible in
 // wording, so we only verify that every template compiles cleanly and preserves
@@ -172,5 +177,30 @@ describe('custom XML prompt tags are preserved (regression #62)', () => {
   it('keeps shared tags in the probe system prompt', async () => {
     const rendered = await renderTemplate('system.velin.md', { mode: 'probe', ...SYSTEM_PROPS });
     expectMarkers(rendered, SHARED_MARKERS);
+  });
+});
+
+describe('systemFiles raw Markdown preservation', () => {
+  it('preserves multiline Markdown, lists, dollar amounts, and XML tags verbatim in both modes', async () => {
+    const sample = [
+      '## Style rules',
+      '',
+      '* Price is $10 (not $&).',
+      '* Keep **bold** intact.',
+      '',
+      '<example>',
+      '  <suppose>A asks B.</suppose>',
+      '  <good-example>Stay silent.</good-example>',
+      '</example>',
+    ].join('\n');
+
+    for (const render of [renderPrimarySystemPrompt, renderProbeSystemPrompt]) {
+      const rendered = await render({
+        ...SYSTEM_PROPS,
+        systemFiles: [{ filename: 'style-enforcements.md', content: `${sample}\n` }],
+      });
+      expect(rendered).toContain(sample);
+      expect(rendered).not.toContain('\\<example>');
+    }
   });
 });

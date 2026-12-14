@@ -119,7 +119,7 @@ describe('createReadImageTool', () => {
     });
   });
 
-  it('returns native PNG buffer InputPart when reading from filesystem path', async () => {
+  it('returns native WebP buffer InputPart when reading from filesystem path', async () => {
     const tinyPng = await createTinyPng();
     const readFile = vi.fn(async () => tinyPng);
     const tool = createReadImageTool({
@@ -136,7 +136,7 @@ describe('createReadImageTool', () => {
     expect(imagePart.kind).toBe('image');
     if (imagePart.kind === 'image') {
       expect(Buffer.isBuffer(imagePart.data)).toBe(true);
-      expect(imagePart.mimeType).toBe('image/png');
+      expect(imagePart.mimeType).toBe('image/webp');
       expect(imagePart.detail).toBe('high');
     }
   });

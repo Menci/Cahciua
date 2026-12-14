@@ -252,6 +252,23 @@ describe('@cahciua/db v3 schema & persistence', () => {
     oldDb.prepare('INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, message_ids) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
       8, '-1001', 'delete', 1700, 1700000020, 480, '[10]',
     );
+    // Legacy v2 runtime event (pre-rename task_completed).
+    oldDb.prepare('INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, runtime_data) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      9,
+      '-1001',
+      'runtime',
+      1750,
+      1700000025,
+      480,
+      JSON.stringify({
+        kind: 'task_completed',
+        taskId: 42,
+        taskType: 'shell_execute',
+        intention: 'run build',
+        finalSummary: 'Exited with code 0.',
+        hasFullOutput: true,
+      }),
+    );
     oldDb.prepare('INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, message_id, sender_id, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
       12, '-1002', 'message', 1800, 1700000030, 480, '20', 'u1', 'acp ping',
     );
@@ -325,7 +342,7 @@ describe('@cahciua/db v3 schema & persistence', () => {
     expect(stats).toEqual({
       users: 1,
       messages: 1,
-      events: 3,
+      events: 4,
       toolCallEvents: 2, // bash + view_image migrated; send_message skipped
       compactions: 1,
       probeLogs: 1,
@@ -342,7 +359,7 @@ describe('@cahciua/db v3 schema & persistence', () => {
 
       // Events and reconstructed tool_call events share monotonically ascending (received_at, id).
       const evs = loadEvents(migrated, '-1001');
-      expect(evs.map(e => e.id)).toEqual([1, 2, 3, 4]);
+      expect(evs.map(e => e.id)).toEqual([1, 2, 3, 4, 5]);
       expect(evs[0]!.event.payload).toMatchObject({
         type: 'message',
         content: [{ type: 'text', text: 'hi ' }, { type: 'bold', children: [{ type: 'text', text: 'bold' }] }],
@@ -355,6 +372,14 @@ describe('@cahciua/db v3 schema & persistence', () => {
       expect(evs[1]!.event.payload).toMatchObject({ type: 'tool_call', name: 'bash', result: 'ok.txt' });
       expect(evs[2]!.event.payload).toMatchObject({ type: 'tool_call', name: 'view_image', result: 'screenshot\n[image]' });
       expect(evs[3]!.event.payload).toEqual({ type: 'delete', messageIds: ['10'] });
+      expect(evs[4]!.event.payload).toEqual({
+        type: 'task_completed',
+        taskId: 42,
+        taskType: 'shell_execute',
+        intention: 'run build',
+        finalSummary: 'Exited with code 0.',
+        hasFullOutput: true,
+      });
       expect(loadEventsByMessageIds(migrated, '-1001', ['10'])).toHaveLength(2);
 
       const llmSess = loadActiveAgentSession(migrated, '-1001');

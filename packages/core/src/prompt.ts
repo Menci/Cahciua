@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,11 +50,33 @@ interface SystemPromptParams {
   systemFiles?: { filename: string; content: string }[];
 }
 
+const renderSystemPrompt = async (params: SystemPromptParams, mode: 'primary' | 'probe'): Promise<string> => {
+  const files = params.systemFiles ?? [];
+  const nonce = randomBytes(8).toString('hex');
+  // Velin renders interpolated props through HTML -> Turndown, which collapses
+  // newlines and escapes Markdown/XML syntax; splice raw Markdown files verbatim
+  // after Velin finishes.
+  const placeholderFiles = files.map((file, index) => ({
+    filename: file.filename,
+    content: `CAHCIUASYSFILE${nonce}IDX${index}END`,
+  }));
+  let rendered = cleanVelinOutput(
+    (await renderMarkdownString(
+      systemPromptTemplate,
+      { ...params, systemFiles: placeholderFiles, mode },
+      basePath,
+    )).rendered,
+  );
+  for (let i = 0; i < files.length; i++)
+    rendered = rendered.replace(`CAHCIUASYSFILE${nonce}IDX${i}END`, () => files[i]!.content.trim());
+  return rendered;
+};
+
 export const renderPrimarySystemPrompt = async (params: SystemPromptParams): Promise<string> =>
-  cleanVelinOutput((await renderMarkdownString(systemPromptTemplate, { ...params, mode: 'primary' }, basePath)).rendered);
+  await renderSystemPrompt(params, 'primary');
 
 export const renderProbeSystemPrompt = async (params: SystemPromptParams): Promise<string> =>
-  cleanVelinOutput((await renderMarkdownString(systemPromptTemplate, { ...params, mode: 'probe' }, basePath)).rendered);
+  await renderSystemPrompt(params, 'probe');
 
 export const renderPrimaryLateBindingPrompt = async (params: {
   timeNow: string;
