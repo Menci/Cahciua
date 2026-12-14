@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { renderMarkdownString } from '@velin-dev/core-vue';
+import vento from 'ventojs';
+import autoTrim from 'ventojs/plugins/auto_trim.js';
 
 const findRepoRoot = (): string => {
   let dir = dirname(fileURLToPath(import.meta.url));
@@ -14,12 +15,16 @@ const findRepoRoot = (): string => {
 };
 
 const repoRoot = findRepoRoot();
-const basePath = resolve(repoRoot, 'package.json');
-const loadPrompt = (file: string): string =>
-  readFileSync(resolve(repoRoot, 'prompts', file), 'utf-8');
+const promptEnv = vento({ autoescape: false });
+promptEnv.use(autoTrim());
 
-const imagePrompt = loadPrompt('image-to-text-system.velin.md');
-const animationPrompt = loadPrompt('animation-to-text-system.velin.md');
+const compilePrompt = (file: string) => {
+  const path = resolve(repoRoot, 'prompts', file);
+  return promptEnv.compile(readFileSync(path, 'utf-8'), path);
+};
+
+const imagePromptTemplate = compilePrompt('image-to-text-system.vto.md');
+const animationPromptTemplate = compilePrompt('animation-to-text-system.vto.md');
 
 type AnimationPromptParams =
   | {
@@ -50,8 +55,10 @@ type AnimationPromptParams =
 export const renderImageToTextSystemPrompt = async (params: {
   caption?: string;
   detail?: 'low' | 'high';
-}): Promise<string> => (await renderMarkdownString(imagePrompt, params, basePath)).rendered;
+}): Promise<string> =>
+  (await imagePromptTemplate(params)).content.trim();
 
 export const renderAnimationToTextSystemPrompt = async (
   params: AnimationPromptParams,
-): Promise<string> => (await renderMarkdownString(animationPrompt, params, basePath)).rendered;
+): Promise<string> =>
+  (await animationPromptTemplate(params)).content.trim();

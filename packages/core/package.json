@@ -21,12 +21,12 @@
     "@cahciua/platform-telegram": "workspace:*",
     "@guiiai/logg": "^1.2.11",
     "@valibot/to-json-schema": "^1.8.1",
-    "@velin-dev/core-vue": "^1.0.0-beta.6",
     "execa": "^10.2.1",
     "htmlparser2": "^12.0.0",
     "p-limit": "^7.3.3",
     "sharp": "^0.34.5",
     "valibot": "^1.6.0",
+    "ventojs": "^2.4.2",
     "yaml": "^2.8.2"
   }
 }

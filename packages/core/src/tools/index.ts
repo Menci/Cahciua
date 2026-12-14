@@ -10,4 +10,4 @@ export {
   SUBAGENT_INTERNAL_TOOL_NAMES,
 } from './subagent-tools';
 export type { SubagentInternalToolName } from './subagent-tools';
-export type { CahciuaTool } from './types';
+export type { CahciuaTool, ToolExecutionMode } from './types';

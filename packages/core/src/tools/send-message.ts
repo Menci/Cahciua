@@ -59,6 +59,7 @@ export const createSendMessageTool = (deps: SendMessageToolDeps): CahciuaTool =>
       v.description('`file-id` (e.g. `"123:0"`) of a sticker or animation that appeared in this chat\'s context.'),
     )),
   }),
+  executionMode: ({ attachments }) => (attachments && attachments.length > 0 ? 'barrier' : 'ordered'),
   execute: async ({ text, reply_to, still_working, attachments, sticker_file_id }) => {
     const replyTo = reply_to != null && reply_to !== '' ? reply_to : undefined;
     if (replyTo !== undefined && !deps.messageExists(replyTo)) {

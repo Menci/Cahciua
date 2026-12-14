@@ -42,7 +42,18 @@ const makeGif = async (r: number, g: number, b: number): Promise<Buffer> =>
   }).gif().toBuffer();
 
 const makeTgs = (): Buffer =>
-  gzipSync(Buffer.from(JSON.stringify({ v: '5.5.2', fr: 30, ip: 0, op: 6, w: 64, h: 64, layers: [] })));
+  gzipSync(Buffer.from(JSON.stringify({
+    v: '5.5.2',
+    fr: 30,
+    ip: 0,
+    op: 6,
+    w: 64,
+    h: 64,
+    layers: [
+      { ty: 1, ind: 1, nm: 'red', sr: 1, ks: {}, ao: 0, sw: 64, sh: 64, sc: '#ff0000', ip: 0, op: 3, st: 0 },
+      { ty: 1, ind: 2, nm: 'blue', sr: 1, ks: {}, ao: 0, sw: 64, sh: 64, sc: '#0000ff', ip: 3, op: 6, st: 0 },
+    ],
+  })));
 
 const createDeferred = () => {
   let resolve!: () => void;
@@ -185,7 +196,7 @@ describe('createMediaDescriber', () => {
 
   it('shares a single animationToText concurrency queue and merged prompt across animations, animated stickers, and custom emojis', async () => {
     const cache = new Map<string, MediaDescription>();
-    const gates = [createDeferred(), createDeferred(), createDeferred()];
+    const gates = [createDeferred(), createDeferred(), createDeferred(), createDeferred()];
     let started = 0;
     let active = 0;
     let peak = 0;
@@ -202,6 +213,8 @@ describe('createMediaDescriber', () => {
     });
 
     const emojiPng = await makePng(100, 150, 200);
+    const gif = await makeGif(200, 50, 50);
+    const tgs = makeTgs();
     const describer = createMediaDescriber({
       policies: new Map([['c1', {
         animation: { model, maxConcurrency: 1, maxFrames: 3 },
@@ -209,15 +222,20 @@ describe('createMediaDescriber', () => {
       logger,
       lookupDescription: hash => cache.get(hash) ?? null,
       persistDescription: record => { cache.set(record.hash, record); },
-      getCustomEmojiInfo: async () => [{
-        customEmojiId: 'ce-1',
-        format: 'static',
-        download: async () => emojiPng,
-      }],
+      getCustomEmojiInfo: async () => [
+        {
+          customEmojiId: 'ce-1',
+          format: 'static',
+          download: async () => emojiPng,
+        },
+        {
+          customEmojiId: 'ce-2',
+          format: 'animated',
+          download: async () => tgs,
+        },
+      ],
     });
 
-    const gif = await makeGif(200, 50, 50);
-    const tgs = makeTgs();
     const gifHash = createHash('sha256').update(gif).digest('hex');
     const tgsHash = createHash('sha256').update(tgs).digest('hex');
 
@@ -226,7 +244,10 @@ describe('createMediaDescriber', () => {
       attachments: Object.freeze([
         Object.freeze<InboundMediaAttachment>({ type: 'animation', mimeType: 'image/gif' }),
       ]),
-      customEmojis: [{ customEmojiId: 'ce-1', fallbackEmoji: '😎', stickerSetName: 'CoolPack' }],
+      customEmojis: [
+        { customEmojiId: 'ce-1', fallbackEmoji: '😎', stickerSetName: 'CoolPack' },
+        { customEmojiId: 'ce-2', fallbackEmoji: '🔥', stickerSetName: 'FirePack' },
+      ],
       caption: 'look',
       downloadMedia: async () => gif,
     });
@@ -257,6 +278,10 @@ describe('createMediaDescriber', () => {
     expect(peak).toBe(1);
     gates[2]!.resolve();
 
+    await vi.waitFor(() => expect(started).toBe(4));
+    expect(peak).toBe(1);
+    gates[3]!.resolve();
+
     const [res1, res2] = await Promise.all([p1, p2]);
     expect(peak).toBe(1);
     expect(res1).toEqual([{ animationHash: gifHash }]);
@@ -264,12 +289,14 @@ describe('createMediaDescriber', () => {
     expect(cache.get(gifHash)?.altText).toBeTruthy();
     expect(cache.get(tgsHash)).toMatchObject({ hash: tgsHash, stickerSetName: 'PartyPack' });
     expect(cache.get('emoji:ce-1')).toMatchObject({ hash: 'emoji:ce-1', stickerSetName: 'CoolPack' });
+    expect(cache.get('emoji:ce-2')).toMatchObject({ hash: 'emoji:ce-2', stickerSetName: 'FirePack' });
 
-    expect(new Set(seenSystems).size).toBe(3);
+    expect(new Set(seenSystems).size).toBe(4);
     expect(mockedCallLlm.mock.calls.every(([params]) => params.label === 'animation-to-text')).toBe(true);
     expect(seenSystems.some(s => s.includes('look'))).toBe(true);
     expect(seenSystems.some(s => s.includes('PartyPack') && s.includes('🎉'))).toBe(true);
     expect(seenSystems.some(s => s.includes('CoolPack') && s.includes('😎'))).toBe(true);
+    expect(seenSystems.some(s => s.includes('FirePack') && s.includes('🔥') && s.includes('animated custom emoji'))).toBe(true);
   });
 
   it('returns empty enrichments for empty attachments or chats without a policy', async () => {

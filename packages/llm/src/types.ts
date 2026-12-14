@@ -27,6 +27,8 @@ export interface LlmEndpoint {
   /** Defaults to `full`. */
   forceToolChoiceSupport?: ForceToolChoiceSupport;
   reasoningEffort?: string;
+  /** Omit `prompt_cache_key` on OpenAI Responses / Chat Completions requests for proxies that reject it. */
+  disablePromptCacheKey?: boolean;
 }
 
 export interface ToolSchema {
@@ -69,6 +71,7 @@ export interface LlmProtocolCallParams {
   log: Logger;
   label: string;
   dumpId?: string;
+  promptCacheKey?: string;
 }
 
 export interface LlmCallResult {
@@ -103,4 +106,5 @@ export interface LlmCallParams {
   log: Logger;
   label: string;
   dumpId?: string;
+  promptCacheKey?: string;
 }

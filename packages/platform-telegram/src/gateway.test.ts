@@ -330,6 +330,69 @@ describe('createTelegramGateway', () => {
     await gateway.stop();
   });
 
+  it('persists authoritative RichTextNode[] on synthetic self-sent HTML messages before echo arrives', async () => {
+    const chatId = '-10022';
+    const mem = createMemoryPlatformStore();
+    let seq = 700;
+    const fake = createFakeClients({
+      onSend: (_cid, html) => {
+        const messageId = seq++;
+        if (html.includes('<h1>')) {
+          return {
+            messageId,
+            date: 1_700_005_100,
+            text: 'Title\nE=mc^2',
+            richContent: [
+              { type: 'heading', level: 1, children: [{ type: 'text', text: 'Title' }] },
+              { type: 'math', text: 'E=mc^2' },
+            ],
+          };
+        }
+        return {
+          messageId,
+          date: 1_700_005_100,
+          text: 'bold and x < y',
+          entities: [
+            { type: 'bold', offset: 0, length: 4 },
+            { type: 'code', offset: 9, length: 5 },
+          ],
+        };
+      },
+    });
+
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+
+    await gateway.sendMessage(chatId, '<b>bold</b> and <code>x &lt; y</code>');
+    await gateway.sendMessage(chatId, '<h1>Title</h1><math>E=mc^2</math>');
+
+    expect(mem.events).toHaveLength(2);
+    expect(mem.events[0]!.event.payload).toMatchObject({
+      type: 'message',
+      isSelfSent: true,
+      plainText: 'bold and x < y',
+      content: [
+        { type: 'bold', children: [{ type: 'text', text: 'bold' }] },
+        { type: 'text', text: ' and ' },
+        { type: 'code', text: 'x < y' },
+      ],
+    });
+    expect(mem.events[1]!.event.payload).toMatchObject({
+      type: 'message',
+      isSelfSent: true,
+      content: [
+        { type: 'heading', level: 1, children: [{ type: 'text', text: 'Title' }] },
+        { type: 'math', text: 'E=mc^2' },
+      ],
+    });
+  });
+
   it('enriches arriving messages in parallel while preserving strict per-chat commit order across retries', async () => {
     vi.useFakeTimers();
     const chatA = '-1003';
@@ -1371,6 +1434,7 @@ describe('createTelegramGateway', () => {
           messageId: 599 + capturedCalls.length,
           date: 1_700_005_999 + capturedCalls.length,
           text: options?.caption ? 'look!' : '',
+          ...(options?.caption ? { entities: [{ type: 'bold' as const, offset: 0, length: 5 }] } : {}),
         };
       },
     });
@@ -1442,7 +1506,7 @@ describe('createTelegramGateway', () => {
       replyToMessageId: '55',
       isSelfSent: true,
       plainText: 'look!',
-      content: [{ type: 'text', text: 'look!' }],
+      content: [{ type: 'bold', children: [{ type: 'text', text: 'look!' }] }],
       attachments: [animationAttachment],
     });
   });

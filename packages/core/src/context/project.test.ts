@@ -2,6 +2,7 @@ import type { ChatExternalReply, ChatProfile, ChatUser, ContextPass, ContextSegm
 import { describe, expect, it, vi } from 'vitest';
 
 import { estimateSegmentsTokens } from './format';
+import { buildFlattenedParts } from './llm-parts';
 import { createUserProfilePass } from './passes/user-profile';
 import {
   buildContext,
@@ -549,8 +550,9 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     );
   });
 
-  it('folds message_enrich in-place within unfrozen bucket, drops cross-bucket enrich, and renders <link-preview> with image budgets', async () => {
+  it('folds message_enrich in-place within unfrozen bucket, emits <link-preview-added> across checkpoints with image budgets, and preserves frozen prefixes', async () => {
     const thumb = Buffer.from('preview-thumb').toString('base64');
+    const thumb2 = Buffer.from('preview-thumb-2').toString('base64');
     const events: StoredChatEvent[] = [
       {
         id: 10,
@@ -613,16 +615,186 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       mimeType: 'image/webp',
     });
 
-    // Probe already saw id=10 (frozenCheckpoints=[10]) -> cross-bucket enrich is ignored, prefix stays byte-immutable.
+    const beforeEnrich = buildContext([events[0]!], {}, { frozenCheckpoints: [] });
     const probeRes = buildContext(events, {}, { frozenCheckpoints: [10] });
-    expect(probeRes.segments).toHaveLength(2);
-    expect(segmentsToXml(probeRes.segments)).not.toContain('<link-preview');
+    expect(probeRes.segments).toHaveLength(3);
+    expect(probeRes.segments.slice(0, 2)).toEqual(beforeEnrich.segments);
+    const deltaText = probeRes.segments[2]!.content[0];
+    expect(deltaText?.type === 'text' ? deltaText.text : '').toBe([
+      '<link-preview-added message-id="200" t="1970-01-01T00:00:12+00:00">',
+      '<link-preview url="https://b23.tv/abc" resolved-url="https://www.bilibili.com/video/BV1test" site="bilibili" title="Demo Video">',
+      'Video summary',
+      '<attachment type="photo" size="640x400" file-id="200:lp:0"/>',
+      '</link-preview>',
+      '</link-preview-added>',
+    ].join('\n'));
+    expect(probeRes.segments[2]!.content[1]).toEqual({
+      type: 'image',
+      data: Buffer.from('preview-thumb'),
+      mimeType: 'image/webp',
+    });
+
+    const budgetedDelta = await buildContextWithImageBudget(events, {}, {
+      frozenCheckpoints: [10],
+      imageBudget: { maxImagesAllowed: 0, describeImage: async () => 'Late cover art' },
+    });
+    expect(budgetedDelta.segments[2]!.content).toEqual([{
+      type: 'text',
+      text: [
+        '<link-preview-added message-id="200" t="1970-01-01T00:00:12+00:00">',
+        '<link-preview url="https://b23.tv/abc" resolved-url="https://www.bilibili.com/video/BV1test" site="bilibili" title="Demo Video">',
+        'Video summary',
+        '<image type="photo" size="640x400" file-id="200:lp:0">Late cover art</image>',
+        '</link-preview>',
+        '</link-preview-added>',
+      ].join('\n'),
+    }]);
+
+    const eventsWithSecond: StoredChatEvent[] = [
+      ...events,
+      {
+        id: 12,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 14_000,
+          timestampSec: 14,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'message_enrich',
+            messageId: '200',
+            linkPreviews: [
+              { url: 'https://b23.tv/abc', title: 'Demo Video' },
+              {
+                url: 'https://example.org/second',
+                title: 'Second Link',
+                image: { width: 320, height: 200, thumbnailWebp: thumb2 },
+              },
+            ],
+          },
+        },
+      },
+    ];
+    const probeRes2 = buildContext(eventsWithSecond, {}, { frozenCheckpoints: [10, 11] });
+    expect(probeRes2.segments).toHaveLength(4);
+    expect(probeRes2.segments.slice(0, 3)).toEqual(probeRes.segments);
+    const secondDeltaText = probeRes2.segments[3]!.content[0];
+    expect(secondDeltaText?.type === 'text' ? secondDeltaText.text : '').toContain('file-id="200:lp:1"');
+    expect(secondDeltaText?.type === 'text' ? secondDeltaText.text : '').not.toContain('Demo Video');
 
     // Historical lookup (renderOldMessagesXml uses frozenCheckpoints=[]) folds enrich cleanly.
     expect(await renderOldMessagesXml(events)).toContain('<link-preview url="https://b23.tv/abc"');
     const describedOldXml = await renderOldMessagesXml(events, {}, async () => 'Old cover art');
     expect(describedOldXml).toContain('<image type="photo" size="640x400" file-id="200:lp:0">Old cover art</image>');
     expect(describedOldXml).not.toContain('[thumbnail]');
+  });
+
+  it('passes replying event id to lookupMessageSnapshot for point-in-time <in-reply-to> and coalesces contiguous text parts in buildFlattenedParts', () => {
+    const lookupCalls: Array<{ messageId: string; beforeEventId?: number }> = [];
+    const replyEvent = msg(42, '500', 'good point', { replyToMessageId: '1' });
+
+    const res = buildContext([replyEvent], {
+      lookupMessageSnapshot: (messageId, beforeEventId) => {
+        lookupCalls.push({ messageId, beforeEventId });
+        return {
+          sender: alice,
+          content: [{ type: 'text', text: beforeEventId !== undefined && beforeEventId < 50 ? 'original pre-edit' : 'future edit' }],
+          plainText: beforeEventId !== undefined && beforeEventId < 50 ? 'original pre-edit' : 'future edit',
+        };
+      },
+    });
+
+    expect(lookupCalls).toEqual([{ messageId: '1', beforeEventId: 42 }]);
+    expect(segmentsToXml(res.segments)).toContain('<in-reply-to id="1" sender="Alice (@alice)">original pre-edit</in-reply-to>');
+
+    const burst = Array.from({ length: 25 }, (_, i) => msg(i + 1, String(i + 1), `msg ${i + 1}`, {
+      ...(i === 12 ? { thumbnailWebp: Buffer.from('img').toString('base64') } : {}),
+    }));
+    const builtBurst = buildContext(burst);
+    const parts = buildFlattenedParts(builtBurst.segments, 100_000, 'prior summary')!;
+    expect(parts.map(p => p.kind)).toEqual(['text', 'text', 'image', 'text']);
+    expect(parts[0]).toEqual({ kind: 'text', text: '[Conversation summary]\nprior summary' });
+    expect(parts[1]!.kind === 'text' && parts[1]!.text).toContain('msg 1');
+    expect(parts[1]!.kind === 'text' && parts[1]!.text).toContain('msg 13');
+    expect(parts[3]!.kind === 'text' && parts[3]!.text).toContain('msg 14');
+    expect(parts[3]!.kind === 'text' && parts[3]!.text).toContain('msg 25');
+
+    // Bucket-bounded coalescing preserves frozen bucket 0 verbatim across Probe turns.
+    const probe1Parts = buildFlattenedParts(
+      buildContext(burst.slice(0, 5), {}, { frozenCheckpoints: [] }).segments,
+      100_000,
+      'prior summary',
+    )!;
+    const probe2Parts = buildFlattenedParts(
+      buildContext(burst, {}, { frozenCheckpoints: [5] }).segments,
+      100_000,
+      'prior summary',
+    )!;
+    expect(probe1Parts.map(p => p.kind)).toEqual(['text', 'text']);
+    expect(probe2Parts.map(p => p.kind)).toEqual(['text', 'text', 'text', 'image', 'text']);
+    expect(probe2Parts.slice(0, 2)).toEqual(probe1Parts);
+    expect(probe2Parts[2]!.kind === 'text' && probe2Parts[2]!.text).toContain('msg 6');
+    expect(probe2Parts[2]!.kind === 'text' && probe2Parts[2]!.text).not.toContain('msg 5');
+  });
+
+  it('keeps cross-bucket messages immutable even when (receivedAtMs, id) ordering is non-monotonic in id', () => {
+    const outOfOrder: StoredChatEvent[] = [
+      {
+        id: 11,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 1_050,
+          timestampSec: 1,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'message',
+            messageId: '11',
+            sender: alice,
+            content: [{ type: 'text', text: 'slow enriched earlier arrival' }],
+            plainText: 'slow enriched earlier arrival',
+            attachments: [],
+          },
+        },
+      },
+      {
+        id: 10,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 1_100,
+          timestampSec: 1,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'message',
+            messageId: '10',
+            sender: alice,
+            content: [{ type: 'text', text: 'already frozen bucket 0' }],
+            plainText: 'already frozen bucket 0',
+            attachments: [],
+          },
+        },
+      },
+      {
+        id: 12,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 1_200,
+          timestampSec: 2,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'edit',
+            messageId: '10',
+            sender: alice,
+            content: [{ type: 'text', text: 'edited in bucket 1' }],
+            plainText: 'edited in bucket 1',
+            attachments: [],
+          },
+        },
+      },
+    ];
+
+    const xml = segmentsToXml(buildContext(outOfOrder, {}, { frozenCheckpoints: [10] }).segments);
+    expect(xml).toContain('already frozen bucket 0');
+    expect(xml).toContain('<message-edited id="10"');
+    expect(xml).toContain('edited in bucket 1');
   });
 
   it('does not mark hasExternalEvents for service events authored by blocked users or the bot', () => {

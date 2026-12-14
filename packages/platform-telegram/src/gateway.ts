@@ -1212,6 +1212,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   ): void => {
     const info = bot.botInfo();
     if (!info) throw new Error('Bot info unavailable when recording self-sent message');
+
     const synthetic: IngressTelegramMessage = captureIngressMetadata({
       source: 'bot',
       chatId,
@@ -1224,7 +1225,8 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       },
       date: sent.date,
       text: sent.text,
-      entities: [],
+      entities: sent.entities ?? [],
+      ...(sent.richContent ? { richContent: sent.richContent } : {}),
       replyToMessageId,
       attachments,
     });

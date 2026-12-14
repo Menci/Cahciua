@@ -42,6 +42,7 @@ export const createBanSpammerTool = (
       v.description('Explain how the account and message meet the group moderation criteria. This reason stays in the private audit record.'),
     ),
   }),
+  executionMode: 'ordered',
   failureMessage: `The moderation request failed with an unexpected error before completion. Report briefly that spam moderation failed so human administrators can inspect. ${CONFIDENTIALITY_NOTICE}`,
   execute: async ({ message_id, reason }) => {
     if (reason.trim().length === 0) throw new Error('A moderation reason is required');

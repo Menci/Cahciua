@@ -1,5 +1,6 @@
 import { AcpSessionNotFoundError, createAgyProvider, createLoopbackMcpServer } from '@cahciua/acp';
 import type { AcpClient, AcpContentBlock, AcpEndpoint, AcpMcpServerConfig, AcpPromptResult } from '@cahciua/acp';
+import { imageCacheKey } from '@cahciua/contracts';
 import type { AgentTurnDelta, AgentTurnRequest, ToolCallEventRecord } from '@cahciua/contracts';
 import {
   createAgentSessionStore,
@@ -743,9 +744,10 @@ describe('createLlmAgentSession', () => {
         },
       });
       const tool2 = createTool({
-        name: 'bash',
-        description: 'tool 2',
-        schema: v.object({ cmd: v.string() }),
+        name: 'react',
+        description: 'tool 2 (ordered chat side effect)',
+        schema: v.object({ message_id: v.string() }),
+        executionMode: 'ordered',
         execute: async () => {
           tool2Started();
           await tool2Gate;
@@ -753,9 +755,10 @@ describe('createLlmAgentSession', () => {
         },
       });
       const tool3 = createTool({
-        name: 'web_fetch',
-        description: 'tool 3',
-        schema: v.object({ url: v.string() }),
+        name: 'ban_spammer',
+        description: 'tool 3 (queued ordered chat side effect)',
+        schema: v.object({ message_id: v.string() }),
+        executionMode: 'ordered',
         execute: () => {
           tool3Executed = true;
           return { content: 'should-not-run', requiresFollowUp: true };
@@ -768,15 +771,15 @@ describe('createLlmAgentSession', () => {
             role: 'assistant',
             content: [
               { type: 'tool_use', id: 'tc_1', name: 'read_image', input: { id: '1' } },
-              { type: 'tool_use', id: 'tc_2', name: 'bash', input: { cmd: 'echo done' } },
-              { type: 'tool_use', id: 'tc_3', name: 'web_fetch', input: { url: 'https://example.test' } },
+              { type: 'tool_use', id: 'tc_2', name: 'react', input: { message_id: '42' } },
+              { type: 'tool_use', id: 'tc_3', name: 'ban_spammer', input: { message_id: '99' } },
             ],
           }],
           text: '',
           toolCalls: [
             { callId: 'tc_1', name: 'read_image', args: '{"id":"1"}' },
-            { callId: 'tc_2', name: 'bash', args: '{"cmd":"echo done"}' },
-            { callId: 'tc_3', name: 'web_fetch', args: '{"url":"https://example.test"}' },
+            { callId: 'tc_2', name: 'react', args: '{"message_id":"42"}' },
+            { callId: 'tc_3', name: 'ban_spammer', args: '{"message_id":"99"}' },
           ],
           usage: { inputTokens: 40, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
           forceApplied: false,
@@ -863,8 +866,8 @@ describe('createLlmAgentSession', () => {
       expect(resumeToolEvents).toHaveLength(1);
       expect(resumeToolEvents[0]).toMatchObject({
         callId: 'tc_3',
-        name: 'web_fetch',
-        args: '{"url":"https://example.test"}',
+        name: 'ban_spammer',
+        args: '{"message_id":"99"}',
       });
       const synthesizedResult = resumeToolEvents[0]!.result!;
       const parsedError = JSON.parse(synthesizedResult) as { error?: unknown };
@@ -876,6 +879,178 @@ describe('createLlmAgentSession', () => {
       expect(resumedEntriesJson).toContain('completed-during-dispose-output');
       expect(resumedEntriesJson).toContain(JSON.stringify(synthesizedResult));
       expect(resumedEntriesJson).toContain('ENV_RESTART');
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('executes independent tools concurrently while keeping ordered calls serialized, honoring barrier waits, and committing results in call order', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1011');
+      const endpoint = makeLlmEndpoint('parallel-model', 'anthropic-messages');
+
+      // Rendezvous barrier: web_search and bash complete only when executed concurrently.
+      let aStarted!: () => void;
+      const aStartedP = new Promise<void>(r => { aStarted = r; });
+      let bStarted!: () => void;
+      const bStartedP = new Promise<void>(r => { bStarted = r; });
+      let releaseBash!: () => void;
+      const bashGate = new Promise<void>(r => { releaseBash = r; });
+      let firstSendDone!: () => void;
+      const firstSendDoneP = new Promise<void>(r => { firstSendDone = r; });
+      let withFileStarted!: () => void;
+      const withFileStartedP = new Promise<void>(r => { withFileStarted = r; });
+      let releaseWithFile!: () => void;
+      const withFileGate = new Promise<void>(r => { releaseWithFile = r; });
+
+      const timeline: string[] = [];
+      const sendCompletedFlags: boolean[] = [];
+
+      const webSearchTool = createTool({
+        name: 'web_search',
+        description: 'search',
+        schema: v.object({ q: v.string() }),
+        execute: async ({ q }) => {
+          timeline.push(`search:start:${q}`);
+          aStarted();
+          await bStartedP;
+          timeline.push(`search:end:${q}`);
+          return { content: `search:${q}`, requiresFollowUp: true };
+        },
+      });
+      const bashTool = createTool({
+        name: 'bash',
+        description: 'shell',
+        schema: v.object({ cmd: v.string() }),
+        execute: async ({ cmd }) => {
+          timeline.push(`bash:start:${cmd}`);
+          bStarted();
+          await aStartedP;
+          await bashGate;
+          timeline.push(`bash:end:${cmd}`);
+          return { content: `bash:${cmd}`, requiresFollowUp: true };
+        },
+      });
+      const sendMessageTool = createTool({
+        name: 'send_message',
+        description: 'send',
+        schema: v.object({
+          text: v.string(),
+          still_working: v.optional(v.boolean()),
+          attachments: v.optional(v.array(v.object({ type: v.string(), path: v.string() }))),
+        }),
+        executionMode: ({ attachments }) => (attachments && attachments.length > 0 ? 'barrier' : 'ordered'),
+        execute: async ({ text, still_working }) => {
+          timeline.push(`send:start:${text}`);
+          if (text === 'with-file') {
+            withFileStarted();
+            await withFileGate;
+          }
+          timeline.push(`send:end:${text}`);
+          if (text === 'first') firstSendDone();
+          return { content: JSON.stringify({ ok: true, text }), requiresFollowUp: still_working ?? false };
+        },
+      });
+
+      anthropicCall
+        .mockResolvedValueOnce({
+          entries: [{
+            role: 'assistant',
+            content: [
+              { type: 'tool_use', id: 'p_1', name: 'web_search', input: { q: 'docs' } },
+              { type: 'tool_use', id: 'p_2', name: 'bash', input: { cmd: 'gen-plot' } },
+              { type: 'tool_use', id: 'p_3', name: 'send_message', input: { text: 'first', still_working: false } },
+              {
+                type: 'tool_use',
+                id: 'p_4',
+                name: 'send_message',
+                input: {
+                  text: 'with-file',
+                  still_working: false,
+                  attachments: [{ type: 'photo', path: '/root/plot.png' }],
+                },
+              },
+              { type: 'tool_use', id: 'p_5', name: 'send_message', input: { text: 'after-file', still_working: false } },
+            ],
+          }],
+          text: '',
+          toolCalls: [
+            { callId: 'p_1', name: 'web_search', args: '{"q":"docs"}' },
+            { callId: 'p_2', name: 'bash', args: '{"cmd":"gen-plot"}' },
+            { callId: 'p_3', name: 'send_message', args: '{"text":"first","still_working":false}' },
+            {
+              callId: 'p_4',
+              name: 'send_message',
+              args: '{"text":"with-file","still_working":false,"attachments":[{"type":"photo","path":"/root/plot.png"}]}',
+            },
+            { callId: 'p_5', name: 'send_message', args: '{"text":"after-file","still_working":false}' },
+          ],
+          usage: { inputTokens: 30, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'text', text: 'all done' }] }],
+          text: 'all done',
+          toolCalls: [],
+          usage: { inputTokens: 50, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          forceApplied: false,
+        });
+
+      const session = createLlmAgentSession({
+        chatId: '-1011',
+        endpoint,
+        maxContextEstTokens: 100_000,
+        store,
+        logger,
+      });
+
+      const turnP = session.runTurn({
+        systemPrompt: 'sys',
+        tools: [webSearchTool, bashTool, sendMessageTool],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{ receivedAtMs: 1000, content: [{ type: 'text', text: 'go' }] }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks: {
+          onProcessedEventId: () => {},
+          onSendMessageCompleted: stillWorking => { sendCompletedFlags.push(stillWorking); },
+        },
+      });
+
+      await firstSendDoneP;
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(timeline).toContain('send:end:first');
+      expect(timeline).not.toContain('send:start:with-file');
+
+      releaseBash();
+      await withFileStartedP;
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(timeline).not.toContain('send:start:after-file');
+
+      releaseWithFile();
+      await turnP;
+
+      expect(timeline.indexOf('search:start:docs')).toBeLessThan(timeline.indexOf('bash:end:gen-plot'));
+      expect(timeline.indexOf('bash:start:gen-plot')).toBeLessThan(timeline.indexOf('search:end:docs'));
+      expect(timeline.indexOf('send:end:first')).toBeLessThan(timeline.indexOf('bash:end:gen-plot'));
+      expect(timeline.indexOf('bash:end:gen-plot')).toBeLessThan(timeline.indexOf('send:start:with-file'));
+      expect(timeline.indexOf('send:end:with-file')).toBeLessThan(timeline.indexOf('send:start:after-file'));
+      expect(sendCompletedFlags).toEqual([true, true, true]);
+      expect(anthropicCall.mock.calls[0]![0].promptCacheKey).toBe('cahciua:-1011:primary');
+
+      const entries = store.loadEntries(store.loadActive()!.id);
+      const committedToolIds = entries
+        .filter(r => r.modelName === 'tool')
+        .flatMap(r => (r.entry.content as Array<{ tool_use_id?: string }>))
+        .map(b => b.tool_use_id);
+      expect(committedToolIds).toEqual(['p_1', 'p_2', 'p_3', 'p_4', 'p_5']);
+      expect(getLlmProtocol('anthropic-messages').findPendingToolCalls(entries.map(r => r.entry))).toEqual([]);
     } finally {
       db.$client.close();
     }
@@ -2368,7 +2543,7 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
         compactionStore,
         agentSession,
         buildParams: cursorMs => (cursorMs ? { compactCursorMs: cursorMs } : {}),
-        maxImagesAllowed: 0,
+        primaryMaxImagesAllowed: 0,
         describeImage,
         log: logger,
       });
@@ -2393,7 +2568,7 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
         compactionStore,
         agentSession,
         buildParams: cursorMs => (cursorMs ? { compactCursorMs: cursorMs } : {}),
-        maxImagesAllowed: 0,
+        primaryMaxImagesAllowed: 0,
         describeImage,
         log: logger,
       });
@@ -2573,6 +2748,139 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
       });
       expect(compacted.usedFallback).toBe(true);
       expect(compacted.summary).toBe('fallback summary');
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('counts existingSummary, cached downgraded image alt-texts (zero LLM calls), and probeInputTokens when deciding whether to compact', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1006';
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+
+      const priorSummary = 'S'.repeat(380);
+      compactionStore.persist({
+        oldCursorMs: 0,
+        newCursorMs: 500,
+        summary: priorSummary,
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        createdAt: 500,
+      });
+
+      const img1 = Buffer.from('cached-old-photo');
+      const img2 = Buffer.from('recent-photo');
+      const cachedAltText = 'D'.repeat(600);
+      const descCache = new Map([[imageCacheKey(img1), { altText: cachedAltText }]]);
+
+      eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 1_000,
+        timestampSec: 1,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: '1',
+          content: [{ type: 'text', text: 'old pic' }],
+          plainText: 'old pic',
+          attachments: [{ type: 'photo', thumbnailWebp: img1.toString('base64') }],
+        },
+      });
+      eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 2_000,
+        timestampSec: 2,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: '2',
+          content: [{ type: 'text', text: 'new pic' }],
+          plainText: 'new pic',
+          attachments: [{ type: 'photo', thumbnailWebp: img2.toString('base64') }],
+        },
+      });
+
+      const describeImage = vi.fn(async () => 'should-not-be-called-for-estimation');
+      const agentSession = createLlmAgentSession({
+        chatId,
+        endpoint: makeLlmEndpoint('primary-model'),
+        maxContextEstTokens: 550,
+        store: sessionStore,
+        logger,
+      });
+
+      // Sized so neither priorSummary nor img1's cached downgrade crosses
+      // maxContextEstTokens alone; both must be counted to trigger compaction.
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'compacted from summary + cached alt' }] }],
+        text: 'compacted from summary + cached alt',
+        toolCalls: [],
+        usage,
+        forceApplied: false,
+      });
+      const triggeredBySummaryAndCache = await maybeCompactChat({
+        chatId,
+        compaction: {
+          maxContextEstTokens: 550,
+          workingWindowEstTokens: 200,
+        },
+        eventStore,
+        sessionStore,
+        compactionStore,
+        agentSession,
+        buildParams: cursorMs => (cursorMs ? { compactCursorMs: cursorMs } : {}),
+        probeMaxImagesAllowed: 1,
+        lookupImageDescription: key => descCache.get(key) ?? null,
+        describeImage,
+        log: logger,
+      });
+      expect(triggeredBySummaryAndCache).toBe(true);
+      expect(describeImage).not.toHaveBeenCalled();
+      expect(compactionStore.loadLatest()?.newCursorMs).toBeGreaterThan(500);
+
+      eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 3_000,
+        timestampSec: 3,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: '3',
+          content: [{ type: 'text', text: 'latest message' }],
+          plainText: 'latest message',
+          attachments: [],
+        },
+      });
+
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'compacted from probeInputTokens' }] }],
+        text: 'compacted from probeInputTokens',
+        toolCalls: [],
+        usage,
+        forceApplied: false,
+      });
+      const triggeredByProbeTokens = await maybeCompactChat({
+        chatId,
+        compaction: {
+          maxContextEstTokens: 5_000,
+          workingWindowEstTokens: 100,
+        },
+        eventStore,
+        sessionStore,
+        compactionStore,
+        agentSession,
+        buildParams: cursorMs => (cursorMs ? { compactCursorMs: cursorMs } : {}),
+        probeInputTokens: 5_500,
+        log: logger,
+      });
+      expect(triggeredByProbeTokens).toBe(true);
+      expect(compactionStore.loadLatest()?.summary).toBe('compacted from probeInputTokens');
     } finally {
       db.$client.close();
     }

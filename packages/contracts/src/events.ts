@@ -389,11 +389,11 @@ const mergeSinglePreview = (
 export const mergeLinkPreviews = (
   existing: readonly ChatLinkPreview[] | undefined,
   incoming: readonly ChatLinkPreview[] | undefined,
-): { previews: ChatLinkPreview[]; changed: boolean } => {
+): { previews: ChatLinkPreview[]; changed: boolean; changedIndices: number[] } => {
   const out = existing ? existing.map(p => ({ ...p })) : [];
-  if (!incoming || incoming.length === 0) return { previews: out, changed: false };
+  if (!incoming || incoming.length === 0) return { previews: out, changed: false, changedIndices: [] };
 
-  let changed = false;
+  const changedIndexSet = new Set<number>();
   for (const next of incoming) {
     const nextKeys = new Set([normalizeUrlKey(next.url), ...(next.resolvedUrl ? [normalizeUrlKey(next.resolvedUrl)] : [])]);
     const idx = out.findIndex(cur =>
@@ -401,14 +401,15 @@ export const mergeLinkPreviews = (
       || (cur.resolvedUrl !== undefined && nextKeys.has(normalizeUrlKey(cur.resolvedUrl))));
     if (idx === -1) {
       out.push({ ...next });
-      changed = true;
+      changedIndexSet.add(out.length - 1);
     } else {
       const res = mergeSinglePreview(out[idx]!, next);
       if (res.changed) {
         out[idx] = res.merged;
-        changed = true;
+        changedIndexSet.add(idx);
       }
     }
   }
-  return { previews: out, changed };
+  const changedIndices = [...changedIndexSet].sort((a, b) => a - b);
+  return { previews: out, changed: changedIndices.length > 0, changedIndices };
 };

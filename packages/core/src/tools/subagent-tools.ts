@@ -219,6 +219,7 @@ const createMessageMainTool = (deps: SubagentRuntimeToolDeps): CahciuaTool => cr
       v.description('Set to `true` to continue working immediately after sending. Defaults to `false`.'),
     )),
   }),
+  executionMode: 'ordered',
   execute: ({ type, message, still_working }) => {
     const res = deps.messageMain({ type, message });
     if ('error' in res)
@@ -245,6 +246,7 @@ const createFinalizeSubagentTool = (deps: SubagentRuntimeToolDeps): CahciuaTool 
       v.description('Optional detailed findings, output, or deliverable text.'),
     )),
   }),
+  executionMode: 'barrier',
   execute: ({ message, result }) => {
     const res = deps.finalizeSubagent({
       message,

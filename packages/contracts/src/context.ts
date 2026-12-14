@@ -7,6 +7,7 @@ export type ContextPiece =
 export interface ContextSegment {
   receivedAtMs: number;
   content: ContextPiece[];
+  readonly cacheGroup?: number;
 }
 
 export interface ContextImageSlot {

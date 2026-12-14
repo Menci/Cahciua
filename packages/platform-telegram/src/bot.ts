@@ -1,5 +1,5 @@
 import { NonRetriableEnrichmentError } from '@cahciua/contracts';
-import type { CustomEmojiMedia, SendMessageAttachment, StickerOrAnimationAttachment } from '@cahciua/contracts';
+import type { CustomEmojiMedia, RichTextNode, SendMessageAttachment, StickerOrAnimationAttachment } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import bigInt from 'big-integer';
 import { Api, Rich, TelegramClient } from 'teleproto';
@@ -18,6 +18,9 @@ import { StoreSession, StringSession } from 'teleproto/sessions';
 
 import { prepareTelegramCaptionHtml, prepareTelegramHtml } from './html';
 import { decideLinkPreviewOptions } from './link-preview';
+import type { MessageEntity } from './message';
+import { parseRichMessage } from './message/rich-message';
+import { convertEntities } from './message/teleproto';
 import { createChatPeerResolver } from './peer';
 import { createTeleprotoLogger } from './teleproto-logger';
 import { isPermanentTelegramError } from './userbot';
@@ -39,6 +42,8 @@ export interface SentMessage {
   messageId: number;
   date: number;
   text: string;
+  entities?: MessageEntity[];
+  richContent?: RichTextNode[];
 }
 
 export interface SendOptions {
@@ -181,11 +186,19 @@ const namedBuffer = (buffer: Buffer, fileName: string): Buffer => {
   return buffer;
 };
 
-const toSent = (message: Api.Message): SentMessage => ({
-  messageId: message.id,
-  date: message.date,
-  text: message.message !== '' ? message.message : (message.richText ?? ''),
-});
+const toSent = (message: Api.Message): SentMessage => {
+  const rich = message.richMessage instanceof Api.RichMessage && message.richMessage.blocks.length > 0
+    ? parseRichMessage(message.richMessage)
+    : undefined;
+  const entities = !rich ? convertEntities(message.entities) : undefined;
+  return {
+    messageId: message.id,
+    date: message.date,
+    text: rich ? rich.plainText : message.message,
+    ...(entities ? { entities } : {}),
+    ...(rich ? { richContent: rich.content } : {}),
+  };
+};
 
 const isExpectedMentionLookupError = (error: unknown): boolean =>
   error instanceof UserNotParticipantError

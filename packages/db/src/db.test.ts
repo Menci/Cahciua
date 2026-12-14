@@ -1447,4 +1447,235 @@ describe('@cahciua/db v3 schema & persistence', () => {
       db.$client.close();
     }
   });
+
+  it('preserves frozen isSelfSent rows on userbot echo (emitting message_enrich for new linkPreviews), supports point-in-time loadMessageSnapshot, and filters window-advancing compactions', () => {
+    const dir = makeTempDir();
+    const db = createDatabase(join(dir, 'kv-cache.db'), logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1009';
+      const eventStore = createEventStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+      const subagentSessionStore = createAgentSessionStore(db, chatId, 'subagent:sa-1');
+
+      const orig = eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 1_000,
+        timestampSec: 1,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: '10',
+          sender: { id: 'u1', displayName: 'Alice', isBot: false },
+          content: [{ type: 'text', text: 'v1 original' }],
+          plainText: 'v1 original',
+          attachments: [],
+        },
+      });
+      const reply = eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 2_000,
+        timestampSec: 2,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: '11',
+          sender: { id: 'u2', displayName: 'Bob', isBot: false },
+          content: [{ type: 'text', text: 'replying to v1' }],
+          plainText: 'replying to v1',
+          attachments: [],
+          replyToMessageId: '10',
+        },
+      });
+      eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 3_000,
+        timestampSec: 3,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'edit',
+          messageId: '10',
+          content: [{ type: 'text', text: 'v2 edited later' }],
+          plainText: 'v2 edited later',
+          attachments: [],
+        },
+      });
+
+      expect(eventStore.loadMessageSnapshot('10', reply.id)).toEqual({
+        sender: { id: 'u1', displayName: 'Alice', isBot: false },
+        content: [{ type: 'text', text: 'v1 original' }],
+        plainText: 'v1 original',
+      });
+      expect(eventStore.loadMessageSnapshot('10', orig.id)).toBeUndefined();
+
+      // Active subagent lastFedEventId uses subagent_messages.id and must not freeze chat events.
+      subagentSessionStore.create({
+        adapterKind: 'llm:anthropic-messages',
+        modelName: 'sub-m',
+        systemHash: '',
+        providerSessionId: null,
+        cursorMs: 0,
+        seedSummary: null,
+        lastFedEventId: 999_999,
+        lastInputTokens: 50,
+        interrupted: false,
+        needsSeed: false,
+      });
+      const unfrozenSynth = eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 3_500,
+        timestampSec: 3,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: '19',
+          sender: { id: 'bot1', displayName: 'Bot', isBot: true },
+          content: [{ type: 'text', text: 'synthetic pre-echo' }],
+          plainText: 'synthetic pre-echo',
+          attachments: [],
+          isSelfSent: true,
+        },
+      });
+      eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 3_600,
+        timestampSec: 4,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: '19',
+          sender: { id: 'bot1', displayName: 'Bot Authoritative', isBot: true },
+          content: [{ type: 'text', text: 'authoritative echo' }],
+          plainText: 'authoritative echo',
+          attachments: [],
+        },
+      });
+      expect(eventStore.loadEventsByMessageIds(['19'])[0]!.event.payload).toMatchObject({
+        type: 'message',
+        plainText: 'authoritative echo',
+        isSelfSent: true,
+      });
+      expect(eventStore.loadEventsByMessageIds(['19'])[0]!.id).toBe(unfrozenSynth.id);
+
+      const synth = eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 4_000,
+        timestampSec: 4,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: '20',
+          sender: { id: 'bot1', displayName: 'Bot', isBot: true },
+          content: [{ type: 'bold', children: [{ type: 'text', text: 'synthetic bold' }] }],
+          plainText: 'synthetic bold',
+          attachments: [],
+          isSelfSent: true,
+        },
+      });
+      const laterFrozen = eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 4_500,
+        timestampSec: 5,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: '21',
+          sender: { id: 'u1', displayName: 'Alice', isBot: false },
+          content: [{ type: 'text', text: 'later frozen message' }],
+          plainText: 'later frozen message',
+          attachments: [],
+        },
+      });
+      probeStore.persistLog({
+        requestedAtMs: 4_600,
+        fedUpToEventId: laterFrozen.id,
+        decision: 'no_action',
+        modelName: 'probe-m',
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        createdAt: 4_600,
+      });
+
+      const frozenEcho = eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 4_200,
+        timestampSec: 5,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: '20',
+          sender: { id: 'bot1', displayName: 'Bot Updated', isBot: true },
+          content: [{ type: 'text', text: 'mutated echo text' }],
+          plainText: 'mutated echo text',
+          attachments: [],
+          linkPreviews: [{ url: 'https://example.com/a', title: 'Example A' }],
+        },
+      });
+      expect(frozenEcho).toEqual({ id: synth.id, deduplicatedEcho: true });
+
+      const rowsFor20 = eventStore.loadEventsByMessageIds(['20']);
+      expect(rowsFor20).toHaveLength(2);
+      expect(rowsFor20[0]!.event.timestampSec).toBe(4);
+      expect(rowsFor20[0]!.event.utcOffsetMin).toBe(0);
+      expect(rowsFor20[0]!.event.payload).toMatchObject({
+        type: 'message',
+        plainText: 'synthetic bold',
+        isSelfSent: true,
+      });
+      expect(rowsFor20[1]!.event.receivedAtMs).toBeGreaterThanOrEqual(4_500);
+      expect(rowsFor20[1]!.event.payload).toEqual({
+        type: 'message_enrich',
+        messageId: '20',
+        linkPreviews: [{ url: 'https://example.com/a', title: 'Example A' }],
+      });
+      expect(eventStore.loadEvents().at(-1)!.id).toBe(rowsFor20[1]!.id);
+
+      eventStore.persistEvent({
+        chatId,
+        receivedAtMs: 4_300,
+        timestampSec: 5,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: '20',
+          sender: { id: 'bot1', displayName: 'Bot Updated', isBot: true },
+          content: [{ type: 'text', text: 'mutated echo text' }],
+          plainText: 'mutated echo text',
+          attachments: [],
+          linkPreviews: [{ url: 'https://example.com/a', title: 'Example A' }],
+        },
+      });
+      expect(eventStore.loadEventsByMessageIds(['20'])).toHaveLength(2);
+
+      expect(compactionStore.loadLatestWindowAdvance()).toBeNull();
+      const advanceId = compactionStore.persist({
+        oldCursorMs: 0,
+        newCursorMs: 1_000,
+        summary: 'advanced window',
+        inputTokens: 100,
+        outputTokens: 20,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        createdAt: 5_000,
+      });
+      const resetId = compactionStore.persist({
+        oldCursorMs: 1_000,
+        newCursorMs: 1_000,
+        summary: 'advanced window',
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        createdAt: 6_000,
+      });
+      expect(compactionStore.loadLatest()?.id).toBe(resetId);
+      expect(compactionStore.loadLatestWindowAdvance()?.id).toBe(advanceId);
+      expect(compactionStore.loadLatestWindowAdvance()?.createdAt).toBe(5_000);
+    } finally {
+      db.$client.close();
+    }
+  });
 });

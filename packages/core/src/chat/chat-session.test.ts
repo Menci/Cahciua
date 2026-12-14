@@ -2030,6 +2030,8 @@ describe('ChatSession', () => {
       expect(compactionCall.endpoint.model).toBe('primary-model');
       expect(compactionCall.system).toBe(primaryCall.system);
       expect(compactionCall.tools).toEqual(primaryCall.tools);
+      expect(primaryCall.promptCacheKey).toBe(`cahciua:${chatId}:primary`);
+      expect(compactionCall.promptCacheKey).toBe(primaryCall.promptCacheKey);
 
       const latest = compactionStore.loadLatest()!;
       expect(latest.summary).toBe('## Topics\nCompacted summary (ref: msg#1)');
@@ -2135,6 +2137,205 @@ describe('ChatSession', () => {
       expect(loadLatestIdSpy).toHaveBeenCalled();
 
       await chatSession.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('keeps Probe frozenCheckpoints across no-op bloated-session resets and forwards stable probe promptCacheKey with coalesced history blocks', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1099';
+      const fake = makeFakePlatform();
+      const chatConfig = makeChatConfig();
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+
+      const session = createChatSession({
+        chatId,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, chatConfig, fake.platform, eventStore),
+        agentSession: createLlmAgentSession({
+          chatId,
+          endpoint: makeEndpoint('primary-model'),
+          maxContextEstTokens: 50_000,
+          store: sessionStore,
+          logger,
+        }),
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        }),
+        logger,
+      });
+      session.start();
+
+      mockCallLlm.mockResolvedValueOnce(decideResult('no_action', 'chatter'));
+      const t1 = Date.now();
+      const ev1 = makeMessageEvent(chatId, '1', 'original text', t1);
+      const p1 = eventStore.persistEvent(ev1);
+      session.onEvent(p1.id, ev1);
+      await waitUntil(() => mockCallLlm.mock.calls.length === 1);
+      expect(mockCallLlm.mock.calls[0]![0].promptCacheKey).toBe(`cahciua:${chatId}:probe`);
+
+      // Reset compaction stamped strictly after Turn 1's probe timestamp so Turn 1's checkpoint survives only because non-advancing resets are ignored.
+      compactionStore.persist({
+        oldCursorMs: 0,
+        newCursorMs: 0,
+        summary: '',
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        createdAt: Date.now() + 1_000,
+      });
+
+      const t2 = Date.now() + 50;
+      eventStore.persistEvent({
+        chatId,
+        receivedAtMs: t2,
+        timestampSec: Math.floor(t2 / 1000),
+        utcOffsetMin: 480,
+        payload: {
+          type: 'edit',
+          messageId: '1',
+          sender: { id: 'u1', displayName: 'Alice', isBot: false },
+          content: [{ type: 'text', text: 'edited after reset' }],
+          plainText: 'edited after reset',
+          attachments: [],
+        },
+      });
+      mockCallLlm.mockResolvedValueOnce(decideResult('no_action', 'still quiet'));
+      const ev2 = makeMessageEvent(chatId, '2', 'follow up', t2 + 5);
+      const p2 = eventStore.persistEvent(ev2);
+      session.onEvent(p2.id, ev2);
+      await waitUntil(() => mockCallLlm.mock.calls.length === 2);
+
+      const probe1Entry = mockCallLlm.mock.calls[0]![0].entries[0]!;
+      const probe1Blocks = Array.isArray(probe1Entry.content) ? probe1Entry.content : [];
+      // 1 coalesced frozen-bucket history text block + 1 trailing volatile late-binding text block.
+      expect(probe1Blocks).toHaveLength(2);
+
+      const probe2Entry = mockCallLlm.mock.calls[1]![0].entries[0]!;
+      const probe2Blocks = Array.isArray(probe2Entry.content) ? probe2Entry.content : [];
+      // Frozen bucket 0 block (byte-identical to Probe 1) + coalesced bucket 1 history block + trailing volatile late-binding block.
+      expect(probe2Blocks).toHaveLength(3);
+      expect(probe2Blocks[0]).toEqual(probe1Blocks[0]);
+      const frozenBucketText = (probe2Blocks[0] as { text?: string }).text ?? '';
+      expect(frozenBucketText).toContain('original text');
+      expect(frozenBucketText).not.toContain('edited after reset');
+      expect(frozenBucketText).not.toContain('follow up');
+      const trailingHistoryText = (probe2Blocks[1] as { text?: string }).text ?? '';
+      expect(trailingHistoryText).toContain('<message-edited id="1"');
+      expect(trailingHistoryText).toContain('edited after reset');
+      expect(trailingHistoryText).toContain('follow up');
+      expect(trailingHistoryText).not.toContain('original text');
+
+      await session.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('preserves leading Probe prefix above maxContextEstTokens within the safety ceiling without shifting and triggers post-probe compaction', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1100';
+      const fake = makeFakePlatform();
+      const chatConfig: ResolvedChatConfig = {
+        ...makeChatConfig(),
+        compaction: {
+          maxContextEstTokens: 400,
+          workingWindowEstTokens: 120,
+        },
+      };
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+
+      // Sized between maxContextEstTokens and Probe's safety ceiling so Probe keeps FIRST_ANCHOR while post-probe compaction still triggers.
+      const t0 = Date.now() - 5_000;
+      eventStore.persistEvent(makeMessageEvent(chatId, '1', `FIRST_ANCHOR ${'a'.repeat(300)}`, t0));
+      eventStore.persistEvent(makeMessageEvent(chatId, '2', `SECOND_MSG ${'b'.repeat(300)}`, t0 + 1_000));
+      const ev3 = makeMessageEvent(chatId, '3', 'THIRD_MSG short trigger', t0 + 2_000);
+      const p3 = eventStore.persistEvent(ev3);
+
+      mockCallLlm
+        .mockResolvedValueOnce({
+          entries: [{
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'd1', name: 'decide', input: { should_act: 'no_action', reason: 'quiet' } }],
+          }],
+          text: '',
+          toolCalls: [{ callId: 'd1', name: 'decide', args: JSON.stringify({ should_act: 'no_action', reason: 'quiet' }) }],
+          usage: { inputTokens: 440, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          forceApplied: true,
+        })
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'text', text: 'Compacted after probe' }] }],
+          text: 'Compacted after probe',
+          toolCalls: [],
+          usage,
+          forceApplied: false,
+        });
+
+      const session = createChatSession({
+        chatId,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, chatConfig, fake.platform, eventStore),
+        agentSession: createLlmAgentSession({
+          chatId,
+          endpoint: makeEndpoint('primary-model'),
+          maxContextEstTokens: chatConfig.compaction.maxContextEstTokens,
+          store: sessionStore,
+          logger,
+        }),
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        }),
+        logger,
+      });
+      session.start();
+      session.onEvent(p3.id, ev3);
+
+      await waitUntil(() => compactionStore.loadLatest() !== null);
+
+      const probeEntry = mockCallLlm.mock.calls[0]![0].entries[0]!;
+      const probeBlocks = Array.isArray(probeEntry.content) ? probeEntry.content : [];
+      const probeHistoryText = (probeBlocks[0] as { text?: string }).text ?? '';
+      expect(probeHistoryText).toContain('FIRST_ANCHOR');
+      expect(probeHistoryText).toContain('SECOND_MSG');
+      expect(probeHistoryText).toContain('THIRD_MSG');
+      expect(compactionStore.loadLatest()?.summary).toBe('Compacted after probe');
+      expect(compactionStore.loadLatest()!.newCursorMs).toBeGreaterThan(t0);
+
+      await session.dispose();
     } finally {
       db.$client.close();
     }

@@ -1,8 +1,9 @@
 export {
   buildFlattenedPieces,
   CHARS_PER_TOKEN,
+  coalesceTextPieces,
+  estimateContextTokens,
   estimatePiecesTokens,
-  estimateSegmentsTokens,
   formatTimestamp,
   IMAGE_TOKENS,
   renderMailboxMessageXml,

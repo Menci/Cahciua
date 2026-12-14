@@ -144,7 +144,18 @@ export const openaiResponsesProtocol: LlmProtocol = {
   formatEntriesAsText: (entries, options) => formatEntryList(entries, formatResponsesEntry, options),
 
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
-    const { endpoint, entries, system, tools, forceToolChoice: requestedForce, signal, log, label, dumpId } = params;
+    const {
+      endpoint,
+      entries,
+      system,
+      tools,
+      forceToolChoice: requestedForce,
+      signal,
+      log,
+      label,
+      dumpId,
+      promptCacheKey,
+    } = params;
     const forcing = resolveForcing(endpoint, requestedForce, tools);
     const wireTools = forcing.tools?.map(toResponsesToolSchema);
     const rawExtraReasoning = endpoint.extraBody?.reasoning;
@@ -163,6 +174,9 @@ export const openaiResponsesProtocol: LlmProtocol = {
               ? 'required'
               : { type: 'function' as const, name: forcing.forceToolChoice.name },
           }
+        : {}),
+      ...(promptCacheKey && !endpoint.disablePromptCacheKey
+        ? { prompt_cache_key: promptCacheKey }
         : {}),
       ...endpoint.extraBody,
       // `extraBody` may carry non-effort reasoning knobs such as a summary

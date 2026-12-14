@@ -1,5 +1,5 @@
 import type { CompactionMeta } from '@cahciua/contracts';
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq, gt } from 'drizzle-orm';
 
 import type { DB } from './client';
 import { compactions } from './schema';
@@ -8,6 +8,21 @@ export interface CompactionRecord extends CompactionMeta {
   id: number;
   chatId: string;
 }
+
+const toCompactionRecord = (row: typeof compactions.$inferSelect): CompactionRecord => ({
+  id: row.id,
+  chatId: row.chatId,
+  ...(row.fromSessionId != null ? { fromSessionId: row.fromSessionId } : {}),
+  ...(row.toSessionId != null ? { toSessionId: row.toSessionId } : {}),
+  oldCursorMs: row.oldCursorMs,
+  newCursorMs: row.newCursorMs,
+  summary: row.summary,
+  inputTokens: row.inputTokens,
+  outputTokens: row.outputTokens,
+  cacheReadTokens: row.cacheReadTokens,
+  cacheWriteTokens: row.cacheWriteTokens,
+  createdAt: row.createdAt,
+});
 
 export const insertCompaction = (
   db: DB,
@@ -47,19 +62,17 @@ export const loadLatestCompaction = (db: DB, chatId: string): CompactionRecord |
     .orderBy(desc(compactions.id))
     .limit(1)
     .get();
-  if (!row) return null;
-  return {
-    id: row.id,
-    chatId: row.chatId,
-    ...(row.fromSessionId != null ? { fromSessionId: row.fromSessionId } : {}),
-    ...(row.toSessionId != null ? { toSessionId: row.toSessionId } : {}),
-    oldCursorMs: row.oldCursorMs,
-    newCursorMs: row.newCursorMs,
-    summary: row.summary,
-    inputTokens: row.inputTokens,
-    outputTokens: row.outputTokens,
-    cacheReadTokens: row.cacheReadTokens,
-    cacheWriteTokens: row.cacheWriteTokens,
-    createdAt: row.createdAt,
-  };
+  return row ? toCompactionRecord(row) : null;
+};
+
+export const loadLatestWindowAdvanceCompaction = (db: DB, chatId: string): CompactionRecord | null => {
+  const row = db.select().from(compactions)
+    .where(and(
+      eq(compactions.chatId, chatId),
+      gt(compactions.newCursorMs, compactions.oldCursorMs),
+    ))
+    .orderBy(desc(compactions.id))
+    .limit(1)
+    .get();
+  return row ? toCompactionRecord(row) : null;
 };

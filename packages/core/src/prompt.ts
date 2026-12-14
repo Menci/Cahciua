@@ -1,10 +1,10 @@
-import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type { ActiveSubagentInfo } from '@cahciua/contracts';
-import { renderMarkdownString } from '@velin-dev/core-vue';
+import vento from 'ventojs';
+import autoTrim from 'ventojs/plugins/auto_trim.js';
 
 import type { ActiveTaskInfo } from './background-task';
 
@@ -18,31 +18,19 @@ const findRepoRoot = (): string => {
 };
 
 const repoRoot = findRepoRoot();
-const basePath = resolve(repoRoot, 'package.json');
-const loadPrompt = (file: string): string =>
-  readFileSync(resolve(repoRoot, 'prompts', file), 'utf-8');
+const promptEnv = vento({ autoescape: false });
+promptEnv.use(autoTrim());
 
-const cleanVelinOutput = (raw: string): string =>
-  raw
-    .replace(/<!--\[-->/g, '')
-    .replace(/<!--]-->/g, '')
-    .replace(/<!--v-if-->/g, '')
-    .replace(/​/g, '\n')
-    .replace(/\\\n/g, '\n')
-    .replace(/\\`/g, '`')
-    .replace(/\\_/g, '_')
-    .replace(/\\\[/g, '[')
-    .replace(/\\#/g, '#')
-    .replace(/^\\- /gm, '- ')
-    .replace(/^[^\S\n]+$/gm, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+const compilePrompt = (file: string) => {
+  const path = resolve(repoRoot, 'prompts', file);
+  return promptEnv.compile(readFileSync(path, 'utf-8'), path);
+};
 
-const systemPromptTemplate = loadPrompt('system.velin.md');
-const lateBindingTemplate = loadPrompt('late-binding.velin.md');
-const compactionSystemTemplate = loadPrompt('compaction-system.velin.md');
-const compactionUserTemplate = loadPrompt('compaction-late-binding.velin.md');
-const subagentSystemTemplate = loadPrompt('subagent-system.velin.md');
+const systemPromptTemplate = compilePrompt('system.vto.md');
+const lateBindingTemplate = compilePrompt('late-binding.vto.md');
+const compactionSystemTemplate = compilePrompt('compaction-system.vto.md');
+const compactionUserTemplate = compilePrompt('compaction-late-binding.vto.md');
+const subagentSystemTemplate = compilePrompt('subagent-system.vto.md');
 
 interface SystemPromptParams {
   modelName: string;
@@ -51,27 +39,17 @@ interface SystemPromptParams {
   systemFiles?: { filename: string; content: string }[];
 }
 
-const renderSystemPrompt = async (params: SystemPromptParams, mode: 'primary' | 'probe'): Promise<string> => {
-  const files = params.systemFiles ?? [];
-  const nonce = randomBytes(8).toString('hex');
-  // Velin renders interpolated props through HTML -> Turndown, which collapses
-  // newlines and escapes Markdown/XML syntax; splice raw Markdown files verbatim
-  // after Velin finishes.
-  const placeholderFiles = files.map((file, index) => ({
-    filename: file.filename,
-    content: `CAHCIUASYSFILE${nonce}IDX${index}END`,
-  }));
-  let rendered = cleanVelinOutput(
-    (await renderMarkdownString(
-      systemPromptTemplate,
-      { ...params, systemFiles: placeholderFiles, mode },
-      basePath,
-    )).rendered,
-  );
-  for (let i = 0; i < files.length; i++)
-    rendered = rendered.replace(`CAHCIUASYSFILE${nonce}IDX${i}END`, () => files[i]!.content.trim());
-  return rendered;
-};
+const renderSystemPrompt = async (params: SystemPromptParams, mode: 'primary' | 'probe'): Promise<string> =>
+  (await systemPromptTemplate({
+    mode,
+    modelName: params.modelName,
+    currentChannel: params.currentChannel ?? 'telegram',
+    chatId: params.chatId,
+    systemFiles: (params.systemFiles ?? []).map(file => ({
+      filename: file.filename,
+      content: file.content.trim(),
+    })),
+  })).content.trim();
 
 export const renderPrimarySystemPrompt = async (params: SystemPromptParams): Promise<string> =>
   await renderSystemPrompt(params, 'primary');
@@ -88,7 +66,7 @@ export const renderPrimaryLateBindingPrompt = async (params: {
   activeSubagents: ActiveSubagentInfo[];
   probeReason?: string;
 }): Promise<string> =>
-  cleanVelinOutput((await renderMarkdownString(lateBindingTemplate, { ...params, mode: 'primary' }, basePath)).rendered);
+  (await lateBindingTemplate({ ...params, mode: 'primary' })).content.trim();
 
 export const renderProbeLateBindingPrompt = async (params: {
   timeNow: string;
@@ -96,17 +74,17 @@ export const renderProbeLateBindingPrompt = async (params: {
   activeBackgroundTasks: ActiveTaskInfo[];
   activeSubagents: ActiveSubagentInfo[];
 }): Promise<string> =>
-  cleanVelinOutput((await renderMarkdownString(lateBindingTemplate, { ...params, mode: 'probe' }, basePath)).rendered);
+  (await lateBindingTemplate({ ...params, mode: 'probe' })).content.trim();
 
 export const renderSubagentSystemPrompt = async (params: {
   subagentId: string;
   modelName: string;
   preset?: string;
 }): Promise<string> =>
-  cleanVelinOutput((await renderMarkdownString(subagentSystemTemplate, params, basePath)).rendered);
+  (await subagentSystemTemplate(params)).content.trim();
 
 export const renderCompactionSystemPrompt = async (): Promise<string> =>
-  cleanVelinOutput((await renderMarkdownString(compactionSystemTemplate, {}, basePath)).rendered);
+  (await compactionSystemTemplate({})).content.trim();
 
 export const renderCompactionUserInstruction = async (): Promise<string> =>
-  cleanVelinOutput((await renderMarkdownString(compactionUserTemplate, {}, basePath)).rendered);
+  (await compactionUserTemplate({})).content.trim();

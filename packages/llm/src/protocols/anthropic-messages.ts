@@ -48,8 +48,8 @@ const findCacheableBlockIndex = (role: unknown, content: unknown[], maxIdx: numb
 };
 
 // Place cache breakpoints on `system` (covers tools + system) and the last
-// non-thinking block of the second-to-last message (Anthropic rejects
-// cache_control on thinking blocks; the last message holds volatile content).
+// cacheable block before the trailing message (Anthropic rejects cache_control
+// on thinking blocks; the trailing message holds volatile content).
 export const applyAnthropicCachePointsForTesting = (
   system: string | undefined,
   messages: NativeEntry[],
@@ -60,9 +60,10 @@ export const applyAnthropicCachePointsForTesting = (
 
   if (messages.length === 0) return { system: taggedSystem, messages };
 
-  // Single-message requests (such as Probe, where immutable history blocks
-  // precede a volatile trailing late-binding block) place the cache breakpoint
-  // on the second-to-last content block so history hits cache.
+  // Single-message requests (such as an initial session seed or Probe, where
+  // history block(s) precede a volatile trailing late-binding block) place the
+  // cache breakpoint on the second-to-last content block to exclude the volatile
+  // tail from the cached prefix.
   if (messages.length === 1) {
     const only = messages[0]!;
     if (!Array.isArray(only.content) || only.content.length < 2)
@@ -74,20 +75,23 @@ export const applyAnthropicCachePointsForTesting = (
     return { system: taggedSystem, messages: [{ ...only, content: newContent }] };
   }
 
-  const targetIdx = messages.length - 2;
-  const target = messages[targetIdx]!;
-  if (!Array.isArray(target.content) || target.content.length === 0)
-    return { system: taggedSystem, messages };
+  for (let targetIdx = messages.length - 2; targetIdx >= 0; targetIdx--) {
+    const target = messages[targetIdx]!;
+    if (!Array.isArray(target.content) || target.content.length === 0)
+      continue;
 
-  const blockIdx = findCacheableBlockIndex(target.role, target.content, target.content.length - 1);
-  if (blockIdx < 0) return { system: taggedSystem, messages };
+    const blockIdx = findCacheableBlockIndex(target.role, target.content, target.content.length - 1);
+    if (blockIdx < 0) continue;
 
-  const newContent = [...target.content];
-  newContent[blockIdx] = { ...(newContent[blockIdx] as Record<string, unknown>), cache_control: CACHE_1H };
+    const newContent = [...target.content];
+    newContent[blockIdx] = { ...(newContent[blockIdx] as Record<string, unknown>), cache_control: CACHE_1H };
 
-  const newMessages = [...messages];
-  newMessages[targetIdx] = { ...target, content: newContent };
-  return { system: taggedSystem, messages: newMessages };
+    const newMessages = [...messages];
+    newMessages[targetIdx] = { ...target, content: newContent };
+    return { system: taggedSystem, messages: newMessages };
+  }
+
+  return { system: taggedSystem, messages };
 };
 
 const toAnthropicBlock = (part: InputPart): Record<string, unknown> => {

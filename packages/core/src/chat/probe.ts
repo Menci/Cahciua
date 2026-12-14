@@ -12,15 +12,18 @@ import { createDecideTool, extractDecideResult, toToolSchema } from '../tools';
 
 const PROBE_TOOL_SCHEMAS = [toToolSchema(createDecideTool())];
 
+const PROBE_SAFETY_CEILING_FACTOR = 1.25;
+
 export type ProbeOutcome =
-  | { lastFedEventId: number; activated: false }
-  | { lastFedEventId: number; activated: true; action: 'send_message' | 'any'; reason: string };
+  | { lastFedEventId: number; inputTokens: number; activated: false }
+  | { lastFedEventId: number; inputTokens: number; activated: true; action: 'send_message' | 'any'; reason: string };
 
 /**
- * Pairs `frozenCheckpoints` (from `probe_logs`) with `imageBudget.strategy: 'batch'`
- * so prior Probe prefixes stay byte-immutable for KV prompt caching between
- * image-budget batch boundaries while edits/deletes within the same checkpoint
- * bucket fold in place.
+ * Pairs `frozenCheckpoints` (from `probe_logs`), `imageBudget.strategy: 'batch'`,
+ * `PROBE_SAFETY_CEILING_FACTOR` headroom, and a per-chat `promptCacheKey` so
+ * prior Probe prefixes stay byte-immutable for KV prompt caching between
+ * image-budget batch boundaries within the safety ceiling, while same-bucket
+ * mutations fold in place.
  */
 export const runProbe = async (params: {
   chatId: string;
@@ -56,7 +59,11 @@ export const runProbe = async (params: {
     },
   });
 
-  const historyParts = buildFlattenedParts(segments, params.chatConfig.compaction.maxContextEstTokens, params.summary);
+  // Allow headroom above `maxContextEstTokens` so crossing the compaction
+  // threshold does not front-truncate messages (shifting the KV-cache prefix on
+  // every new message) before post-probe compaction advances the window.
+  const probeSafetyCeiling = Math.ceil(params.chatConfig.compaction.maxContextEstTokens * PROBE_SAFETY_CEILING_FACTOR);
+  const historyParts = buildFlattenedParts(segments, probeSafetyCeiling, params.summary);
   if (!historyParts) throw new Error('probe context is empty');
 
   const system = await renderProbeSystemPrompt({
@@ -83,6 +90,7 @@ export const runProbe = async (params: {
     log: params.log,
     label: `probe:${params.chatId}`,
     dumpId: `${params.chatId}.probe`,
+    promptCacheKey: `cahciua:${params.chatId}:probe`,
   });
 
   const decision = extractDecideResult(result.toolCalls);
@@ -113,7 +121,13 @@ export const runProbe = async (params: {
   }
 
   if (!decision || decision.should_act === 'no_action')
-    return { lastFedEventId, activated: false };
+    return { lastFedEventId, inputTokens: result.usage.inputTokens, activated: false };
 
-  return { lastFedEventId, activated: true, action: decision.should_act, reason: decision.reason };
+  return {
+    lastFedEventId,
+    inputTokens: result.usage.inputTokens,
+    activated: true,
+    action: decision.should_act,
+    reason: decision.reason,
+  };
 };

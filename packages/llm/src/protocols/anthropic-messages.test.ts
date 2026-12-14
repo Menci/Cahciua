@@ -121,7 +121,7 @@ describe('applyAnthropicCachePointsForTesting', () => {
     expect(blocks[2]).not.toHaveProperty('cache_control');
   });
 
-  it('skips message tagging when the target assistant message has only thinking blocks', () => {
+  it('walks backward to the nearest prior cacheable message when the second-to-last assistant message has only thinking blocks', () => {
     const messages: NativeEntry[] = [
       { role: 'user', content: [{ type: 'text', text: 'q' }] },
       {
@@ -134,9 +134,18 @@ describe('applyAnthropicCachePointsForTesting', () => {
       { role: 'user', content: [{ type: 'text', text: 'next' }] },
     ];
     const { messages: out } = applyAnthropicCachePointsForTesting('sys', messages);
-    const blocks = out[1]!.content as Record<string, unknown>[];
-    expect(blocks[0]).not.toHaveProperty('cache_control');
-    expect(blocks[1]).not.toHaveProperty('cache_control');
+    const priorBlocks = out[0]!.content as Record<string, unknown>[];
+    expect(priorBlocks[0]).toEqual({ type: 'text', text: 'q', cache_control: CACHE_1H });
+    const thinkingBlocks = out[1]!.content as Record<string, unknown>[];
+    expect(thinkingBlocks[0]).not.toHaveProperty('cache_control');
+    expect(thinkingBlocks[1]).not.toHaveProperty('cache_control');
+
+    const noPrior = applyAnthropicCachePointsForTesting('sys', [
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'only', signature: 's1' }] },
+      { role: 'user', content: [{ type: 'text', text: 'next' }] },
+    ]);
+    expect((noPrior.messages[0]!.content as Record<string, unknown>[])[0]).not.toHaveProperty('cache_control');
+    expect((noPrior.messages[1]!.content as Record<string, unknown>[])[0]).not.toHaveProperty('cache_control');
   });
 });
 

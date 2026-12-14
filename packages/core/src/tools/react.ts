@@ -14,6 +14,7 @@ export const createReactTool = (
     emoji: v.optional(v.pipe(v.string(), v.description('A single emoji (e.g. "👍", "❤️"). Required unless remove=true.'))),
     remove: v.optional(v.pipe(v.boolean(), v.description('Set to `true` to clear your reaction on this message instead of adding one. Defaults to `false`.'))),
   }),
+  executionMode: 'ordered',
   execute: async ({ message_id, emoji, remove }) => {
     if (!messageExists(message_id))
       return { content: JSON.stringify({ error: `No such message_id ${message_id} in this chat — refusing to call Telegram with an unknown id.` }), requiresFollowUp: true };

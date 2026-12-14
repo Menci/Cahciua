@@ -205,6 +205,7 @@ const commonLlmEntries = {
   extraBody: v.optional(v.record(v.string(), v.unknown())),
   forceToolChoiceSupport: v.optional(v.picklist(['none', 'anyToolOnly', 'full'])),
   reasoningEffort: v.optional(nonEmptyString),
+  disablePromptCacheKey: v.optional(v.boolean()),
 };
 
 const LlmEndpointSchema = v.variant('apiFormat', [

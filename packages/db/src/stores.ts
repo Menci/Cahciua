@@ -26,7 +26,7 @@ import type {
 } from './agent-sessions';
 import { inTransaction } from './client';
 import type { DB } from './client';
-import { insertCompaction, loadLatestCompaction } from './compactions';
+import { insertCompaction, loadLatestCompaction, loadLatestWindowAdvanceCompaction } from './compactions';
 import type { CompactionRecord } from './compactions';
 import {
   loadChatProfileBefore,
@@ -74,7 +74,7 @@ export interface EventStore {
   loadLatestEventId: () => number;
   loadEventsByMessageIds: (messageIds: string[]) => StoredChatEvent[];
   persistEvent: (event: ChatEvent) => { id: number; deduplicatedEcho: boolean };
-  loadMessageSnapshot: (messageId: string) => MessageSnapshot | undefined;
+  loadMessageSnapshot: (messageId: string, beforeEventId?: number) => MessageSnapshot | undefined;
   loadMessageAttachments: (messageId: string) => ChatAttachment[] | undefined;
   loadMessageLinkPreviews: (messageId: string) => ChatLinkPreview[] | undefined;
   messageExists: (messageId: string) => boolean;
@@ -96,7 +96,7 @@ export const createEventStore = (db: DB, chatId: string): EventStore => ({
       throw new Error(`Event chatId ${event.chatId} does not match EventStore chatId ${chatId}`);
     return persistEvent(db, event);
   },
-  loadMessageSnapshot: messageId => loadMessageSnapshot(db, chatId, messageId),
+  loadMessageSnapshot: (messageId, beforeEventId) => loadMessageSnapshot(db, chatId, messageId, beforeEventId),
   loadMessageAttachments: messageId => loadLatestEventContent(db, chatId, messageId)?.attachments,
   loadMessageLinkPreviews: messageId => loadMessageLinkPreviews(db, chatId, messageId),
   messageExists: messageId => messageExists(db, chatId, messageId),
@@ -144,11 +144,13 @@ export const createProbeStore = (db: DB, chatId: string): ProbeStore => ({
 
 export interface CompactionStore {
   loadLatest: () => CompactionRecord | null;
+  loadLatestWindowAdvance: () => CompactionRecord | null;
   persist: (meta: CompactionMeta) => number;
 }
 
 export const createCompactionStore = (db: DB, chatId: string): CompactionStore => ({
   loadLatest: () => loadLatestCompaction(db, chatId),
+  loadLatestWindowAdvance: () => loadLatestWindowAdvanceCompaction(db, chatId),
   persist: meta => insertCompaction(db, chatId, meta),
 });
 

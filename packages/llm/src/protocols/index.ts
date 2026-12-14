@@ -28,5 +28,6 @@ export const callLlm = async (params: LlmCallParams): Promise<LlmCallResult> => 
     log: params.log,
     label: params.label,
     ...(params.dumpId !== undefined ? { dumpId: params.dumpId } : {}),
+    ...(params.promptCacheKey !== undefined ? { promptCacheKey: params.promptCacheKey } : {}),
   });
 };

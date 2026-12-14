@@ -44,24 +44,70 @@ export const estimateSegmentsTokens = (segments: readonly ContextSegment[]): num
   return total;
 };
 
+const formatSummaryPiece = (summary?: string): ContextPiece | undefined =>
+  summary ? { type: 'text', text: `[Conversation summary]\n${summary}` } : undefined;
+
+export const estimateContextTokens = (
+  segments: readonly ContextSegment[],
+  summary?: string,
+): number => {
+  const summaryPiece = formatSummaryPiece(summary);
+  return (summaryPiece ? estimatePieceTokens(summaryPiece) : 0) + estimateSegmentsTokens(segments);
+};
+
+/**
+ * Coalesces adjacent text pieces to keep content block counts within
+ * Anthropic's 20-block prompt cache lookback window.
+ */
+export const coalesceTextPieces = (pieces: readonly ContextPiece[]): ContextPiece[] => {
+  const out: ContextPiece[] = [];
+  for (const piece of pieces) {
+    const prev = out.at(-1);
+    if (piece.type === 'text' && prev?.type === 'text')
+      out[out.length - 1] = { type: 'text', text: `${prev.text}\n${piece.text}` };
+    else
+      out.push(piece);
+  }
+  return out;
+};
+
+const coalesceGroupedTextPieces = (
+  items: readonly { piece: ContextPiece; group: number | undefined }[],
+): ContextPiece[] => {
+  const out: ContextPiece[] = [];
+  let prevGroup: number | undefined;
+  for (const { piece, group } of items) {
+    const prev = out.at(-1);
+    if (piece.type === 'text' && prev?.type === 'text' && group === prevGroup) {
+      out[out.length - 1] = { type: 'text', text: `${prev.text}\n${piece.text}` };
+    } else {
+      out.push(piece);
+      prevGroup = group;
+    }
+  }
+  return out;
+};
+
 export const buildFlattenedPieces = (
   segments: readonly ContextSegment[],
   maxTokens: number,
   summary?: string,
 ): ContextPiece[] | null => {
-  const kept = segments.flatMap(seg => seg.content);
+  const kept = segments.flatMap(seg => seg.content.map(piece => ({ piece, group: seg.cacheGroup })));
   if (kept.length === 0 && !summary) return null;
 
-  const summaryPiece: ContextPiece | undefined = summary
-    ? { type: 'text', text: `[Conversation summary]\n${summary}` }
-    : undefined;
+  const summaryPiece = formatSummaryPiece(summary);
 
   let total = (summaryPiece ? estimatePieceTokens(summaryPiece) : 0)
-    + estimatePiecesTokens(kept);
+    + kept.reduce((sum, item) => sum + estimatePieceTokens(item.piece), 0);
   while (total > maxTokens && kept.length > 1)
-    total -= estimatePieceTokens(kept.shift()!);
+    total -= estimatePieceTokens(kept.shift()!.piece);
 
-  return summaryPiece ? [summaryPiece, ...kept] : kept;
+  // Coalesce adjacent text only within each checkpoint bucket (keeping summary in
+  // its own leading block) so multi-turn Probe prefixes stay block-identical for
+  // Anthropic's 20-block prompt cache lookback.
+  const coalesced = coalesceGroupedTextPieces(kept);
+  return summaryPiece ? [summaryPiece, ...coalesced] : coalesced;
 };
 
 export interface MediaDescriptionLookup {
@@ -88,7 +134,7 @@ export interface ContextBuildParams {
   blockedUserIds?: ReadonlySet<string>;
   lookupDescription?: DescriptionLookup;
   lookupAvatar?: AvatarLookup;
-  lookupMessageSnapshot?: (messageId: string) => MessageSnapshot | undefined;
+  lookupMessageSnapshot?: (messageId: string, beforeEventId?: number) => MessageSnapshot | undefined;
 }
 
 export interface MessageRenderInput {
@@ -111,6 +157,19 @@ export interface EditDeltaRenderInput {
   content: readonly RichTextNode[];
   attachments: readonly ChatAttachment[];
   linkPreviews?: readonly ChatLinkPreview[];
+}
+
+export interface IndexedLinkPreview {
+  index: number;
+  preview: ChatLinkPreview;
+}
+
+export interface LinkPreviewAddedDeltaRenderInput {
+  messageId: string;
+  receivedAtMs: number;
+  timestampSec: number;
+  utcOffsetMin: number;
+  linkPreviews: readonly IndexedLinkPreview[];
 }
 
 interface BodyImageSlot {
@@ -525,17 +584,16 @@ export const diffScalarFields = (
   return { attrs, changed };
 };
 
-const renderLinkPreviews = (
-  linkPreviews: readonly ChatLinkPreview[] | undefined,
+const renderIndexedLinkPreviews = (
+  linkPreviews: readonly IndexedLinkPreview[],
   messageId: string,
   downgradedAlts?: ReadonlyMap<number, string>,
 ): { xmlNodes: XmlNode[]; imagePieces: ContextPiece[] } => {
-  if (!linkPreviews || linkPreviews.length === 0) return { xmlNodes: [], imagePieces: [] };
   const xmlNodes: XmlNode[] = [];
   const imagePieces: ContextPiece[] = [];
 
-  for (let i = 0; i < linkPreviews.length; i++) {
-    const lp = linkPreviews[i]!;
+  for (let slotIdx = 0; slotIdx < linkPreviews.length; slotIdx++) {
+    const { index, preview: lp } = linkPreviews[slotIdx]!;
     const rawTitle = nonEmpty(lp.title);
     const title = rawTitle ? truncatePlain(rawTitle, LINK_PREVIEW_TITLE_MAX_CHARS) : undefined;
     const rawDesc = nonEmpty(lp.description);
@@ -546,11 +604,11 @@ const renderLinkPreviews = (
     let imageNode: XmlNode | undefined;
     if (lp.image) {
       const rendered = renderPhotoThumbnail({
-        fileId: `${messageId}:lp:${i}`,
+        fileId: `${messageId}:lp:${index}`,
         width: lp.image.width,
         height: lp.image.height,
         buffer: lp.image.thumbnailWebp ? Buffer.from(lp.image.thumbnailWebp, 'base64') : undefined,
-      }, downgradedAlts?.get(i));
+      }, downgradedAlts?.get(slotIdx));
       imageNode = rendered.xmlNode;
       if (rendered.imagePiece) imagePieces.push(rendered.imagePiece);
     }
@@ -574,6 +632,19 @@ const renderLinkPreviews = (
 
   return { xmlNodes, imagePieces };
 };
+
+const renderLinkPreviews = (
+  linkPreviews: readonly ChatLinkPreview[] | undefined,
+  messageId: string,
+  downgradedAlts?: ReadonlyMap<number, string>,
+): { xmlNodes: XmlNode[]; imagePieces: ContextPiece[] } =>
+  linkPreviews && linkPreviews.length > 0
+    ? renderIndexedLinkPreviews(
+        linkPreviews.map((preview, index) => ({ index, preview })),
+        messageId,
+        downgradedAlts,
+      )
+    : { xmlNodes: [], imagePieces: [] };
 
 const renderBodySegment = (
   tag: 'message' | 'message-edited',
@@ -694,6 +765,26 @@ export const renderEditDeltaSegment = (
 
 export const renderDeleteDeltaXml = (messageId: string, timestampSec: number, utcOffsetMin: number): string =>
   renderXml(el('message-deleted', { id: messageId, t: formatTimestamp(timestampSec, utcOffsetMin) }));
+
+export const renderLinkPreviewAddedDeltaSegment = (
+  entry: LinkPreviewAddedDeltaRenderInput,
+  downgradedAlts?: DowngradedBodyAlts,
+): ContextSegment => {
+  const lpRendered = renderIndexedLinkPreviews(entry.linkPreviews, entry.messageId, downgradedAlts?.linkPreviews);
+  return {
+    receivedAtMs: entry.receivedAtMs,
+    content: [
+      {
+        type: 'text',
+        text: renderXml(block('link-preview-added', {
+          'message-id': entry.messageId,
+          t: formatTimestamp(entry.timestampSec, entry.utcOffsetMin),
+        }, lpRendered.xmlNodes)),
+      },
+      ...lpRendered.imagePieces,
+    ],
+  };
+};
 
 export const renderServiceXml = (
   payload: ChatServicePayload,

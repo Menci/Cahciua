@@ -19,12 +19,12 @@ import type { Logger } from '@guiiai/logg';
 import type { CompactionConfig } from '../config/config';
 import {
   buildFlattenedPieces,
+  estimateContextTokens,
   estimatePiecesTokens,
-  estimateSegmentsTokens,
   projectContext,
   renderMailboxMessageXml,
 } from '../context';
-import type { ContextBuildParams } from '../context';
+import type { ContextBuildParams, DescriptionLookup } from '../context';
 import {
   renderCompactionSystemPrompt,
   renderCompactionUserInstruction,
@@ -112,6 +112,12 @@ const hasSessionBloat = (
   return false;
 };
 
+const minDefined = (a?: number, b?: number): number | undefined => {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return Math.min(a, b);
+};
+
 export const maybeCompactChat = async <TTool = unknown>(params: {
   chatId: string;
   compaction: CompactionConfig;
@@ -121,7 +127,10 @@ export const maybeCompactChat = async <TTool = unknown>(params: {
   agentSession: Pick<AgentSession<TTool>, 'compact' | 'reset'>;
   buildParams: (cursorMs?: number) => ContextBuildParams;
   getLiveContext?: () => Promise<AgentLiveContext<TTool>> | AgentLiveContext<TTool>;
-  maxImagesAllowed?: number;
+  primaryMaxImagesAllowed?: number;
+  probeMaxImagesAllowed?: number;
+  probeInputTokens?: number;
+  lookupImageDescription?: DescriptionLookup;
   describeImage?: ImageDescriber;
   passes?: readonly ContextPass[];
   force?: boolean;
@@ -142,25 +151,34 @@ export const maybeCompactChat = async <TTool = unknown>(params: {
     frozenCheckpoints: [],
     ...(params.passes ? { passes: params.passes } : {}),
   });
-  const { segments } = projected;
+  // Approximate post-downgrade window tokens using cached `'batch'` image
+  // descriptions (zero LLM calls) under the tighter of primary/probe caps.
+  const estimationMaxImagesAllowed = minDefined(params.primaryMaxImagesAllowed, params.probeMaxImagesAllowed);
+  const estimationSegments = estimationMaxImagesAllowed !== undefined
+    ? projected.renderWithCachedImageBudget({
+        maxImagesAllowed: estimationMaxImagesAllowed,
+        strategy: 'batch',
+        ...(params.lookupImageDescription ? { lookupImageDescription: params.lookupImageDescription } : {}),
+      })
+    : projected.segments;
 
-  const estimatedTokens = estimateSegmentsTokens(segments);
+  const estimatedTokens = estimateContextTokens(estimationSegments, existingSummary);
   // Each compaction starts a new agent_sessions row whose lastInputTokens begins at 0.
-  const realInputTokens = activeSession?.lastInputTokens ?? 0;
+  const sessionInputTokens = activeSession?.lastInputTokens ?? 0;
+  const realInputTokens = Math.max(sessionInputTokens, params.probeInputTokens ?? 0);
   const effectiveTokens = Math.max(estimatedTokens, realInputTokens);
 
   if (!params.force && effectiveTokens <= params.compaction.maxContextEstTokens)
     return false;
 
-  const newCursorMs = findWorkingWindowCursor(segments, params.compaction.workingWindowEstTokens);
+  const newCursorMs = findWorkingWindowCursor(estimationSegments, params.compaction.workingWindowEstTokens);
   const inEvictedWindow = (ts: number): boolean => ts >= oldCursorMs && ts < newCursorMs;
-  const segmentsWindow = newCursorMs > oldCursorMs
-    ? segments.filter(seg => inEvictedWindow(seg.receivedAtMs))
-    : [];
+  const hasEvictedSegments = newCursorMs > oldCursorMs
+    && estimationSegments.some(seg => inEvictedWindow(seg.receivedAtMs));
 
   let meta: Omit<CompactionMeta, 'createdAt' | 'fromSessionId' | 'toSessionId'>;
   let usedFallback = false;
-  if (segmentsWindow.length > 0) {
+  if (hasEvictedSegments) {
     params.log.withFields({
       chatId: params.chatId,
       oldCursorMs,
@@ -186,12 +204,12 @@ export const maybeCompactChat = async <TTool = unknown>(params: {
       fallbackPrompt,
       ...(params.getLiveContext ? { getLiveContext: params.getLiveContext } : {}),
       getFallbackPieces: async () => {
-        const budgetedWindow = params.maxImagesAllowed !== undefined
+        const budgetedWindow = params.primaryMaxImagesAllowed !== undefined
           ? await projected.renderSliceWithImageBudget(inEvictedWindow, {
-            maxImagesAllowed: params.maxImagesAllowed,
+            maxImagesAllowed: params.primaryMaxImagesAllowed,
             ...(params.describeImage ? { describeImage: params.describeImage } : {}),
           })
-          : segmentsWindow;
+          : projected.segments.filter(seg => inEvictedWindow(seg.receivedAtMs));
         const historyPieces = buildFlattenedPieces(budgetedWindow, COMPACT_MAX_TOKENS, existingSummary);
         if (!historyPieces) throw new Error('compaction window is empty');
         return historyPieces;
@@ -209,7 +227,7 @@ export const maybeCompactChat = async <TTool = unknown>(params: {
     && !activeSession.needsSeed
     && (
       params.force
-      || (realInputTokens > params.compaction.maxContextEstTokens && hasSessionBloat(activeSession, params.sessionStore))
+      || (sessionInputTokens > params.compaction.maxContextEstTokens && hasSessionBloat(activeSession, params.sessionStore))
     )
   ) {
     // Live session exceeded the context budget (accumulated tool outputs or

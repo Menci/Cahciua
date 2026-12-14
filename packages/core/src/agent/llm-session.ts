@@ -30,9 +30,9 @@ import {
 } from './managed-session';
 import type { ManagedCompactionContext, ManagedTurnContext } from './managed-session';
 import { reportToolCallOutcome } from './tool-hooks';
-import { buildFlattenedParts, CHARS_PER_TOKEN, pieceToInputPart } from '../context';
+import { buildFlattenedParts, CHARS_PER_TOKEN, coalesceTextPieces, pieceToInputPart } from '../context';
 import { executeToolCall, toToolSchema } from '../tools';
-import type { CahciuaTool, ExecutedToolResult } from '../tools';
+import type { CahciuaTool, ExecutedToolResult, ToolExecutionMode } from '../tools';
 
 const LLM_ADAPTER_KIND: Record<ProviderFormat, string> = {
   'anthropic-messages': 'llm:anthropic-messages',
@@ -65,8 +65,18 @@ const materializeWorkingEntries = (
   return entries;
 };
 
+const resolveToolExecutionMode = (tool: CahciuaTool | undefined, rawArgs: string): ToolExecutionMode => {
+  if (!tool?.resolveExecutionMode) return 'parallel';
+  if (rawArgs.trim() === '') return tool.resolveExecutionMode({});
+  try {
+    return tool.resolveExecutionMode(JSON.parse(rawArgs));
+  } catch {
+    return tool.resolveExecutionMode(undefined);
+  }
+};
+
 const buildTurnInputParts = (pieces: ContextPiece[], envelopeText: string): InputPart[] => {
-  const parts: InputPart[] = pieces.map(pieceToInputPart);
+  const parts: InputPart[] = coalesceTextPieces(pieces).map(pieceToInputPart);
   if (envelopeText.trim().length > 0) parts.push({ kind: 'text', text: envelopeText });
   if (parts.length === 0) parts.push({ kind: 'text', text: '[No new chatlog updates]' });
   return parts;
@@ -96,6 +106,9 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
     deps.subagentId ? `agent-llm:${deps.chatId}:${deps.subagentId}` : 'agent-llm',
   );
   const dumpId = deps.subagentId ? `${deps.chatId}.${deps.subagentId}` : deps.chatId;
+  const promptCacheKey = deps.subagentId
+    ? `cahciua:${deps.chatId}:subagent:${deps.subagentId}`
+    : `cahciua:${deps.chatId}:primary`;
   let disposed = false;
   let activeAbort: AbortController | null = null;
   let cachedSessionId: number | null = null;
@@ -216,6 +229,7 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
             log,
             label: `step:${step}`,
             dumpId,
+            promptCacheKey,
           });
         } catch (error) {
           if (disposed) return;
@@ -259,35 +273,124 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
         request.hooks.onProcessedEventId(targetLastFedEventId);
 
         const toolResults: ExecutedToolResult[] = [];
-        for (const tc of result.toolCalls) {
-          if (disposed) return;
-          request.hooks.onToolStart?.(tc.name);
-          const rawToolResult = await executeToolCall(tc.callId, tc.name, tc.args, request.tools, log);
-          const budgetedSingle = await enforceToolResultsImageBudget(
-            [rawToolResult],
-            remainingImageBudget(imageBudget, turnImageCount),
+        if (result.toolCalls.length > 0) {
+          const toolByName = new Map(request.tools.map(t => [t.name, t]));
+          const completedResults = new Array<ExecutedToolResult | undefined>(result.toolCalls.length);
+          const committed = new Array<boolean>(result.toolCalls.length).fill(false);
+          let nextCommitIdx = 0;
+          let remainingToFinish = result.toolCalls.length;
+          let commitChain: Promise<void> = Promise.resolve();
+          let lastOrderedDone: Promise<void> | null = null;
+          let abortedByError = false;
+          const earlierParallelDone: Promise<void>[] = [];
+          const scheduledTasks: Promise<void>[] = [];
+
+          const commitToolAt = async (idx: number): Promise<void> => {
+            const rawToolResult = completedResults[idx];
+            if (!rawToolResult || committed[idx]) return;
+            committed[idx] = true;
+            const tc = result.toolCalls[idx]!;
+            const budgetedSingle = await enforceToolResultsImageBudget(
+              [rawToolResult],
+              remainingImageBudget(imageBudget, turnImageCount),
+            );
+            const toolResult = budgetedSingle.results[0]!;
+            turnImageCount += budgetedSingle.keptImages;
+            // Persist completed tool results and report outcomes even if dispose()
+            // fired while the tool was finishing so completed side effects are never
+            // misreported as interrupted/unknown state on restart.
+            const singleEntries = protocol.makeToolResultEntries([toolResult]);
+            const singleRows = singleEntries.map(entry => ({ modelName: 'tool', entry }));
+            ctx.store.appendEntries(activeSessionId, singleRows);
+            if (budgetedSingle.keptImages > 0)
+              ctx.store.update(activeSessionId, { activeImageCount: turnImageCount });
+            persistedRows.push(...singleRows);
+            if (!disposed) cachedImageCount = turnImageCount;
+            const hasActiveOrFollowUpSiblings = remainingToFinish > 0
+              || toolResults.some(item => item.requiresFollowUp)
+              || completedResults.some((res, i) => i !== idx && res?.requiresFollowUp === true);
+            const reportedResult = tc.name === 'send_message'
+              && !rawToolResult.requiresFollowUp
+              && hasActiveOrFollowUpSiblings
+              ? { ...rawToolResult, requiresFollowUp: true }
+              : rawToolResult;
+            reportToolCallOutcome(request.hooks, {
+              requestedAtMs: stepRequestedAtMs,
+              callId: tc.callId,
+              name: tc.name,
+              args: tc.args,
+              result: reportedResult,
+            });
+            toolResults.push(toolResult);
+          };
+
+          const enqueueCommitStep = (fn: () => Promise<void>): Promise<void> => {
+            const next = commitChain.catch(() => {}).then(fn);
+            commitChain = next;
+            return next;
+          };
+
+          const drainReadyCommits = async (): Promise<void> => {
+            while (nextCommitIdx < result.toolCalls.length && completedResults[nextCommitIdx] !== undefined)
+              await commitToolAt(nextCommitIdx++);
+          };
+
+          for (let idx = 0; idx < result.toolCalls.length; idx++) {
+            const tc = result.toolCalls[idx]!;
+            const mode = resolveToolExecutionMode(toolByName.get(tc.name), tc.args);
+            const depsToWait: Promise<void>[] = [];
+            if (mode !== 'parallel') {
+              if (lastOrderedDone) depsToWait.push(lastOrderedDone);
+              if (mode === 'barrier' && earlierParallelDone.length > 0)
+                depsToWait.push(...earlierParallelDone);
+            }
+
+            const task = (async () => {
+              if (depsToWait.length > 0)
+                await Promise.allSettled(depsToWait);
+              if (disposed || abortedByError) {
+                remainingToFinish--;
+                return;
+              }
+              try {
+                let rawToolResult: ExecutedToolResult;
+                try {
+                  request.hooks.onToolStart?.(tc.name);
+                  rawToolResult = await executeToolCall(tc.callId, tc.name, tc.args, request.tools, log);
+                } finally {
+                  remainingToFinish--;
+                }
+                completedResults[idx] = rawToolResult;
+                await enqueueCommitStep(drainReadyCommits);
+              } catch (error) {
+                abortedByError = true;
+                throw error;
+              }
+            })();
+
+            scheduledTasks.push(task);
+            if (mode !== 'parallel')
+              lastOrderedDone = task;
+            else
+              earlierParallelDone.push(task);
+          }
+
+          const settled = await Promise.allSettled(scheduledTasks);
+          let flushError: unknown;
+          try {
+            await enqueueCommitStep(async () => {
+              for (let idx = 0; idx < result.toolCalls.length; idx++)
+                await commitToolAt(idx);
+            });
+          } catch (error) {
+            flushError = error;
+          }
+          const firstRejected = settled.find(
+            (item): item is PromiseRejectedResult => item.status === 'rejected',
           );
-          const toolResult = budgetedSingle.results[0]!;
-          turnImageCount += budgetedSingle.keptImages;
-          // Persist completed tool results and report outcomes even if dispose()
-          // fired while the tool was finishing so completed side effects are never
-          // misreported as interrupted/unknown state on restart.
-          const singleEntries = protocol.makeToolResultEntries([toolResult]);
-          const singleRows = singleEntries.map(entry => ({ modelName: 'tool', entry }));
-          ctx.store.appendEntries(activeSessionId, singleRows);
-          if (budgetedSingle.keptImages > 0)
-            ctx.store.update(activeSessionId, { activeImageCount: turnImageCount });
-          persistedRows.push(...singleRows);
-          if (!disposed) cachedImageCount = turnImageCount;
-          reportToolCallOutcome(request.hooks, {
-            requestedAtMs: stepRequestedAtMs,
-            callId: tc.callId,
-            name: tc.name,
-            args: tc.args,
-            result: rawToolResult,
-          });
+          if (firstRejected) throw firstRejected.reason;
+          if (flushError !== undefined) throw flushError;
           if (disposed) return;
-          toolResults.push(toolResult);
         }
 
         const anyRequiresFollowUp = toolResults.some(item => item.requiresFollowUp);
@@ -382,6 +485,7 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
                 log,
                 label: `${labelBase}:live`,
                 dumpId: compactDumpId,
+                promptCacheKey,
               });
             } catch (error) {
               if (isContextOverflowError(error)) {

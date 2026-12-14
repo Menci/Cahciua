@@ -283,7 +283,18 @@ export const openaiChatProtocol: LlmProtocol = {
   formatEntriesAsText: (entries, options) => formatEntryList(entries, formatChatEntry, options),
 
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
-    const { endpoint, entries, system, tools, forceToolChoice: requestedForce, signal, log, label, dumpId } = params;
+    const {
+      endpoint,
+      entries,
+      system,
+      tools,
+      forceToolChoice: requestedForce,
+      signal,
+      log,
+      label,
+      dumpId,
+      promptCacheKey,
+    } = params;
     const forcing = resolveForcing(endpoint, requestedForce, tools);
     const prepared = normalizeChatEntries(entries);
     const wireTools = forcing.tools?.map(toChatToolSchema);
@@ -302,6 +313,9 @@ export const openaiChatProtocol: LlmProtocol = {
               ? 'required'
               : { type: 'function' as const, function: { name: forcing.forceToolChoice.name } },
           }
+        : {}),
+      ...(promptCacheKey && !endpoint.disablePromptCacheKey
+        ? { prompt_cache_key: promptCacheKey }
         : {}),
       ...endpoint.extraBody,
     };

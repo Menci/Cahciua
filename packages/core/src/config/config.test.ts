@@ -148,7 +148,13 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     const config = parseConfig({
       models: {
         profiles: {
-          openai: { apiBaseUrl: 'https://llm.example/v1', apiKey: 'k-openai', apiFormat: 'responses', timeoutSec: 90 },
+          openai: {
+            apiBaseUrl: 'https://llm.example/v1',
+            apiKey: 'k-openai',
+            apiFormat: 'responses',
+            timeoutSec: 90,
+            disablePromptCacheKey: true,
+          },
           reasoning: { reasoningEffort: 'high', extraBody: { reasoning: { summary: 'auto' } } },
         },
         entries: {
@@ -199,6 +205,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       apiKey: 'k-openai',
       model: 'gpt-5',
       timeoutSec: 90,
+      disablePromptCacheKey: true,
       reasoningEffort: 'high',
       extraBody: { reasoning: { summary: 'auto' } },
     });

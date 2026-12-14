@@ -140,6 +140,45 @@ describe('callLlm', () => {
       { type: 'text', text: 'late-binding' },
     ]);
   });
+
+  it('forwards prompt_cache_key on OpenAI Responses and Chat Completions unless disablePromptCacheKey is true', async () => {
+    for (const format of ['responses', 'openai-chat'] as const) {
+      const captured: Record<string, unknown>[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+        captured.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify(mockProviderResponse(format)), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }));
+
+      await callLlm({
+        endpoint: { apiBaseUrl: 'http://x', apiKey: 'k', model: 'gpt-5', apiFormat: format },
+        system: 'sys',
+        userParts: [{ kind: 'text', text: 'hi' }],
+        log: createNoopLogger(),
+        label: 't',
+        promptCacheKey: 'cahciua:-1001:probe',
+      });
+      await callLlm({
+        endpoint: {
+          apiBaseUrl: 'http://x',
+          apiKey: 'k',
+          model: 'gpt-5',
+          apiFormat: format,
+          disablePromptCacheKey: true,
+        },
+        system: 'sys',
+        userParts: [{ kind: 'text', text: 'hi' }],
+        log: createNoopLogger(),
+        label: 't',
+        promptCacheKey: 'cahciua:-1001:probe',
+      });
+
+      expect(captured[0]!.prompt_cache_key).toBe('cahciua:-1001:probe');
+      expect(captured[1]).not.toHaveProperty('prompt_cache_key');
+    }
+  });
 });
 
 describe('forceToolChoiceSupport & reasoning effort', () => {

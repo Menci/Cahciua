@@ -30,7 +30,7 @@ import { maybeCompactChat } from '../agent';
 import type { ActiveTaskInfo } from '../background-task';
 import type { ResolvedChatConfig } from '../config/config';
 import { buildContextWithImageBudget, formatTimestamp } from '../context';
-import type { ContextBuildParams } from '../context';
+import type { ContextBuildParams, DescriptionLookup } from '../context';
 import { renderPrimaryLateBindingPrompt, renderPrimarySystemPrompt } from '../prompt';
 import type { CahciuaTool } from '../tools';
 
@@ -50,6 +50,7 @@ export interface ChatSessionDeps {
   sendTypingAction: () => Promise<void>;
   setTypingPolling: (active: boolean) => void;
   buildContextParams: (cursorMs?: number) => ContextBuildParams;
+  lookupImageDescription?: DescriptionLookup;
   describeImage?: ImageDescriber;
   passes?: readonly ContextPass[];
   logger: Logger;
@@ -107,6 +108,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
     sendTypingAction,
     setTypingPolling,
     buildContextParams,
+    lookupImageDescription,
     describeImage,
     passes,
     logger,
@@ -116,6 +118,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
   const primaryMaxImagesAllowed = chatConfig.primary.kind === 'acp'
     ? chatConfig.primary.acp.maxImagesAllowed
     : chatConfig.primary.model.maxImagesAllowed;
+  const probeMaxImagesAllowed = chatConfig.probe.model.maxImagesAllowed;
 
   let phase: ChatPhase = { kind: 'idle' };
   let started = false;
@@ -238,7 +241,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
       systemFiles: chatConfig.systemFiles,
     });
 
-  const runMaybeCompact = async (force = false): Promise<boolean> =>
+  const runMaybeCompact = async (force = false, probeInputTokens?: number): Promise<boolean> =>
     await maybeCompactChat({
       chatId,
       compaction: chatConfig.compaction,
@@ -251,18 +254,21 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         systemPrompt: await renderSystemPrompt(),
         tools,
       }),
-      ...(primaryMaxImagesAllowed !== undefined ? { maxImagesAllowed: primaryMaxImagesAllowed } : {}),
+      ...(primaryMaxImagesAllowed !== undefined ? { primaryMaxImagesAllowed } : {}),
+      ...(probeMaxImagesAllowed !== undefined ? { probeMaxImagesAllowed } : {}),
+      ...(probeInputTokens !== undefined ? { probeInputTokens } : {}),
+      ...(lookupImageDescription ? { lookupImageDescription } : {}),
       ...(describeImage ? { describeImage } : {}),
       ...(passes ? { passes } : {}),
       ...(force ? { force: true } : {}),
       log,
     });
 
-  const runCompactionPhase = async (): Promise<void> => {
+  const runCompactionPhase = async (probeInputTokens?: number): Promise<void> => {
     if (isDisposed()) return;
     setPhase({ kind: 'compacting' });
     try {
-      await runMaybeCompact(false);
+      await runMaybeCompact(false, probeInputTokens);
     } catch (error) {
       log.withError(error).error('Compaction failed');
     }
@@ -483,6 +489,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
 
         let activationAction: AgentActivationAction;
         let probeReason: string | undefined;
+        let probeInputTokens: number | undefined;
 
         if (interrupted) {
           activationAction = activeSession?.activationAction ?? 'any';
@@ -492,7 +499,9 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         } else {
           pendingRestartRecovery = false;
           setPhase({ kind: 'probing', startedAtExternalEventId });
-          const probeSinceMs = compactionStore.loadLatest()?.createdAt ?? 0;
+          // Reset Probe checkpoints only when the window cursor advances;
+          // bloated-session resets keep the same window so Probe retains its KV-cache prefix.
+          const probeSinceMs = compactionStore.loadLatestWindowAdvance()?.createdAt ?? 0;
           const frozenCheckpoints = probeStore.loadCheckpoints(probeSinceMs);
           const outcome = await runProbe({
             chatId,
@@ -515,8 +524,9 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
           });
           if (isDisposed()) return;
           lastProcessedEventId = Math.max(lastProcessedEventId, outcome.lastFedEventId);
+          probeInputTokens = outcome.inputTokens;
           if (!outcome.activated) {
-            await runCompactionPhase();
+            await runCompactionPhase(probeInputTokens);
             reconcileFromStore();
             return;
           }
@@ -567,7 +577,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         if (isDisposed()) return;
         pendingRestartRecovery = false;
         if (!(sessionStore.loadActive()?.interrupted ?? false))
-          await runCompactionPhase();
+          await runCompactionPhase(probeInputTokens);
 
         reconcileFromStore();
       } catch (error) {

@@ -229,6 +229,9 @@ export const startApp = async (): Promise<void> => {
       const lookupDescription: DescriptionLookup | undefined = chatConfig.animationToText
         ? key => loadMediaDescription(db, key)
         : undefined;
+      const lookupImageDescription: DescriptionLookup | undefined = chatConfig.imageToText
+        ? key => loadMediaDescription(db, key)
+        : undefined;
       const describeImage: ImageDescriber | undefined = chatConfig.imageToText
         ? params => media.describeImage({ chatId, ...params })
         : undefined;
@@ -349,6 +352,7 @@ export const startApp = async (): Promise<void> => {
         sendTypingAction: () => platform.sendTypingAction(chatId),
         setTypingPolling: active => platform.setTypingPolling(chatId, active),
         buildContextParams,
+        ...(lookupImageDescription ? { lookupImageDescription } : {}),
         ...(describeImage ? { describeImage } : {}),
         logger,
       }));

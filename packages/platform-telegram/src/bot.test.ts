@@ -99,9 +99,20 @@ describe('teleproto bot client', () => {
   });
 
   it('sends plain HTML with entities and no link preview, and routes rich HTML via Rich.html', async () => {
-    const sent = new Api.Message({ id: 5, date: 10, peerId: new Api.PeerChannel({ channelId: bigInt(1) }), message: 'hi' });
+    const sent = new Api.Message({
+      id: 5,
+      date: 10,
+      peerId: new Api.PeerChannel({ channelId: bigInt(1) }),
+      message: 'hi',
+      entities: [new Api.MessageEntityBold({ offset: 0, length: 2 })],
+    });
     client.sendMessage.mockResolvedValueOnce(sent);
-    await expect(bot().sendMessage('-1001', '<b>hi</b>')).resolves.toEqual({ messageId: 5, date: 10, text: 'hi' });
+    await expect(bot().sendMessage('-1001', '<b>hi</b>')).resolves.toEqual({
+      messageId: 5,
+      date: 10,
+      text: 'hi',
+      entities: [{ type: 'bold', offset: 0, length: 2 }],
+    });
     expect(client.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ className: 'InputPeerChannel' }), {
       message: '<b>hi</b>', parseMode: 'html', replyTo: undefined, linkPreview: false,
     });
@@ -122,6 +133,7 @@ describe('teleproto bot client', () => {
       messageId: 6,
       date: 11,
       text: 'x^2',
+      richContent: [{ type: 'math_block', text: 'x^2' }],
     });
     expect(client.sendMessage).toHaveBeenLastCalledWith(
       expect.objectContaining({ className: 'InputPeerChannel' }),

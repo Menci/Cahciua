@@ -15,7 +15,7 @@ import type {
 import { and, desc, eq, gt, gte, inArray, lt, or, sql } from 'drizzle-orm';
 
 import type { DB } from './client';
-import { events } from './schema';
+import { agentSessions, events, probeLogs } from './schema';
 
 const toStoredChatEvent = (row: typeof events.$inferSelect): StoredChatEvent => ({
   id: row.id,
@@ -41,6 +41,7 @@ const loadLatestMessageOrEditRow = (
   db: DB,
   chatId: string,
   messageId: string,
+  beforeEventId?: number,
 ): { payload: ChatMessagePayload | ChatEditPayload; timestampSec: number } | undefined => {
   const row = db.select({ payload: events.payload, timestampSec: events.timestampSec })
     .from(events)
@@ -48,6 +49,7 @@ const loadLatestMessageOrEditRow = (
       eq(events.chatId, chatId),
       eq(events.messageId, messageId),
       inArray(events.type, ['message', 'edit']),
+      ...(beforeEventId !== undefined ? [lt(events.id, beforeEventId)] : []),
     ))
     .orderBy(desc(events.id))
     .limit(1)
@@ -63,6 +65,7 @@ const loadOriginalMessageRow = (
   db: DB,
   chatId: string,
   messageId: string,
+  beforeEventId?: number,
 ): { payload: ChatMessagePayload; timestampSec: number } | undefined => {
   const row = db.select({ payload: events.payload, timestampSec: events.timestampSec })
     .from(events)
@@ -70,6 +73,7 @@ const loadOriginalMessageRow = (
       eq(events.chatId, chatId),
       eq(events.messageId, messageId),
       eq(events.type, 'message'),
+      ...(beforeEventId !== undefined ? [lt(events.id, beforeEventId)] : []),
     ))
     .orderBy(events.id)
     .limit(1)
@@ -79,6 +83,32 @@ const loadOriginalMessageRow = (
     payload: expectPayloadType(row.payload, ['message'] as const),
     timestampSec: row.timestampSec,
   };
+};
+
+const loadMaxFrozenEventId = (db: DB, chatId: string): number => {
+  const sessionRow = db.select({ maxId: sql<number | null>`max(${agentSessions.lastFedEventId})` })
+    .from(agentSessions)
+    .where(and(
+      eq(agentSessions.chatId, chatId),
+      eq(agentSessions.role, 'primary'),
+      eq(agentSessions.active, true),
+    ))
+    .get();
+  const probeRow = db.select({ maxId: sql<number | null>`max(${probeLogs.fedUpToEventId})` })
+    .from(probeLogs)
+    .where(eq(probeLogs.chatId, chatId))
+    .get();
+  return Math.max(sessionRow?.maxId ?? 0, probeRow?.maxId ?? 0);
+};
+
+const loadLatestEventReceivedAtMs = (db: DB, chatId: string): number => {
+  const row = db.select({ receivedAtMs: events.receivedAtMs })
+    .from(events)
+    .where(eq(events.chatId, chatId))
+    .orderBy(desc(events.receivedAtMs), desc(events.id))
+    .limit(1)
+    .get();
+  return row?.receivedAtMs ?? 0;
 };
 
 const extractIndexedFields = (
@@ -155,8 +185,13 @@ export const persistEvent = (
 
   // Bidirectional deduplication between synthetic bot sends (`isSelfSent = true`)
   // and authoritative userbot echoes (`!isSelfSent`):
-  // - Synthetic first, echo second: update existing row with authoritative content
-  //   while keeping `isSelfSent = true` and original `receivedAtMs`.
+  // - Synthetic first, echo second:
+  //   - If already observed/frozen by Probe or an active primary AgentSession,
+  //     keep the existing row byte-immutable for KV prompt caching and persist
+  //     any new or enriched echo link previews as an append-only `message_enrich`
+  //     event ordered after all existing events in `(received_at, id)` order.
+  //   - Otherwise, update the unfrozen row in place while keeping `isSelfSent = true`
+  //     and the original `receivedAtMs`.
   // - Echo first, synthetic second: mark existing authoritative row `isSelfSent = true`
   //   without overwriting its parsed content/attachments.
   if (event.payload.type === 'message') {
@@ -173,6 +208,31 @@ export const persistEvent = (
         .limit(1)
         .get();
       if (existingSelf) {
+        if (existingSelf.id <= loadMaxFrozenEventId(db, event.chatId)) {
+          if (event.payload.linkPreviews && event.payload.linkPreviews.length > 0) {
+            const currentPreviews = loadMessageLinkPreviews(db, event.chatId, event.payload.messageId);
+            const merged = mergeLinkPreviews(currentPreviews, event.payload.linkPreviews);
+            if (merged.changed) {
+              const receivedAtMs = Math.max(event.receivedAtMs, loadLatestEventReceivedAtMs(db, event.chatId));
+              db.insert(events).values({
+                chatId: event.chatId,
+                type: 'message_enrich',
+                receivedAtMs,
+                timestampSec: event.timestampSec,
+                utcOffsetMin: event.utcOffsetMin,
+                messageId: event.payload.messageId,
+                senderId: null,
+                isSelfSent: false,
+                payload: {
+                  type: 'message_enrich',
+                  messageId: event.payload.messageId,
+                  linkPreviews: event.payload.linkPreviews,
+                },
+              }).run();
+            }
+          }
+          return { id: existingSelf.id, deduplicatedEcho: true };
+        }
         const mergedPayload = { ...event.payload, isSelfSent: true };
         db.update(events)
           .set({
@@ -271,11 +331,17 @@ export const loadEventsByMessageIds = (db: DB, chatId: string, messageIds: strin
     .map(toStoredChatEvent);
 };
 
-export const loadMessageSnapshot = (db: DB, chatId: string, messageId: string): MessageSnapshot | undefined => {
-  const row = loadLatestMessageOrEditRow(db, chatId, messageId);
+export const loadMessageSnapshot = (
+  db: DB,
+  chatId: string,
+  messageId: string,
+  beforeEventId?: number,
+): MessageSnapshot | undefined => {
+  const row = loadLatestMessageOrEditRow(db, chatId, messageId, beforeEventId);
   if (!row) return undefined;
   const { payload } = row;
-  const sender = payload.sender ?? (payload.type === 'edit' ? loadOriginalMessageRow(db, chatId, messageId)?.payload.sender : undefined);
+  const sender = payload.sender
+    ?? (payload.type === 'edit' ? loadOriginalMessageRow(db, chatId, messageId, beforeEventId)?.payload.sender : undefined);
   return {
     ...(sender ? { sender } : {}),
     content: payload.content,
