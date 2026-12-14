@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 
-import { emojiCacheKey, imageCacheKey } from '@cahciua/contracts';
+import {
+  emojiCacheKey,
+  imageCacheKey,
+  isNonRetriableEnrichmentError,
+  NonRetriableEnrichmentError,
+} from '@cahciua/contracts';
 import type {
   CustomEmojiItem,
   CustomEmojiMedia,
@@ -8,7 +13,7 @@ import type {
   MediaDescriber,
   MediaDescription,
 } from '@cahciua/contracts';
-import { callLlm } from '@cahciua/llm';
+import { callLlm, LlmHttpError } from '@cahciua/llm';
 import type { LlmEndpoint } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 import pLimit from 'p-limit';
@@ -20,10 +25,21 @@ import {
   renderAnimationToTextSystemPrompt,
   renderImageToTextSystemPrompt,
 } from './prompts';
-import { canGenerateThumbnail, generateThumbnail } from './thumbnail';
+import { canGenerateThumbnail, generateThumbnail, isFatalImageDecodeError } from './thumbnail';
 
 const MEDIA_MAX_EDGE = 512;
 const HIGH_DETAIL_MAX_EDGE = 1024;
+const EMPTY_ALT_TEXT_MAX_ATTEMPTS = 2;
+
+const isPermanent4xxStatus = (status: number): boolean =>
+  status >= 400 && status < 500 && status !== 408 && status !== 429;
+
+const classifyMediaError = (error: unknown): unknown => {
+  if (isNonRetriableEnrichmentError(error)) return error;
+  if (error instanceof LlmHttpError && isPermanent4xxStatus(error.status))
+    return new NonRetriableEnrichmentError(error.message, { cause: error });
+  return error;
+};
 
 export interface ChatMediaPolicy {
   image?: { model: LlmEndpoint; maxConcurrency: number };
@@ -65,12 +81,18 @@ const raceWithAbort = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
   });
 };
 
-const toPng = async (buffer: Buffer, maxEdge = MEDIA_MAX_EDGE): Promise<Buffer> =>
-  await sharp(buffer)
-    .resize(maxEdge, maxEdge, { fit: 'inside', withoutEnlargement: true })
-    .flatten({ background: '#ffffff' })
-    .png()
-    .toBuffer();
+const toPng = async (buffer: Buffer, maxEdge = MEDIA_MAX_EDGE): Promise<Buffer> => {
+  try {
+    return await sharp(buffer)
+      .resize(maxEdge, maxEdge, { fit: 'inside', withoutEnlargement: true })
+      .flatten({ background: '#ffffff' })
+      .png()
+      .toBuffer();
+  } catch (error) {
+    if (isFatalImageDecodeError(error)) throw error;
+    throw new NonRetriableEnrichmentError('Failed to decode image for vision input', { cause: error });
+  }
+};
 
 const formatTimestamps = (times?: number[]): string | undefined =>
   times ? times.map(t => `${t.toFixed(1)}s`).join(', ') : undefined;
@@ -133,20 +155,27 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
         if (recheck) return recheck;
         const { system, images, stickerSetName } = await prepare(taskSignal);
         taskSignal.throwIfAborted();
-        const result = await callLlm({
-          endpoint: model,
-          system,
-          userParts: [
-            { kind: 'text', text: userText },
-            ...images.map(data => ({ kind: 'image' as const, data, mimeType: 'image/png' })),
-          ],
-          signal: taskSignal,
-          log,
-          label,
-        });
-        taskSignal.throwIfAborted();
-        const altText = result.text.trim();
-        if (!altText) throw new Error(`${label} model returned empty alt text`);
+        let altText = '';
+        for (let attempt = 1; attempt <= EMPTY_ALT_TEXT_MAX_ATTEMPTS; attempt++) {
+          const result = await callLlm({
+            endpoint: model,
+            system,
+            userParts: [
+              { kind: 'text', text: userText },
+              ...images.map(data => ({ kind: 'image' as const, data, mimeType: 'image/png' })),
+            ],
+            signal: taskSignal,
+            log,
+            label,
+          });
+          taskSignal.throwIfAborted();
+          altText = result.text.trim();
+          if (altText) break;
+          if (attempt < EMPTY_ALT_TEXT_MAX_ATTEMPTS)
+            log.withFields({ label, hash, attempt }).warn('Media description model returned empty alt text; retrying');
+        }
+        if (!altText)
+          throw new NonRetriableEnrichmentError(`${label} model returned empty alt text`);
         const record: MediaDescription = {
           hash,
           altText,
@@ -208,7 +237,27 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
     });
   };
 
+  const runDegradable = async <T>(
+    signal: AbortSignal | undefined,
+    fields: Record<string, unknown>,
+    warnMessage: string,
+    fn: () => Promise<T>,
+  ): Promise<T | undefined> => {
+    try {
+      return await fn();
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason;
+      const classified = classifyMediaError(error);
+      if (isNonRetriableEnrichmentError(classified)) {
+        log.withError(classified).withFields(fields).warn(warnMessage);
+        return undefined;
+      }
+      throw classified;
+    }
+  };
+
   const enrichCustomEmojis = async (
+    chatId: string,
     items: readonly CustomEmojiItem[],
     cfg: NonNullable<CompiledPolicy['animation']>,
     signal?: AbortSignal,
@@ -219,58 +268,70 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
 
     const ids = [...new Set(uncached.map(it => it.customEmojiId))];
     log.withFields({ count: ids.length }).log('Resolving custom emoji stickers');
-    const infoMap = new Map(
-      (await raceWithAbort(deps.getCustomEmojiInfo(ids, signal), signal))
-        .map(info => [info.customEmojiId, info]),
+    const infoList = await runDegradable(
+      signal,
+      { chatId, customEmojiIds: ids },
+      'Skipping custom emoji lookup after non-retriable failure',
+      () => raceWithAbort(deps.getCustomEmojiInfo(ids, signal), signal),
     );
+    if (!infoList) return;
+    const infoMap = new Map(infoList.map(info => [info.customEmojiId, info]));
     signal?.throwIfAborted();
 
     await Promise.all(uncached.map(async item => {
       signal?.throwIfAborted();
-      const info = infoMap.get(item.customEmojiId);
-      if (!info) throw new Error(`Sticker not found for custom emoji ${item.customEmojiId}`);
-      await describeWithCache(
-        emojiCacheKey(item.customEmojiId),
-        cfg.limit,
-        cfg.model,
-        'animation-to-text',
-        'Describe this custom emoji.',
-        async taskSignal => {
-          taskSignal.throwIfAborted();
-          const buffer = await raceWithAbort(info.download(taskSignal), taskSignal);
-          taskSignal.throwIfAborted();
-          let isAnimated = info.format !== 'static';
-          let images: Buffer[];
-          let frameCount: number | undefined;
-          let frameTimestamps: string | undefined;
-          if (isAnimated) {
-            const extracted = await extractFrames(buffer, {
-              type: 'sticker',
-              isAnimatedSticker: info.format === 'animated',
-              isVideoSticker: info.format === 'video',
-            }, cfg.maxFrames, taskSignal);
-            taskSignal.throwIfAborted();
-            const unique = deduplicateFrames(extracted.frames);
-            if (unique.length === 1) isAnimated = false;
-            images = unique;
-            frameCount = unique.length;
-            frameTimestamps = formatTimestamps(extracted.frameTimestamps);
-          } else {
-            images = [await toPng(buffer)];
-            taskSignal.throwIfAborted();
-          }
-          const system = await renderAnimationToTextSystemPrompt({
-            kind: 'custom_emoji',
-            fallbackEmoji: item.fallbackEmoji,
-            stickerSetName: item.stickerSetName,
-            isAnimated,
-            frameCount,
-            frameTimestamps,
-          });
-          taskSignal.throwIfAborted();
-          return { system, images, stickerSetName: item.stickerSetName };
-        },
+      await runDegradable(
         signal,
+        { chatId, customEmojiId: item.customEmojiId },
+        'Skipping custom emoji enrichment after non-retriable failure',
+        async () => {
+          const info = infoMap.get(item.customEmojiId);
+          if (!info)
+            throw new NonRetriableEnrichmentError(`Sticker not found for custom emoji ${item.customEmojiId}`);
+          await describeWithCache(
+            emojiCacheKey(item.customEmojiId),
+            cfg.limit,
+            cfg.model,
+            'animation-to-text',
+            'Describe this custom emoji.',
+            async taskSignal => {
+              taskSignal.throwIfAborted();
+              const buffer = await raceWithAbort(info.download(taskSignal), taskSignal);
+              taskSignal.throwIfAborted();
+              let isAnimated = info.format !== 'static';
+              let images: Buffer[];
+              let frameCount: number | undefined;
+              let frameTimestamps: string | undefined;
+              if (isAnimated) {
+                const extracted = await extractFrames(buffer, {
+                  type: 'sticker',
+                  isAnimatedSticker: info.format === 'animated',
+                  isVideoSticker: info.format === 'video',
+                }, cfg.maxFrames, taskSignal);
+                taskSignal.throwIfAborted();
+                const unique = deduplicateFrames(extracted.frames);
+                if (unique.length === 1) isAnimated = false;
+                images = unique;
+                frameCount = unique.length;
+                frameTimestamps = formatTimestamps(extracted.frameTimestamps);
+              } else {
+                images = [await toPng(buffer)];
+                taskSignal.throwIfAborted();
+              }
+              const system = await renderAnimationToTextSystemPrompt({
+                kind: 'custom_emoji',
+                fallbackEmoji: item.fallbackEmoji,
+                stickerSetName: item.stickerSetName,
+                isAnimated,
+                frameCount,
+                frameTimestamps,
+              });
+              taskSignal.throwIfAborted();
+              return { system, images, stickerSetName: item.stickerSetName };
+            },
+            signal,
+          );
+        },
       );
     }));
   };
@@ -294,13 +355,20 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
       tasks.push(...attachments.map(async (att, index) => {
         if (att.thumbnailWebp || !canGenerateThumbnail(att)) return;
         signal?.throwIfAborted();
-        const buffer = await raceWithAbort(downloadMedia(signal), signal);
-        signal?.throwIfAborted();
-        if (buffer) {
-          const { thumbnailWebp } = await generateThumbnail(buffer);
-          signal?.throwIfAborted();
-          enrichments[index]!.thumbnailWebp = thumbnailWebp;
-        }
+        await runDegradable(
+          signal,
+          { chatId, attachmentIndex: index, attachmentType: att.type },
+          'Skipping thumbnail enrichment after non-retriable failure',
+          async () => {
+            const buffer = await raceWithAbort(downloadMedia(signal), signal);
+            signal?.throwIfAborted();
+            if (buffer) {
+              const { thumbnailWebp } = await generateThumbnail(buffer);
+              signal?.throwIfAborted();
+              enrichments[index]!.thumbnailWebp = thumbnailWebp;
+            }
+          },
+        );
       }));
       if (policy.animation) {
         signal?.throwIfAborted();
@@ -308,51 +376,58 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
         tasks.push(...attachments.map(async (att, index) => {
           if (!canExtractFrames(att)) return;
           signal?.throwIfAborted();
-          const buffer = await raceWithAbort(downloadMedia(signal), signal);
-          signal?.throwIfAborted();
-          if (!buffer) throw new Error('Failed to download animation for blocking transform');
-          const cacheKey = hashBuffer(buffer);
-          await describeWithCache(
-            cacheKey,
-            cfg.limit,
-            cfg.model,
-            'animation-to-text',
-            'Describe this animation.',
-            async taskSignal => {
-              const { frames, frameTimestamps } = await extractFrames(buffer, att, cfg.maxFrames, taskSignal);
-              taskSignal.throwIfAborted();
-              const isSticker = att.type === 'sticker';
-              const unique = isSticker ? deduplicateFrames(frames) : frames;
-              const formattedTimestamps = formatTimestamps(frameTimestamps);
-              const system = isSticker
-                ? await renderAnimationToTextSystemPrompt({
-                  kind: 'sticker',
-                  caption,
-                  emoji: att.emoji,
-                  stickerSetName: att.stickerSetName,
-                  duration: att.duration,
-                  frameCount: unique.length,
-                  frameTimestamps: formattedTimestamps,
-                })
-                : await renderAnimationToTextSystemPrompt({
-                  kind: 'animation',
-                  caption,
-                  duration: att.duration,
-                  frameCount: unique.length,
-                  frameTimestamps: formattedTimestamps,
-                });
-              taskSignal.throwIfAborted();
-              return { system, images: unique, stickerSetName: att.stickerSetName };
-            },
+          await runDegradable(
             signal,
+            { chatId, attachmentIndex: index, attachmentType: att.type },
+            'Skipping animation enrichment after non-retriable failure',
+            async () => {
+              const buffer = await raceWithAbort(downloadMedia(signal), signal);
+              signal?.throwIfAborted();
+              if (!buffer) throw new NonRetriableEnrichmentError('Animation media unavailable or deleted');
+              const cacheKey = hashBuffer(buffer);
+              await describeWithCache(
+                cacheKey,
+                cfg.limit,
+                cfg.model,
+                'animation-to-text',
+                'Describe this animation.',
+                async taskSignal => {
+                  const { frames, frameTimestamps } = await extractFrames(buffer, att, cfg.maxFrames, taskSignal);
+                  taskSignal.throwIfAborted();
+                  const isSticker = att.type === 'sticker';
+                  const unique = isSticker ? deduplicateFrames(frames) : frames;
+                  const formattedTimestamps = formatTimestamps(frameTimestamps);
+                  const system = isSticker
+                    ? await renderAnimationToTextSystemPrompt({
+                      kind: 'sticker',
+                      caption,
+                      emoji: att.emoji,
+                      stickerSetName: att.stickerSetName,
+                      duration: att.duration,
+                      frameCount: unique.length,
+                      frameTimestamps: formattedTimestamps,
+                    })
+                    : await renderAnimationToTextSystemPrompt({
+                      kind: 'animation',
+                      caption,
+                      duration: att.duration,
+                      frameCount: unique.length,
+                      frameTimestamps: formattedTimestamps,
+                    });
+                  taskSignal.throwIfAborted();
+                  return { system, images: unique, stickerSetName: att.stickerSetName };
+                },
+                signal,
+              );
+              enrichments[index]!.animationHash = cacheKey;
+            },
           );
-          enrichments[index]!.animationHash = cacheKey;
         }));
       }
     }
 
     if (policy.animation && customEmojis.length > 0)
-      tasks.push(enrichCustomEmojis(customEmojis, policy.animation, signal));
+      tasks.push(enrichCustomEmojis(chatId, customEmojis, policy.animation, signal));
 
     await Promise.all(tasks);
     return enrichments;

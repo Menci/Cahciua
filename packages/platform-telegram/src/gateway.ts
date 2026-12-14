@@ -1,4 +1,9 @@
-import { mergeLinkPreviews, walkRichText } from '@cahciua/contracts';
+import {
+  isNonRetriableEnrichmentError,
+  mergeLinkPreviews,
+  NonRetriableEnrichmentError,
+  walkRichText,
+} from '@cahciua/contracts';
 import type {
   ChatEvent,
   ChatLinkPreview,
@@ -22,7 +27,7 @@ import type {
 import type { Logger } from '@guiiai/logg';
 import pLimit from 'p-limit';
 import PQueue from 'p-queue';
-import pRetry from 'p-retry';
+import pRetry, { AbortError as PRetryAbortError } from 'p-retry';
 import type { StringSession } from 'teleproto/sessions';
 
 import {
@@ -64,7 +69,7 @@ import type {
 import { createMetadataResolver } from './message/resolve-metadata';
 import { createModerationService } from './moderation';
 import { createModerationApi } from './moderation-api';
-import { createUserbotClient, isInaccessibleChatError } from './userbot';
+import { createUserbotClient, isInaccessibleChatError, isPermanentTelegramError } from './userbot';
 import type {
   PinnedUpdateEvent,
   TelegramChatProfile,
@@ -152,6 +157,24 @@ type ResolvedTelegramWebPage = Exclude<TelegramWebPage, { kind: 'pending' }>;
 const MEDIA_GROUP_TYPES = new Set(['photo', 'video', 'audio', 'document']);
 const INBOUND_PREPARE_CONCURRENCY = 8;
 const WEB_PAGE_TRACKER_TTL_MS = 60_000;
+const COMMIT_RPC_TIMEOUT_MS = 5_000;
+const RECOVERY_MAX_RETRIES = 5;
+const RECOVERY_MAX_RETRY_TIME_MS = 60_000;
+
+class RpcTimeoutError extends Error {
+  constructor(label: string, timeoutMs: number) {
+    super(`Telegram RPC "${label}" timed out after ${timeoutMs}ms`);
+    this.name = 'RpcTimeoutError';
+  }
+}
+
+const isPermanentInboundError = (error: unknown): boolean =>
+  isNonRetriableEnrichmentError(error) || isPermanentTelegramError(error);
+
+const isProgrammerError = (error: unknown): boolean =>
+  error instanceof ReferenceError
+  || error instanceof RangeError
+  || (error instanceof TypeError && !/fetch failed/i.test(error.message));
 
 const parseTelegramMessageId = (messageId: string): number => {
   const num = Number(messageId);
@@ -255,6 +278,43 @@ const raceWithAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> 
       },
       error => {
         signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+};
+
+const withTimeout = <T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  signal: AbortSignal,
+): Promise<T> => {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = (): void => {
+      cleanup();
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new RpcTimeoutError(label, timeoutMs));
+    }, timeoutMs);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        cleanup();
+        resolve(value);
+      },
+      error => {
+        cleanup();
         reject(error);
       },
     );
@@ -478,21 +538,58 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       && deps.store.messageExists(chatId, String(messageId));
   };
 
-  const runRetryable = async <T>(chatId: string, signal: AbortSignal, fn: () => Promise<T>): Promise<T> =>
-    await pRetry(fn, {
-      retries: Infinity,
-      minTimeout: 1_000,
-      maxTimeout: 30_000,
-      randomize: true,
-      signal,
-      onFailedAttempt: context => {
-        log.withError(context.error).withFields({
-          chatId,
-          attempt: context.attemptNumber,
-          retryInMs: context.retryDelay,
-        }).error('Inbound processing failed; retrying');
-      },
-    });
+  const runRetryableOrDegrade = async <T>(params: {
+    chatId: string;
+    messageId: string;
+    signal: AbortSignal;
+    fromRecovery?: boolean;
+    degradeMessage: string;
+    run: () => Promise<T>;
+    degrade: () => T;
+  }): Promise<T> => {
+    const fromRecovery = params.fromRecovery ?? false;
+    let permanentAborted = false;
+    try {
+      return await pRetry(async () => {
+        try {
+          return await params.run();
+        } catch (error) {
+          if (params.signal.aborted) throw error;
+          if (isPermanentInboundError(error)) {
+            permanentAborted = true;
+            throw new PRetryAbortError(error instanceof Error ? error : new Error(String(error), { cause: error }));
+          }
+          throw error;
+        }
+      }, {
+        retries: fromRecovery ? RECOVERY_MAX_RETRIES : Infinity,
+        minTimeout: 1_000,
+        maxTimeout: fromRecovery ? 15_000 : 30_000,
+        ...(fromRecovery ? { maxRetryTime: RECOVERY_MAX_RETRY_TIME_MS } : {}),
+        randomize: true,
+        signal: params.signal,
+        onFailedAttempt: context => {
+          log.withError(context.error).withFields({
+            chatId: params.chatId,
+            attempt: context.attemptNumber,
+            retryInMs: context.retryDelay,
+            ...(fromRecovery ? { fromRecovery: true } : {}),
+          }).error('Inbound processing failed; retrying');
+        },
+      });
+    } catch (error) {
+      if (params.signal.aborted) throw error;
+      if (permanentAborted || (fromRecovery && !isProgrammerError(error))) {
+        log.withError(error).withFields({
+          chatId: params.chatId,
+          messageId: params.messageId,
+          ...(fromRecovery ? { fromRecovery: true } : {}),
+        }).warn(params.degradeMessage);
+        return params.degrade();
+      }
+      throw error;
+    }
+  };
 
   const userAvatarKey = (chatId: string, userId: string): string => `${chatId}:${userId}`;
 
@@ -543,12 +640,23 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     const local = deps.store.loadPinnedMessage(chatId, String(messageId));
     if (local) return local;
     try {
-      const remote = await userbot.fetchMessage(chatId, messageId);
+      const remote = await withTimeout(
+        userbot.fetchMessage(chatId, messageId),
+        COMMIT_RPC_TIMEOUT_MS,
+        `fetchMessage(${chatId}, ${messageId})`,
+        stopController.signal,
+      );
       if (remote) return adaptRemotePinnedMessage(chatId, remote);
       return { messageId: String(messageId), plainText: '' };
     } catch (error) {
+      if (stopController.signal.aborted) throw error;
       if (isInaccessibleChatError(error)) {
         log.withError(error).withFields({ chatId, messageId }).debug('Pinned message inaccessible; using empty snapshot');
+        return { messageId: String(messageId), plainText: '' };
+      }
+      if (error instanceof RpcTimeoutError) {
+        log.withError(error).withFields({ chatId, messageId, timeoutMs: COMMIT_RPC_TIMEOUT_MS })
+          .warn('Timed out fetching pinned message; using empty snapshot');
         return { messageId: String(messageId), plainText: '' };
       }
       throw error;
@@ -592,10 +700,18 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   const resolveTruncatedRichContent = async <T extends IngressTelegramMessage | IngressTelegramMessageEdit>(
     record: T,
     signal: AbortSignal,
+    fromRecovery = false,
   ): Promise<T> => {
     if (!record.richContentTruncated) return record;
-    const full = await runRetryable(record.chatId, signal, () =>
-      raceWithAbort(userbot.fetchRichMessageContent(record.chatId, record.messageId), signal));
+    const full = await runRetryableOrDegrade({
+      chatId: record.chatId,
+      messageId: String(record.messageId),
+      signal,
+      fromRecovery,
+      degradeMessage: 'Failed to fetch full rich message content; preserving truncated message',
+      run: () => raceWithAbort(userbot.fetchRichMessageContent(record.chatId, record.messageId), signal),
+      degrade: () => undefined,
+    });
     const resolved: T = { ...record };
     delete resolved.richContentTruncated;
     if (full) {
@@ -609,6 +725,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     rawRecord: T,
     options: {
       avatar?: InboundAvatarHint;
+      fromRecovery?: boolean;
       getExtraSpans?: (resolved: T) => Array<{ text: string; entities?: MessageEntity[] }>;
     } = {},
   ): Promise<{ record: T; linkPreviews: ChatLinkPreview[]; avatarReady?: boolean; pendingWebPageId?: string }> => {
@@ -616,17 +733,19 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     const memberRefreshPromise = isConfigured
       ? memberCache.ensureFresh(rawRecord.chatId)
       : Promise.resolve();
-    const record = await resolveTruncatedRichContent(rawRecord, stopController.signal);
+    const record = await resolveTruncatedRichContent(rawRecord, stopController.signal, options.fromRecovery);
     const enricher = isConfigured ? deps.enricher : undefined;
     if (!enricher) {
-      const [resolved] = await Promise.all([
-        runRetryable(
-          record.chatId,
-          stopController.signal,
-          () => metadataResolver.resolveMessageMetadata(record, stopController.signal),
-        ),
-        memberRefreshPromise,
-      ]);
+      const metadataPromise = runRetryableOrDegrade({
+        chatId: record.chatId,
+        messageId: String(record.messageId),
+        signal: stopController.signal,
+        ...(options.fromRecovery ? { fromRecovery: true } : {}),
+        degradeMessage: 'Metadata resolution degraded after non-retriable or recovery-bounded failure',
+        run: () => metadataResolver.resolveMessageMetadata(record, stopController.signal),
+        degrade: () => record,
+      });
+      const [resolved] = await Promise.all([metadataPromise, memberRefreshPromise]);
       return { record: resolved, linkPreviews: [] };
     }
 
@@ -643,26 +762,44 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
     const recordAbort = new AbortController();
     const recordSignal = AbortSignal.any([stopController.signal, recordAbort.signal]);
-    const requiredPromise = runRetryable(record.chatId, recordSignal, async () => {
-      const resolved = await metadataResolver.resolveMessageMetadata(record, recordSignal);
-      recordSignal.throwIfAborted();
-      const mediaTarget: InboundRequiredEnrichTarget = {
-        chatId: resolved.chatId,
-        messageId: messageIdStr,
-        plainText: resolved.text,
-        attachments: resolved.attachments ?? [],
-        customEmojis: collectCustomEmojis(
-          resolved.text,
-          resolved.entities,
-          resolved.richContent,
-          options.getExtraSpans?.(resolved),
-        ),
-        downloadMedia: () => userbot.downloadMessageMedia(resolved.chatId, resolved.messageId),
-        attachmentEnrichments: [],
-      };
-      await enricher.enrichRequired(mediaTarget, recordSignal);
-      const enrichedAttachments = mergeAttachmentEnrichments(resolved.attachments, mediaTarget.attachmentEnrichments);
-      return enrichedAttachments !== undefined ? { ...resolved, attachments: enrichedAttachments } : resolved;
+    let lastResolved: T = record;
+    const requiredPromise = runRetryableOrDegrade({
+      chatId: record.chatId,
+      messageId: messageIdStr,
+      signal: recordSignal,
+      ...(options.fromRecovery ? { fromRecovery: true } : {}),
+      degradeMessage: 'Required inbound enrichment degraded after non-retriable or recovery-bounded failure',
+      run: async () => {
+        const resolved = await metadataResolver.resolveMessageMetadata(record, recordSignal);
+        lastResolved = resolved;
+        recordSignal.throwIfAborted();
+        const mediaTarget: InboundRequiredEnrichTarget = {
+          chatId: resolved.chatId,
+          messageId: messageIdStr,
+          plainText: resolved.text,
+          attachments: resolved.attachments ?? [],
+          customEmojis: collectCustomEmojis(
+            resolved.text,
+            resolved.entities,
+            resolved.richContent,
+            options.getExtraSpans?.(resolved),
+          ),
+          downloadMedia: async () => {
+            try {
+              return await userbot.downloadMessageMedia(resolved.chatId, resolved.messageId);
+            } catch (error) {
+              if (isPermanentTelegramError(error))
+                throw new NonRetriableEnrichmentError(error instanceof Error ? error.message : String(error), { cause: error });
+              throw error;
+            }
+          },
+          attachmentEnrichments: [],
+        };
+        await enricher.enrichRequired(mediaTarget, recordSignal);
+        const enrichedAttachments = mergeAttachmentEnrichments(resolved.attachments, mediaTarget.attachmentEnrichments);
+        return enrichedAttachments !== undefined ? { ...resolved, attachments: enrichedAttachments } : resolved;
+      },
+      degrade: () => lastResolved,
     });
 
     const bestEffortPromise = enricher.enrichBestEffort(bestEffortTarget, recordSignal);
@@ -730,6 +867,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
       const prepared = await prepareEnrichedRecord(msg, {
         ...(avatar ? { avatar } : {}),
+        ...(item.fromRecovery ? { fromRecovery: true } : {}),
         getExtraSpans: resolved => [
           ...(resolved.replyQuote ? [resolved.replyQuote] : []),
           ...(resolved.externalReply?.quote ? [resolved.externalReply.quote] : []),
@@ -889,7 +1027,24 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     } else {
       if (!prev?.pinnedMessage) return;
       if (!update.messageIds.some(id => String(id) === prev.pinnedMessage!.messageId)) return;
-      const nextPinnedRaw = await userbot.fetchLatestPinnedMessage(chatId);
+      let nextPinnedRaw: TelegramMessage | undefined;
+      try {
+        nextPinnedRaw = await withTimeout(
+          userbot.fetchLatestPinnedMessage(chatId),
+          COMMIT_RPC_TIMEOUT_MS,
+          `fetchLatestPinnedMessage(${chatId})`,
+          stopController.signal,
+        );
+      } catch (error) {
+        if (stopController.signal.aborted) return;
+        if (error instanceof RpcTimeoutError) {
+          log.withError(error).withFields({ chatId, timeoutMs: COMMIT_RPC_TIMEOUT_MS })
+            .warn('Timed out fetching latest pinned message after unpin; clearing pinned snapshot');
+          nextPinnedRaw = undefined;
+        } else {
+          throw error;
+        }
+      }
       if (stopController.signal.aborted) return;
       const nextPinned = nextPinnedRaw ? adaptRemotePinnedMessage(chatId, nextPinnedRaw) : undefined;
       next = withChatPinnedMessage(prev, nextPinned);

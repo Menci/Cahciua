@@ -3,7 +3,7 @@ import { gzipSync } from 'node:zlib';
 
 import { imageCacheKey } from '@cahciua/contracts';
 import type { InboundMediaAttachment, MediaDescription } from '@cahciua/contracts';
-import { callLlm } from '@cahciua/llm';
+import { callLlm, LlmHttpError } from '@cahciua/llm';
 import type { LlmCallResult, LlmEndpoint } from '@cahciua/llm';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import sharp from 'sharp';
@@ -11,7 +11,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createMediaDescriber } from './describer';
 
-vi.mock('@cahciua/llm', () => ({
+vi.mock('@cahciua/llm', async importOriginal => ({
+  ...await importOriginal<typeof import('@cahciua/llm')>(),
   callLlm: vi.fn(),
 }));
 
@@ -555,5 +556,84 @@ describe('createMediaDescriber', () => {
     expect(await first).toBe('first image');
     expect(mockedCallLlm).toHaveBeenCalledTimes(1);
     expect(cache.size).toBe(1);
+  });
+
+  it('degrades gracefully on non-retriable attachment/emoji failures (corrupt image, >20MB/deleted animation, missing emoji, 400 refusal, empty alt text) while still propagating transient errors', async () => {
+    const cache = new Map<string, MediaDescription>();
+    const validPng = await makePng(20, 40, 60);
+    const validGif = await makeGif(80, 120, 160);
+    const emojiPng = await makePng(10, 20, 30);
+
+    const describer = createMediaDescriber({
+      policies: new Map([['c1', { animation: { model, maxConcurrency: 2, maxFrames: 3 } }]]),
+      logger,
+      lookupDescription: hash => cache.get(hash) ?? null,
+      persistDescription: record => { cache.set(record.hash, record); },
+      getCustomEmojiInfo: async () => [{
+        customEmojiId: 'ce-valid',
+        format: 'static',
+        download: async () => emojiPng,
+      }],
+    });
+
+    mockedCallLlm.mockResolvedValueOnce(llmReply('valid emoji'));
+    const degraded1 = await describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: [
+        { type: 'photo' },
+        { type: 'animation', mimeType: 'video/mp4' },
+      ],
+      customEmojis: [
+        { customEmojiId: 'ce-missing', fallbackEmoji: '❓' },
+        { customEmojiId: 'ce-valid', fallbackEmoji: '✅' },
+      ],
+      caption: 'mixed',
+      downloadMedia: async () => Buffer.from('not-an-image'),
+    });
+    expect(degraded1).toEqual([{}, {}]);
+    expect(cache.get('emoji:ce-valid')?.altText).toBe('valid emoji');
+    expect(cache.has('emoji:ce-missing')).toBe(false);
+
+    mockedCallLlm.mockRejectedValueOnce(new LlmHttpError('Messages API', 400, 'content safety refusal'));
+    const degraded400 = await describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: [{ type: 'animation', mimeType: 'image/gif' }],
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => validGif,
+    });
+    expect(degraded400).toEqual([{}]);
+
+    mockedCallLlm
+      .mockResolvedValueOnce(llmReply('   '))
+      .mockResolvedValueOnce(llmReply(''));
+    const degradedEmpty = await describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: [{ type: 'animation', mimeType: 'image/gif' }],
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => validGif,
+    });
+    expect(degradedEmpty).toEqual([{}]);
+    expect(mockedCallLlm).toHaveBeenCalledTimes(4); // 1 valid emoji + 1 400 + 2 empty attempts
+
+    mockedCallLlm.mockRejectedValueOnce(new LlmHttpError('Messages API', 503, 'upstream unavailable'));
+    await expect(describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: [{ type: 'animation', mimeType: 'image/gif' }],
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => validGif,
+    })).rejects.toThrow('Messages API 503');
+
+    let callIdx = 0;
+    const partial = await describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: [{ type: 'photo' }, { type: 'animation', mimeType: 'video/mp4' }],
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => (++callIdx === 1 ? validPng : undefined),
+    });
+    expect(partial).toEqual([{ thumbnailWebp: expect.any(String) }, {}]);
   });
 });

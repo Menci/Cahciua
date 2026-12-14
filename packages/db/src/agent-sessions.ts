@@ -11,8 +11,9 @@ export interface AgentSessionEntryRecord {
 }
 
 export type CreateAgentSessionInput =
-  Omit<AgentSessionRecord, 'id' | 'active' | 'activationAction' | 'createdAt' | 'updatedAt'> & {
+  Omit<AgentSessionRecord, 'id' | 'active' | 'activationAction' | 'activeImageCount' | 'createdAt' | 'updatedAt'> & {
     activationAction?: AgentActivationAction | null;
+    activeImageCount?: number;
   };
 export type UpdateAgentSessionPatch = Partial<Omit<AgentSessionRecord, 'id' | 'chatId' | 'role' | 'createdAt' | 'updatedAt'>>;
 
@@ -42,9 +43,11 @@ export const createAgentSessionRecord = (
       ))
       .run();
     const activationAction = init.activationAction ?? null;
+    const activeImageCount = init.activeImageCount ?? 0;
     const res = db.insert(agentSessions).values({
       ...init,
       activationAction,
+      activeImageCount,
       active: true,
       createdAt: now,
       updatedAt: now,
@@ -52,6 +55,7 @@ export const createAgentSessionRecord = (
     return {
       ...init,
       activationAction,
+      activeImageCount,
       id: Number(res.lastInsertRowid),
       active: true,
       createdAt: now,

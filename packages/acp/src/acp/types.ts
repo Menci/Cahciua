@@ -19,6 +19,7 @@ export interface AcpEndpoint {
   workspaceDir: string;
   turnTimeoutSec: number;
   processPerSession: boolean;
+  env?: Record<string, string>;
 }
 
 export type AcpTextBlock = Extract<ContentBlock, { type: 'text' }>;

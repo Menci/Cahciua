@@ -1,6 +1,7 @@
 import * as v from 'valibot';
 
 import { createTool } from './create-tool';
+import { READ_TOOL_OUTPUT_TOOL_NAME } from './read-tool-output';
 import type { CahciuaTool } from './types';
 import type {
   KillSubagentResult,
@@ -19,6 +20,7 @@ export const SUBAGENT_INTERNAL_TOOL_NAMES = [
   'download_file',
   'read_image',
   'read_old_messages',
+  READ_TOOL_OUTPUT_TOOL_NAME,
 ] as const;
 
 export type SubagentInternalToolName = (typeof SUBAGENT_INTERNAL_TOOL_NAMES)[number];
@@ -267,7 +269,10 @@ export const filterSubagentInternalTools = (
   allowlist?: readonly string[],
 ): CahciuaTool[] => {
   const allowed = allowlist
-    ? new Set(allowlist.filter(name => ALLOWED_SUBAGENT_INTERNAL_TOOLS.has(name)))
+    ? new Set([
+      ...allowlist.filter(name => ALLOWED_SUBAGENT_INTERNAL_TOOLS.has(name)),
+      READ_TOOL_OUTPUT_TOOL_NAME,
+    ])
     : ALLOWED_SUBAGENT_INTERNAL_TOOLS;
   return tools.filter(tool => allowed.has(tool.name));
 };

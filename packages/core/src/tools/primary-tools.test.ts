@@ -1,3 +1,4 @@
+import type { ToolOutputStore } from '@cahciua/db';
 import type { Logger } from '@guiiai/logg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -72,6 +73,14 @@ const createFixture = () => {
       })),
       killTask: vi.fn(() => ({ ok: true as const })),
     },
+    toolOutputStore: {
+      save: vi.fn((_toolName, content) => ({
+        id: 1,
+        byteLength: Buffer.byteLength(content, 'utf8'),
+        totalLines: content.length === 0 ? 0 : content.split('\n').length,
+      })),
+      readSlice: vi.fn(() => null),
+    } satisfies ToolOutputStore,
     log: logger as unknown as Logger,
   };
 
@@ -118,6 +127,7 @@ describe('createPrimaryTools', () => {
       'read_image',
       'manage_task',
       'read_old_messages',
+      'read_tool_output',
     ]);
 
     const webSearch = { provider: 'exa' as const, apiKey: 'exa-key' };
@@ -136,6 +146,7 @@ describe('createPrimaryTools', () => {
       'read_image',
       'manage_task',
       'read_old_messages',
+      'read_tool_output',
     ]);
 
     await findTool(tools, 'web_search').execute({ query: 'query' });

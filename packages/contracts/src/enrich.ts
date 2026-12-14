@@ -1,6 +1,21 @@
 import type { ChatLinkPreview, RichTextNode } from './events';
 import type { CustomEmojiItem, InboundAttachmentEnrichment, InboundMediaAttachment } from './media';
 
+/**
+ * Signals a permanent enrichment failure (e.g. oversized/corrupt media,
+ * deleted source, missing custom emoji, or non-retriable 4xx rejection);
+ * callers stop retrying and degrade gracefully.
+ */
+export class NonRetriableEnrichmentError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'NonRetriableEnrichmentError';
+  }
+}
+
+export const isNonRetriableEnrichmentError = (error: unknown): error is NonRetriableEnrichmentError =>
+  error instanceof NonRetriableEnrichmentError;
+
 export interface NativeWebPageData {
   url: string;
   displayUrl?: string;
@@ -43,7 +58,7 @@ export interface InboundBestEffortEnrichTarget {
 }
 
 export interface InboundEnrichmentPipeline {
-  /** Errors propagate so callers can retry mandatory transforms (e.g. media-to-text). */
+  /** Retriable errors propagate so callers can retry mandatory transforms (e.g. media-to-text); permanent failures degrade per-item or throw `NonRetriableEnrichmentError` to stop retries. */
   enrichRequired: (target: InboundRequiredEnrichTarget, signal?: AbortSignal) => Promise<void>;
   /** Thrown errors outside parent cancellation are logged and swallowed, keeping partial output on `target`. */
   enrichBestEffort: (target: InboundBestEffortEnrichTarget, signal?: AbortSignal) => Promise<void>;

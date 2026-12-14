@@ -15,6 +15,7 @@ import type {
   EventStore,
   ProbeStore,
 } from '@cahciua/db';
+import { isContextOverflowError } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
 import {
@@ -237,27 +238,31 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
       systemFiles: chatConfig.systemFiles,
     });
 
+  const runMaybeCompact = async (force = false): Promise<boolean> =>
+    await maybeCompactChat({
+      chatId,
+      compaction: chatConfig.compaction,
+      eventStore,
+      sessionStore,
+      compactionStore,
+      agentSession,
+      buildParams: buildContextParams,
+      getLiveContext: async () => ({
+        systemPrompt: await renderSystemPrompt(),
+        tools,
+      }),
+      ...(primaryMaxImagesAllowed !== undefined ? { maxImagesAllowed: primaryMaxImagesAllowed } : {}),
+      ...(describeImage ? { describeImage } : {}),
+      ...(passes ? { passes } : {}),
+      ...(force ? { force: true } : {}),
+      log,
+    });
+
   const runCompactionPhase = async (): Promise<void> => {
     if (isDisposed()) return;
     setPhase({ kind: 'compacting' });
     try {
-      await maybeCompactChat({
-        chatId,
-        compaction: chatConfig.compaction,
-        eventStore,
-        sessionStore,
-        compactionStore,
-        agentSession,
-        buildParams: buildContextParams,
-        getLiveContext: async () => ({
-          systemPrompt: await renderSystemPrompt(),
-          tools,
-        }),
-        ...(primaryMaxImagesAllowed !== undefined ? { maxImagesAllowed: primaryMaxImagesAllowed } : {}),
-        ...(describeImage ? { describeImage } : {}),
-        ...(passes ? { passes } : {}),
-        log,
-      });
+      await runMaybeCompact(false);
     } catch (error) {
       log.withError(error).error('Compaction failed');
     }
@@ -406,9 +411,13 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
           },
           checkInterrupt: () => {
             if (isDisposed()) return true;
-            const latestEvents = getLatestEvents();
-            return findLatestExternalEventId(latestEvents, botUserId, blockedUserIds) > fedExternalEventId
-              && findPendingTrigger(latestEvents, lastProcessedEventId, botUserId, blockedUserIds) !== undefined;
+            const barrier = Math.max(fedExternalEventId, lastProcessedEventId);
+            if (eventStore.loadLatestEventId() <= barrier) return false;
+            const recentEvents = eventStore.loadEventsAfterId(barrier);
+            const inWindow = turn.cursorMs > 0
+              ? recentEvents.filter(e => e.event.receivedAtMs >= turn.cursorMs)
+              : recentEvents;
+            return findPendingTrigger(inWindow, barrier, botUserId, blockedUserIds) !== undefined;
           },
           onToolCall: record => {
             const utcOffsetMin = -new Date(record.requestedAtMs).getTimezoneOffset();
@@ -516,18 +525,44 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         }
 
         setPhase({ kind: 'running_primary', startedAtExternalEventId });
-        await runPrimaryTurn({
-          cursorMs,
-          summary,
-          renderParams,
-          backgroundTasks,
-          activeSubagents,
-          timeNow,
-          nowMs,
-          activationAction,
-          probeReason,
-          interruptReason,
-        });
+        const hadActiveSessionBeforeTurn = agentSession.hasActiveSession();
+        try {
+          await runPrimaryTurn({
+            cursorMs,
+            summary,
+            renderParams,
+            backgroundTasks,
+            activeSubagents,
+            timeNow,
+            nowMs,
+            activationAction,
+            probeReason,
+            interruptReason,
+          });
+        } catch (error) {
+          if (isDisposed() || !isContextOverflowError(error)) throw error;
+          log.withError(error).warn('Primary turn hit context overflow; forcing emergency compaction and retrying once');
+          setPhase({ kind: 'compacting' });
+          const compacted = await runMaybeCompact(true);
+          if (isDisposed()) return;
+          if (!compacted && !(hadActiveSessionBeforeTurn && !agentSession.hasActiveSession()))
+            throw error;
+          const nextWindow = currentWindow();
+          const nextRenderParams = buildContextParams(nextWindow.cursorMs);
+          setPhase({ kind: 'running_primary', startedAtExternalEventId });
+          await runPrimaryTurn({
+            cursorMs: nextWindow.cursorMs,
+            summary: nextWindow.summary,
+            renderParams: nextRenderParams,
+            backgroundTasks,
+            activeSubagents,
+            timeNow,
+            nowMs,
+            activationAction,
+            probeReason,
+            interruptReason,
+          });
+        }
 
         if (isDisposed()) return;
         pendingRestartRecovery = false;

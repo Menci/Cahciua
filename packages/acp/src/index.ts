@@ -2,6 +2,7 @@ export {
   AcpSessionNotFoundError,
   createAcpClientPool,
   createAgyProvider,
+  truncateUtf8HeadTail,
 } from './acp';
 export type {
   AcpClient,
@@ -13,5 +14,5 @@ export type {
   AcpProviderKind,
   AcpUsage,
 } from './acp';
-export { createLoopbackMcpServer, truncateUtf8HeadTail } from './mcp';
+export { createLoopbackMcpServer } from './mcp';
 export type { LoopbackMcpServer, RegisteredMcpEndpoint } from './mcp';

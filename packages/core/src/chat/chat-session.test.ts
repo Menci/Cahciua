@@ -8,9 +8,10 @@ import {
   createEventStore,
   createProbeStore,
   createSubagentStore,
+  createToolOutputStore,
   runMigrations,
 } from '@cahciua/db';
-import { getLlmProtocol } from '@cahciua/llm';
+import { getLlmProtocol, LlmHttpError } from '@cahciua/llm';
 import type { LlmCallResult, LlmEndpoint } from '@cahciua/llm';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import sharp from 'sharp';
@@ -130,6 +131,14 @@ const makeTools = (
     listTasks: () => [],
     readTaskOutput: async () => ({ status: 'completed', content: '', totalLines: 0, truncated: false }),
     killTask: () => ({ ok: true }),
+  },
+  toolOutputStore: {
+    save: (_toolName, content) => ({
+      id: 1,
+      byteLength: Buffer.byteLength(content, 'utf8'),
+      totalLines: content.length === 0 ? 0 : content.split('\n').length,
+    }),
+    readSlice: () => null,
   },
   log: logger,
 });
@@ -991,6 +1000,7 @@ describe('ChatSession', () => {
           return true;
         },
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -1354,6 +1364,7 @@ describe('ChatSession', () => {
           readTaskOutput: async () => ({ status: 'completed', content: '', totalLines: 0, truncated: false }),
           killTask: () => ({ ok: true }),
         },
+        toolOutputStore: createToolOutputStore(db, chatId),
         log: logger,
       } satisfies InternalToolsDependencies;
 
@@ -2025,6 +2036,103 @@ describe('ChatSession', () => {
       expect(latest.cacheReadTokens).toBe(340);
       expect(sessionStore.loadActive()?.needsSeed).toBe(true);
       expect(sessionStore.loadActive()?.seedSummary).toBe('## Topics\nCompacted summary (ref: msg#1)');
+
+      await chatSession.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('self-heals from HTTP 400 context overflow via forced compaction/reset and single retry, and checks interrupts without scanning the full compaction window', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1099';
+      const fake = makeFakePlatform();
+      const chatConfig = makeChatConfig({ initialDelayMs: 5, typingExtendMs: 5, maxDelayMs: 15 });
+      chatConfig.compaction = { maxContextEstTokens: 500_000, workingWindowEstTokens: 100 };
+
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+
+      sessionStore.create({
+        adapterKind: 'llm:anthropic-messages',
+        modelName: 'primary-model',
+        systemHash: '',
+        providerSessionId: null,
+        cursorMs: 0,
+        seedSummary: null,
+        lastFedEventId: 0,
+        lastInputTokens: 1000,
+        activeImageCount: 0,
+        interrupted: false,
+        needsSeed: false,
+      });
+
+      const oldEv = makeMessageEvent(chatId, '1', 'A'.repeat(600), 1000);
+      const newEv = makeMessageEvent(chatId, '2', 'hello now', 2000);
+      eventStore.persistEvent(oldEv);
+      const p2 = eventStore.persistEvent(newEv);
+
+      mockCallLlm
+        .mockResolvedValueOnce(decideResult('send_message', 'reply'))
+        .mockRejectedValueOnce(new LlmHttpError('Messages API', 400, '{"error":{"message":"prompt is too long"}}'))
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'text', text: 'Emergency summary' }] }],
+          text: 'Emergency summary',
+          toolCalls: [],
+          usage,
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'b1', name: 'bash', input: { command: 'echo ok' } }] }],
+          text: '',
+          toolCalls: [{ callId: 'b1', name: 'bash', args: '{"command":"echo ok"}' }],
+          usage,
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce(sendMsgResult('s1', 'recovered reply'));
+
+      const loadLatestIdSpy = vi.spyOn(eventStore, 'loadLatestEventId');
+      const agentSession = createLlmAgentSession({
+        chatId,
+        endpoint: chatConfig.primary.kind === 'llm' ? chatConfig.primary.model : makeEndpoint('primary-model'),
+        maxContextEstTokens: chatConfig.compaction.maxContextEstTokens,
+        store: sessionStore,
+        logger,
+      });
+
+      const chatSession = createChatSession({
+        chatId,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, chatConfig, fake.platform, eventStore),
+        agentSession,
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        }),
+        logger,
+      });
+
+      chatSession.start();
+      chatSession.onEvent(p2.id, newEv);
+
+      await waitUntil(() => fake.sent.length === 1);
+      expect(fake.sent[0]!.text).toBe('recovered reply');
+      expect(compactionStore.loadLatest()?.summary).toBe('Emergency summary');
+      expect(loadLatestIdSpy).toHaveBeenCalled();
 
       await chatSession.dispose();
     } finally {

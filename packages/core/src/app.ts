@@ -8,6 +8,7 @@ import {
   createPlatformStore,
   createProbeStore,
   createSubagentStore,
+  createToolOutputStore,
   loadAvatar,
   loadMediaDescription,
   persistAvatar,
@@ -223,6 +224,7 @@ export const startApp = async (): Promise<void> => {
       const sessionStore = createAgentSessionStore(db, chatId);
       const probeStore = createProbeStore(db, chatId);
       const compactionStore = createCompactionStore(db, chatId);
+      const toolOutputStore = createToolOutputStore(db, chatId);
       const blockedUserIds = new Set(chatConfig.blockedUserIds);
       const lookupDescription: DescriptionLookup | undefined = chatConfig.animationToText
         ? key => loadMediaDescription(db, key)
@@ -278,6 +280,7 @@ export const startApp = async (): Promise<void> => {
           : {}),
         readOldMessages: messageIds =>
           renderOldMessagesXml(eventStore.loadEventsByMessageIds(messageIds), buildContextParams(), describeImage),
+        toolOutputStore,
         log: chatLog,
       } satisfies Omit<InternalToolsDependencies, 'backgroundTask'>;
 

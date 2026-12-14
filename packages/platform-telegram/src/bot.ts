@@ -1,3 +1,4 @@
+import { NonRetriableEnrichmentError } from '@cahciua/contracts';
 import type { CustomEmojiMedia, SendMessageAttachment, StickerOrAnimationAttachment } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import bigInt from 'big-integer';
@@ -19,6 +20,7 @@ import { prepareTelegramCaptionHtml, prepareTelegramHtml } from './html';
 import { decideLinkPreviewOptions } from './link-preview';
 import { createChatPeerResolver } from './peer';
 import { createTeleprotoLogger } from './teleproto-logger';
+import { isPermanentTelegramError } from './userbot';
 
 export interface BotClientOptions {
   apiId: number;
@@ -521,7 +523,14 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
 
   const getCustomEmojiInfo = async (customEmojiIds: string[]): Promise<CustomEmojiMedia[]> => {
     if (customEmojiIds.length === 0) return [];
-    const documents = await client.getCustomEmojiDocuments(customEmojiIds.map(id => bigInt(id)));
+    let documents: Api.TypeDocument[];
+    try {
+      documents = await client.getCustomEmojiDocuments(customEmojiIds.map(id => bigInt(id)));
+    } catch (error) {
+      if (isPermanentTelegramError(error))
+        throw new NonRetriableEnrichmentError(error instanceof Error ? error.message : String(error), { cause: error });
+      throw error;
+    }
     return documents.flatMap((document): CustomEmojiMedia[] => {
       if (!(document instanceof Api.Document)) return [];
       return [{
@@ -530,7 +539,14 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
           ? 'animated' : document.mimeType === 'video/webm' ? 'video' : 'static',
         download: async () => {
           const media = new Api.MessageMediaDocument({ document });
-          const result = await client.downloadMedia(media, {});
+          let result: Buffer | string | undefined;
+          try {
+            result = await client.downloadMedia(media, {});
+          } catch (error) {
+            if (isPermanentTelegramError(error))
+              throw new NonRetriableEnrichmentError(error instanceof Error ? error.message : String(error), { cause: error });
+            throw error;
+          }
           if (!Buffer.isBuffer(result)) throw new Error(`Failed to download custom emoji ${document.id}`);
           return result;
         },

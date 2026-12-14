@@ -11,7 +11,7 @@ import {
   createSubagentStore,
   runMigrations,
 } from '@cahciua/db';
-import { getLlmProtocol } from '@cahciua/llm';
+import { getLlmProtocol, LlmHttpError } from '@cahciua/llm';
 import type { LlmCallResult, LlmEndpoint } from '@cahciua/llm';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import * as v from 'valibot';
@@ -648,6 +648,7 @@ describe('createSubagentManager', () => {
         },
         steerTurn: () => false,
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -754,6 +755,7 @@ describe('createSubagentManager', () => {
           return true;
         },
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -1343,6 +1345,7 @@ describe('createSubagentManager', () => {
         runTurn: async sid => await turnHandlers.get(sid)!(mcpUrls.get(sid)!),
         steerTurn: () => true,
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -1485,6 +1488,64 @@ describe('createSubagentManager', () => {
       expect(emitted2.some(e => e.payload.fromAgentId === 'sa-1' && e.payload.messageType === 'error')).toBe(false);
 
       await teardownManager.dispose();
+      await manager.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('recovers from HTTP 400 context overflow on an active subagent session via immediate compaction and single retry', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1097';
+      const subagentStore = createSubagentStore(db, chatId);
+      const model = makeLlmEndpoint('sub-overflow');
+      const models = new Map([['sub-overflow', model]]);
+      const emitted: ChatEvent<AgentMessagePayload>[] = [];
+
+      const manager = createSubagentManager({
+        chatId,
+        config: {
+          backend: { kind: 'llm', modelKey: 'sub-overflow', model },
+          maxConcurrent: 1,
+          presets: new Map(),
+        },
+        maxContextEstTokens: 50_000,
+        models,
+        createInternalTools: () => [makeDummyTool('bash', 'huge output')],
+        subagentStore,
+        createSessionStore: role => createAgentSessionStore(db, chatId, role),
+        onAgentMessageEvent: event => { emitted.push(event); },
+        logger,
+      });
+      manager.start();
+
+      // Step 1 commits an active session with entries so step 2 triggers overflow recovery; the second 400 overflows live-prefix compaction into tool-less fallback.
+      anthropicCall
+        .mockResolvedValueOnce(toolUseResult('c1', 'bash', { input: 'go' }))
+        .mockRejectedValueOnce(new LlmHttpError('Messages API', 400, '{"error":{"message":"prompt is too long: 210000 > 200000"}}'))
+        .mockRejectedValueOnce(new LlmHttpError('Messages API', 400, '{"error":{"message":"prompt is too long"}}'))
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'text', text: 'Compacted subagent progress' }] }],
+          text: 'Compacted subagent progress',
+          toolCalls: [],
+          usage,
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce(toolUseResult('c2', 'finalize_subagent', { message: 'Recovered after overflow' }));
+
+      expect(manager.startSubagent({ task: 'Long running research' })).toMatchObject({ ok: true, subagentId: 'sa-1' });
+      await waitUntil(() => subagentStore.load('sa-1')?.status === 'finalized' && manager.getLoadedRuntimeIdsForTesting().length === 0);
+
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0]!.payload).toMatchObject({
+        type: 'agent_message',
+        fromAgentId: 'sa-1',
+        messageType: 'result',
+        content: 'Recovered after overflow',
+        final: true,
+      });
       await manager.dispose();
     } finally {
       db.$client.close();

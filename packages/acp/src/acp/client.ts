@@ -158,6 +158,18 @@ export const createAcpClient = (deps: AcpClientDeps) => {
   let disposed = false;
 
   const activeTurns = new Map<string, ActiveTurnState>();
+  const processExitListeners = new Set<() => void>();
+
+  const onProcessExit = (listener: () => void): (() => void) => {
+    processExitListeners.add(listener);
+    return () => {
+      processExitListeners.delete(listener);
+    };
+  };
+
+  const notifyProcessExit = (): void => {
+    for (const listener of processExitListeners) listener();
+  };
 
   const clearTimers = (state: ActiveTurnState): void => {
     if (state.watchdog) {
@@ -283,7 +295,10 @@ export const createAcpClient = (deps: AcpClientDeps) => {
           log.withError(error).debug('ACP stdout error');
         });
 
+        let teardownHandled = false;
         const handleTeardown = (reason: Error): void => {
+          if (teardownHandled) return;
+          teardownHandled = true;
           if (connection === activeConn) {
             connection = null;
             child = null;
@@ -291,6 +306,7 @@ export const createAcpClient = (deps: AcpClientDeps) => {
           }
           if (!activeConn.signal.aborted) activeConn.close(reason);
           failActiveTurns(reason);
+          notifyProcessExit();
         };
 
         spawned.once('error', error => {
@@ -467,6 +483,7 @@ export const createAcpClient = (deps: AcpClientDeps) => {
   const dispose = async (): Promise<void> => {
     if (disposed) return;
     disposed = true;
+    processExitListeners.clear();
 
     const proc = child;
     const conn = connection;
@@ -521,6 +538,7 @@ export const createAcpClient = (deps: AcpClientDeps) => {
     runTurn,
     steerTurn,
     touchTurnActivity,
+    onProcessExit,
     dispose,
   };
 };

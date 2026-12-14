@@ -87,10 +87,10 @@ const findWorkingWindowCursor = (
 };
 
 /**
- * Returns whether a session can be reset to a fresh flattened seed: local-entry
- * sessions (LLM) must have extra turns or tool outputs beyond a bare seed so an
- * oversized seed cannot loop infinitely; remote sessions without local entry rows
- * (ACP) return `true`.
+ * Returns whether a seeded session has extra bloat eligible for a non-forced
+ * reset to a fresh flattened seed: local-entry sessions (LLM) must have extra
+ * turns or tool outputs beyond a bare seed so an oversized seed cannot loop
+ * infinitely; remote sessions without local entry rows (ACP) return `true`.
  */
 const hasSessionBloat = (
   activeSession: AgentSessionRecord,
@@ -124,6 +124,7 @@ export const maybeCompactChat = async <TTool = unknown>(params: {
   maxImagesAllowed?: number;
   describeImage?: ImageDescriber;
   passes?: readonly ContextPass[];
+  force?: boolean;
   log: Logger;
 }): Promise<boolean> => {
   const activeSession = params.sessionStore.loadActive();
@@ -134,7 +135,7 @@ export const maybeCompactChat = async <TTool = unknown>(params: {
     : latestCompaction?.summary;
 
   const events = params.eventStore.loadEvents(oldCursorMs > 0 ? oldCursorMs : undefined);
-  if (events.length === 0) return false;
+  if (events.length === 0 && !params.force) return false;
 
   const buildParams = params.buildParams(oldCursorMs > 0 ? oldCursorMs : undefined);
   const projected = projectContext(events, buildParams, {
@@ -148,7 +149,7 @@ export const maybeCompactChat = async <TTool = unknown>(params: {
   const realInputTokens = activeSession?.lastInputTokens ?? 0;
   const effectiveTokens = Math.max(estimatedTokens, realInputTokens);
 
-  if (effectiveTokens <= params.compaction.maxContextEstTokens)
+  if (!params.force && effectiveTokens <= params.compaction.maxContextEstTokens)
     return false;
 
   const newCursorMs = findWorkingWindowCursor(segments, params.compaction.workingWindowEstTokens);
@@ -204,19 +205,23 @@ export const maybeCompactChat = async <TTool = unknown>(params: {
       ...compactionResult.usage,
     };
   } else if (
-    realInputTokens > params.compaction.maxContextEstTokens
-    && activeSession
-    && hasSessionBloat(activeSession, params.sessionStore)
+    activeSession
+    && !activeSession.needsSeed
+    && (
+      params.force
+      || (realInputTokens > params.compaction.maxContextEstTokens && hasSessionBloat(activeSession, params.sessionStore))
+    )
   ) {
-    // Live session bloated from untruncated tool outputs or multi-turn chatter
-    // while the flattened chat tail still fits inside the working budget:
-    // re-seed cleanly without losing recent chat context.
+    // Live session exceeded the context budget (accumulated tool outputs or
+    // multi-turn chatter) or hit forced overflow recovery while the flattened
+    // chat tail fits inside the working budget: re-seed cleanly without losing recent chat context.
     params.log.withFields({
       chatId: params.chatId,
       cursorMs: oldCursorMs,
       estimatedTokens,
       realInputTokens,
       triggerAt: params.compaction.maxContextEstTokens,
+      ...(params.force ? { forced: true } : {}),
     }).log('Resetting bloated agent session to flattened seed');
     meta = {
       oldCursorMs,

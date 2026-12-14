@@ -241,6 +241,7 @@ const AcpEndpointSchema = v.strictObject({
   workspaceDir: v.optional(nonEmptyString, './data/acp-workspace'),
   turnTimeoutSec: v.optional(v.pipe(v.number(), v.minValue(1)), 300),
   processPerSession: v.optional(v.boolean(), false),
+  env: v.optional(v.record(v.string(), v.string())),
 });
 
 const ApiKeyObjectSchema = v.strictObject({

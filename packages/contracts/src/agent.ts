@@ -14,6 +14,7 @@ export interface AgentSessionRecord {
   seedSummary: string | null;
   lastFedEventId: number;
   lastInputTokens: number;
+  activeImageCount: number;
   interrupted: boolean;
   activationAction: AgentActivationAction | null;
   needsSeed: boolean;

@@ -5,6 +5,7 @@ import type {
   SendMessageAttachment,
   SendStickerTarget,
 } from '@cahciua/contracts';
+import type { ToolOutputStore } from '@cahciua/db';
 import type { Logger } from '@guiiai/logg';
 
 import { createAttachmentDownloader } from './attachment-downloader';
@@ -17,9 +18,11 @@ import type { ManageTaskToolDeps } from './manage-task';
 import { createReactTool } from './react';
 import { createReadImageTool } from './read-image';
 import { createReadOldMessagesTool } from './read-old-messages';
+import { createReadToolOutputTool } from './read-tool-output';
 import { createSendMessageTool } from './send-message';
 import { createMainSubagentTools } from './subagent-tools';
 import type { MainSubagentToolDeps } from './subagent-tools';
+import { wrapToolWithOutputTruncation } from './tool-output-truncation';
 import type { CahciuaTool } from './types';
 import { createWebFetchTool, createWebSearchTool } from './web';
 import type { ResolvedChatConfig, RuntimeConfig } from '../config/config';
@@ -38,6 +41,7 @@ export interface InternalToolsDependencies {
   downloadChatAvatar?: (photoId: string) => Promise<Buffer | undefined>;
   readOldMessages: (messageIds: string[]) => Promise<string> | string;
   backgroundTask: Pick<BashToolDeps, 'runCommand'> & ManageTaskToolDeps;
+  toolOutputStore: ToolOutputStore;
   log: Logger;
 }
 
@@ -59,7 +63,7 @@ export interface PrimaryToolsDependencies extends InternalToolsDependencies {
   subagents?: MainSubagentToolDeps;
 }
 
-export const createInternalTools = (deps: InternalToolsDependencies): CahciuaTool[] => {
+const buildInternalTools = (deps: InternalToolsDependencies): CahciuaTool[] => {
   const downloadAttachment = createAttachmentDownloader({
     chatId: deps.chatId,
     loadMessageAttachments: deps.loadMessageAttachments,
@@ -94,10 +98,14 @@ export const createInternalTools = (deps: InternalToolsDependencies): CahciuaToo
     }),
     createManageTaskTool(deps.backgroundTask),
     createReadOldMessagesTool(deps.readOldMessages),
+    createReadToolOutputTool(deps.toolOutputStore),
   );
 
   return tools;
 };
+
+export const createInternalTools = (deps: InternalToolsDependencies): CahciuaTool[] =>
+  buildInternalTools(deps).map(tool => wrapToolWithOutputTruncation(tool, deps.toolOutputStore));
 
 export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[] => {
   const sendMessageTool = createSendMessageTool({
@@ -132,7 +140,7 @@ export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[
       ? [createBanSpammerTool(deps.banSpammer)]
       : []),
     createReactTool(deps.setMessageReaction, deps.messageExists),
-    ...createInternalTools(deps),
+    ...buildInternalTools(deps),
     ...(deps.subagents ? createMainSubagentTools(deps.subagents) : []),
-  ];
+  ].map(tool => wrapToolWithOutputTruncation(tool, deps.toolOutputStore));
 };

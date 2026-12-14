@@ -226,12 +226,19 @@ describe('createAcpClient', () => {
     const cancelled = await client.runTurn(sessionId, [{ type: 'text', text: 'HANG_FOREVER' }], { timeoutMs: 60 });
     expect(cancelled.stopReason).toBe('cancelled');
 
-    // Crash the subprocess, then verify the next call respawns cleanly.
+    let exitCount = 0;
+    const unsubscribe = client.onProcessExit(() => { exitCount++; });
     await expect(client.runTurn(sessionId, [{ type: 'text', text: 'CRASH_NOW' }], { timeoutMs: 2000 }))
       .rejects.toThrow(/exited unexpectedly|closed/);
+    expect(exitCount).toBe(1);
 
+    unsubscribe();
     const respawnedSessionId = await client.createSession({ cwd, mcpServers: [] });
     const recovered = await client.runTurn(respawnedSessionId, [{ type: 'text', text: 'back' }], { timeoutMs: 2000 });
     expect(recovered.text).toBe('echo:back');
+
+    await expect(client.runTurn(respawnedSessionId, [{ type: 'text', text: 'CRASH_NOW' }], { timeoutMs: 2000 }))
+      .rejects.toThrow(/exited unexpectedly|closed/);
+    expect(exitCount).toBe(1);
   });
 });

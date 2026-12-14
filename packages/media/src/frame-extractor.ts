@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 
+import { NonRetriableEnrichmentError } from '@cahciua/contracts';
 import sharp from 'sharp';
 
 const execFileAsync = promisify(execFile);
@@ -22,6 +23,11 @@ const getFfmpegPath = async (): Promise<string> =>
 
 const getFfprobePath = async (): Promise<string> =>
   (await import('ffprobe-static')).default.path;
+
+const toDecodeError = (message: string, error: unknown, signal?: AbortSignal): NonRetriableEnrichmentError => {
+  signal?.throwIfAborted();
+  return new NonRetriableEnrichmentError(message, { cause: error });
+};
 
 const hashBuffer = (buffer: Buffer): string =>
   createHash('sha256').update(buffer).digest('hex');
@@ -87,18 +93,22 @@ const extractGifFrames = async (
   signal?: AbortSignal,
 ): Promise<{ frames: Buffer[]; frameTimestamps?: number[] }> => {
   signal?.throwIfAborted();
-  const meta = await sharp(buffer).metadata();
-  signal?.throwIfAborted();
-  const totalFrames = meta.pages ?? 1;
-  const indices = pickFrameIndices(totalFrames, maxFrames);
-  const frames = await Promise.all(indices.map(async idx => {
+  try {
+    const meta = await sharp(buffer).metadata();
     signal?.throwIfAborted();
-    const raw = await sharp(buffer, { page: idx }).png().toBuffer();
-    signal?.throwIfAborted();
-    return await resizeFrame(raw);
-  }));
-  // GIF: no reliable FPS source → omit timestamps
-  return { frames };
+    const totalFrames = meta.pages ?? 1;
+    const indices = pickFrameIndices(totalFrames, maxFrames);
+    const frames = await Promise.all(indices.map(async idx => {
+      signal?.throwIfAborted();
+      const raw = await sharp(buffer, { page: idx }).png().toBuffer();
+      signal?.throwIfAborted();
+      return await resizeFrame(raw);
+    }));
+    // GIF: no reliable FPS source → omit timestamps
+    return { frames };
+  } catch (error) {
+    throw toDecodeError('Failed to decode GIF frames', error, signal);
+  }
 };
 
 // --- MP4/WEBM extraction via ffmpeg ---
@@ -121,14 +131,17 @@ const probeDecodedFrameTimes = async (filePath: string, signal?: AbortSignal): P
     ], { maxBuffer: 10 * 1024 * 1024, ...(signal ? { signal } : {}) }));
   } catch (error) {
     signal?.throwIfAborted();
+    if (typeof (error as { code?: unknown }).code === 'number')
+      throw new NonRetriableEnrichmentError('ffprobe failed to decode video frames', { cause: error });
     throw error;
   }
   const times = stdout.split('\n').filter(line => line.trim() !== '').map(line => {
     const time = Number(line.trim().replace(/,$/, ''));
-    if (!Number.isFinite(time)) throw new Error(`ffprobe returned a non-numeric frame time: ${line}`);
+    if (!Number.isFinite(time))
+      throw new NonRetriableEnrichmentError(`ffprobe returned a non-numeric frame time: ${line}`);
     return time;
   });
-  if (times.length === 0) throw new Error('ffprobe decoded no video frames');
+  if (times.length === 0) throw new NonRetriableEnrichmentError('ffprobe decoded no video frames');
   return times;
 };
 
@@ -151,20 +164,31 @@ const extractVideoFrames = async (
     const selectExpr = indices.map(n => `eq(n\\,${n})`).join('+');
     const outputPattern = join(dir, 'frame_%d.png');
 
-    await execFileAsync(ffmpeg, [
-      '-i', inputPath,
-      '-vf', `select='${selectExpr}'`,
-      '-vsync', 'vfr',
-      outputPattern,
-    ], { maxBuffer: 50 * 1024 * 1024, ...(signal ? { signal } : {}) });
+    try {
+      await execFileAsync(ffmpeg, [
+        '-i', inputPath,
+        '-vf', `select='${selectExpr}'`,
+        '-vsync', 'vfr',
+        outputPattern,
+      ], { maxBuffer: 50 * 1024 * 1024, ...(signal ? { signal } : {}) });
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (typeof (error as { code?: unknown }).code === 'number')
+        throw new NonRetriableEnrichmentError('ffmpeg failed to extract video frames', { cause: error });
+      throw error;
+    }
 
     // ffmpeg outputs 1-indexed: frame_1.png, frame_2.png, ...
     const frames: Buffer[] = [];
     for (let i = 1; i <= indices.length; i++) {
       signal?.throwIfAborted();
-      const raw = await sharp(join(dir, `frame_${i}.png`)).png().toBuffer();
-      signal?.throwIfAborted();
-      frames.push(await resizeFrame(raw));
+      try {
+        const raw = await sharp(join(dir, `frame_${i}.png`)).png().toBuffer();
+        signal?.throwIfAborted();
+        frames.push(await resizeFrame(raw));
+      } catch (error) {
+        throw toDecodeError(`Failed to decode extracted video frame ${i}`, error, signal);
+      }
     }
 
     const startTime = frameTimes[0]!;
@@ -186,12 +210,21 @@ const extractTgsFrames = async (
   signal?: AbortSignal,
 ): Promise<{ frames: Buffer[]; frameTimestamps?: number[] }> => {
   signal?.throwIfAborted();
-  const lottieJson = gunzipSync(buffer);
-  const parsed = JSON.parse(lottieJson.toString('utf-8')) as Record<string, unknown>;
+  let lottieJson: Buffer;
+  let rawParsed: unknown;
+  try {
+    lottieJson = gunzipSync(buffer);
+    rawParsed = JSON.parse(lottieJson.toString('utf-8'));
+  } catch (error) {
+    throw new NonRetriableEnrichmentError('Failed to parse TGS Lottie payload', { cause: error });
+  }
+  if (typeof rawParsed !== 'object' || rawParsed === null || Array.isArray(rawParsed))
+    throw new NonRetriableEnrichmentError('TGS Lottie payload must be a JSON object');
+  const parsed = rawParsed as Record<string, unknown>;
   const numberField = (name: string): number => {
     const value = parsed[name];
     if (typeof value !== 'number' || !Number.isFinite(value))
-      throw new Error(`TGS field ${name} must be a finite number`);
+      throw new NonRetriableEnrichmentError(`TGS field ${name} must be a finite number`);
     return value;
   };
   const inPoint = numberField('ip');
@@ -203,7 +236,7 @@ const extractTgsFrames = async (
   const height = numberField('h');
   const fps = numberField('fr');
   if (outPoint <= inPoint || width <= 0 || height <= 0 || fps <= 0)
-    throw new Error('TGS dimensions, frame range, and frame rate must be positive');
+    throw new NonRetriableEnrichmentError('TGS dimensions, frame range, and frame rate must be positive');
 
   const indices = pickFrameIndices(totalFrames, maxFrames);
 
@@ -211,18 +244,23 @@ const extractTgsFrames = async (
   const { exportFrame } = await import('lottie-frame');
   signal?.throwIfAborted();
 
-  const frames = await Promise.all(indices.map(async frameIdx => {
-    signal?.throwIfAborted();
-    // lottie-frame uses 0-based absolute frame indices (not Lottie's ip..op range)
-    const png: Buffer = await exportFrame(lottieJson, {
-      frame: frameIdx,
-      width: Math.min(width, FRAME_MAX_EDGE),
-      height: Math.min(height, FRAME_MAX_EDGE),
-      quality: 80,
-    });
-    signal?.throwIfAborted();
-    return await resizeFrame(png);
-  }));
+  let frames: Buffer[];
+  try {
+    frames = await Promise.all(indices.map(async frameIdx => {
+      signal?.throwIfAborted();
+      // lottie-frame uses 0-based absolute frame indices (not Lottie's ip..op range)
+      const png: Buffer = await exportFrame(lottieJson, {
+        frame: frameIdx,
+        width: Math.min(width, FRAME_MAX_EDGE),
+        height: Math.min(height, FRAME_MAX_EDGE),
+        quality: 80,
+      });
+      signal?.throwIfAborted();
+      return await resizeFrame(png);
+    }));
+  } catch (error) {
+    throw toDecodeError('Failed to render TGS frames', error, signal);
+  }
 
   const frameTimestamps = indices.map(i => i / fps);
   return { frames, frameTimestamps };
@@ -236,7 +274,7 @@ export const extractFrames = async (
 ): Promise<FrameExtractionResult> => {
   signal?.throwIfAborted();
   if (buffer.length > MAX_FILE_SIZE)
-    throw new Error(`Animation file too large: ${buffer.length} bytes (max ${MAX_FILE_SIZE})`);
+    throw new NonRetriableEnrichmentError(`Animation file too large: ${buffer.length} bytes (max ${MAX_FILE_SIZE})`);
 
   const cacheKey = hashBuffer(buffer);
 
@@ -257,7 +295,7 @@ export const extractFrames = async (
 
   signal?.throwIfAborted();
   if (result.frames.length === 0)
-    throw new Error('No frames extracted from animation');
+    throw new NonRetriableEnrichmentError('No frames extracted from animation');
 
   return { frames: result.frames, cacheKey, frameTimestamps: result.frameTimestamps };
 };

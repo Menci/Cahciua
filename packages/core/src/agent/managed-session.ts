@@ -21,6 +21,7 @@ export interface SessionCommitInput {
   seedSummary: string | null;
   lastFedEventId: number;
   lastInputTokens: number;
+  activeImageCount: number;
   interrupted: boolean;
   activationAction?: AgentActivationAction | null;
 }
@@ -93,6 +94,7 @@ export const createManagedAgentSession = (
       seedSummary: params.seedSummary,
       lastFedEventId: 0,
       lastInputTokens: 0,
+      activeImageCount: 0,
       interrupted: false,
       activationAction: null,
       needsSeed: true,
@@ -107,6 +109,7 @@ export const createManagedAgentSession = (
       seedSummary: input.seedSummary,
       lastFedEventId: input.lastFedEventId,
       lastInputTokens: input.lastInputTokens,
+      activeImageCount: input.activeImageCount,
       interrupted: input.interrupted,
       activationAction: input.interrupted ? (input.activationAction ?? null) : null,
       needsSeed: false,

@@ -31,8 +31,10 @@ import type { CompactionRecord } from './compactions';
 import {
   loadChatProfileBefore,
   loadEvents,
+  loadEventsAfterId,
   loadEventsByMessageIds,
   loadLatestEventContent,
+  loadLatestEventId,
   loadMessageLinkPreviews,
   loadMessageSnapshot,
   persistEvent,
@@ -63,9 +65,13 @@ import type {
   InsertSubagentMessageInput,
   UpdateSubagentPatch,
 } from './subagents';
+import { readToolOutputSlice, saveToolOutput } from './tool-outputs';
+import type { SavedToolOutput, ToolOutputSlice } from './tool-outputs';
 
 export interface EventStore {
   loadEvents: (sinceMs?: number) => StoredChatEvent[];
+  loadEventsAfterId: (afterId: number) => StoredChatEvent[];
+  loadLatestEventId: () => number;
   loadEventsByMessageIds: (messageIds: string[]) => StoredChatEvent[];
   persistEvent: (event: ChatEvent) => { id: number; deduplicatedEcho: boolean };
   loadMessageSnapshot: (messageId: string) => MessageSnapshot | undefined;
@@ -75,8 +81,15 @@ export interface EventStore {
   loadChatProfileBefore: (beforeMs: number) => ChatProfile | undefined;
 }
 
+export interface ToolOutputStore {
+  save: (toolName: string, content: string) => SavedToolOutput;
+  readSlice: (id: number, offsetChars: number, limitChars: number, maxBytes?: number) => ToolOutputSlice | null;
+}
+
 export const createEventStore = (db: DB, chatId: string): EventStore => ({
   loadEvents: sinceMs => loadEvents(db, chatId, sinceMs),
+  loadEventsAfterId: afterId => loadEventsAfterId(db, chatId, afterId),
+  loadLatestEventId: () => loadLatestEventId(db, chatId),
   loadEventsByMessageIds: messageIds => loadEventsByMessageIds(db, chatId, messageIds),
   persistEvent: event => {
     if (event.chatId !== chatId)
@@ -88,6 +101,11 @@ export const createEventStore = (db: DB, chatId: string): EventStore => ({
   loadMessageLinkPreviews: messageId => loadMessageLinkPreviews(db, chatId, messageId),
   messageExists: messageId => messageExists(db, chatId, messageId),
   loadChatProfileBefore: beforeMs => loadChatProfileBefore(db, chatId, beforeMs),
+});
+
+export const createToolOutputStore = (db: DB, chatId: string): ToolOutputStore => ({
+  save: (toolName, content) => saveToolOutput(db, chatId, toolName, content),
+  readSlice: (id, offsetChars, limitChars, maxBytes) => readToolOutputSlice(db, chatId, id, offsetChars, limitChars, maxBytes),
 });
 
 export interface AgentSessionStore {

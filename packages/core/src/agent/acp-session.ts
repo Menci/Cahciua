@@ -24,6 +24,7 @@ import type {
   TokenUsage,
 } from '@cahciua/contracts';
 import type { AgentSessionStore } from '@cahciua/db';
+import { isContextOverflowError } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 import sharp from 'sharp';
 
@@ -185,6 +186,10 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
   );
   const mcpKey = deps.subagentId ? `${deps.chatId}:subagent:${deps.subagentId}` : deps.chatId;
 
+  const initialSaved = deps.store.loadActive();
+  const initialActive = initialSaved && !initialSaved.needsSeed && initialSaved.adapterKind === adapterKind
+    ? initialSaved
+    : null;
   let mcpEndpoint: RegisteredMcpEndpoint | null = null;
   let currentTools: CahciuaTool[] = [];
   let activeProviderSessionId: string | null = null;
@@ -192,12 +197,16 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
   let activeCompaction: ActiveCompactionRuntime | null = null;
   let activeCompactionProviderSessionId: string | null = null;
   let compacting = false;
-  let activeImageCount = 0;
+  let activeImageCount = initialActive?.activeImageCount ?? 0;
   let sessionEpoch = 0;
   let steerInFlight = false;
   let steerQueued = false;
   let disposed = false;
   let remoteClosed = false;
+
+  const unsubscribeProcessExit = deps.client.onProcessExit(() => {
+    activeProviderSessionId = null;
+  });
 
   const assertNotDisposed = (): void => {
     if (disposed) throw new Error(`ACP agent session for chat ${deps.chatId} has been disposed`);
@@ -258,7 +267,10 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
             if (deps.client.steerTurn(turn.providerSessionId, blocks)) {
               steered = true;
               turn.lastFedEventId = delta.lastFedEventId;
-              deps.store.update(turn.dbSessionId, { lastFedEventId: delta.lastFedEventId });
+              deps.store.update(turn.dbSessionId, {
+                lastFedEventId: delta.lastFedEventId,
+                activeImageCount,
+              });
               turn.hooks.onProcessedEventId(delta.lastFedEventId);
               log.withFields({
                 providerSessionId: turn.providerSessionId,
@@ -325,17 +337,20 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       if (requestedImages === 0) return result;
       const epoch = sessionEpoch;
       const grantedImages = reserveImageSlots(requestedImages);
-      if (!imageBudget) return result;
       let committed = false;
       try {
-        const { results } = await enforceToolResultsImageBudget(
-          [result],
-          { maxImagesAllowed: grantedImages, describeImage: imageBudget.describeImage },
-        );
+        const finalResult = imageBudget
+          ? (await enforceToolResultsImageBudget(
+              [result],
+              { maxImagesAllowed: grantedImages, describeImage: imageBudget.describeImage },
+            )).results[0]!
+          : result;
         if (disposed || activeTurn !== turn)
           throw new Error(`MCP tool call "${name}" aborted: turn is no longer active`);
+        if (grantedImages > 0)
+          deps.store.update(turn.dbSessionId, { activeImageCount });
         committed = true;
-        return results[0]!;
+        return finalResult;
       } finally {
         if (!committed) releaseImageSlots(grantedImages, epoch);
       }
@@ -397,6 +412,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
           cursorMs: warmSession.cursorMs,
           seedSummary: warmSession.seedSummary,
           lastInputTokens: warmSession.lastInputTokens,
+          activeImageCount: warmSession.activeImageCount,
         }
       : null;
 
@@ -405,7 +421,9 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       try {
         if (activeProviderSessionId !== reusableSession.providerSessionId) {
           await deps.client.resumeSession(reusableSession.providerSessionId, { cwd, mcpServers, meta: sessionMeta });
+          if (disposed) return;
           activeProviderSessionId = reusableSession.providerSessionId;
+          resetActiveImageCount(reusableSession.activeImageCount);
         }
         if (reusableSession.modelName !== modelKey)
           await applyConfigOptions(reusableSession.providerSessionId);
@@ -487,8 +505,8 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       initialLastFedEventId = delta.lastFedEventId;
     }
 
-    // Write-ahead commit before awaiting the remote turn so a mid-turn crash
-    // leaves `providerSessionId` and `lastFedEventId` durable and marks the session interrupted.
+    // Write-ahead commit before awaiting the remote turn so a mid-turn crash leaves
+    // `providerSessionId`, `lastFedEventId`, and `activeImageCount` durable and marks the session interrupted.
     const committedDbSessionId = ctx.commitSession({
       sessionId: dbSessionId,
       systemHash,
@@ -497,6 +515,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       seedSummary: targetSummary,
       lastFedEventId: initialLastFedEventId,
       lastInputTokens: reusableSession?.lastInputTokens ?? 0,
+      activeImageCount,
       interrupted: true,
       activationAction: request.activationAction ?? null,
     });
@@ -554,6 +573,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       seedSummary: targetSummary,
       lastFedEventId: turnRuntime.lastFedEventId,
       lastInputTokens: inputTokens,
+      activeImageCount,
       interrupted: false,
       activationAction: null,
     });
@@ -641,6 +661,9 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
             if (error instanceof AcpSessionNotFoundError) {
               log.withFields({ ...logScope, providerSessionId: liveProviderId })
                 .warn('Active ACP session not found (-32002) during compaction; falling back to tool-less compaction');
+            } else if (isContextOverflowError(error)) {
+              log.withError(error).withFields({ ...logScope, providerSessionId: liveProviderId })
+                .warn('Live ACP compaction hit context overflow; falling back to tool-less compaction');
             } else {
               throw error;
             }
@@ -718,6 +741,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
 
   const dispose = async (options?: AgentDisposeOptions): Promise<void> => {
     disposed = true;
+    unsubscribeProcessExit();
     resetActiveImageCount(0);
     const remoteProviderId = options?.closeRemote && !remoteClosed
       ? (activeProviderSessionId ?? resolveRemoteProviderSessionId(deps.store.loadActive()))

@@ -26,7 +26,9 @@ export const createDatabase = (dbPath: string, logger: Logger) => {
   const log = logger.withContext('db');
   if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
   const sqlite = new Database(dbPath);
+  sqlite.pragma('busy_timeout = 5000');
   sqlite.pragma('journal_mode = WAL');
+  sqlite.pragma('synchronous = NORMAL');
   sqlite.pragma('foreign_keys = ON');
   log.withFields({ path: dbPath }).log('Database opened');
   return drizzle(sqlite, { schema });

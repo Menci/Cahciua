@@ -1,3 +1,4 @@
+export { isContextOverflowError, LlmHttpError } from './http';
 export { callLlm, getLlmProtocol } from './protocols';
 export type {
   ForceToolChoice,

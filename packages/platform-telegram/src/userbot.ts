@@ -7,9 +7,14 @@ import {
   ChannelMonoforumUnsupportedError,
   ChannelPrivateError,
   ChatAdminRequiredError,
+  ChatIdInvalidError,
+  DocumentInvalidError,
   MessageIdInvalidError,
   MsgIdInvalidError,
   PeerIdInvalidError,
+  RPCError,
+  StickerIdInvalidError,
+  StickersetInvalidError,
 } from 'teleproto/errors';
 import { DeletedMessage, EditedMessage, NewMessage, Raw } from 'teleproto/events';
 import type { DeletedMessageEvent } from 'teleproto/events';
@@ -131,12 +136,34 @@ export interface TelegramChatProfile {
   pinnedMessage?: TelegramMessage;
 }
 
+const PERMANENT_TELEGRAM_RPC_CODES = new Set(['MESSAGE_NOT_FOUND']);
+
 export const isInaccessibleChatError = (error: unknown): boolean =>
   error instanceof ChatAdminRequiredError
   || error instanceof ChannelPrivateError
   || error instanceof ChannelInvalidError
   || error instanceof PeerIdInvalidError
   || error instanceof ChannelMonoforumUnsupportedError;
+
+export const isPermanentTelegramError = (error: unknown): boolean => {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && typeof current === 'object' && current !== null; depth++) {
+    if (
+      isInaccessibleChatError(current)
+      || current instanceof MessageIdInvalidError
+      || current instanceof MsgIdInvalidError
+      || current instanceof StickerIdInvalidError
+      || current instanceof StickersetInvalidError
+      || current instanceof DocumentInvalidError
+      || current instanceof ChatIdInvalidError
+      || (current instanceof RPCError && PERMANENT_TELEGRAM_RPC_CODES.has(current.errorMessage))
+    ) {
+      return true;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+};
 
 const shouldCacheUserEntity = (entity: unknown): entity is Api.User =>
   entity instanceof Api.User && !entity.min && (entity.self === true || entity.accessHash != null);

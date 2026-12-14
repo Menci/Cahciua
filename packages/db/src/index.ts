@@ -38,6 +38,7 @@ export {
   createEventStore,
   createProbeStore,
   createSubagentStore,
+  createToolOutputStore,
 } from './stores';
 export type {
   AgentSessionStore,
@@ -45,4 +46,5 @@ export type {
   EventStore,
   ProbeStore,
   SubagentStore,
+  ToolOutputStore,
 } from './stores';

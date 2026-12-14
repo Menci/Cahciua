@@ -784,6 +784,7 @@ export const migrateV2ToV3 = (
             seedSummary: comp?.summary ?? null,
             lastFedEventId: needsSeed ? 0 : remappedFedId,
             lastInputTokens: needsSeed ? 0 : (afterComp?.inputTokens ?? 0),
+            activeImageCount: 0,
             interrupted: false,
             activationAction: null,
             needsSeed,

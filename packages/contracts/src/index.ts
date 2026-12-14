@@ -26,6 +26,10 @@ export type {
   ContextWindowState,
   MessageSnapshot,
 } from './context';
+export {
+  isNonRetriableEnrichmentError,
+  NonRetriableEnrichmentError,
+} from './enrich';
 export type {
   InboundAvatarHint,
   InboundBestEffortEnrichTarget,

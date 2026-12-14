@@ -35,6 +35,7 @@ import {
   createEventStore,
   createProbeStore,
   createSubagentStore,
+  createToolOutputStore,
 } from './stores';
 
 initLogger(LogLevel.Error, Format.Pretty);
@@ -1339,7 +1340,109 @@ describe('@cahciua/db v3 schema & persistence', () => {
       expect(sessionStore.loadActive()).toMatchObject({
         id: upgradedSession.id,
         activationAction: 'any',
+        activeImageCount: 0,
       });
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('configures WAL/busy_timeout/synchronous pragmas, persists activeImageCount, supports loadLatestEventId/loadEventsAfterId, and paginates tool_outputs on grapheme boundaries', () => {
+    const dir = makeTempDir();
+    const db = createDatabase(join(dir, 'reliability.db'), logger);
+    try {
+      runMigrations(db, logger);
+
+      expect(db.$client.pragma('journal_mode', { simple: true })).toBe('wal');
+      expect(db.$client.pragma('busy_timeout', { simple: true })).toBe(5000);
+      expect(db.$client.pragma('synchronous', { simple: true })).toBe(1);
+      expect(db.$client.pragma('foreign_keys', { simple: true })).toBe(1);
+
+      const eventsA = createEventStore(db, '-2001');
+      const eventsB = createEventStore(db, '-2002');
+      expect(eventsA.loadLatestEventId()).toBe(0);
+
+      const e1 = eventsA.persistEvent({
+        chatId: '-2001',
+        receivedAtMs: 1000,
+        timestampSec: 1,
+        utcOffsetMin: 0,
+        payload: { type: 'delete', messageIds: ['1'] },
+      });
+      const e2 = eventsB.persistEvent({
+        chatId: '-2002',
+        receivedAtMs: 1100,
+        timestampSec: 2,
+        utcOffsetMin: 0,
+        payload: { type: 'delete', messageIds: ['2'] },
+      });
+      const e3 = eventsA.persistEvent({
+        chatId: '-2001',
+        receivedAtMs: 1200,
+        timestampSec: 3,
+        utcOffsetMin: 0,
+        payload: { type: 'delete', messageIds: ['3'] },
+      });
+
+      expect(eventsA.loadLatestEventId()).toBe(e3.id);
+      expect(eventsB.loadLatestEventId()).toBe(e2.id);
+      expect(eventsA.loadEventsAfterId(e1.id).map(e => e.id)).toEqual([e3.id]);
+      expect(eventsA.loadEventsAfterId(e3.id)).toEqual([]);
+
+      const sessionStore = createAgentSessionStore(db, '-2001');
+      const sess = sessionStore.create({
+        adapterKind: 'acp:agy:agy',
+        modelName: 'claude',
+        systemHash: 'h1',
+        providerSessionId: 'p1',
+        cursorMs: 0,
+        seedSummary: null,
+        lastFedEventId: e3.id,
+        lastInputTokens: 100,
+        activeImageCount: 3,
+        interrupted: false,
+        needsSeed: false,
+      });
+      expect(sess.activeImageCount).toBe(3);
+      expect(sessionStore.loadActive()?.activeImageCount).toBe(3);
+      sessionStore.update(sess.id, { activeImageCount: 5 });
+      expect(sessionStore.loadActive()?.activeImageCount).toBe(5);
+
+      const outputsA = createToolOutputStore(db, '-2001');
+      const outputsB = createToolOutputStore(db, '-2002');
+
+      const family = '👨‍👩‍👧‍👦';
+      const accented = 'e\u0301';
+      const content = `a${family}${accented}🔥\nline2\n`;
+      const saved = outputsA.save('bash', content);
+      expect(saved).toEqual({
+        id: expect.any(Number),
+        byteLength: Buffer.byteLength(content, 'utf8'),
+        totalLines: 2,
+      });
+
+      expect(outputsB.readSlice(saved.id, 0, 100)).toBeNull();
+
+      const reassembled: string[] = [];
+      let offset = 0;
+      while (true) {
+        const slice = outputsA.readSlice(saved.id, offset, 2);
+        expect(slice).not.toBeNull();
+        expect(slice!.toolName).toBe('bash');
+        expect(slice!.byteLength).toBe(saved.byteLength);
+        expect(slice!.offset).toBe(offset);
+        reassembled.push(slice!.content);
+        offset = slice!.nextOffset;
+        if (!slice!.hasMore) break;
+      }
+      expect(reassembled.join('')).toBe(content);
+      const single = outputsA.readSlice(saved.id, 1, 1);
+      expect(single?.content).toBe(family);
+      expect(single?.nextOffset).toBe(2);
+      expect(single?.hasMore).toBe(true);
+
+      const pastEnd = outputsA.readSlice(saved.id, 999, 10);
+      expect(pastEnd).toMatchObject({ content: '', hasMore: false, offset: pastEnd!.totalChars, nextOffset: pastEnd!.totalChars });
     } finally {
       db.$client.close();
     }

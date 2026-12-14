@@ -17,6 +17,61 @@ const AGY_AUTH_FILES = [
   'antigravity-oauth-token-unified-session',
 ] as const;
 
+const SAFE_SUBPROCESS_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TERM',
+  'COLORTERM',
+  'LANG',
+  'LANGUAGE',
+  'TZ',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'no_proxy',
+]);
+
+const SAFE_SUBPROCESS_ENV_PREFIXES = ['LC_', 'XDG_', 'NODE_', 'NVM_'] as const;
+const SECRET_ENV_KEY_PATTERN = /(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|AUTH|CREDENTIAL)/i;
+
+/**
+ * Filters `sourceEnv` through an explicit OS/runtime allowlist (excluding
+ * secret-named prefixed keys) and merges explicit `overrides` verbatim so host
+ * secrets (Telegram tokens, LLM/web API keys) never leak into
+ * `--dangerously-skip-permissions` ACP child processes.
+ */
+const buildAcpSubprocessEnv = (
+  sourceEnv: NodeJS.ProcessEnv,
+  overrides?: Record<string, string>,
+): NodeJS.ProcessEnv => {
+  const filtered: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    const isAllowed = SAFE_SUBPROCESS_ENV_KEYS.has(key)
+      || (SAFE_SUBPROCESS_ENV_PREFIXES.some(prefix => key.startsWith(prefix)) && !SECRET_ENV_KEY_PATTERN.test(key));
+    if (isAllowed) filtered[key] = value;
+  }
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides))
+      filtered[key] = value;
+  }
+  return filtered;
+};
+
+export { buildAcpSubprocessEnv as buildAcpSubprocessEnvForTesting };
+
 const CAHCIUA_AGENT_MD = `---
 name: ${AGY_AGENT_NAME}
 description: Cahciua Telegram group-chat primary agent
@@ -150,7 +205,7 @@ export const createAgyProvider = (options: CreateAgyProviderOptions = {}): AcpPr
         ...(endpoint.processPerSession ? ['--process-per-session'] : []),
         ...endpoint.args,
       ],
-      env: { ...process.env },
+      env: buildAcpSubprocessEnv(process.env, endpoint.env),
     }),
 
     buildSessionMeta: (

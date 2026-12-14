@@ -147,4 +147,23 @@ describe('ACP primary config parsing and resolution', () => {
       acp: { maxImagesAllowed: 8 },
     });
   });
+
+  it('supports optional explicit env overrides on ACP endpoints', () => {
+    const config = parseConfig({
+      ...baseRaw,
+      acp: {
+        agy: {
+          ...baseRaw.acp.agy,
+          env: {
+            HTTPS_PROXY: 'http://127.0.0.1:7890',
+            AGY_PROFILE: 'chat',
+          },
+        },
+      },
+    });
+    expect(config.acp.get('agy')?.env).toEqual({
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+      AGY_PROFILE: 'chat',
+    });
+  });
 });

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
 
+import { NonRetriableEnrichmentError } from '@cahciua/contracts';
 import ffmpegPath from 'ffmpeg-static';
 import { describe, expect, it } from 'vitest';
 
@@ -103,10 +104,18 @@ describe('extractFrames', () => {
     }
   }, 30000);
 
-  it('rejects files exceeding 20MB', async () => {
+  it('rejects files exceeding 20MB and corrupt payloads with NonRetriableEnrichmentError', async () => {
     const huge = Buffer.alloc(21 * 1024 * 1024);
     await expect(extractFrames(huge, { type: 'animation' } as FrameCandidate))
-      .rejects.toThrow('too large');
+      .rejects.toSatisfy(err => err instanceof NonRetriableEnrichmentError && err.message.includes('too large'));
+
+    const corruptGif = Buffer.from('not-a-valid-gif');
+    await expect(extractFrames(corruptGif, { type: 'animation', mimeType: 'image/gif' } as FrameCandidate))
+      .rejects.toBeInstanceOf(NonRetriableEnrichmentError);
+
+    const corruptTgs = gzipSync(Buffer.from('{"ip":0,"op":0,"w":0,"h":0,"fr":0}'));
+    await expect(extractFrames(corruptTgs, { type: 'sticker', isAnimatedSticker: true } as FrameCandidate))
+      .rejects.toBeInstanceOf(NonRetriableEnrichmentError);
   });
 
   it('rejects immediately when passed an already-aborted signal', async () => {

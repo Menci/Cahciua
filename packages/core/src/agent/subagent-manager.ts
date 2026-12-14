@@ -4,6 +4,7 @@ import type {
   AgentMessagePayload,
   AgentSeedContext,
   AgentSession,
+  AgentSessionRecord,
   AgentTurnDelta,
   ChatEvent,
   ImageDescriber,
@@ -16,6 +17,7 @@ import type {
   SubagentToMainMessageType,
 } from '@cahciua/contracts';
 import type { AgentSessionStore, SubagentStore } from '@cahciua/db';
+import { isContextOverflowError } from '@cahciua/llm';
 import type { LlmEndpoint } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
@@ -200,6 +202,7 @@ const formatInitialTaskMessage = (
 const readRuntimeStatus = (runtime: LoadedSubagentRuntime): RuntimeStatus => runtime.status;
 
 const isTransientTurnError = (error: unknown): boolean => {
+  if (isContextOverflowError(error)) return false;
   let current: unknown = error;
   for (let depth = 0; depth < 5 && current != null; depth++) {
     if (typeof current === 'object') {
@@ -454,6 +457,26 @@ export const createSubagentManager = (deps: SubagentManagerDeps): SubagentManage
 
     const executeTurns = async (): Promise<TurnLoopOutcome> => {
       let retryIndex = 0;
+      let overflowRecovered = false;
+
+      const runCompact = async (
+        activeSession: Pick<AgentSessionRecord, 'id' | 'seedSummary' | 'lastInputTokens'>,
+        systemPrompt: string,
+      ): Promise<void> => {
+        await compactSubagent({
+          chatId: deps.chatId,
+          subagentId: runtime.subagentId,
+          task: runtime.task,
+          context: runtime.context,
+          expectedOutput: runtime.expectedOutput,
+          maxContextEstTokens: deps.maxContextEstTokens,
+          activeSession,
+          subagentStore: deps.subagentStore,
+          agentSession: runtime.session,
+          getLiveContext: () => ({ systemPrompt, tools: runtime.tools }),
+          log,
+        });
+      };
 
       while (true) {
         try {
@@ -519,27 +542,62 @@ export const createSubagentManager = (deps: SubagentManagerDeps): SubagentManage
             resumedAfterRestart: isRestartContinuation,
           }).log('Running subagent turn');
 
-          await runtime.session.runTurn({
-            systemPrompt,
-            tools: runtime.tools,
-            getDelta,
-            envelopeText,
-            cursorMs: 0,
-            getSeedContext,
-            hooks: {
-              checkInterrupt: () =>
-                readRuntimeStatus(runtime) === 'finalized'
-                || readRuntimeStatus(runtime) === 'killed'
-                || deps.subagentStore.loadPendingMessages(runtime.subagentId).some(m => m.id > fedMessageId)
-                || shouldCompactSubagentSession(runtime.sessionStore.loadActive(), deps.maxContextEstTokens),
-              onProcessedEventId: processedId => {
-                deps.subagentStore.markMessagesDeliveredUpTo(runtime.subagentId, processedId);
+          const preTurnSession = runtime.sessionStore.loadActive();
+          try {
+            await runtime.session.runTurn({
+              systemPrompt,
+              tools: runtime.tools,
+              getDelta,
+              envelopeText,
+              cursorMs: 0,
+              getSeedContext,
+              hooks: {
+                checkInterrupt: () =>
+                  readRuntimeStatus(runtime) === 'finalized'
+                  || readRuntimeStatus(runtime) === 'killed'
+                  || deps.subagentStore.loadPendingMessages(runtime.subagentId).some(m => m.id > fedMessageId)
+                  || shouldCompactSubagentSession(runtime.sessionStore.loadActive(), deps.maxContextEstTokens),
+                onProcessedEventId: processedId => {
+                  deps.subagentStore.markMessagesDeliveredUpTo(runtime.subagentId, processedId);
+                },
               },
-            },
-          });
+            });
+          } catch (error) {
+            if (disposed || readRuntimeStatus(runtime) === 'killed')
+              return { kind: 'aborted' };
+            if (readRuntimeStatus(runtime) === 'finalized')
+              return { kind: 'finalized' };
+
+            const postTurnSession = runtime.sessionStore.loadActive();
+            const sessionToCompact = postTurnSession && !postTurnSession.needsSeed
+              ? postTurnSession
+              : (preTurnSession && !preTurnSession.needsSeed ? preTurnSession : null);
+            if (isContextOverflowError(error) && !overflowRecovered && sessionToCompact) {
+              overflowRecovered = true;
+              log.withError(error).withFields({
+                subagentId: runtime.subagentId,
+                sessionId: sessionToCompact.id,
+              }).warn('Subagent turn hit context overflow; forcing compaction and retrying once');
+              try {
+                await runCompact(sessionToCompact, systemPrompt);
+              } catch (compactError) {
+                if (disposed || readRuntimeStatus(runtime) === 'killed')
+                  return { kind: 'aborted' };
+                const compactMsg = compactError instanceof Error ? compactError.message : String(compactError);
+                log.withError(compactError).withFields({ subagentId: runtime.subagentId })
+                  .error('Emergency subagent compaction failed; returning to recoverable idle');
+                return { kind: 'turn_error', errorMessage: compactMsg };
+              }
+              if (disposed || readRuntimeStatus(runtime) === 'killed')
+                return { kind: 'aborted' };
+              continue;
+            }
+            throw error;
+          }
 
           pendingRestartNotice = false;
           retryIndex = 0;
+          overflowRecovered = false;
 
           const postTurnStatus = readRuntimeStatus(runtime);
           if (disposed || postTurnStatus === 'killed')
@@ -550,19 +608,7 @@ export const createSubagentManager = (deps: SubagentManagerDeps): SubagentManage
           const activeSession = runtime.sessionStore.loadActive();
           const wasInterrupted = activeSession?.interrupted ?? false;
           if (shouldCompactSubagentSession(activeSession, deps.maxContextEstTokens)) {
-            await compactSubagent({
-              chatId: deps.chatId,
-              subagentId: runtime.subagentId,
-              task: runtime.task,
-              context: runtime.context,
-              expectedOutput: runtime.expectedOutput,
-              maxContextEstTokens: deps.maxContextEstTokens,
-              activeSession,
-              subagentStore: deps.subagentStore,
-              agentSession: runtime.session,
-              getLiveContext: () => ({ systemPrompt, tools: runtime.tools }),
-              log,
-            });
+            await runCompact(activeSession, systemPrompt);
             if (disposed || readRuntimeStatus(runtime) === 'killed')
               return { kind: 'aborted' };
           }

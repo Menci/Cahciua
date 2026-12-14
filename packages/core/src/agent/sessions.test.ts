@@ -8,7 +8,7 @@ import {
   createEventStore,
   runMigrations,
 } from '@cahciua/db';
-import { getLlmProtocol } from '@cahciua/llm';
+import { getLlmProtocol, LlmHttpError } from '@cahciua/llm';
 import type { LlmCallResult, LlmEndpoint, ProviderFormat } from '@cahciua/llm';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import sharp from 'sharp';
@@ -934,6 +934,7 @@ describe('createAcpAgentSession', () => {
           return true;
         },
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -1154,6 +1155,7 @@ describe('createAcpAgentSession', () => {
         },
         steerTurn: () => true,
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -1277,6 +1279,7 @@ describe('createAcpAgentSession', () => {
           return true;
         },
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -1389,6 +1392,7 @@ describe('createAcpAgentSession', () => {
         runTurn: async () => { throw new Error('unused'); },
         steerTurn: () => false,
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -1456,6 +1460,7 @@ describe('createAcpAgentSession', () => {
         },
         steerTurn: () => true,
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -1566,6 +1571,7 @@ describe('createAcpAgentSession', () => {
         }),
         steerTurn: () => true,
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -1686,6 +1692,7 @@ describe('createAcpAgentSession', () => {
           return true;
         },
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -2011,6 +2018,7 @@ describe('AcpAgentSession.compact (two-stage cache-friendly compaction)', () => 
         },
         steerTurn: () => false,
         touchTurnActivity: () => {},
+        onProcessExit: () => () => {},
         dispose: async () => {},
       };
 
@@ -2394,6 +2402,177 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
       const sentEntries = anthropicCall.mock.calls[0]![0].entries;
       expect(getLlmProtocol('anthropic-messages').countEntryImages(sentEntries)).toBe(0);
       expect(JSON.stringify(sentEntries)).toContain('compact-alt:old-img');
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('resets activeProviderSessionId on ACP onProcessExit so next turn resumes cleanly, and restores persisted activeImageCount across restarts', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1095');
+      const mcpServer = createLoopbackMcpServer({ logger });
+      mcpServers.push(mcpServer);
+      const endpoint = makeAcpEndpoint({ maxImagesAllowed: 3 });
+
+      const exitListeners = new Set<() => void>();
+      const resumed: string[] = [];
+      let nextSess = 1;
+      const client: AcpClient = {
+        provider: createAgyProvider(),
+        endpoint,
+        ensureWorkspace: async () => '/tmp/unused-mock',
+        ensureStarted: async () => ({} as never),
+        createSession: async () => `sess-${nextSess++}`,
+        resumeSession: async sid => { resumed.push(sid); },
+        closeSession: async () => {},
+        setConfigOption: async () => {},
+        cancelSession: () => {},
+        runTurn: async () => ({
+          stopReason: 'end_turn',
+          text: 'ok',
+          thoughts: '',
+          usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 15 },
+        }),
+        steerTurn: () => false,
+        touchTurnActivity: () => {},
+        onProcessExit: listener => {
+          exitListeners.add(listener);
+          return () => { exitListeners.delete(listener); };
+        },
+        dispose: async () => {},
+      };
+
+      const png = await sharp({
+        create: { width: 2, height: 2, channels: 3, background: { r: 20, g: 40, b: 60 } },
+      }).png().toBuffer();
+
+      const session1 = createAcpAgentSession({
+        chatId: '-1095',
+        client,
+        mcpServer,
+        store,
+        describeImage: async () => 'fallback-alt',
+        logger,
+      });
+
+      let fedUpTo = 0;
+      const makeReq = (id: number, withImages: number): AgentTurnRequest<CahciuaTool> => ({
+        systemPrompt: 'sys',
+        tools: [],
+        getDelta: async () => {
+          if (id <= fedUpTo)
+            return { pieces: [], lastFedEventId: fedUpTo, hasExternalContent: false };
+          fedUpTo = id;
+          return {
+            pieces: Array.from({ length: withImages }, () => ({ type: 'image' as const, data: png, mimeType: 'image/png' })),
+            lastFedEventId: id,
+            hasExternalContent: true,
+          };
+        },
+        envelopeText: `ENV_${id}`,
+        cursorMs: 0,
+        getSeedContext: async () => {
+          fedUpTo = id;
+          return {
+            segments: [{
+              receivedAtMs: 1000,
+              content: Array.from({ length: withImages }, () => ({ type: 'image' as const, data: png, mimeType: 'image/png' })),
+            }],
+            lastFedEventId: id,
+            cursorMs: 0,
+          };
+        },
+        hooks: {
+          onProcessedEventId: () => {},
+        },
+      });
+
+      await session1.runTurn(makeReq(1, 2));
+      expect(session1.getActiveImageCount()).toBe(2);
+      expect(store.loadActive()?.activeImageCount).toBe(2);
+      expect(resumed).toEqual([]);
+
+      for (const listener of exitListeners) listener();
+      await session1.runTurn(makeReq(2, 1));
+      expect(resumed).toEqual(['sess-1']);
+      expect(session1.getActiveImageCount()).toBe(3);
+      expect(store.loadActive()?.activeImageCount).toBe(3);
+
+      await session1.dispose();
+      expect(exitListeners.size).toBe(0);
+
+      const session2 = createAcpAgentSession({
+        chatId: '-1095',
+        client,
+        mcpServer,
+        store,
+        describeImage: async () => 'fallback-alt',
+        logger,
+      });
+      expect(session2.getActiveImageCount()).toBe(3);
+      await session2.reset({ cursorMs: 2000, summary: 'fresh' });
+      expect(session2.getActiveImageCount()).toBe(0);
+      expect(store.loadActive()?.activeImageCount).toBe(0);
+      await session2.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('falls back to tool-less compaction when live-prefix LLM compaction hits a context overflow error', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1096');
+      const session = createLlmAgentSession({
+        chatId: '-1096',
+        endpoint: makeLlmEndpoint('model-a', 'anthropic-messages'),
+        maxContextEstTokens: 100_000,
+        store,
+        logger,
+      });
+
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'reply' }] }],
+        text: 'reply',
+        toolCalls: [],
+        usage,
+        forceApplied: false,
+      });
+      await session.runTurn({
+        systemPrompt: 'sys',
+        tools: [makeBashTool()],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{ receivedAtMs: 1000, content: [{ type: 'text', text: 'hi' }] }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks: { onProcessedEventId: () => {} },
+      });
+
+      anthropicCall
+        .mockRejectedValueOnce(new LlmHttpError('Messages API', 400, '{"error":{"message":"prompt is too long"}}'))
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'text', text: 'fallback summary' }] }],
+          text: 'fallback summary',
+          toolCalls: [],
+          usage,
+          forceApplied: false,
+        });
+
+      const compacted = await session.compact({
+        prompt: 'summarize live',
+        fallbackSystem: 'fallback sys',
+        fallbackPrompt: 'summarize fallback',
+        getFallbackPieces: () => [{ type: 'text', text: 'condensed history' }],
+      });
+      expect(compacted.usedFallback).toBe(true);
+      expect(compacted.summary).toBe('fallback summary');
     } finally {
       db.$client.close();
     }

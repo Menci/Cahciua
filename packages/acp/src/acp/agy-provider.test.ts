@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createAgyProvider } from './agy-provider';
+import { buildAcpSubprocessEnvForTesting, createAgyProvider } from './agy-provider';
 import type { AcpEndpoint } from './types';
 
 const tempDirs: string[] = [];
@@ -78,5 +78,47 @@ describe('createAgyProvider session isolation', () => {
       antigravity: { systemPrompt: { append: string } };
     };
     expect(withTool.antigravity.systemPrompt.append).toContain('`bash`');
+  });
+
+  it('strips host secrets from subprocess env while keeping safe OS/runtime/proxy vars and explicit endpoint.env overrides', () => {
+    const filtered = buildAcpSubprocessEnvForTesting({
+      PATH: '/usr/bin',
+      HOME: '/home/tester',
+      USER: 'tester',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'en_US.UTF-8',
+      TZ: 'UTC',
+      TMPDIR: '/tmp',
+      XDG_CONFIG_HOME: '/home/tester/.config',
+      NODE_OPTIONS: '--max-old-space-size=4096',
+      NODE_AUTH_TOKEN: 'leaked-npm-token',
+      NVM_DIR: '/home/tester/.nvm',
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+      NO_PROXY: '127.0.0.1,localhost',
+      TELEGRAM_BOT_TOKEN: '123:secret-bot',
+      TELEGRAM_API_HASH: 'secret-hash',
+      OPENAI_API_KEY: 'sk-openai',
+      ANTHROPIC_API_KEY: 'sk-ant',
+      TAVILY_API_KEY: 'tvly-secret',
+    }, {
+      CUSTOM_ACP_FLAG: 'enabled',
+      HTTPS_PROXY: 'http://127.0.0.1:8888',
+    });
+
+    expect(filtered).toEqual({
+      PATH: '/usr/bin',
+      HOME: '/home/tester',
+      USER: 'tester',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'en_US.UTF-8',
+      TZ: 'UTC',
+      TMPDIR: '/tmp',
+      XDG_CONFIG_HOME: '/home/tester/.config',
+      NODE_OPTIONS: '--max-old-space-size=4096',
+      NVM_DIR: '/home/tester/.nvm',
+      HTTPS_PROXY: 'http://127.0.0.1:8888',
+      NO_PROXY: '127.0.0.1,localhost',
+      CUSTOM_ACP_FLAG: 'enabled',
+    });
   });
 });

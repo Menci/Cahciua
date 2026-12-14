@@ -10,14 +10,13 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { CallToolResult, Tool as McpTool } from '@modelcontextprotocol/sdk/types.js';
 
-// AGY middle-truncates MCP CallToolResult text at >= 10,163 UTF-8 bytes into
-// host-private brain files that cannot be read once built-in file tools are
-// stripped. Keep all returned MCP text under 9,600 bytes with head+tail slices.
-export const MAX_MCP_TEXT_BYTES = 9_600;
-const MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024;
-const STREAMABLE_HTTP_ACCEPT = 'application/json, text/event-stream';
+import { truncateUtf8HeadTail } from '../text-slice';
 
-const graphemeSegmenter = new Intl.Segmenter('und', { granularity: 'grapheme' });
+const MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024;
+// Transport safety net below AGY's 10,163-byte middle-truncation threshold for any
+// tool response that bypasses core's SQLite-backed truncation wrapper.
+const MAX_MCP_TEXT_BYTES = 9_600;
+const STREAMABLE_HTTP_ACCEPT = 'application/json, text/event-stream';
 
 export interface McpChatBinding {
   tools: ToolSchema[];
@@ -30,54 +29,6 @@ export interface RegisteredMcpEndpoint {
   token: string;
   unregister: () => void;
 }
-
-export const sliceUtf8Prefix = (text: string, maxBytes: number): string => {
-  if (maxBytes <= 0) return '';
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  let bytes = 0;
-  let end = 0;
-  for (const { segment } of graphemeSegmenter.segment(text)) {
-    const segBytes = Buffer.byteLength(segment, 'utf8');
-    if (bytes + segBytes > maxBytes) break;
-    bytes += segBytes;
-    end += segment.length;
-  }
-  return text.slice(0, end);
-};
-
-export const sliceUtf8Suffix = (text: string, maxBytes: number): string => {
-  if (maxBytes <= 0) return '';
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  const segments = [...graphemeSegmenter.segment(text)];
-  let bytes = 0;
-  let start = text.length;
-  for (let i = segments.length - 1; i >= 0; i--) {
-    const { segment, index } = segments[i]!;
-    const segBytes = Buffer.byteLength(segment, 'utf8');
-    if (bytes + segBytes > maxBytes) break;
-    bytes += segBytes;
-    start = index;
-  }
-  return text.slice(start);
-};
-
-export const truncateUtf8HeadTail = (text: string, maxBytes: number): string => {
-  const totalBytes = Buffer.byteLength(text, 'utf8');
-  if (totalBytes <= maxBytes) return text;
-
-  const markerTemplate = (omitted: number) =>
-    `\n... [truncated ${omitted} bytes to fit MCP result budget] ...\n`;
-  // Reserve enough bytes for the marker with the worst-case digit width.
-  const maxMarkerBytes = Buffer.byteLength(markerTemplate(totalBytes), 'utf8');
-  const available = Math.max(0, maxBytes - maxMarkerBytes);
-  const headBudget = Math.floor(available * 0.6);
-  const tailBudget = available - headBudget;
-
-  const head = sliceUtf8Prefix(text, headBudget);
-  const tail = sliceUtf8Suffix(text, tailBudget);
-  const omitted = Math.max(1, totalBytes - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(tail, 'utf8'));
-  return `${head}${markerTemplate(omitted)}${tail}`;
-};
 
 const toMcpContent = (payload: string | InputPart[]): CallToolResult['content'] => {
   if (typeof payload === 'string') {
@@ -99,12 +50,8 @@ const toMcpContent = (payload: string | InputPart[]): CallToolResult['content'] 
   }
 
   const blocks: CallToolResult['content'] = [];
-  if (textParts.length > 0) {
-    blocks.push({
-      type: 'text',
-      text: truncateUtf8HeadTail(textParts.join('\n'), MAX_MCP_TEXT_BYTES),
-    });
-  }
+  if (textParts.length > 0)
+    blocks.push({ type: 'text', text: truncateUtf8HeadTail(textParts.join('\n'), MAX_MCP_TEXT_BYTES) });
   blocks.push(...imageBlocks);
   return blocks.length > 0 ? blocks : [{ type: 'text', text: '' }];
 };

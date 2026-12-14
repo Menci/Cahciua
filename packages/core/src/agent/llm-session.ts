@@ -6,7 +6,7 @@ import type {
   TokenUsage,
 } from '@cahciua/contracts';
 import type { AgentSessionEntryRecord, AgentSessionStore } from '@cahciua/db';
-import { getLlmProtocol } from '@cahciua/llm';
+import { getLlmProtocol, isContextOverflowError } from '@cahciua/llm';
 import type {
   InputPart,
   LlmCallResult,
@@ -245,6 +245,7 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
             seedSummary: targetSummary,
             lastFedEventId: targetLastFedEventId,
             lastInputTokens: result.usage.inputTokens,
+            activeImageCount: turnImageCount,
             interrupted: hasToolCalls,
             activationAction: hasToolCalls ? (request.activationAction ?? null) : null,
           });
@@ -274,6 +275,8 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
           const singleEntries = protocol.makeToolResultEntries([toolResult]);
           const singleRows = singleEntries.map(entry => ({ modelName: 'tool', entry }));
           ctx.store.appendEntries(activeSessionId, singleRows);
+          if (budgetedSingle.keptImages > 0)
+            ctx.store.update(activeSessionId, { activeImageCount: turnImageCount });
           persistedRows.push(...singleRows);
           if (!disposed) cachedImageCount = turnImageCount;
           reportToolCallOutcome(request.hooks, {
@@ -305,6 +308,7 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
               seedSummary: targetSummary,
               lastFedEventId: targetLastFedEventId,
               lastInputTokens: result.usage.inputTokens,
+              activeImageCount: turnImageCount,
               interrupted: false,
               activationAction: null,
             });
@@ -367,28 +371,40 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
               liveEntries,
               protocol.makeUserMessage([{ kind: 'text', text: request.prompt }]),
             );
-            const result = await protocol.call({
-              endpoint: deps.endpoint,
-              entries: attempt1Entries,
-              system: liveContext.systemPrompt,
-              tools: liveContext.tools.map(toToolSchema),
-              signal: compactAbort.signal,
-              log,
-              label: `${labelBase}:live`,
-              dumpId: compactDumpId,
-            });
+            let result: LlmCallResult | null = null;
+            try {
+              result = await protocol.call({
+                endpoint: deps.endpoint,
+                entries: attempt1Entries,
+                system: liveContext.systemPrompt,
+                tools: liveContext.tools.map(toToolSchema),
+                signal: compactAbort.signal,
+                log,
+                label: `${labelBase}:live`,
+                dumpId: compactDumpId,
+              });
+            } catch (error) {
+              if (isContextOverflowError(error)) {
+                log.withError(error).withFields(logScope)
+                  .warn('Live-prefix compaction hit context overflow; falling back to tool-less compaction');
+              } else {
+                throw error;
+              }
+            }
             assertNotDisposed();
-            addUsage(result.usage);
-            const summary = result.text.trim();
-            if (result.toolCalls.length === 0 && summary.length > 0)
-              return { summary, usage, usedFallback: false };
+            if (result) {
+              addUsage(result.usage);
+              const summary = result.text.trim();
+              if (result.toolCalls.length === 0 && summary.length > 0)
+                return { summary, usage, usedFallback: false };
 
-            const reason = result.toolCalls.length > 0 ? 'tool_calls' : 'empty_output';
-            log.withFields({
-              ...logScope,
-              reason,
-              ...(result.toolCalls.length > 0 ? { tools: result.toolCalls.map(tc => tc.name) } : {}),
-            }).warn('Live-prefix compaction rejected; falling back to tool-less compaction');
+              const reason = result.toolCalls.length > 0 ? 'tool_calls' : 'empty_output';
+              log.withFields({
+                ...logScope,
+                reason,
+                ...(result.toolCalls.length > 0 ? { tools: result.toolCalls.map(tc => tc.name) } : {}),
+              }).warn('Live-prefix compaction rejected; falling back to tool-less compaction');
+            }
           }
         }
       }

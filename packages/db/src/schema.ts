@@ -47,6 +47,7 @@ export const events = sqliteTable('events', {
   payload: text('payload', { mode: 'json' }).notNull().$type<ChatEventPayload>(),
 }, table => [
   index('events_chat_received_id_idx').on(table.chatId, table.receivedAtMs, table.id),
+  index('events_chat_id_idx').on(table.chatId, table.id),
   index('events_chat_message_idx').on(table.chatId, table.messageId),
 ]);
 
@@ -63,6 +64,7 @@ export const agentSessions = sqliteTable('agent_sessions', {
   seedSummary: text('seed_summary'),
   lastFedEventId: integer('last_fed_event_id').notNull().default(0),
   lastInputTokens: integer('last_input_tokens').notNull().default(0),
+  activeImageCount: integer('active_image_count').notNull().default(0),
   interrupted: integer('interrupted', { mode: 'boolean' }).notNull().default(false),
   activationAction: text('activation_action').$type<AgentActivationAction>(),
   needsSeed: integer('needs_seed', { mode: 'boolean' }).notNull().default(true),
@@ -170,4 +172,16 @@ export const subagentMessages = sqliteTable('subagent_messages', {
 }, table => [
   index('subagent_messages_chat_subagent_id_idx').on(table.chatId, table.subagentId, table.id),
   index('subagent_messages_chat_subagent_delivered_idx').on(table.chatId, table.subagentId, table.deliveredAt),
+]);
+
+/** Full text of truncated tool outputs stored per chat for paginated `read_tool_output` access. */
+export const toolOutputs = sqliteTable('tool_outputs', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: text('chat_id').notNull(),
+  toolName: text('tool_name').notNull(),
+  content: text('content').notNull(),
+  byteLength: integer('byte_length').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, table => [
+  index('tool_outputs_chat_id_idx').on(table.chatId, table.id),
 ]);
