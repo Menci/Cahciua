@@ -60,8 +60,11 @@ export interface ExternalReplyInfo {
 export interface Attachment {
   type: 'photo' | 'sticker' | 'document' | 'video' | 'audio' | 'voice' | 'video_note' | 'animation';
 
-  // Display metadata only. Re-downloading is keyed off (chatId, messageId);
-  // MTProto file references expire, so no provider-local handle is kept here.
+  // Media re-downloads are keyed off (chatId, messageId); MTProto file
+  // references expire, so no downloadable handle is stored here.
+  // documentId is the immutable Telegram document ID (stickers and animations),
+  // used for pack lookup matching and bot-side document reuse caching.
+  documentId?: string;
   fileName?: string;
   mimeType?: string;
 
@@ -75,13 +78,16 @@ export interface Attachment {
 
   // Sticker-specific
   emoji?: string;
-  // Sticker sets are addressed by an opaque numeric id plus an access hash.
-  // The hash is needed to resolve the pack title at ingress and never leaves
-  // the Telegram message layer.
+  // Opaque InputStickerSetID pair used at ingress to resolve pack metadata
+  // (stickerSetName and stickerSetShortName); neither leaves the Telegram
+  // message layer.
   stickerSetId?: string;
   stickerSetAccessHash?: string;
-  // Human-readable pack title, resolved from stickerSetId before entering the pipeline.
+  // Human-readable pack title, resolved at ingress before entering the pipeline.
   stickerSetName?: string;
+  // Telegram API short name (used by InputStickerSetShortName); extracted on
+  // ingress when present or resolved alongside stickerSetName (cleared if invalid).
+  stickerSetShortName?: string;
   isAnimatedSticker?: boolean;
   isVideoSticker?: boolean;
   customEmojiId?: string;

@@ -287,4 +287,58 @@ describe('Telegram event adaptation', () => {
       avatarPhotoId: '987654321',
     });
   });
+
+  it('propagates documentId, stickerSetShortName, stickerSetName, and emoji onto ChatAttachment', () => {
+    const msg = adaptMessage(captureIngressMetadata({
+      source: 'userbot',
+      chatId: '-1001',
+      messageId: 21,
+      date: 1700000101,
+      text: '',
+      entities: [],
+      attachments: [
+        {
+          type: 'sticker',
+          mimeType: 'image/webp',
+          width: 512,
+          height: 512,
+          documentId: '777001',
+          stickerSetName: 'Cute Cats',
+          stickerSetShortName: 'CuteCatsPack',
+          emoji: '🐱',
+        },
+        {
+          type: 'animation',
+          mimeType: 'video/mp4',
+          fileName: 'loop.mp4',
+          width: 320,
+          height: 240,
+          duration: 3,
+          documentId: '888001',
+        },
+      ],
+    }, 5001));
+
+    expect(msg.payload.attachments).toEqual([
+      {
+        type: 'sticker',
+        mimeType: 'image/webp',
+        width: 512,
+        height: 512,
+        documentId: '777001',
+        stickerSetName: 'Cute Cats',
+        stickerSetShortName: 'CuteCatsPack',
+        emoji: '🐱',
+      },
+      {
+        type: 'animation',
+        mimeType: 'video/mp4',
+        fileName: 'loop.mp4',
+        width: 320,
+        height: 240,
+        duration: 3,
+        documentId: '888001',
+      },
+    ]);
+  });
 });

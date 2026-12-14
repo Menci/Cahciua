@@ -61,6 +61,13 @@ const makeFakePlatform = () => {
       sent.push({ chatId, text });
       return { messageId: String(100 + sent.length), date: Math.floor(Date.now() / 1000) };
     },
+    sendSticker: async (chatId, sticker, _replyToMessageId, caption) => {
+      sent.push({
+        chatId,
+        text: caption ? `[${sticker.attachment.type}:${sticker.sourceMessageId}] ${caption}` : `[${sticker.attachment.type}:${sticker.sourceMessageId}]`,
+      });
+      return { messageId: String(100 + sent.length), date: Math.floor(Date.now() / 1000) };
+    },
     setMessageReaction: async () => {},
     sendTypingAction: async () => { typingCalls++; },
     setTypingPolling: (_chatId, active) => { pollingStates.push(active); },
@@ -91,6 +98,7 @@ const makeTools = (
     readFileSizeLimit: 1024 * 1024,
   },
   sendMessage: (text, replyToMessageId, attachments) => platform.sendMessage(chatId, text, replyToMessageId, attachments),
+  sendSticker: (sticker, replyToMessageId, caption) => platform.sendSticker(chatId, sticker, replyToMessageId, caption),
   banSpammer: messageId => platform.banSpammer(chatId, messageId),
   setMessageReaction: (messageId, emoji) => platform.setMessageReaction(chatId, messageId, emoji),
   loadMessageAttachments: messageId => eventStore.loadMessageAttachments(messageId),
@@ -1380,6 +1388,7 @@ describe('ChatSession', () => {
         tools: createPrimaryTools({
           ...internalDeps,
           sendMessage: (text, replyTo, attachments) => fake.platform.sendMessage(chatId, text, replyTo, attachments),
+          sendSticker: (sticker, replyTo, caption) => fake.platform.sendSticker(chatId, sticker, replyTo, caption),
           banSpammer: messageId => fake.platform.banSpammer(chatId, messageId),
           setMessageReaction: (messageId, emoji) => fake.platform.setMessageReaction(chatId, messageId, emoji),
           messageExists: messageId => eventStore.messageExists(messageId),

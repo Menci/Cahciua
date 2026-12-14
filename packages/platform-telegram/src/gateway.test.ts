@@ -6,7 +6,7 @@ import { Api } from 'teleproto';
 import { ChannelPrivateError } from 'teleproto/errors';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { BotAttachment, BotClient, MediaSendOptions, SentMessage } from './bot';
+import type { BotAttachment, BotClient, BotSticker, MediaSendOptions, SentMessage, StickerSendOptions } from './bot';
 import { createTelegramGateway } from './gateway';
 import type { MessageEntity, TelegramMessage, TelegramMessageEdit, TelegramWebPage } from './message';
 import type {
@@ -143,6 +143,8 @@ const createFakeClients = (opts: {
   downloadChatProfilePhoto?: (chatId: string, options: DownloadChatProfilePhotoOptions) => Promise<Buffer | undefined>;
   onSend?: (chatId: string, text: string) => SentMessage;
   onSendAttachment?: (chatId: string, attachment: BotAttachment, options?: MediaSendOptions) => SentMessage;
+  onSendSticker?: (chatId: string, sticker: BotSticker, options?: StickerSendOptions) => Promise<SentMessage> | SentMessage;
+  downloadMessageMedia?: (chatId: string, messageId: number) => Promise<Buffer | undefined>;
   userbotRaw?: Record<string, unknown>;
   onUserbotStop?: () => Promise<void> | void;
 }) => {
@@ -163,6 +165,9 @@ const createFakeClients = (opts: {
     sendAttachment: async (chatId: string, attachment: BotAttachment, options?: MediaSendOptions): Promise<SentMessage> =>
       opts.onSendAttachment?.(chatId, attachment, options)
       ?? { messageId: 901, date: 1_700_001_001, text: options?.caption ?? '' },
+    sendSticker: async (chatId: string, sticker: BotSticker, options?: StickerSendOptions): Promise<SentMessage> =>
+      (await opts.onSendSticker?.(chatId, sticker, options))
+      ?? { messageId: 902, date: 1_700_001_002, text: options?.caption ?? '' },
     sendTypingAction: async () => {},
     setMessageReaction: async () => {},
     raw: () => ({} as never),
@@ -187,7 +192,7 @@ const createFakeClients = (opts: {
       if (fetchGate) await fetchGate.promise;
       return opts.fetchedByRange?.get(`${chatId}:${afterId}:${throughId}`) ?? [];
     },
-    downloadMessageMedia: async () => undefined,
+    downloadMessageMedia: opts.downloadMessageMedia ?? (async () => undefined),
     downloadWebPagePhoto: async () => undefined,
     downloadUserProfilePhoto: opts.downloadUserProfilePhoto ?? (async () => undefined),
     downloadChatProfilePhoto: opts.downloadChatProfilePhoto ?? (async () => undefined),
@@ -1344,5 +1349,97 @@ describe('createTelegramGateway', () => {
     });
 
     await gateway.stop();
+  });
+
+  it('sends in-context stickers/animations via bot, wires lazy userbot download, forwards animation captions, and persists synthetic echoes with full metadata', async () => {
+    const chatId = '-1031';
+    const mem = createMemoryPlatformStore();
+    const downloadMessageMedia = vi.fn(async () => Buffer.from('raw-animation-bytes'));
+    const capturedCalls: Array<{ sticker: BotSticker; options: StickerSendOptions | undefined }> = [];
+
+    const fake = createFakeClients({
+      downloadMessageMedia,
+      onSendSticker: async (_chatId, sticker, options) => {
+        capturedCalls.push({ sticker, options });
+        const bytes = await sticker.downloadMedia();
+        expect(bytes).toEqual(Buffer.from('raw-animation-bytes'));
+        return {
+          messageId: 599 + capturedCalls.length,
+          date: 1_700_005_999 + capturedCalls.length,
+          text: options?.caption ? 'look!' : '',
+        };
+      },
+    });
+
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+
+    const stickerAttachment = {
+      type: 'sticker' as const,
+      mimeType: 'image/webp',
+      fileName: 'cat.webp',
+      width: 512,
+      height: 512,
+      thumbnailWebp: Buffer.from('thumb').toString('base64'),
+      animationHash: 'hash-cat',
+      stickerSetName: 'Cute Cats',
+      stickerSetShortName: 'CuteCatsPack',
+      documentId: '777001',
+      emoji: '🐱',
+    };
+
+    const sent = await gateway.sendSticker(chatId, {
+      sourceMessageId: '123',
+      attachment: stickerAttachment,
+    }, '55');
+
+    expect(sent).toEqual({ messageId: '600', date: 1_700_006_000 });
+    expect(capturedCalls[0]?.sticker.attachment).toEqual(stickerAttachment);
+    expect(capturedCalls[0]?.options).toEqual({ replyToMessageId: 55 });
+    expect(downloadMessageMedia).toHaveBeenCalledExactlyOnceWith(chatId, 123);
+    expect(mem.events).toHaveLength(1);
+    expect(mem.events[0]!.event.payload).toMatchObject({
+      type: 'message',
+      messageId: '600',
+      replyToMessageId: '55',
+      isSelfSent: true,
+      plainText: '',
+      attachments: [stickerAttachment],
+    });
+
+    const animationAttachment = {
+      type: 'animation' as const,
+      mimeType: 'video/mp4',
+      fileName: 'dance.mp4',
+      width: 320,
+      height: 240,
+      duration: 3,
+      documentId: '888001',
+    };
+    const sentAnim = await gateway.sendSticker(chatId, {
+      sourceMessageId: '124',
+      attachment: animationAttachment,
+    }, '55', '**look!**');
+
+    expect(sentAnim).toEqual({ messageId: '601', date: 1_700_006_001 });
+    expect(capturedCalls[1]?.sticker.attachment).toEqual(animationAttachment);
+    expect(capturedCalls[1]?.options).toEqual({ replyToMessageId: 55, caption: '**look!**' });
+    expect(downloadMessageMedia).toHaveBeenLastCalledWith(chatId, 124);
+    expect(mem.events).toHaveLength(2);
+    expect(mem.events[1]!.event.payload).toMatchObject({
+      type: 'message',
+      messageId: '601',
+      replyToMessageId: '55',
+      isSelfSent: true,
+      plainText: 'look!',
+      content: [{ type: 'text', text: 'look!' }],
+      attachments: [animationAttachment],
+    });
   });
 });

@@ -313,6 +313,7 @@ export const startApp = async (): Promise<void> => {
       const tools = createPrimaryTools({
         ...internalToolDeps,
         sendMessage: (text, replyTo, attachments) => platform.sendMessage(chatId, text, replyTo, attachments),
+        sendSticker: (sticker, replyTo, caption) => platform.sendSticker(chatId, sticker, replyTo, caption),
         banSpammer: messageId => platform.banSpammer(chatId, messageId),
         setMessageReaction: (messageId, emoji) => platform.setMessageReaction(chatId, messageId, emoji),
         messageExists: eventStore.messageExists,

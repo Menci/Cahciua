@@ -1,6 +1,7 @@
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
-import { describe, expect, it, vi } from 'vitest';
+import { FileReferenceExpiredError, StickersetInvalidError } from 'teleproto/errors';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createBotClient } from './bot';
 
@@ -12,6 +13,8 @@ const client = vi.hoisted(() => ({
   invoke: vi.fn(async () => ({ chats: [new Api.Channel({ id: bigInt(1), accessHash: bigInt(123), title: 'chat', photo: new Api.ChatPhotoEmpty(), date: 0 })] })),
   sendMessage: vi.fn(),
   sendFile: vi.fn(),
+  uploadFile: vi.fn(),
+  getStickerSet: vi.fn(),
   setTyping: vi.fn(),
   sendReaction: vi.fn(),
 }));
@@ -26,6 +29,8 @@ vi.mock('teleproto', async importOriginal => ({
     invoke = client.invoke;
     sendMessage = client.sendMessage;
     sendFile = client.sendFile;
+    uploadFile = client.uploadFile;
+    getStickerSet = client.getStickerSet;
     setTyping = client.setTyping;
     sendReaction = client.sendReaction;
   },
@@ -41,7 +46,45 @@ logger.withFields.mockReturnValue(logger);
 
 const bot = () => createBotClient({ apiId: 1, apiHash: 'hash', token: '123:token', sessionPath: '' }, logger as never);
 
+const makeDocument = (id: string, accessHash: string, fileRef: string, mimeType = 'image/webp') => new Api.Document({
+  id: bigInt(id),
+  accessHash: bigInt(accessHash),
+  fileReference: Buffer.from(fileRef),
+  date: 100,
+  mimeType,
+  size: bigInt(256),
+  dcId: 2,
+  attributes: [],
+});
+
+const makeStickerSet = (shortName: string, documents: Api.TypeDocument[]) => new Api.messages.StickerSet({
+  set: new Api.StickerSet({
+    id: bigInt(10),
+    accessHash: bigInt(20),
+    title: 'Cute Cats',
+    shortName,
+    count: documents.length,
+    hash: 0,
+  }),
+  packs: [],
+  keywords: [],
+  documents,
+});
+
+const makeSentMediaMessage = (id: number, doc?: Api.Document, message = '') => new Api.Message({
+  id,
+  date: 100 + id,
+  peerId: new Api.PeerChannel({ channelId: bigInt(1) }),
+  message,
+  ...(doc ? { media: new Api.MessageMediaDocument({ document: doc }) } : {}),
+});
+
 describe('teleproto bot client', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    logger.withContext.mockReturnValue(logger);
+    logger.withFields.mockReturnValue(logger);
+  });
   it('sends plain text with HTML entities and no link preview', async () => {
     const sent = new Api.Message({ id: 5, date: 10, peerId: new Api.PeerChannel({ channelId: bigInt(1) }), message: 'hi' });
     client.sendMessage.mockResolvedValueOnce(sent);
@@ -113,5 +156,302 @@ describe('teleproto bot client', () => {
       expect(params.file.name).toBe(`${kind}.bin`);
       expect(params.forceDocument).toBe(false);
     }
+  });
+
+  it('sends pack stickers via GetStickerSet, caches the pack, and refreshes once on FILE_REFERENCE_EXPIRED', async () => {
+    const b = bot();
+    const downloadMedia = vi.fn(async () => Buffer.from('should-not-download'));
+    const attachment = {
+      type: 'sticker' as const,
+      documentId: '701',
+      stickerSetName: 'Cute Cats',
+      stickerSetShortName: 'CuteCatsPack',
+      mimeType: 'image/webp',
+    };
+
+    client.getStickerSet
+      .mockResolvedValueOnce(makeStickerSet('CuteCatsPack', [makeDocument('701', '1001', 'ref-v1')]))
+      .mockResolvedValueOnce(makeStickerSet('CuteCatsPack', [makeDocument('701', '1001', 'ref-v2')]));
+
+    client.sendFile
+      .mockResolvedValueOnce(makeSentMediaMessage(21))
+      .mockResolvedValueOnce(makeSentMediaMessage(22))
+      .mockRejectedValueOnce(new FileReferenceExpiredError({ request: new Api.messages.SendMedia({ peer: new Api.InputPeerEmpty(), media: new Api.InputMediaEmpty(), message: '' }) }))
+      .mockResolvedValueOnce(makeSentMediaMessage(23));
+
+    await expect(b.sendSticker('-1001', { attachment, downloadMedia }, { replyToMessageId: 9 }))
+      .resolves.toEqual({ messageId: 21, date: 121, text: '' });
+    expect(client.getStickerSet).toHaveBeenCalledTimes(1);
+    expect(client.getStickerSet).toHaveBeenLastCalledWith(
+      expect.objectContaining({ className: 'InputStickerSetShortName', shortName: 'CuteCatsPack' }),
+    );
+    const [, firstParams] = client.sendFile.mock.calls[0]! as [unknown, { file: Api.InputMediaDocument; replyTo?: number }];
+    expect(firstParams.file).toBeInstanceOf(Api.InputMediaDocument);
+    expect(firstParams.file.id).toBeInstanceOf(Api.InputDocument);
+    const firstDoc = firstParams.file.id as Api.InputDocument;
+    expect(String(firstDoc.id)).toBe('701');
+    expect(firstDoc.fileReference).toEqual(Buffer.from('ref-v1'));
+    expect(firstParams.replyTo).toBe(9);
+
+    await expect(b.sendSticker('-1001', { attachment, downloadMedia }))
+      .resolves.toEqual({ messageId: 22, date: 122, text: '' });
+    expect(client.getStickerSet).toHaveBeenCalledTimes(1);
+
+    await expect(b.sendSticker('-1001', { attachment, downloadMedia }))
+      .resolves.toEqual({ messageId: 23, date: 123, text: '' });
+    expect(client.getStickerSet).toHaveBeenCalledTimes(2);
+    const [, retriedParams] = client.sendFile.mock.calls[3]! as [unknown, { file: Api.InputMediaDocument }];
+    expect((retriedParams.file.id as Api.InputDocument).fileReference).toEqual(Buffer.from('ref-v2'));
+    expect(downloadMedia).not.toHaveBeenCalled();
+  });
+
+  it('falls back to download + re-upload when pack lookup fails with StickersetInvalidError or misses documentId', async () => {
+    const b = bot();
+    const downloadMedia = vi.fn(async () => Buffer.from('webp-bytes'));
+    const deletedPackAttachment = {
+      type: 'sticker' as const,
+      documentId: '702',
+      stickerSetShortName: 'DeletedPack',
+      mimeType: 'image/webp',
+      width: 512,
+      height: 512,
+      emoji: '🐱',
+    };
+
+    client.getStickerSet.mockRejectedValueOnce(new StickersetInvalidError({
+      request: new Api.messages.GetStickerSet({ stickerset: new Api.InputStickerSetShortName({ shortName: 'DeletedPack' }), hash: 0 }),
+    }));
+    client.sendFile.mockResolvedValueOnce(makeSentMediaMessage(30, makeDocument('9001', '5001', 'bot-ref-1')));
+
+    await expect(b.sendSticker('-1001', { attachment: deletedPackAttachment, downloadMedia }))
+      .resolves.toEqual({ messageId: 30, date: 130, text: '' });
+    expect(downloadMedia).toHaveBeenCalledTimes(1);
+    const [, uploadParams] = client.sendFile.mock.calls[0]! as [unknown, { file: Buffer & { name: string }; attributes: Api.TypeDocumentAttribute[] }];
+    expect(uploadParams.file.name).toBe('sticker.webp');
+    expect(uploadParams.attributes).toEqual([
+      expect.objectContaining({ className: 'DocumentAttributeSticker', alt: '🐱' }),
+      expect.objectContaining({ className: 'DocumentAttributeImageSize', w: 512, h: 512 }),
+    ]);
+
+    const missingDocAttachment = {
+      type: 'sticker' as const,
+      documentId: '703',
+      stickerSetShortName: 'OtherPack',
+      mimeType: 'video/webm',
+      width: 512,
+      height: 512,
+      duration: 2,
+      emoji: '🔥',
+    };
+    client.getStickerSet.mockResolvedValueOnce(makeStickerSet('OtherPack', [makeDocument('999', '1', 'ref')]));
+    client.sendFile.mockResolvedValueOnce(makeSentMediaMessage(31, makeDocument('9002', '5002', 'bot-ref-2', 'video/webm')));
+
+    await expect(b.sendSticker('-1001', { attachment: missingDocAttachment, downloadMedia }))
+      .resolves.toEqual({ messageId: 31, date: 131, text: '' });
+    expect(downloadMedia).toHaveBeenCalledTimes(2);
+    const [, webmParams] = client.sendFile.mock.calls[1]! as [unknown, { file: Buffer & { name: string }; attributes: Api.TypeDocumentAttribute[] }];
+    expect(webmParams.file.name).toBe('sticker.webm');
+    expect(webmParams.attributes).toEqual([
+      expect.objectContaining({ className: 'DocumentAttributeSticker', alt: '🔥' }),
+      expect.objectContaining({ className: 'DocumentAttributeVideo', w: 512, h: 512, duration: 2 }),
+    ]);
+  });
+
+  it('downloads animations and packless TGS stickers, caches bot InputDocument, reuses it, and evicts on FILE_REFERENCE_EXPIRED', async () => {
+    const b = bot();
+    const downloadAnim = vi.fn(async () => Buffer.from('mp4-bytes'));
+    const animationAttachment = {
+      type: 'animation' as const,
+      documentId: '801',
+      mimeType: 'video/mp4',
+      fileName: 'dance.mp4',
+      width: 320,
+      height: 240,
+      duration: 4,
+    };
+
+    client.sendFile
+      .mockResolvedValueOnce(makeSentMediaMessage(40, makeDocument('9501', '6001', 'anim-ref-1', 'video/mp4')))
+      .mockResolvedValueOnce(makeSentMediaMessage(41, makeDocument('9501', '6001', 'anim-ref-1', 'video/mp4')))
+      .mockRejectedValueOnce(new FileReferenceExpiredError({ request: new Api.messages.SendMedia({ peer: new Api.InputPeerEmpty(), media: new Api.InputMediaEmpty(), message: '' }) }))
+      .mockResolvedValueOnce(makeSentMediaMessage(42, makeDocument('9502', '6002', 'anim-ref-2', 'video/mp4')));
+
+    await expect(b.sendSticker('-1001', { attachment: animationAttachment, downloadMedia: downloadAnim }, { replyToMessageId: 5 }))
+      .resolves.toEqual({ messageId: 40, date: 140, text: '' });
+    expect(downloadAnim).toHaveBeenCalledTimes(1);
+    const [, firstAnimParams] = client.sendFile.mock.calls[0]! as [unknown, { file: Buffer & { name: string }; attributes: Api.TypeDocumentAttribute[]; replyTo?: number }];
+    expect(firstAnimParams.file.name).toBe('dance.mp4');
+    expect(firstAnimParams.replyTo).toBe(5);
+    expect(firstAnimParams.attributes).toEqual([
+      expect.any(Api.DocumentAttributeAnimated),
+      expect.objectContaining({ className: 'DocumentAttributeVideo', w: 320, h: 240, duration: 4, supportsStreaming: true }),
+    ]);
+
+    await expect(b.sendSticker('-1001', { attachment: animationAttachment, downloadMedia: downloadAnim }))
+      .resolves.toEqual({ messageId: 41, date: 141, text: '' });
+    expect(downloadAnim).toHaveBeenCalledTimes(1);
+    const [, cachedAnimParams] = client.sendFile.mock.calls[1]! as [unknown, { file: Api.InputMediaDocument }];
+    expect(cachedAnimParams.file).toBeInstanceOf(Api.InputMediaDocument);
+    expect(cachedAnimParams.file.id).toBeInstanceOf(Api.InputDocument);
+    expect(String((cachedAnimParams.file.id as Api.InputDocument).id)).toBe('9501');
+
+    await expect(b.sendSticker('-1001', { attachment: animationAttachment, downloadMedia: downloadAnim }))
+      .resolves.toEqual({ messageId: 42, date: 142, text: '' });
+    expect(downloadAnim).toHaveBeenCalledTimes(2);
+
+    const uploadedHandle = new Api.InputFile({ id: bigInt(1), parts: 1, name: 'sticker.tgs', md5Checksum: '' });
+    client.uploadFile.mockResolvedValueOnce(uploadedHandle);
+    client.sendFile.mockResolvedValueOnce(makeSentMediaMessage(43, makeDocument('9601', '6101', 'tgs-ref-1', 'application/x-tgsticker')));
+    const downloadTgs = vi.fn(async () => Buffer.from('tgs-bytes'));
+
+    await expect(b.sendSticker('-1001', {
+      attachment: {
+        type: 'sticker',
+        documentId: '802',
+        mimeType: 'application/x-tgsticker',
+        width: 512,
+        height: 512,
+        emoji: '🎉',
+      },
+      downloadMedia: downloadTgs,
+    })).resolves.toEqual({ messageId: 43, date: 143, text: '' });
+    expect(client.uploadFile).toHaveBeenCalledTimes(1);
+    const [, tgsParams] = client.sendFile.mock.calls[4]! as [unknown, { file: Api.InputMediaUploadedDocument }];
+    expect(tgsParams.file).toBeInstanceOf(Api.InputMediaUploadedDocument);
+    expect(tgsParams.file.mimeType).toBe('application/x-tgsticker');
+    expect(tgsParams.file.attributes).toEqual([
+      expect.objectContaining({ className: 'DocumentAttributeFilename', fileName: 'sticker.tgs' }),
+      expect.objectContaining({ className: 'DocumentAttributeSticker', alt: '🎉' }),
+      expect.objectContaining({ className: 'DocumentAttributeImageSize', w: 512, h: 512 }),
+    ]);
+
+    await expect(b.sendSticker('-1001', {
+      attachment: { type: 'animation', mimeType: 'image/gif' },
+      downloadMedia: async () => undefined,
+    })).rejects.toThrow();
+  });
+
+  it('refreshes a stale cached sticker pack once when documentId is missing and evicts LRU packs past capacity', async () => {
+    const b = bot();
+    const downloadMedia = vi.fn(async () => Buffer.from('should-not-download'));
+    const packDoc = (documentId: string, shortName = 'CuteCatsPack') => ({
+      type: 'sticker' as const,
+      documentId,
+      stickerSetShortName: shortName,
+      mimeType: 'image/webp',
+    });
+
+    client.getStickerSet
+      .mockResolvedValueOnce(makeStickerSet('CuteCatsPack', [makeDocument('701', '1001', 'ref-1')]))
+      .mockResolvedValueOnce(makeStickerSet('CuteCatsPack', [
+        makeDocument('701', '1001', 'ref-1'),
+        makeDocument('702', '1002', 'ref-2'),
+      ]));
+    client.sendFile
+      .mockResolvedValueOnce(makeSentMediaMessage(50))
+      .mockResolvedValueOnce(makeSentMediaMessage(51))
+      .mockResolvedValueOnce(makeSentMediaMessage(52));
+
+    await b.sendSticker('-1001', { attachment: packDoc('701'), downloadMedia });
+    await b.sendSticker('-1001', { attachment: packDoc('702'), downloadMedia });
+    await b.sendSticker('-1001', { attachment: packDoc('702'), downloadMedia });
+
+    expect(client.getStickerSet).toHaveBeenCalledTimes(2);
+    expect(downloadMedia).not.toHaveBeenCalled();
+    const [, refreshedParams] = client.sendFile.mock.calls[1]! as [unknown, { file: Api.InputMediaDocument }];
+    expect(String((refreshedParams.file.id as Api.InputDocument).id)).toBe('702');
+
+    // Fill 128 distinct packs on a fresh bot, touch pack-0 so pack-1 is LRU, then add pack-128.
+    const boundedBot = bot();
+    client.getStickerSet.mockReset();
+    client.sendFile.mockReset();
+    client.getStickerSet.mockImplementation(async (input: Api.InputStickerSetShortName) =>
+      makeStickerSet(input.shortName, [makeDocument(input.shortName.replace('pack-', ''), '10', 'ref')]));
+    client.sendFile.mockImplementation(async () => makeSentMediaMessage(60));
+
+    for (let i = 0; i < 128; i++)
+      await boundedBot.sendSticker('-1001', { attachment: packDoc(String(i), `pack-${i}`), downloadMedia });
+    expect(client.getStickerSet).toHaveBeenCalledTimes(128);
+
+    // Promote pack-0 to MRU, then insert pack-128 to evict pack-1.
+    await boundedBot.sendSticker('-1001', { attachment: packDoc('0', 'pack-0'), downloadMedia });
+    expect(client.getStickerSet).toHaveBeenCalledTimes(128);
+
+    await boundedBot.sendSticker('-1001', { attachment: packDoc('128', 'pack-128'), downloadMedia });
+    expect(client.getStickerSet).toHaveBeenCalledTimes(129);
+
+    // pack-0 remains cached; pack-1 was evicted and requires a refetch.
+    await boundedBot.sendSticker('-1001', { attachment: packDoc('0', 'pack-0'), downloadMedia });
+    expect(client.getStickerSet).toHaveBeenCalledTimes(129);
+
+    await boundedBot.sendSticker('-1001', { attachment: packDoc('1', 'pack-1'), downloadMedia });
+    expect(client.getStickerSet).toHaveBeenCalledTimes(130);
+  });
+
+  it('resolves animation filename from mimeType and forwards HTML captions only for animations', async () => {
+    const b = bot();
+    const downloadMedia = vi.fn(async () => Buffer.from('media-bytes'));
+
+    client.sendFile
+      .mockResolvedValueOnce(makeSentMediaMessage(70, makeDocument('9701', '7001', 'anim-ref', 'video/mp4'), 'cool'))
+      .mockResolvedValueOnce(makeSentMediaMessage(71, makeDocument('9701', '7001', 'anim-ref', 'video/mp4'), 'again'))
+      .mockResolvedValueOnce(makeSentMediaMessage(72))
+      .mockResolvedValueOnce(makeSentMediaMessage(73))
+      .mockResolvedValueOnce(makeSentMediaMessage(74));
+
+    const mismatchedMp4 = {
+      type: 'animation' as const,
+      documentId: '810',
+      mimeType: 'video/mp4',
+      fileName: 'clip.gif',
+    };
+    await expect(b.sendSticker('-1001', { attachment: mismatchedMp4, downloadMedia }, {
+      replyToMessageId: 5,
+      caption: '**cool**',
+    })).resolves.toEqual({ messageId: 70, date: 170, text: 'cool' });
+    const [, mp4Params] = client.sendFile.mock.calls[0]! as [unknown, {
+      file: Buffer & { name: string };
+      caption?: string;
+      parseMode?: string;
+      replyTo?: number;
+    }];
+    expect(mp4Params.file.name).toBe('animation.mp4');
+    expect(mp4Params.caption).toBe('<b>cool</b>');
+    expect(mp4Params.parseMode).toBe('html');
+    expect(mp4Params.replyTo).toBe(5);
+
+    // Reusing the cached bot document must also forward the rendered caption.
+    await expect(b.sendSticker('-1001', { attachment: mismatchedMp4, downloadMedia }, {
+      caption: '*again*',
+    })).resolves.toEqual({ messageId: 71, date: 171, text: 'again' });
+    expect(downloadMedia).toHaveBeenCalledTimes(1);
+    const [, cachedParams] = client.sendFile.mock.calls[1]! as [unknown, {
+      file: Api.InputMediaDocument;
+      caption?: string;
+      parseMode?: string;
+    }];
+    expect(cachedParams.file).toBeInstanceOf(Api.InputMediaDocument);
+    expect(cachedParams.caption).toBe('<i>again</i>');
+    expect(cachedParams.parseMode).toBe('html');
+
+    await b.sendSticker('-1001', {
+      attachment: { type: 'animation', mimeType: 'image/gif', fileName: 'clip.mp4' },
+      downloadMedia,
+    });
+    expect((client.sendFile.mock.calls[2]![1] as { file: { name: string } }).file.name).toBe('animation.gif');
+
+    await b.sendSticker('-1001', {
+      attachment: { type: 'animation', mimeType: 'image/gif', fileName: 'loop.gif' },
+      downloadMedia,
+    });
+    expect((client.sendFile.mock.calls[3]![1] as { file: { name: string } }).file.name).toBe('loop.gif');
+
+    await b.sendSticker('-1001', {
+      attachment: { type: 'sticker', mimeType: 'image/webp' },
+      downloadMedia,
+    }, { caption: 'ignored' });
+    const [, stickerParams] = client.sendFile.mock.calls[4]! as [unknown, Record<string, unknown>];
+    expect(stickerParams).not.toHaveProperty('caption');
+    expect(stickerParams).not.toHaveProperty('parseMode');
   });
 });

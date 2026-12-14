@@ -13,6 +13,13 @@ export interface SendMessageAttachment {
   fileName?: string;
 }
 
+export type StickerOrAnimationAttachment = ChatAttachment & { type: 'sticker' | 'animation' };
+
+export interface SendStickerTarget {
+  sourceMessageId: string;
+  attachment: StickerOrAnimationAttachment;
+}
+
 export type ModerationRejection =
   | 'disabled_chat'
   | 'unknown_message'
@@ -60,6 +67,12 @@ export interface ChatPlatform {
     text: string,
     replyToMessageId?: string,
     attachments?: SendMessageAttachment[],
+  ) => Promise<{ messageId: string; date: number }>;
+  sendSticker: (
+    chatId: string,
+    sticker: SendStickerTarget,
+    replyToMessageId?: string,
+    caption?: string,
   ) => Promise<{ messageId: string; date: number }>;
   setMessageReaction: (chatId: string, messageId: string, emoji: string | undefined) => Promise<void>;
   sendTypingAction: (chatId: string) => Promise<void>;

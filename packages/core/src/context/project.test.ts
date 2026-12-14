@@ -803,4 +803,50 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       '</agent-message>',
     ].join('\n'));
   });
+
+  it('exposes file-id, mime, and pack on animated stickers and fallback attachments without thumbnails', () => {
+    const events: StoredChatEvent[] = [
+      {
+        id: 1,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 1_000,
+          timestampSec: 1,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'message',
+            messageId: '11',
+            sender: alice,
+            content: [],
+            plainText: '',
+            attachments: [{ type: 'sticker', mimeType: 'image/webp', stickerSetName: 'NoThumbPack' }],
+          },
+        },
+      },
+      {
+        id: 2,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 2_000,
+          timestampSec: 2,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'message',
+            messageId: '12',
+            sender: alice,
+            content: [],
+            plainText: '',
+            attachments: [{ type: 'sticker', mimeType: 'application/x-tgsticker', animationHash: 'h-tgs', stickerSetName: 'DancePack' }],
+          },
+        },
+      },
+    ];
+
+    const built = buildContext(events, {
+      lookupDescription: key => (key === 'h-tgs' ? { altText: 'cat dancing' } : null),
+    });
+    const xml = segmentsToXml(built.segments);
+    expect(xml).toContain('<attachment type="sticker" mime="image/webp" pack="NoThumbPack" file-id="11:0"/>');
+    expect(xml).toContain('<sticker type="sticker" mime="application/x-tgsticker" pack="DancePack" file-id="12:0">cat dancing</sticker>');
+  });
 });

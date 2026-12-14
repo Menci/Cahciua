@@ -44,6 +44,7 @@ const createFixture = () => {
       readFileSizeLimit: 1024 * 1024,
     },
     sendMessage: vi.fn(async () => ({ messageId: '77' })),
+    sendSticker: vi.fn(async () => ({ messageId: '78' })),
     banSpammer: async () => ({ status: 'rejected' as const, reason: 'unknown_message' as const }),
     setMessageReaction: vi.fn(async () => {}),
     loadMessageAttachments: vi.fn(() => [{ type: 'photo' as const }]),
@@ -152,10 +153,6 @@ describe('createPrimaryTools', () => {
     const sendMessage = findTool(tools, 'send_message');
     const react = findTool(tools, 'react');
 
-    expect(sendMessage.parameters).toMatchObject({
-      properties: { still_working: { type: 'boolean' } },
-      required: ['text'],
-    });
     await expect(sendMessage.execute(
       { text: 'invalid reply', reply_to: '404' },
     )).resolves.toMatchObject({ requiresFollowUp: true });
@@ -189,6 +186,66 @@ describe('createPrimaryTools', () => {
       attachments: 1,
     });
     expect(logger.log).toHaveBeenCalledWith('send_message tool called');
+  });
+
+  it('wires sticker_file_id sends through sendSticker with attachment lookup and animation captions', async () => {
+    const { deps, logger } = createFixture();
+    const stickerAtt = {
+      type: 'sticker' as const,
+      documentId: '701',
+      stickerSetName: 'Cats',
+      stickerSetShortName: 'CatsPack',
+    };
+    const animAtt = {
+      type: 'animation' as const,
+      documentId: '801',
+      mimeType: 'video/mp4',
+    };
+    vi.mocked(deps.loadMessageAttachments).mockImplementation(id => {
+      if (id === '123') return [stickerAtt];
+      if (id === '124') return [animAtt];
+      return undefined;
+    });
+    const sendMessage = findTool(createPrimaryTools(deps), 'send_message');
+
+    await expect(sendMessage.execute({
+      sticker_file_id: '123:0',
+      reply_to: '42',
+    })).resolves.toEqual({
+      content: JSON.stringify({ ok: true, message_id: '78' }),
+      requiresFollowUp: false,
+    });
+
+    expect(deps.sendSticker).toHaveBeenLastCalledWith({
+      sourceMessageId: '123',
+      attachment: stickerAtt,
+    }, '42', undefined);
+    expect(logger.withFields).toHaveBeenLastCalledWith({
+      chatId: 'chat-1',
+      sourceMessageId: '123',
+      attachmentType: 'sticker',
+      replyTo: '42',
+    });
+
+    await expect(sendMessage.execute({
+      sticker_file_id: '124:0',
+      text: 'neat gif',
+    })).resolves.toEqual({
+      content: JSON.stringify({ ok: true, message_id: '78' }),
+      requiresFollowUp: false,
+    });
+
+    expect(deps.sendSticker).toHaveBeenLastCalledWith({
+      sourceMessageId: '124',
+      attachment: animAtt,
+    }, undefined, 'neat gif');
+    expect(logger.withFields).toHaveBeenLastCalledWith({
+      chatId: 'chat-1',
+      sourceMessageId: '124',
+      attachmentType: 'animation',
+      caption: 'neat gif',
+      replyTo: undefined,
+    });
   });
 
   it('wires bash and manage_task operations to chat-bound backgroundTask deps', async () => {

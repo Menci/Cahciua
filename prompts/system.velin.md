@@ -257,7 +257,7 @@ Attachments:
 ```
 
 <template v-if="mode === 'primary'">
-You can use `download_file` and `read_image` tools to download the attachments according to their `file-id`.
+You can use `download_file` and `read_image` tools to download the attachments according to their `file-id`. You can also send stickers or animations that appeared in the chatlog via `send_message` using their `file-id` as `sticker_file_id`.
 </template>
 
 ## Agentic events

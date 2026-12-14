@@ -254,4 +254,118 @@ describe('teleproto message adaptation', () => {
     expect(adaptedEmpty?.newChatPhoto).toBe(true);
     expect(adaptedEmpty?.newChatPhotoId).toBeUndefined();
   });
+
+  it('extracts documentId, dimensions, emoji, and sticker set refs for stickers and animations', () => {
+    const staticStickerMsg = new Api.Message({
+      id: 40,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      date: 400,
+      message: '',
+      media: new Api.MessageMediaDocument({
+        document: new Api.Document({
+          id: bigInt('777001'),
+          accessHash: bigInt(11),
+          fileReference: Buffer.alloc(0),
+          date: 400,
+          mimeType: 'image/webp',
+          size: bigInt(512),
+          dcId: 2,
+          attributes: [
+            new Api.DocumentAttributeSticker({
+              alt: '🐱',
+              stickerset: new Api.InputStickerSetID({ id: bigInt(42), accessHash: bigInt(99) }),
+            }),
+            new Api.DocumentAttributeImageSize({ w: 512, h: 512 }),
+            new Api.DocumentAttributeFilename({ fileName: 'sticker.webp' }),
+          ],
+        }),
+      }),
+    });
+
+    const videoStickerMsg = new Api.Message({
+      id: 41,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      date: 401,
+      message: '',
+      media: new Api.MessageMediaDocument({
+        document: new Api.Document({
+          id: bigInt('777002'),
+          accessHash: bigInt(12),
+          fileReference: Buffer.alloc(0),
+          date: 401,
+          mimeType: 'video/webm',
+          size: bigInt(1024),
+          dcId: 2,
+          attributes: [
+            new Api.DocumentAttributeSticker({
+              alt: '🔥',
+              stickerset: new Api.InputStickerSetShortName({ shortName: 'FirePack' }),
+            }),
+            new Api.DocumentAttributeVideo({ w: 512, h: 512, duration: 2.6 }),
+          ],
+        }),
+      }),
+    });
+
+    const animationMsg = new Api.Message({
+      id: 42,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      date: 402,
+      message: '',
+      media: new Api.MessageMediaDocument({
+        document: new Api.Document({
+          id: bigInt('888001'),
+          accessHash: bigInt(13),
+          fileReference: Buffer.alloc(0),
+          date: 402,
+          mimeType: 'video/mp4',
+          size: bigInt(2048),
+          dcId: 2,
+          attributes: [
+            new Api.DocumentAttributeAnimated(),
+            new Api.DocumentAttributeVideo({ w: 320, h: 240, duration: 3.4, supportsStreaming: true }),
+            new Api.DocumentAttributeFilename({ fileName: 'cat.mp4' }),
+          ],
+        }),
+      }),
+    });
+
+    expect(fromTeleprotoMessage(staticStickerMsg, 'userbot')?.attachments).toEqual([{
+      type: 'sticker',
+      documentId: '777001',
+      width: 512,
+      height: 512,
+      emoji: '🐱',
+      isAnimatedSticker: false,
+      isVideoSticker: false,
+      stickerSetId: '42',
+      stickerSetAccessHash: '99',
+      fileName: 'sticker.webp',
+      mimeType: 'image/webp',
+    }]);
+
+    expect(fromTeleprotoMessage(videoStickerMsg, 'userbot')?.attachments).toEqual([{
+      type: 'sticker',
+      documentId: '777002',
+      width: 512,
+      height: 512,
+      duration: 3,
+      emoji: '🔥',
+      isAnimatedSticker: false,
+      isVideoSticker: true,
+      stickerSetShortName: 'FirePack',
+      fileName: undefined,
+      mimeType: 'video/webm',
+    }]);
+
+    expect(fromTeleprotoMessage(animationMsg, 'userbot')?.attachments).toEqual([{
+      type: 'animation',
+      documentId: '888001',
+      width: 320,
+      height: 240,
+      duration: 3,
+      fileName: 'cat.mp4',
+      mimeType: 'video/mp4',
+    }]);
+  });
 });

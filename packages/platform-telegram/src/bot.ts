@@ -1,7 +1,9 @@
-import type { CustomEmojiMedia, SendMessageAttachment } from '@cahciua/contracts';
+import type { CustomEmojiMedia, SendMessageAttachment, StickerOrAnimationAttachment } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import bigInt from 'big-integer';
 import { Api, Rich, TelegramClient } from 'teleproto';
+import { CustomFile } from 'teleproto/client/uploads';
+import { FileReferenceExpiredError, StickersetInvalidError } from 'teleproto/errors';
 import { HTMLParser } from 'teleproto/extensions/html';
 import { StoreSession, StringSession } from 'teleproto/sessions';
 
@@ -38,6 +40,10 @@ export interface MediaSendOptions extends SendOptions {
   caption?: string;
 }
 
+export interface StickerSendOptions extends SendOptions {
+  caption?: string;
+}
+
 export interface MediaGroupItem {
   type: 'photo' | 'video' | 'audio' | 'document';
   buffer: Buffer;
@@ -50,11 +56,17 @@ export interface BotAttachment {
   buffer: Buffer;
 }
 
+export interface BotSticker {
+  attachment: StickerOrAnimationAttachment;
+  downloadMedia: () => Promise<Buffer | undefined>;
+}
+
 export interface BotClient {
   start(): Promise<void>;
   stop(): Promise<void>;
   sendMessage(chatId: string, text: string, options?: SendOptions): Promise<SentMessage>;
   sendAttachment(chatId: string, attachment: BotAttachment, options?: MediaSendOptions): Promise<SentMessage>;
+  sendSticker(chatId: string, sticker: BotSticker, options?: StickerSendOptions): Promise<SentMessage>;
   sendMediaGroup(chatId: string, media: MediaGroupItem[], options?: SendOptions): Promise<SentMessage[]>;
   sendTypingAction(chatId: string): Promise<void>;
   setMessageReaction(chatId: string, messageId: number, emoji: string | undefined): Promise<void>;
@@ -65,6 +77,25 @@ export interface BotClient {
 }
 
 const IMAGE_EXTENSIONS = /\.(png|jpe?g)$/i;
+const MAX_CACHED_STICKER_SETS = 128;
+const MAX_CACHED_BOT_DOCUMENTS = 512;
+
+const getLru = <V>(cache: Map<string, V>, key: string): V | undefined => {
+  const value = cache.get(key);
+  if (value === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
+};
+
+const setLru = <V>(cache: Map<string, V>, key: string, value: V, maxSize: number): void => {
+  cache.delete(key);
+  if (cache.size >= maxSize) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+};
 
 /**
  * teleproto decides photo-vs-document purely from the file name extension and
@@ -73,6 +104,67 @@ const IMAGE_EXTENSIONS = /\.(png|jpe?g)$/i;
  */
 const photoFileName = (fileName: string | undefined): string =>
   fileName && IMAGE_EXTENSIONS.test(fileName) ? fileName : 'photo.jpg';
+
+const animationFileName = (attachment: StickerOrAnimationAttachment): string => {
+  const expectedExtension = attachment.mimeType === 'image/gif' ? /\.gif$/i : /\.mp4$/i;
+  if (attachment.fileName && expectedExtension.test(attachment.fileName))
+    return attachment.fileName;
+  return attachment.mimeType === 'image/gif' ? 'animation.gif' : 'animation.mp4';
+};
+
+const stickerFileName = (mimeType: string | undefined): string => {
+  if (mimeType === 'application/x-tgsticker') return 'sticker.tgs';
+  if (mimeType === 'video/webm') return 'sticker.webm';
+  return 'sticker.webp';
+};
+
+const toInputDocument = (doc: Api.Document): Api.InputDocument => new Api.InputDocument({
+  id: doc.id,
+  accessHash: doc.accessHash,
+  fileReference: doc.fileReference,
+});
+
+const extractSentDocument = (sent: Api.Message): Api.Document | undefined =>
+  sent.media instanceof Api.MessageMediaDocument && sent.media.document instanceof Api.Document
+    ? sent.media.document
+    : undefined;
+
+const buildReuploadAttributes = (attachment: StickerOrAnimationAttachment): Api.TypeDocumentAttribute[] => {
+  if (attachment.type === 'animation') {
+    const attrs: Api.TypeDocumentAttribute[] = [new Api.DocumentAttributeAnimated()];
+    if (attachment.width != null && attachment.height != null) {
+      attrs.push(new Api.DocumentAttributeVideo({
+        w: attachment.width,
+        h: attachment.height,
+        duration: attachment.duration ?? 0,
+        supportsStreaming: true,
+      }));
+    }
+    return attrs;
+  }
+
+  const attrs: Api.TypeDocumentAttribute[] = [
+    new Api.DocumentAttributeSticker({
+      alt: attachment.emoji ?? '',
+      stickerset: new Api.InputStickerSetEmpty(),
+    }),
+  ];
+  if (attachment.width != null && attachment.height != null) {
+    if (attachment.mimeType === 'video/webm') {
+      attrs.push(new Api.DocumentAttributeVideo({
+        w: attachment.width,
+        h: attachment.height,
+        duration: attachment.duration ?? 0,
+      }));
+    } else {
+      attrs.push(new Api.DocumentAttributeImageSize({
+        w: attachment.width,
+        h: attachment.height,
+      }));
+    }
+  }
+  return attrs;
+};
 
 const namedBuffer = (buffer: Buffer, fileName: string): Buffer => {
   Object.defineProperty(buffer, 'name', { value: fileName, enumerable: true });
@@ -145,6 +237,8 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     baseLogger: createTeleprotoLogger(log),
   });
   const resolveChatPeer = createChatPeerResolver(client);
+  const stickerSetCache = new Map<string, Map<string, Api.InputDocument>>();
+  const botDocumentCache = new Map<string, Api.InputDocument>();
   const userId = options.token.split(':')[0]!;
   let info: BotInfo | undefined;
 
@@ -202,6 +296,129 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     return toSent(sent);
   };
 
+  const fetchStickerSetDocs = async (shortName: string): Promise<Map<string, Api.InputDocument> | undefined> => {
+    let set: Api.messages.TypeStickerSet;
+    try {
+      set = await client.getStickerSet(new Api.InputStickerSetShortName({ shortName }));
+    } catch (error) {
+      if (error instanceof StickersetInvalidError) {
+        stickerSetCache.delete(shortName);
+        return undefined;
+      }
+      throw error;
+    }
+    if (!(set instanceof Api.messages.StickerSet)) {
+      stickerSetCache.delete(shortName);
+      return undefined;
+    }
+    const docs = new Map<string, Api.InputDocument>();
+    for (const doc of set.documents) {
+      if (doc instanceof Api.Document)
+        docs.set(String(doc.id), toInputDocument(doc));
+    }
+    setLru(stickerSetCache, shortName, docs, MAX_CACHED_STICKER_SETS);
+    return docs;
+  };
+
+  const cacheBotDocument = (sourceDocId: string | undefined, sent: Api.Message): void => {
+    const sentDoc = extractSentDocument(sent);
+    if (!sentDoc) return;
+    const inputDoc = toInputDocument(sentDoc);
+    if (sourceDocId) setLru(botDocumentCache, sourceDocId, inputDoc, MAX_CACHED_BOT_DOCUMENTS);
+    setLru(botDocumentCache, String(sentDoc.id), inputDoc, MAX_CACHED_BOT_DOCUMENTS);
+  };
+
+  const sendSticker = async (
+    chatId: string,
+    sticker: BotSticker,
+    opts?: StickerSendOptions,
+  ): Promise<SentMessage> => {
+    const { attachment } = sticker;
+    const peer = await resolveChatPeer(chatId);
+    const captionParams = attachment.type === 'animation' && opts?.caption
+      ? { caption: renderOptionalCaption(opts.caption), parseMode: 'html' as const }
+      : {};
+    const sendInputDocument = (id: Api.InputDocument) => client.sendFile(peer, {
+      file: new Api.InputMediaDocument({ id }),
+      ...captionParams,
+      replyTo: opts?.replyToMessageId,
+    });
+
+    if (attachment.type === 'sticker' && attachment.stickerSetShortName && attachment.documentId) {
+      const shortName = attachment.stickerSetShortName;
+      const docId = attachment.documentId;
+      const cached = getLru(stickerSetCache, shortName);
+      let fromCache = cached !== undefined;
+      let inputDoc = cached?.get(docId);
+
+      if (!inputDoc) {
+        fromCache = false;
+        inputDoc = (await fetchStickerSetDocs(shortName))?.get(docId);
+      }
+
+      if (inputDoc) {
+        try {
+          return toSent(await sendInputDocument(inputDoc));
+        } catch (error) {
+          if (!(error instanceof FileReferenceExpiredError) || !fromCache) throw error;
+          stickerSetCache.delete(shortName);
+          const refreshed = (await fetchStickerSetDocs(shortName))?.get(docId);
+          if (refreshed) return toSent(await sendInputDocument(refreshed));
+        }
+      }
+    }
+
+    const docId = attachment.documentId;
+    if (docId) {
+      const cached = getLru(botDocumentCache, docId);
+      if (cached) {
+        try {
+          const sent = await sendInputDocument(cached);
+          cacheBotDocument(docId, sent);
+          return toSent(sent);
+        } catch (error) {
+          if (!(error instanceof FileReferenceExpiredError)) throw error;
+          botDocumentCache.delete(docId);
+        }
+      }
+    }
+
+    const buffer = await sticker.downloadMedia();
+    if (!buffer)
+      throw new Error(`Failed to download ${attachment.type} media from source message`);
+
+    const fileName = attachment.type === 'animation'
+      ? animationFileName(attachment)
+      : stickerFileName(attachment.mimeType);
+    const attributes = buildReuploadAttributes(attachment);
+
+    // teleproto infers MIME types from filename via `mime`, which does not know `.tgs`
+    // and would fall back to `application/octet-stream`, breaking animated stickers.
+    let sent: Api.Message;
+    if (attachment.type === 'sticker' && attachment.mimeType === 'application/x-tgsticker') {
+      const uploaded = await client.uploadFile({
+        file: new CustomFile(fileName, buffer.length, '', buffer),
+        workers: 1,
+      });
+      const media = new Api.InputMediaUploadedDocument({
+        file: uploaded,
+        mimeType: 'application/x-tgsticker',
+        attributes: [new Api.DocumentAttributeFilename({ fileName }), ...attributes],
+      });
+      sent = await client.sendFile(peer, { file: media, replyTo: opts?.replyToMessageId });
+    } else {
+      sent = await client.sendFile(peer, {
+        file: namedBuffer(buffer, fileName),
+        attributes,
+        ...captionParams,
+        replyTo: opts?.replyToMessageId,
+      });
+    }
+
+    cacheBotDocument(docId, sent);
+    return toSent(sent);
+  };
+
   const sendMediaGroup = async (chatId: string, media: MediaGroupItem[], opts?: SendOptions): Promise<SentMessage[]> => {
     const sent = await client.sendFile(await resolveChatPeer(chatId), {
       file: media.map((item, index) => namedBuffer(
@@ -254,6 +471,7 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     stop,
     sendMessage,
     sendAttachment,
+    sendSticker,
     sendMediaGroup,
     sendTypingAction,
     setMessageReaction,

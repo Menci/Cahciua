@@ -150,20 +150,142 @@ describe('createReadImageTool', () => {
 
 describe('createSendMessageTool', () => {
   it('uses still_working as the follow-up contract and normalizes attachment file_name', async () => {
-    const send = vi.fn(async () => ({ messageId: '42' }));
-    const tool = createSendMessageTool(send, () => true);
+    const sendMessage = vi.fn(async () => ({ messageId: '42' }));
+    const tool = createSendMessageTool({
+      sendMessage,
+      sendSticker: async () => ({ messageId: '43' }),
+      messageExists: () => true,
+      loadMessageAttachments: () => undefined,
+    });
     const properties = tool.parameters.properties as Record<string, unknown>;
 
     expect(properties).toHaveProperty('still_working');
+    expect(properties).toHaveProperty('sticker_file_id');
     expect(properties).not.toHaveProperty('await_response');
+    expect(tool.parameters.required).toEqual([]);
+
     await expect(tool.execute({
       text: 'working',
       still_working: true,
       attachments: [{ type: 'document', path: 'out.txt', file_name: 'report.txt' }],
     })).resolves.toMatchObject({ requiresFollowUp: true });
-    expect(send).toHaveBeenCalledWith('working', undefined, [{ type: 'document', path: 'out.txt', fileName: 'report.txt' }]);
+    expect(sendMessage).toHaveBeenCalledWith('working', undefined, [{ type: 'document', path: 'out.txt', fileName: 'report.txt' }]);
+
+    await expect(tool.execute({
+      attachments: [{ type: 'photo', path: 'pic.png' }],
+    })).resolves.toMatchObject({ requiresFollowUp: false });
+    expect(sendMessage).toHaveBeenCalledWith('', undefined, [{ type: 'photo', path: 'pic.png' }]);
+
     await expect(tool.execute({ text: 'done' }))
       .resolves.toMatchObject({ requiresFollowUp: false });
+  });
+
+  it('sends in-context stickers and animations (with optional animation captions) via sticker_file_id and rejects invalid combinations or file IDs', async () => {
+    const stickerAtt = {
+      type: 'sticker' as const,
+      documentId: '701',
+      stickerSetName: 'Cute Cats',
+      stickerSetShortName: 'CuteCatsPack',
+      mimeType: 'image/webp',
+    };
+    const animAtt = {
+      type: 'animation' as const,
+      documentId: '801',
+      mimeType: 'video/mp4',
+    };
+    const photoAtt = {
+      type: 'photo' as const,
+      width: 640,
+      height: 480,
+    };
+    const sendMessage = vi.fn(async () => ({ messageId: '42' }));
+    const sendSticker = vi.fn(async () => ({ messageId: '88' }));
+    const loadMessageAttachments = vi.fn((id: string) => {
+      if (id === '100') return [stickerAtt];
+      if (id === '101') return [animAtt];
+      if (id === '102') return [photoAtt];
+      return undefined;
+    });
+    const tool = createSendMessageTool({
+      sendMessage,
+      sendSticker,
+      messageExists: id => id === '10',
+      loadMessageAttachments,
+    });
+
+    await expect(tool.execute({
+      sticker_file_id: '100:0',
+      reply_to: '10',
+      still_working: true,
+    })).resolves.toEqual({
+      content: JSON.stringify({ ok: true, message_id: '88' }),
+      requiresFollowUp: true,
+    });
+    expect(sendSticker).toHaveBeenLastCalledWith({
+      sourceMessageId: '100',
+      attachment: stickerAtt,
+    }, '10', undefined);
+
+    await expect(tool.execute({
+      text: '',
+      sticker_file_id: '101:0',
+    })).resolves.toEqual({
+      content: JSON.stringify({ ok: true, message_id: '88' }),
+      requiresFollowUp: false,
+    });
+    expect(sendSticker).toHaveBeenLastCalledWith({
+      sourceMessageId: '101',
+      attachment: animAtt,
+    }, undefined, undefined);
+
+    await expect(tool.execute({
+      text: '**look at this**',
+      sticker_file_id: '101:0',
+      reply_to: '10',
+    })).resolves.toEqual({
+      content: JSON.stringify({ ok: true, message_id: '88' }),
+      requiresFollowUp: false,
+    });
+    expect(sendSticker).toHaveBeenLastCalledWith({
+      sourceMessageId: '101',
+      attachment: animAtt,
+    }, '10', '**look at this**');
+
+    const stickerWithCaption = await tool.execute({ sticker_file_id: '100:0', text: 'caption not allowed' });
+    expect(stickerWithCaption.requiresFollowUp).toBe(true);
+    const stickerCaptionError = (JSON.parse(stickerWithCaption.content as string) as { error: string }).error;
+    expect(stickerCaptionError).toContain('stickers do not support captions');
+    expect(stickerCaptionError).not.toContain('Telegram');
+
+    loadMessageAttachments.mockClear();
+    for (const invalidFileId of [
+      '100:lp:0',
+      '100:00',
+      '100:01',
+      ' 100:0',
+      '100:0 ',
+      'user-avatar:1:2',
+      '100:999999999999999999999',
+      '   ',
+    ]) {
+      const res = await tool.execute({ sticker_file_id: invalidFileId });
+      expect(res.requiresFollowUp).toBe(true);
+      expect(JSON.parse(res.content as string)).toEqual({ error: expect.stringContaining('Invalid sticker_file_id') });
+    }
+    expect(loadMessageAttachments).not.toHaveBeenCalled();
+
+    for (const badInput of [
+      { sticker_file_id: '100:0', attachments: [{ type: 'photo', path: 'x.png' }] },
+      { sticker_file_id: '999:0' },
+      { sticker_file_id: '102:0' },
+      { text: '   ', attachments: [] },
+    ]) {
+      const res = await tool.execute(badInput);
+      expect(res.requiresFollowUp).toBe(true);
+      expect(JSON.parse(res.content as string)).toEqual({ error: expect.any(String) });
+    }
+    expect(sendSticker).toHaveBeenCalledTimes(3);
+    expect(sendMessage).not.toHaveBeenCalled();
   });
 });
 

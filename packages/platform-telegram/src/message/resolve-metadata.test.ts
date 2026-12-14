@@ -124,10 +124,13 @@ describe('ingress metadata resolution', () => {
     const second = await resolver.resolveMessageMetadata(secondInput);
 
     expect(first.attachments![0]!.stickerSetName).toBe(TITLE);
+    expect(first.attachments![0]!.stickerSetShortName).toBe('pack');
     expect(second.attachments![0]!.stickerSetName).toBe(TITLE);
+    expect(second.attachments![0]!.stickerSetShortName).toBe('pack');
     expect(rpc.getStickerSet).toHaveBeenCalledTimes(1);
 
     expect(firstInput.attachments![0]!.stickerSetName).toBeUndefined();
+    expect(firstInput.attachments![0]!.stickerSetShortName).toBeUndefined();
     expect(first.attachments).not.toBe(firstInput.attachments);
     expect(first.attachments![0]).not.toBe(firstInput.attachments![0]);
   });

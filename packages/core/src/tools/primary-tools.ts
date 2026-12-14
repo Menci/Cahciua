@@ -1,4 +1,10 @@
-import type { BanSpammerResult, ChatAttachment, ChatLinkPreview, SendMessageAttachment } from '@cahciua/contracts';
+import type {
+  BanSpammerResult,
+  ChatAttachment,
+  ChatLinkPreview,
+  SendMessageAttachment,
+  SendStickerTarget,
+} from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
 import { createAttachmentDownloader } from './attachment-downloader';
@@ -41,6 +47,11 @@ export interface PrimaryToolsDependencies extends InternalToolsDependencies {
     text: string,
     replyToMessageId?: string,
     attachments?: SendMessageAttachment[],
+  ) => Promise<{ messageId: string }>;
+  sendSticker: (
+    sticker: SendStickerTarget,
+    replyToMessageId?: string,
+    caption?: string,
   ) => Promise<{ messageId: string }>;
   banSpammer: (messageId: string) => Promise<BanSpammerResult>;
   setMessageReaction: (messageId: string, emoji: string | undefined) => Promise<void>;
@@ -89,16 +100,31 @@ export const createInternalTools = (deps: InternalToolsDependencies): CahciuaToo
 };
 
 export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[] => {
-  const sendMessageTool = createSendMessageTool(async (text, replyTo, attachments) => {
-    deps.log.withFields({
-      chatId: deps.chatId,
-      text: text.length > 100 ? `${text.slice(0, 100)}...` : text,
-      replyTo,
-      attachments: attachments?.length ?? 0,
-    }).log('send_message tool called');
-    const sent = await deps.sendMessage(text, replyTo, attachments);
-    return { messageId: sent.messageId };
-  }, deps.messageExists);
+  const sendMessageTool = createSendMessageTool({
+    sendMessage: async (text, replyTo, attachments) => {
+      deps.log.withFields({
+        chatId: deps.chatId,
+        text: text.length > 100 ? `${text.slice(0, 100)}...` : text,
+        replyTo,
+        attachments: attachments?.length ?? 0,
+      }).log('send_message tool called');
+      const sent = await deps.sendMessage(text, replyTo, attachments);
+      return { messageId: sent.messageId };
+    },
+    sendSticker: async (sticker, replyTo, caption) => {
+      deps.log.withFields({
+        chatId: deps.chatId,
+        sourceMessageId: sticker.sourceMessageId,
+        attachmentType: sticker.attachment.type,
+        ...(caption ? { caption: caption.length > 100 ? `${caption.slice(0, 100)}...` : caption } : {}),
+        replyTo,
+      }).log('send_message tool called');
+      const sent = await deps.sendSticker(sticker, replyTo, caption);
+      return { messageId: sent.messageId };
+    },
+    messageExists: deps.messageExists,
+    loadMessageAttachments: deps.loadMessageAttachments,
+  });
 
   return [
     sendMessageTool,

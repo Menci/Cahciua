@@ -32,6 +32,9 @@ export interface ChatAttachment {
   thumbnailWebp?: string;
   animationHash?: string;
   stickerSetName?: string;
+  stickerSetShortName?: string;
+  documentId?: string;
+  emoji?: string;
 }
 
 export interface ChatForwardInfo {

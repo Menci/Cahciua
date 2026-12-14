@@ -81,6 +81,8 @@ export type {
   PlatformArchiveUser,
   PlatformStore,
   SendMessageAttachment,
+  SendStickerTarget,
+  StickerOrAnimationAttachment,
 } from './platform';
 export type {
   ActiveSubagentInfo,

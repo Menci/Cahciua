@@ -177,23 +177,35 @@ const documentToAttachment = (media: Api.MessageMediaDocument): Attachment => {
     const sticker = documentAttribute(document, Api.DocumentAttributeSticker);
     const customEmoji = documentAttribute(document, Api.DocumentAttributeCustomEmoji);
     const video = documentAttribute(document, Api.DocumentAttributeVideo);
+    const size = video ?? documentAttribute(document, Api.DocumentAttributeImageSize);
     const stickerSet = sticker?.stickerset ?? customEmoji?.stickerset;
     return {
       type,
-      ...(video ? { width: video.w, height: video.h } : {}),
+      documentId: String(document.id),
+      ...(size ? { width: size.w, height: size.h } : {}),
+      ...(video ? { duration: Math.round(video.duration) } : {}),
       emoji: sticker?.alt ?? customEmoji?.alt,
       isAnimatedSticker: mimeType === 'application/x-tgsticker',
       isVideoSticker: mimeType === 'video/webm',
       ...(stickerSet instanceof Api.InputStickerSetID
         ? { stickerSetId: String(stickerSet.id), stickerSetAccessHash: String(stickerSet.accessHash) }
-        : {}),
+        : stickerSet instanceof Api.InputStickerSetShortName
+          ? { stickerSetShortName: stickerSet.shortName }
+          : {}),
       ...(customEmoji ? { customEmojiId: String(document.id) } : {}),
       ...base,
     };
   }
   case 'animation': {
     const video = documentAttribute(document, Api.DocumentAttributeVideo);
-    return { type, width: video?.w, height: video?.h, duration: Math.round(video?.duration ?? 0), ...base };
+    return {
+      type,
+      documentId: String(document.id),
+      width: video?.w,
+      height: video?.h,
+      duration: Math.round(video?.duration ?? 0),
+      ...base,
+    };
   }
   case 'audio': {
     const audio = documentAttribute(document, Api.DocumentAttributeAudio)!;

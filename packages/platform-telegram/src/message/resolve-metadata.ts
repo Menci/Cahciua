@@ -16,6 +16,13 @@ interface CustomEmojiEntry {
   readonly state: { waiters: number; settled: boolean };
 }
 
+interface ResolvedStickerSet {
+  readonly title: string;
+  readonly shortName?: string;
+}
+
+const UNKNOWN_STICKER_SET: ResolvedStickerSet = { title: 'unknown' };
+
 const raceWithAbort = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
   if (!signal) return promise;
   if (signal.aborted) {
@@ -46,37 +53,46 @@ const collectPendingCustomEmojiIds = (entities: MessageEntity[] | undefined): st
     .map(e => e.customEmojiId!);
 
 export const createMetadataResolver = (client: TelegramClient): MetadataResolver => {
-  const stickerSetCache = new Map<string, Promise<string>>();
+  const stickerSetCache = new Map<string, Promise<ResolvedStickerSet>>();
   const customEmojiSetCache = new Map<string, CustomEmojiEntry>();
 
   /**
-   * Pack titles are display metadata. A set Telegram reports as invalid can never
-   * become valid on retry, so it degrades to `'unknown'` instead of wedging the
-   * chat; every other failure (network, flood wait, auth) stays retriable.
+   * A sticker set Telegram reports as invalid can never become valid on retry,
+   * so it degrades to `UNKNOWN_STICKER_SET` to avoid wedging the chat; every
+   * other failure (network, flood wait, auth) stays retriable.
    */
-  const fetchStickerSetTitle = async (inputSet: Api.TypeInputStickerSet): Promise<string> => {
-    if (inputSet instanceof Api.InputStickerSetEmpty) return 'unknown';
+  const fetchStickerSetInfo = async (inputSet: Api.TypeInputStickerSet): Promise<ResolvedStickerSet> => {
+    if (inputSet instanceof Api.InputStickerSetEmpty) return UNKNOWN_STICKER_SET;
     try {
       const set = await client.getStickerSet(inputSet);
-      return set instanceof Api.messages.StickerSet ? set.set.title : 'unknown';
+      if (!(set instanceof Api.messages.StickerSet)) return UNKNOWN_STICKER_SET;
+      const { title, shortName } = set.set;
+      return {
+        title,
+        ...(shortName ? { shortName } : {}),
+      };
     } catch (error) {
-      if (error instanceof StickersetInvalidError) return 'unknown';
+      if (error instanceof StickersetInvalidError) return UNKNOWN_STICKER_SET;
       throw error;
     }
   };
 
-  const resolveStickerSetTitle = (
+  const resolveStickerSetInfo = (
     inputSet: Api.TypeInputStickerSet,
     signal?: AbortSignal,
-  ): Promise<string> => {
+  ): Promise<ResolvedStickerSet> => {
     if (signal?.aborted) return Promise.reject(signal.reason);
-    if (inputSet instanceof Api.InputStickerSetEmpty) return Promise.resolve('unknown');
-    if (!(inputSet instanceof Api.InputStickerSetID))
-      return raceWithAbort(fetchStickerSetTitle(inputSet), signal);
-    const key = `${inputSet.id}:${inputSet.accessHash}`;
+    if (inputSet instanceof Api.InputStickerSetEmpty) return Promise.resolve(UNKNOWN_STICKER_SET);
+    const key = inputSet instanceof Api.InputStickerSetID
+      ? `id:${inputSet.id}:${inputSet.accessHash}`
+      : inputSet instanceof Api.InputStickerSetShortName
+        ? `short:${inputSet.shortName}`
+        : undefined;
+    if (!key)
+      return raceWithAbort(fetchStickerSetInfo(inputSet), signal);
     const cached = stickerSetCache.get(key);
     if (cached) return raceWithAbort(cached, signal);
-    const created = fetchStickerSetTitle(inputSet).catch(error => {
+    const created = fetchStickerSetInfo(inputSet).catch(error => {
       if (stickerSetCache.get(key) === created) stickerSetCache.delete(key);
       throw error;
     });
@@ -115,7 +131,7 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
             (a): a is Api.DocumentAttributeSticker => a instanceof Api.DocumentAttributeSticker,
           );
           const inputSet = custom?.stickerset ?? sticker?.stickerset;
-          return inputSet ? await resolveStickerSetTitle(inputSet) : 'unknown';
+          return inputSet ? (await resolveStickerSetInfo(inputSet)).title : 'unknown';
         })
         .then(
           title => {
@@ -181,12 +197,22 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
     if (!attachments) return undefined;
     signal?.throwIfAborted();
     return await Promise.all(attachments.map(async att => {
-      if (!att.stickerSetId || !att.stickerSetAccessHash || att.stickerSetName) return { ...att };
-      const stickerSetName = await resolveStickerSetTitle(new Api.InputStickerSetID({
-        id: bigInt(att.stickerSetId),
-        accessHash: bigInt(att.stickerSetAccessHash),
-      }), signal);
-      return { ...att, stickerSetName };
+      if (att.stickerSetName) return { ...att };
+      let inputSet: Api.TypeInputStickerSet | undefined;
+      if (att.stickerSetId && att.stickerSetAccessHash) {
+        inputSet = new Api.InputStickerSetID({
+          id: bigInt(att.stickerSetId),
+          accessHash: bigInt(att.stickerSetAccessHash),
+        });
+      } else if (att.stickerSetShortName) {
+        inputSet = new Api.InputStickerSetShortName({ shortName: att.stickerSetShortName });
+      }
+      if (!inputSet) return { ...att };
+      const info = await resolveStickerSetInfo(inputSet, signal);
+      const next: Attachment = { ...att, stickerSetName: info.title };
+      if (info.shortName) next.stickerSetShortName = info.shortName;
+      else delete next.stickerSetShortName;
+      return next;
     }));
   };
 

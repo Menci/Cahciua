@@ -17,7 +17,6 @@ import type {
   PlatformArchiveMessage,
   PlatformArchiveUser,
   PlatformStore,
-  SendMessageAttachment,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import pLimit from 'p-limit';
@@ -991,7 +990,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     chatId: string,
     sent: SentMessage,
     replyToMessageId: number | undefined,
-    attachment?: SendMessageAttachment,
+    attachments: Attachment[] = [],
   ): void => {
     const info = bot.botInfo();
     if (!info) throw new Error('Bot info unavailable when recording self-sent message');
@@ -1009,9 +1008,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       text: sent.text,
       entities: [],
       replyToMessageId,
-      attachments: attachment
-        ? [{ type: attachment.type, fileName: attachment.fileName ?? attachment.path.split('/').pop() }]
-        : [],
+      attachments,
     });
     const event = adaptMessage(synthetic);
     event.payload.isSelfSent = true;
@@ -1032,12 +1029,13 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     const buffers = await Promise.all(attachments.map(att => deps.readFile(att.path)));
     if (attachments.length === 1) {
       const att = attachments[0]!;
+      const fileName = att.fileName ?? att.path.split('/').pop();
       const sent = await bot.sendAttachment(chatId, { type: att.type, buffer: buffers[0]! }, {
         replyToMessageId: replyToNum,
-        fileName: att.fileName ?? att.path.split('/').pop(),
+        fileName,
         caption: text || undefined,
       });
-      recordSelfSent(chatId, sent, replyToNum, att);
+      recordSelfSent(chatId, sent, replyToNum, [{ type: att.type, fileName }]);
       return { messageId: String(sent.messageId), date: sent.date };
     }
 
@@ -1049,9 +1047,23 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     }));
     const sentList = await bot.sendMediaGroup(chatId, items, { replyToMessageId: replyToNum });
     for (let i = 0; i < sentList.length; i++)
-      recordSelfSent(chatId, sentList[i]!, replyToNum, { ...attachments[i]!, type: items[i]!.type });
+      recordSelfSent(chatId, sentList[i]!, replyToNum, [{ type: items[i]!.type, fileName: items[i]!.fileName }]);
     const first = sentList[0]!;
     return { messageId: String(first.messageId), date: first.date };
+  };
+
+  const sendSticker: ChatPlatform['sendSticker'] = async (chatId, sticker, replyToMessageId, caption) => {
+    const sourceMessageId = parseTelegramMessageId(sticker.sourceMessageId);
+    const replyToNum = replyToMessageId !== undefined ? parseTelegramMessageId(replyToMessageId) : undefined;
+    const sent = await bot.sendSticker(chatId, {
+      attachment: sticker.attachment,
+      downloadMedia: () => userbot.downloadMessageMedia(chatId, sourceMessageId),
+    }, {
+      replyToMessageId: replyToNum,
+      ...(caption ? { caption } : {}),
+    });
+    recordSelfSent(chatId, sent, replyToNum, [{ ...sticker.attachment }]);
+    return { messageId: String(sent.messageId), date: sent.date };
   };
 
   const moderation = createModerationService({
@@ -1151,6 +1163,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     start,
     stop,
     sendMessage,
+    sendSticker,
     setMessageReaction: (chatId, messageId, emoji) =>
       bot.setMessageReaction(chatId, parseTelegramMessageId(messageId), emoji),
     sendTypingAction: chatId => bot.sendTypingAction(chatId),

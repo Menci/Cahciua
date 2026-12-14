@@ -48,6 +48,9 @@ const adaptAttachments = (attachments?: Attachment[]): ChatAttachment[] => {
     thumbnailWebp,
     animationHash,
     stickerSetName,
+    stickerSetShortName,
+    documentId,
+    emoji,
   }) => ({
     type,
     ...(mimeType ? { mimeType } : {}),
@@ -58,6 +61,9 @@ const adaptAttachments = (attachments?: Attachment[]): ChatAttachment[] => {
     ...(thumbnailWebp ? { thumbnailWebp } : {}),
     ...(animationHash ? { animationHash } : {}),
     ...(stickerSetName ? { stickerSetName } : {}),
+    ...(stickerSetShortName ? { stickerSetShortName } : {}),
+    ...(documentId ? { documentId } : {}),
+    ...(emoji ? { emoji } : {}),
   }));
 };
 
