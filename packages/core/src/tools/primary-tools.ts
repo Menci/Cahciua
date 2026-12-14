@@ -12,25 +12,19 @@ import { createReactTool } from './react';
 import { createReadImageTool } from './read-image';
 import { createReadOldMessagesTool } from './read-old-messages';
 import { createSendMessageTool } from './send-message';
+import { createMainSubagentTools } from './subagent-tools';
+import type { MainSubagentToolDeps } from './subagent-tools';
 import type { CahciuaTool } from './types';
 import { createWebFetchTool, createWebSearchTool } from './web';
 import type { ResolvedChatConfig, RuntimeConfig } from '../config/config';
 import { createWorkspaceFileReader } from '../runtime-file';
 
-export interface PrimaryToolsDependencies {
+export interface InternalToolsDependencies {
   chatId: string;
-  toolsConfig: ResolvedChatConfig['tools'];
+  toolsConfig: Omit<ResolvedChatConfig['tools'], 'banSpammer'>;
   runtimeConfig: RuntimeConfig;
-  sendMessage: (
-    text: string,
-    replyToMessageId?: string,
-    attachments?: SendMessageAttachment[],
-  ) => Promise<{ messageId: string }>;
-  banSpammer: (messageId: string) => Promise<BanSpammerResult>;
-  setMessageReaction: (messageId: string, emoji: string | undefined) => Promise<void>;
   loadMessageAttachments: (messageId: string) => ChatAttachment[] | undefined;
   loadMessageLinkPreviews: (messageId: string) => ChatLinkPreview[] | undefined;
-  messageExists: (messageId: string) => boolean;
   downloadMessageMedia: (messageId: string) => Promise<Buffer | undefined>;
   downloadWebPagePhoto: (messageId: string) => Promise<Buffer | undefined>;
   downloadPreviewImage: (imageUrl: string, referer?: string) => Promise<Buffer>;
@@ -41,18 +35,20 @@ export interface PrimaryToolsDependencies {
   log: Logger;
 }
 
-export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[] => {
-  const sendMessageTool = createSendMessageTool(async (text, replyTo, attachments) => {
-    deps.log.withFields({
-      chatId: deps.chatId,
-      text: text.length > 100 ? `${text.slice(0, 100)}...` : text,
-      replyTo,
-      attachments: attachments?.length ?? 0,
-    }).log('send_message tool called');
-    const sent = await deps.sendMessage(text, replyTo, attachments);
-    return { messageId: sent.messageId };
-  }, deps.messageExists);
+export interface PrimaryToolsDependencies extends InternalToolsDependencies {
+  toolsConfig: ResolvedChatConfig['tools'];
+  sendMessage: (
+    text: string,
+    replyToMessageId?: string,
+    attachments?: SendMessageAttachment[],
+  ) => Promise<{ messageId: string }>;
+  banSpammer: (messageId: string) => Promise<BanSpammerResult>;
+  setMessageReaction: (messageId: string, emoji: string | undefined) => Promise<void>;
+  messageExists: (messageId: string) => boolean;
+  subagents?: MainSubagentToolDeps;
+}
 
+export const createInternalTools = (deps: InternalToolsDependencies): CahciuaTool[] => {
   const downloadAttachment = createAttachmentDownloader({
     chatId: deps.chatId,
     loadMessageAttachments: deps.loadMessageAttachments,
@@ -65,11 +61,6 @@ export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[
   });
 
   const tools: CahciuaTool[] = [
-    sendMessageTool,
-    ...(deps.toolsConfig.banSpammer
-      ? [createBanSpammerTool(deps.banSpammer)]
-      : []),
-    createReactTool(deps.setMessageReaction, deps.messageExists),
     createBashTool({
       runCommand: deps.backgroundTask.runCommand,
       defaultWaitMs: deps.toolsConfig.bash.defaultWaitMs,
@@ -95,4 +86,27 @@ export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[
   );
 
   return tools;
+};
+
+export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[] => {
+  const sendMessageTool = createSendMessageTool(async (text, replyTo, attachments) => {
+    deps.log.withFields({
+      chatId: deps.chatId,
+      text: text.length > 100 ? `${text.slice(0, 100)}...` : text,
+      replyTo,
+      attachments: attachments?.length ?? 0,
+    }).log('send_message tool called');
+    const sent = await deps.sendMessage(text, replyTo, attachments);
+    return { messageId: sent.messageId };
+  }, deps.messageExists);
+
+  return [
+    sendMessageTool,
+    ...(deps.toolsConfig.banSpammer
+      ? [createBanSpammerTool(deps.banSpammer)]
+      : []),
+    createReactTool(deps.setMessageReaction, deps.messageExists),
+    ...createInternalTools(deps),
+    ...(deps.subagents ? createMainSubagentTools(deps.subagents) : []),
+  ];
 };

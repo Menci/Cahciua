@@ -1,3 +1,5 @@
+import type { SubagentToMainMessageType } from './subagent';
+
 export type ChatUserRole = 'creator' | 'admin';
 
 export interface ChatUser {
@@ -158,6 +160,14 @@ export interface ToolCallPayload {
   result?: string;
 }
 
+export interface AgentMessagePayload {
+  type: 'agent_message';
+  fromAgentId: string;
+  messageType: SubagentToMainMessageType;
+  content: string;
+  final: boolean;
+}
+
 export type ChatEventPayload =
   | ChatMessagePayload
   | ChatEditPayload
@@ -166,7 +176,8 @@ export type ChatEventPayload =
   | ChatServicePayload
   | ChatProfilePayload
   | TaskCompletedPayload
-  | ToolCallPayload;
+  | ToolCallPayload
+  | AgentMessagePayload;
 
 export type ChatEventType = ChatEventPayload['type'];
 

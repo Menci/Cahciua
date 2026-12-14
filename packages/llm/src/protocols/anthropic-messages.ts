@@ -112,6 +112,47 @@ const toAnthropicToolSchema = (tool: ToolSchema) => ({
   input_schema: tool.parameters,
 });
 
+const isToolResultBlock = (block: unknown): boolean =>
+  isRecord(block) && block.type === 'tool_result';
+
+const isPureToolResultMessage = (blocks: unknown[]): boolean =>
+  blocks.length > 0 && blocks.every(isToolResultBlock);
+
+const hasToolResultBlock = (blocks: unknown[]): boolean =>
+  blocks.some(isToolResultBlock);
+
+/**
+ * Per-tool append-only persistence and follow-up turns can leave adjacent `user`
+ * entries in the ledger. Coalesce consecutive `tool_result` entries into one
+ * `user` turn (required by Anthropic Messages after `tool_use`) and coalesce
+ * consecutive non-tool `user` entries, while keeping non-`tool_result` content
+ * in a separate `user` turn after `tool_result` so Gemini-over-Messages
+ * upstreams never receive mixed blocks in one turn.
+ */
+const canCoalesceUserBlocks = (left: unknown[], right: unknown[]): boolean =>
+  (isPureToolResultMessage(left) && isPureToolResultMessage(right))
+  || (!hasToolResultBlock(left) && !hasToolResultBlock(right));
+
+const coalesceAdjacentUserEntries = (entries: NativeEntry[]): NativeEntry[] => {
+  const out: NativeEntry[] = [];
+  for (const entry of entries) {
+    const prev = out.at(-1);
+    if (prev?.role === 'user' && entry.role === 'user') {
+      const left = requireContentBlocks(prev.content);
+      const right = requireContentBlocks(entry.content);
+      if (canCoalesceUserBlocks(left, right)) {
+        out[out.length - 1] = {
+          ...prev,
+          content: [...left, ...right],
+        };
+        continue;
+      }
+    }
+    out.push(entry);
+  }
+  return out;
+};
+
 export const anthropicMessagesProtocol: LlmProtocol = {
   makeUserMessage: (parts: InputPart[]): NativeEntry => ({
     role: 'user',
@@ -135,17 +176,49 @@ export const anthropicMessagesProtocol: LlmProtocol = {
     if (last?.role !== 'user') return [...entries, msg];
 
     const lastBlocks = requireContentBlocks(last.content);
-    const lastBlock = lastBlocks.at(-1);
-    // Keep non-tool_result content in a separate user message after tool_result:
-    // Gemini models over the Messages API reject mixed blocks in the same user turn.
-    if (isRecord(lastBlock) && lastBlock.type === 'tool_result')
-      return [...entries, msg];
-
     const msgBlocks = requireContentBlocks(msg.content);
+    if (!canCoalesceUserBlocks(lastBlocks, msgBlocks))
+      return [...entries, msg];
     return [
       ...entries.slice(0, -1),
       { ...last, content: [...lastBlocks, ...msgBlocks] },
     ];
+  },
+
+  findPendingToolCalls: (entries: NativeEntry[]): ToolCall[] => {
+    const pending = new Map<string, ToolCall>();
+    for (const entry of entries) {
+      if (entry.role === 'assistant') {
+        if (!Array.isArray(entry.content))
+          throw new Error('Expected Anthropic assistant message content to be an array');
+        for (const block of entry.content) {
+          if (!isRecord(block))
+            throw new Error('Expected Anthropic content block to be an object');
+          if (block.type === 'tool_use') {
+            if (typeof block.id !== 'string' || typeof block.name !== 'string')
+              throw new Error('Persisted Anthropic tool_use block missing string id or name');
+            pending.set(block.id, {
+              callId: block.id,
+              name: block.name,
+              args: JSON.stringify(block.input ?? {}),
+            });
+          }
+        }
+      } else if (entry.role === 'user') {
+        for (const block of requireContentBlocks(entry.content)) {
+          if (!isRecord(block))
+            throw new Error('Expected Anthropic content block to be an object');
+          if (block.type === 'tool_result') {
+            if (typeof block.tool_use_id !== 'string')
+              throw new Error('Persisted Anthropic tool_result block missing string tool_use_id');
+            pending.delete(block.tool_use_id);
+          }
+        }
+      } else {
+        throw new Error(`Unexpected Anthropic persisted entry role: ${String(entry.role)}`);
+      }
+    }
+    return [...pending.values()];
   },
 
   stripReasoning: (entry: NativeEntry): NativeEntry | null => {
@@ -176,8 +249,9 @@ export const anthropicMessagesProtocol: LlmProtocol = {
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
     const { endpoint, entries, system, tools, forceToolChoice: requestedForce, signal, log, label, dumpId } = params;
     const forcing = resolveForcing(endpoint, requestedForce, tools);
+    const prepared = coalesceAdjacentUserEntries(entries);
     const wireTools = forcing.tools?.map(toAnthropicToolSchema);
-    const tagged = applyAnthropicCachePointsForTesting(system || undefined, entries);
+    const tagged = applyAnthropicCachePointsForTesting(system || undefined, prepared);
 
     const requestBody: Record<string, unknown> = {
       model: endpoint.model,

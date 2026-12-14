@@ -9,13 +9,14 @@ import {
   renderPrimarySystemPrompt,
   renderProbeLateBindingPrompt,
   renderProbeSystemPrompt,
+  renderSubagentSystemPrompt,
 } from './prompt';
 
-// Static prompt templates (`system.velin.md`, etc.) are intentionally flexible in
-// wording, so we only verify that every template compiles cleanly and preserves
-// custom XML prompt tags across Markdown conversion (https://github.com/moeru-ai/velin/pull/62).
-// `late-binding.velin.md` has a machine-structured contract, so its tests also
-// assert the status envelope and background task-list format.
+// Prose prompt templates (`system.velin.md`, `subagent-system.velin.md`, etc.)
+// are intentionally flexible in wording, so tests verify compilation, dynamic
+// prop interpolation, and custom XML prompt tag preservation across Markdown
+// conversion (https://github.com/moeru-ai/velin/pull/62). `late-binding.velin.md`
+// has a machine-structured contract and is asserted on its formatted output.
 
 // basePath must be a file (not directory) so createRequire resolves pnpm's node_modules
 const basePath = resolve(__dirname, '../../../package.json');
@@ -52,14 +53,13 @@ describe.each(MODES)('late-binding.velin.md (mode=%s)', mode => {
   });
 });
 
-// Structured late-binding envelope and background task summary
 describe.each([true, false])('late-binding.velin.md primary mustSendMessage=%s', mustSendMessage => {
   it('renders terse status envelope with probeReason', async () => {
     const rendered = await renderPrimaryLateBindingPrompt({
       timeNow: '2026-09-30T00:00:00Z',
       mustSendMessage,
-      isInterrupted: false,
       activeBackgroundTasks: [],
+      activeSubagents: [],
       probeReason: 'check message 1',
     });
     expectCompiled(rendered);
@@ -69,7 +69,7 @@ describe.each([true, false])('late-binding.velin.md primary mustSendMessage=%s',
   });
 });
 
-describe('late-binding.velin.md background task summary', () => {
+describe('late-binding.velin.md active task and subagent summaries', () => {
   it('formats active tasks as compact single lines with raw integer bytes and 60-char command truncation', async () => {
     const longCommand = `echo   hello\n\tworld   ${'x'.repeat(70)}`;
     const expectedPrefix = `echo hello world ${'x'.repeat(43)}...`;
@@ -98,9 +98,10 @@ describe('late-binding.velin.md background task summary', () => {
       timeNow: '2026-09-30T12:00:00+08:00',
       nowMs: 112_000,
       mustSendMessage: false,
-      isInterrupted: true,
+      interruptReason: 'new_messages',
       probeReason: 'task update',
       activeBackgroundTasks: tasks,
+      activeSubagents: [],
     });
 
     expect(primary).toBe([
@@ -116,10 +117,96 @@ describe('late-binding.velin.md background task summary', () => {
       timeNow: '2026-09-30T12:00:00+08:00',
       nowMs: 112_000,
       activeBackgroundTasks: tasks,
+      activeSubagents: [],
     });
     expect(probe).toContain('Background tasks:');
     expect(probe).toContain('- #1 running 12s/300s (120 lines, 8432 bytes): `pnpm test:run`');
     expect(probe).toContain(`- #2 running 7s/60s (5 lines, 1024 bytes) [run long job]: \`${expectedPrefix}\``);
+  });
+
+  it('formats active and idle subagents as compact single lines in primary and probe envelopes', async () => {
+    const longTask = `Analyze   build   logs\nand summarize   ${'y'.repeat(70)}`;
+    const expectedTask = `Analyze build logs and summarize ${'y'.repeat(27)}...`;
+    const subagents = [
+      {
+        subagentId: 'sa-1',
+        status: 'running' as const,
+        preset: 'research',
+        backend: 'llm:gpt-5',
+        task: 'Find TypeScript 5.8 release notes',
+        updatedAt: 95_000,
+        startedAt: 100_000,
+        currentTool: 'web_search',
+        toolCallCount: 3,
+      },
+      {
+        subagentId: 'sa-2',
+        status: 'idle' as const,
+        backend: 'acp:agy/claude-sonnet',
+        task: longTask,
+        updatedAt: 105_000,
+      },
+      {
+        subagentId: 'sa-3',
+        status: 'running' as const,
+        backend: 'llm:gpt-5',
+        task: 'Verify patch',
+        updatedAt: 100_000,
+        startedAt: 108_000,
+        lastTool: 'read_old_messages',
+        toolCallCount: 1,
+      },
+    ];
+
+    const primary = await renderPrimaryLateBindingPrompt({
+      timeNow: '2026-09-30T12:00:00+08:00',
+      nowMs: 112_000,
+      mustSendMessage: false,
+      activeBackgroundTasks: [],
+      activeSubagents: subagents,
+    });
+    expect(primary).toBe([
+      '[2026-09-30T12:00:00+08:00] reply_optional',
+      'Subagents:',
+      '- sa-1 running 12s [research] (llm:gpt-5, tool: web_search, 3 tools): Find TypeScript 5.8 release notes',
+      `- sa-2 idle 7s (acp:agy/claude-sonnet): ${expectedTask}`,
+      '- sa-3 running 4s (llm:gpt-5, last: read_old_messages, 1 tool): Verify patch',
+    ].join('\n'));
+
+    const probe = await renderProbeLateBindingPrompt({
+      timeNow: '2026-09-30T12:00:00+08:00',
+      nowMs: 112_000,
+      activeBackgroundTasks: [],
+      activeSubagents: subagents,
+    });
+    expect(probe).toContain('Subagents:');
+    expect(probe).toContain('- sa-1 running 12s [research] (llm:gpt-5, tool: web_search, 3 tools): Find TypeScript 5.8 release notes');
+    expect(probe).toContain(`- sa-2 idle 7s (acp:agy/claude-sonnet): ${expectedTask}`);
+    expect(probe).toContain('- sa-3 running 4s (llm:gpt-5, last: read_old_messages, 1 tool): Verify patch');
+
+    const restarted = await renderPrimaryLateBindingPrompt({
+      timeNow: '2026-09-30T12:00:00+08:00',
+      mustSendMessage: false,
+      interruptReason: 'restart',
+      activeBackgroundTasks: [],
+      activeSubagents: [],
+    });
+    expect(restarted).toContain('process restarted mid-turn');
+  });
+});
+
+describe('subagent-system.velin.md', () => {
+  it('compiles cleanly with interpolated runtime props and preserves <mailbox-message> tags', async () => {
+    const rendered = await renderSubagentSystemPrompt({
+      subagentId: 'sa-1',
+      modelName: 'gpt-5',
+      preset: 'research',
+    });
+    expectCompiled(rendered);
+    expect(rendered).toContain('sa-1');
+    expect(rendered).toContain('gpt-5');
+    expect(rendered).toContain('research');
+    expect(rendered).toContain('<mailbox-message');
   });
 });
 

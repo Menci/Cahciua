@@ -98,6 +98,7 @@ const extractIndexedFields = (
   case 'delete':
   case 'task_completed':
   case 'tool_call':
+  case 'agent_message':
     return { messageId: null, senderId: null, isSelfSent: false };
   }
 };

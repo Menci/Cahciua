@@ -1,7 +1,6 @@
-export { createAcpAgentSession } from './acp-session';
 export type { AcpAgentSessionDeps } from './acp-session';
 export { maybeCompactChat } from './compaction';
-export { createLlmAgentSession } from './llm-session';
+export { createAgentSession } from './create-session';
 export type { LlmAgentSessionDeps } from './llm-session';
 export { createManagedAgentSession } from './managed-session';
 export type {
@@ -9,3 +8,5 @@ export type {
   ManagedTurnContext,
   SessionCommitInput,
 } from './managed-session';
+export { createSubagentManager } from './subagent-manager';
+export type { SubagentManager } from './subagent-manager';

@@ -200,7 +200,7 @@ describe('anthropicMessagesProtocol', () => {
     ]);
   });
 
-  it('merges plain consecutive user messages without mutating and splits after tool_result', () => {
+  it('merges consecutive user messages without mutating while keeping non-tool content separate after tool_result', () => {
     const first = anthropicMessagesProtocol.makeUserMessage([{ kind: 'text', text: 'a' }]);
     const second = anthropicMessagesProtocol.makeUserMessage([{ kind: 'text', text: 'b' }]);
     const merged = anthropicMessagesProtocol.appendUserMessage([first], second);
@@ -219,14 +219,75 @@ describe('anthropicMessagesProtocol', () => {
       { callId: 'tu_1', payload: 'ok' },
     ]);
     const afterTool = anthropicMessagesProtocol.appendUserMessage(toolResults, second);
-    expect(afterTool).toHaveLength(2);
-    expect(afterTool[0]).toEqual(toolResults[0]);
-    expect(afterTool[1]).toEqual(second);
+    expect(afterTool).toEqual([
+      ...toolResults,
+      second,
+    ]);
 
     expect(() => anthropicMessagesProtocol.appendUserMessage(
       [{ role: 'user', content: 'a' }],
       second,
     )).toThrow('Expected user message content to be an array');
+  });
+
+  it('finds unresolved tool_use calls and coalesces adjacent per-tool user entries on the wire', async () => {
+    const entries: NativeEntry[] = [
+      anthropicMessagesProtocol.makeUserMessage([{ kind: 'text', text: 'go' }]),
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'tu_1', name: 'bash', input: { command: 'ls' } },
+          { type: 'tool_use', id: 'tu_2', name: 'web_fetch', input: { url: 'https://example.com' } },
+        ],
+      },
+      ...anthropicMessagesProtocol.makeToolResultEntries([{ callId: 'tu_1', payload: 'ok' }]),
+    ];
+
+    expect(anthropicMessagesProtocol.findPendingToolCalls(entries)).toEqual([
+      { callId: 'tu_2', name: 'web_fetch', args: '{"url":"https://example.com"}' },
+    ]);
+
+    const completed: NativeEntry[] = [
+      ...entries,
+      ...anthropicMessagesProtocol.makeToolResultEntries([{ callId: 'tu_2', payload: '{"error":"interrupted"}' }]),
+      anthropicMessagesProtocol.makeUserMessage([{ kind: 'text', text: 'follow-up' }]),
+    ];
+    expect(anthropicMessagesProtocol.findPendingToolCalls(completed)).toEqual([]);
+
+    let capturedBody: Record<string, unknown> | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({
+        content: [{ type: 'text', text: 'resumed' }],
+        usage: { input_tokens: 10, output_tokens: 5 },
+      }), { status: 200 });
+    }));
+
+    const snapshot = structuredClone(completed);
+    await anthropicMessagesProtocol.call({
+      endpoint: {
+        apiBaseUrl: 'https://api.example.com',
+        apiKey: 'secret',
+        model: 'claude-test',
+        apiFormat: 'anthropic-messages',
+      },
+      entries: completed,
+      system: 'sys',
+      log: createNoopLogger(),
+      label: 'test',
+    });
+
+    expect(completed).toEqual(snapshot);
+    const messages = capturedBody?.messages as NativeEntry[];
+    expect(messages).toHaveLength(4);
+    expect(messages.map(m => m.role)).toEqual(['user', 'assistant', 'user', 'user']);
+    expect(messages[2]!.content).toMatchObject([
+      { type: 'tool_result', tool_use_id: 'tu_1', content: 'ok' },
+      { type: 'tool_result', tool_use_id: 'tu_2', content: '{"error":"interrupted"}' },
+    ]);
+    expect(messages[3]!.content).toEqual([
+      { type: 'text', text: 'follow-up' },
+    ]);
   });
 
   it('strips thinking and redacted_thinking blocks from assistant entries', () => {
@@ -361,5 +422,45 @@ describe('anthropicMessagesProtocol', () => {
       .rejects.toThrow('Messages API tool_use block missing string id or name');
     await expect(callWithContent([{ type: 'tool_use', id: 'tu_1', input: {} }]))
       .rejects.toThrow('Messages API tool_use block missing string id or name');
+  });
+
+  it('rejects corrupted persisted entries in findPendingToolCalls and adjacent user coalescing', async () => {
+    expect(() => anthropicMessagesProtocol.findPendingToolCalls([
+      { role: 'system', content: [] },
+    ])).toThrow('Unexpected Anthropic persisted entry role');
+    expect(() => anthropicMessagesProtocol.findPendingToolCalls([
+      { role: 'assistant', content: 'not-an-array' },
+    ])).toThrow('Expected Anthropic assistant message content to be an array');
+    expect(() => anthropicMessagesProtocol.findPendingToolCalls([
+      { role: 'user', content: 'not-an-array' },
+    ])).toThrow('Expected user message content to be an array');
+    expect(() => anthropicMessagesProtocol.findPendingToolCalls([
+      { role: 'assistant', content: ['bad-block'] },
+    ])).toThrow('Expected Anthropic content block to be an object');
+    expect(() => anthropicMessagesProtocol.findPendingToolCalls([
+      { role: 'assistant', content: [{ type: 'tool_use', name: 'bash', input: {} }] },
+    ])).toThrow('Persisted Anthropic tool_use block missing string id or name');
+    expect(() => anthropicMessagesProtocol.findPendingToolCalls([
+      { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] },
+    ])).toThrow('Persisted Anthropic tool_result block missing string tool_use_id');
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(anthropicMessagesProtocol.call({
+      endpoint: {
+        apiBaseUrl: 'https://api.example.com',
+        apiKey: 'secret',
+        model: 'claude-test',
+        apiFormat: 'anthropic-messages',
+      },
+      entries: [
+        { role: 'user', content: 'corrupted-string' },
+        anthropicMessagesProtocol.makeUserMessage([{ kind: 'text', text: 'next' }]),
+      ],
+      system: 'sys',
+      log: createNoopLogger(),
+      label: 'test',
+    })).rejects.toThrow('Expected user message content to be an array');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

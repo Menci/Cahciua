@@ -1,4 +1,11 @@
-import type { ChatEventPayload, ChatEventType } from '@cahciua/contracts';
+import type {
+  AgentActivationAction,
+  ChatEventPayload,
+  ChatEventType,
+  SubagentConfigSnapshot,
+  SubagentInboxMessageType,
+  SubagentStatus,
+} from '@cahciua/contracts';
 import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 export const users = sqliteTable('users', {
@@ -57,6 +64,7 @@ export const agentSessions = sqliteTable('agent_sessions', {
   lastFedEventId: integer('last_fed_event_id').notNull().default(0),
   lastInputTokens: integer('last_input_tokens').notNull().default(0),
   interrupted: integer('interrupted', { mode: 'boolean' }).notNull().default(false),
+  activationAction: text('activation_action').$type<AgentActivationAction>(),
   needsSeed: integer('needs_seed', { mode: 'boolean' }).notNull().default(true),
   active: integer('active', { mode: 'boolean' }).notNull().default(true),
   createdAt: integer('created_at').notNull(),
@@ -128,3 +136,38 @@ export const avatars = sqliteTable('avatars', {
   height: integer('height').notNull(),
   createdAt: integer('created_at').notNull(),
 });
+
+export const subagents = sqliteTable('subagents', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: text('chat_id').notNull(),
+  subagentId: text('subagent_id').notNull(),
+  status: text('status').notNull().$type<SubagentStatus>(),
+  preset: text('preset'),
+  backend: text('backend').notNull(),
+  configSnapshot: text('config_snapshot', { mode: 'json' }).notNull().$type<SubagentConfigSnapshot>(),
+  task: text('task').notNull(),
+  context: text('context'),
+  expectedOutput: text('expected_output'),
+  errorMessage: text('error_message'),
+  compactedUpToMessageId: integer('compacted_up_to_message_id'),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+  finalizedAt: integer('finalized_at'),
+}, table => [
+  uniqueIndex('subagents_chat_subagent_id_idx').on(table.chatId, table.subagentId),
+  index('subagents_chat_status_idx').on(table.chatId, table.status),
+]);
+
+/** Durable main -> subagent inbox queue; subagent -> main reports live in `events` as `agent_message`. */
+export const subagentMessages = sqliteTable('subagent_messages', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: text('chat_id').notNull(),
+  subagentId: text('subagent_id').notNull(),
+  messageType: text('message_type').notNull().$type<SubagentInboxMessageType>(),
+  content: text('content').notNull(),
+  createdAt: integer('created_at').notNull(),
+  deliveredAt: integer('delivered_at'),
+}, table => [
+  index('subagent_messages_chat_subagent_id_idx').on(table.chatId, table.subagentId, table.id),
+  index('subagent_messages_chat_subagent_delivered_idx').on(table.chatId, table.subagentId, table.deliveredAt),
+]);

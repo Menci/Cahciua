@@ -7,6 +7,7 @@ import {
   createDatabase,
   createEventStore,
   createProbeStore,
+  createSubagentStore,
   runMigrations,
 } from '@cahciua/db';
 import { getLlmProtocol } from '@cahciua/llm';
@@ -17,11 +18,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createChatSession } from './chat-session';
 import { classifyTrigger, computeDebounceDelayMs } from './phase';
-import { createAcpAgentSession, createLlmAgentSession } from '../agent';
+import { createSubagentManager } from '../agent';
+import { createAcpAgentSession } from '../agent/acp-session';
+import { createLlmAgentSession } from '../agent/llm-session';
 import type { ResolvedChatConfig } from '../config/config';
 import { renderOldMessagesXml } from '../context';
-import { createPrimaryTools } from '../tools';
-import type { CahciuaTool } from '../tools';
+import { createInternalTools, createPrimaryTools } from '../tools';
+import type { CahciuaTool, InternalToolsDependencies } from '../tools';
 
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('chat-session-test');
@@ -35,7 +38,7 @@ const makeEndpoint = (model = 'model'): LlmEndpoint => ({
 });
 
 const makeChatConfig = (debounce = { initialDelayMs: 10, typingExtendMs: 10, maxDelayMs: 50 }): ResolvedChatConfig => ({
-  primary: { kind: 'llm', model: makeEndpoint('primary-model') },
+  primary: { kind: 'llm', modelKey: 'primary', model: makeEndpoint('primary-model') },
   probe: { model: makeEndpoint('probe-model') },
   compaction: { model: makeEndpoint('compact-model'), maxContextEstTokens: 50_000, workingWindowEstTokens: 10_000 },
   debounce,
@@ -254,15 +257,15 @@ describe('classifyTrigger', () => {
       },
     });
 
-    expect(classifyTrigger(makeProfileEvent('sync'), 'bot-1', blocked)).toEqual({ triggers: false });
+    expect(classifyTrigger(makeProfileEvent('sync'), 'bot-1', blocked)).toEqual({ kind: 'none' });
     expect(classifyTrigger(makeProfileEvent('live', { id: 'bot-1', displayName: 'Bot', isBot: true }), 'bot-1', blocked))
-      .toEqual({ triggers: false });
+      .toEqual({ kind: 'none' });
     expect(classifyTrigger(makeProfileEvent('live', { id: 'bad1', displayName: 'Spam', isBot: false }), 'bot-1', blocked))
-      .toEqual({ triggers: false });
+      .toEqual({ kind: 'none' });
     expect(classifyTrigger(makeProfileEvent('live', { id: 'u1', displayName: 'Alice', isBot: false }), 'bot-1', blocked))
-      .toEqual({ triggers: true, senderId: 'u1' });
+      .toEqual({ kind: 'probe', senderId: 'u1' });
     expect(classifyTrigger(makeProfileEvent('live'), 'bot-1', blocked))
-      .toEqual({ triggers: true });
+      .toEqual({ kind: 'probe' });
   });
 });
 
@@ -695,7 +698,7 @@ describe('ChatSession', () => {
       const fake = makeFakePlatform();
       const chatConfig: ResolvedChatConfig = {
         ...makeChatConfig(),
-        primary: { kind: 'llm', model: { ...makeEndpoint('primary-model'), maxImagesAllowed: 10 } },
+        primary: { kind: 'llm', modelKey: 'primary', model: { ...makeEndpoint('primary-model'), maxImagesAllowed: 10 } },
         probe: { model: { ...makeEndpoint('probe-model'), maxImagesAllowed: 1 } },
       };
       const eventStore = createEventStore(db, chatId);
@@ -774,7 +777,7 @@ describe('ChatSession', () => {
 
       const chatConfig: ResolvedChatConfig = {
         ...makeChatConfig(),
-        primary: { kind: 'llm', model: { ...makeEndpoint('primary-model'), maxImagesAllowed: 4 } },
+        primary: { kind: 'llm', modelKey: 'primary', model: { ...makeEndpoint('primary-model'), maxImagesAllowed: 4 } },
         probe: { model: makeEndpoint('probe-model') },
       };
       const eventStore = createEventStore(db, chatId);
@@ -1076,7 +1079,7 @@ describe('ChatSession', () => {
       const fake = makeFakePlatform();
       const chatConfig: ResolvedChatConfig = {
         ...makeChatConfig(),
-        primary: { kind: 'llm', model: { ...makeEndpoint('text-only'), maxImagesAllowed: 0 } },
+        primary: { kind: 'llm', modelKey: 'primary', model: { ...makeEndpoint('text-only'), maxImagesAllowed: 0 } },
         probe: { model: makeEndpoint('probe-model') },
       };
       const eventStore = createEventStore(db, chatId);
@@ -1181,7 +1184,7 @@ describe('ChatSession', () => {
       const visionEndpoint = makeEndpoint('vision-model');
       const visionConfig: ResolvedChatConfig = {
         ...makeChatConfig(),
-        primary: { kind: 'llm', model: visionEndpoint },
+        primary: { kind: 'llm', modelKey: 'vision', model: visionEndpoint },
         probe: { model: makeEndpoint('probe-model') },
       };
       const visionAgent = createLlmAgentSession({
@@ -1225,7 +1228,7 @@ describe('ChatSession', () => {
       const textOnlyEndpoint: LlmEndpoint = { ...makeEndpoint('text-only'), maxImagesAllowed: 0 };
       const textOnlyConfig: ResolvedChatConfig = {
         ...makeChatConfig(),
-        primary: { kind: 'llm', model: textOnlyEndpoint },
+        primary: { kind: 'llm', modelKey: 'text-only', model: textOnlyEndpoint },
         probe: { model: makeEndpoint('probe-model') },
       };
       const textOnlyAgent = createLlmAgentSession({
@@ -1289,6 +1292,633 @@ describe('ChatSession', () => {
       expect(textOnlyAgent.getActiveImageCount()).toBe(0);
 
       await textOnlySession.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('bypasses debounce and Probe on subagent agent_message results and wakes Primary directly', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1009';
+      const fake = makeFakePlatform();
+      const chatConfig = makeChatConfig({ initialDelayMs: 10, typingExtendMs: 10, maxDelayMs: 50 });
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+      const subagentStore = createSubagentStore(db, chatId);
+
+      const internalDeps = {
+        chatId,
+        toolsConfig: chatConfig.tools,
+        runtimeConfig: {
+          shell: ['sh', '-c'],
+          writeFile: ['sh', '-c', 'cat > "$1"', '--'],
+          readFile: ['cat'],
+          writeFileSizeLimit: 1024 * 1024,
+          readFileSizeLimit: 1024 * 1024,
+        },
+        loadMessageAttachments: messageId => eventStore.loadMessageAttachments(messageId),
+        loadMessageLinkPreviews: messageId => eventStore.loadMessageLinkPreviews(messageId),
+        downloadMessageMedia: messageId => fake.platform.downloadMessageMedia(chatId, messageId),
+        downloadWebPagePhoto: messageId => fake.platform.downloadWebPagePhoto?.(chatId, messageId) ?? Promise.resolve(undefined),
+        downloadPreviewImage: async () => Buffer.alloc(0),
+        readOldMessages: () => '',
+        backgroundTask: {
+          runCommand: async () => ({
+            status: 'completed',
+            exitCode: 0,
+            output: '',
+            truncated: false,
+            totalLines: 0,
+            totalBytes: 0,
+          }),
+          listTasks: () => [],
+          readTaskOutput: async () => ({ status: 'completed', content: '', totalLines: 0, truncated: false }),
+          killTask: () => ({ ok: true }),
+        },
+        log: logger,
+      } satisfies InternalToolsDependencies;
+
+      const subagentModel = makeEndpoint('subagent-model');
+      let dispatchToChat: (id: number, event: ChatEvent) => void = () => {};
+      const subagentManager = createSubagentManager({
+        chatId,
+        config: {
+          backend: { kind: 'llm', modelKey: 'subagent', model: subagentModel },
+          maxConcurrent: 2,
+          presets: new Map(),
+        },
+        compaction: chatConfig.compaction,
+        models: new Map([['subagent', subagentModel]]),
+        createInternalTools: () => createInternalTools(internalDeps),
+        subagentStore,
+        createSessionStore: role => createAgentSessionStore(db, chatId, role),
+        onAgentMessageEvent: event => {
+          const { id } = eventStore.persistEvent(event);
+          dispatchToChat(id, event);
+        },
+        logger,
+      });
+
+      const primaryAgent = createLlmAgentSession({
+        chatId,
+        endpoint: makeEndpoint('primary-model'),
+        maxContextEstTokens: 50_000,
+        store: sessionStore,
+        logger,
+      });
+      const primaryDisposeSpy = vi.spyOn(primaryAgent, 'dispose');
+
+      const chatSession = createChatSession({
+        chatId,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: createPrimaryTools({
+          ...internalDeps,
+          sendMessage: (text, replyTo, attachments) => fake.platform.sendMessage(chatId, text, replyTo, attachments),
+          banSpammer: messageId => fake.platform.banSpammer(chatId, messageId),
+          setMessageReaction: (messageId, emoji) => fake.platform.setMessageReaction(chatId, messageId, emoji),
+          messageExists: messageId => eventStore.messageExists(messageId),
+          subagents: subagentManager,
+        }),
+        agentSession: primaryAgent,
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        getActiveSubagents: subagentManager.getActiveSubagents,
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        }),
+        logger,
+      });
+      dispatchToChat = (id, event) => { chatSession.onEvent(id, event); };
+      chatSession.start();
+      subagentManager.start();
+
+      let releaseSubagent!: () => void;
+      const subagentGate = new Promise<void>(r => { releaseSubagent = r; });
+      let primaryTurnCount = 0;
+      let probeTurnCount = 0;
+      let primarySawAgentMessage = '';
+
+      mockCallLlm.mockImplementation(async params => {
+        if (params.endpoint.model === 'probe-model') {
+          probeTurnCount++;
+          return decideResult('send_message', 'user asked for research');
+        }
+        if (params.endpoint.model === 'subagent-model') {
+          await subagentGate;
+          return {
+            entries: [{
+              role: 'assistant',
+              content: [{ type: 'tool_use', id: 'fin-1', name: 'finalize_subagent', input: { message: 'Found answer: 42' } }],
+            }],
+            text: '',
+            toolCalls: [{ callId: 'fin-1', name: 'finalize_subagent', args: JSON.stringify({ message: 'Found answer: 42' }) }],
+            usage,
+            forceApplied: false,
+          };
+        }
+        primaryTurnCount++;
+        if (primaryTurnCount === 1) {
+          return {
+            entries: [{
+              role: 'assistant',
+              content: [{ type: 'tool_use', id: 'st-1', name: 'start_subagent', input: { task: 'Compute answer' } }],
+            }],
+            text: '',
+            toolCalls: [{ callId: 'st-1', name: 'start_subagent', args: JSON.stringify({ task: 'Compute answer' }) }],
+            usage,
+            forceApplied: false,
+          };
+        }
+        if (primaryTurnCount === 2)
+          return sendMsgResult('sm-1', 'Working on it!');
+        primarySawAgentMessage = JSON.stringify(params.entries);
+        return sendMsgResult('sm-2', 'The answer is 42.');
+      });
+
+      const ev1 = makeMessageEvent(chatId, '1', 'please research the answer', Date.now());
+      const p1 = eventStore.persistEvent(ev1);
+      chatSession.onEvent(p1.id, ev1);
+
+      await waitUntil(() => fake.sent.length === 1);
+      expect(fake.sent[0]!.text).toBe('Working on it!');
+      expect(probeTurnCount).toBe(1);
+      expect(subagentManager.getActiveSubagents()).toEqual([
+        expect.objectContaining({ subagentId: 'sa-1', status: 'running', task: 'Compute answer' }),
+      ]);
+
+      releaseSubagent();
+      await waitUntil(() => fake.sent.length === 2);
+      expect(fake.sent[1]!.text).toBe('The answer is 42.');
+      expect(probeTurnCount).toBe(1);
+      expect(primarySawAgentMessage).toContain('Found answer: 42');
+      expect(primarySawAgentMessage).toContain('reply_optional');
+
+      await chatSession.dispose();
+      await subagentManager.dispose();
+      expect(primaryDisposeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('bypasses debounce, steers running_primary, wakes on restart reconciliation, and reconciles after probing for agent_message events', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const fake = makeFakePlatform();
+      const chatId2 = '-1014';
+      const eventStore2 = createEventStore(db, chatId2);
+      const sessionStore2 = createAgentSessionStore(db, chatId2);
+      const probeStore2 = createProbeStore(db, chatId2);
+      const compactionStore2 = createCompactionStore(db, chatId2);
+      const longDebounceConfig = makeChatConfig({ initialDelayMs: 60_000, typingExtendMs: 60_000, maxDelayMs: 60_000 });
+
+      eventStore2.persistEvent({
+        chatId: chatId2,
+        receivedAtMs: Date.now(),
+        timestampSec: Math.floor(Date.now() / 1000),
+        utcOffsetMin: 0,
+        payload: {
+          type: 'agent_message',
+          fromAgentId: 'sa-1',
+          messageType: 'update',
+          content: 'Persisted before restart',
+          final: false,
+        },
+      });
+
+      const notifySpy = vi.fn();
+      let primaryRuns = 0;
+      let completedRuns = 0;
+      let releaseRun2!: () => void;
+      const run2Gate = new Promise<void>(r => { releaseRun2 = r; });
+      let run2Started!: () => void;
+      const run2StartedP = new Promise<void>(r => { run2Started = r; });
+      const seenEnvelopes: string[] = [];
+      let lastFed2 = 0;
+
+      const mockAgent2: AgentSession<CahciuaTool> = {
+        adapterKind: 'acp:agy:agy',
+        modelDisplayName: 'claude',
+        hasActiveSession: () => lastFed2 > 0,
+        getLastFedEventId: () => lastFed2,
+        getActiveImageCount: () => 0,
+        runTurn: async req => {
+          primaryRuns++;
+          seenEnvelopes.push(req.envelopeText);
+          const seed = await req.getSeedContext();
+          lastFed2 = seed.lastFedEventId;
+          if (primaryRuns === 2) {
+            run2Started();
+            await run2Gate;
+          }
+          req.hooks.onProcessedEventId(lastFed2);
+          completedRuns++;
+        },
+        notifyNewEvents: notifySpy,
+        reset: async next => sessionStore2.create({
+          adapterKind: 'acp:agy:agy',
+          modelName: 'claude',
+          systemHash: '',
+          providerSessionId: null,
+          cursorMs: next.cursorMs,
+          seedSummary: next.summary ?? null,
+          lastFedEventId: 0,
+          lastInputTokens: 0,
+          interrupted: false,
+          needsSeed: true,
+        }),
+        dispose: async () => {},
+      };
+
+      const chatSession2 = createChatSession({
+        chatId: chatId2,
+        chatConfig: longDebounceConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId2, longDebounceConfig, fake.platform, eventStore2),
+        agentSession: mockAgent2,
+        eventStore: eventStore2,
+        sessionStore: sessionStore2,
+        probeStore: probeStore2,
+        compactionStore: compactionStore2,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId2),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId2, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore2.loadMessageSnapshot,
+        }),
+        logger,
+      });
+
+      chatSession2.start();
+      await waitUntil(() => completedRuns === 1 && fake.pollingStates.length === 0);
+      // Allow post-turn reconcileFromStore to settle to idle before sending userEv.
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(mockCallLlm).not.toHaveBeenCalled();
+      expect(seenEnvelopes[0]).toContain('reply_optional');
+
+      const userEv = makeMessageEvent(chatId2, '10', 'casual chat', Date.now());
+      const pUser = eventStore2.persistEvent(userEv);
+      chatSession2.onEvent(pUser.id, userEv);
+      expect(fake.pollingStates).toEqual([true]);
+
+      const qEv: ChatEvent = {
+        chatId: chatId2,
+        receivedAtMs: Date.now() + 1,
+        timestampSec: Math.floor(Date.now() / 1000),
+        utcOffsetMin: 0,
+        payload: {
+          type: 'agent_message',
+          fromAgentId: 'sa-1',
+          messageType: 'question',
+          content: 'Need quick clarification',
+          final: false,
+        },
+      };
+      const pQ = eventStore2.persistEvent(qEv);
+      chatSession2.onEvent(pQ.id, qEv);
+      expect(fake.pollingStates).toEqual([true, false]);
+
+      await run2StartedP;
+      expect(mockCallLlm).not.toHaveBeenCalled();
+
+      const errEv: ChatEvent = {
+        chatId: chatId2,
+        receivedAtMs: Date.now() + 2,
+        timestampSec: Math.floor(Date.now() / 1000),
+        utcOffsetMin: 0,
+        payload: {
+          type: 'agent_message',
+          fromAgentId: 'sa-2',
+          messageType: 'error',
+          content: 'Subagent 2 errored',
+          final: true,
+        },
+      };
+      const pErr = eventStore2.persistEvent(errEv);
+      chatSession2.onEvent(pErr.id, errEv);
+      expect(notifySpy).toHaveBeenCalledTimes(1);
+
+      releaseRun2();
+      await waitUntil(() => completedRuns === 3);
+      expect(mockCallLlm).not.toHaveBeenCalled();
+
+      await chatSession2.dispose();
+
+      const chatId3 = '-1015';
+      const shortConfig = makeChatConfig();
+      const eventStore3 = createEventStore(db, chatId3);
+      const sessionStore3 = createAgentSessionStore(db, chatId3);
+      const probeStore3 = createProbeStore(db, chatId3);
+      const compactionStore3 = createCompactionStore(db, chatId3);
+      let probe3Calls = 0;
+      let releaseProbe3!: () => void;
+      const probe3Gate = new Promise<void>(r => { releaseProbe3 = r; });
+      let probe3Started!: () => void;
+      const probe3StartedP = new Promise<void>(r => { probe3Started = r; });
+      let primary3Runs = 0;
+      let lastFed3 = 0;
+
+      mockCallLlm.mockReset();
+      mockCallLlm.mockImplementationOnce(async () => {
+        probe3Calls++;
+        probe3Started();
+        await probe3Gate;
+        return decideResult('no_action', 'ignore chatter');
+      });
+
+      const chatSession3 = createChatSession({
+        chatId: chatId3,
+        chatConfig: shortConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId3, shortConfig, fake.platform, eventStore3),
+        agentSession: {
+          adapterKind: 'acp:agy:agy',
+          modelDisplayName: 'claude',
+          hasActiveSession: () => lastFed3 > 0,
+          getLastFedEventId: () => lastFed3,
+          getActiveImageCount: () => 0,
+          runTurn: async req => {
+            primary3Runs++;
+            const seed = await req.getSeedContext();
+            lastFed3 = seed.lastFedEventId;
+            req.hooks.onProcessedEventId(lastFed3);
+          },
+          reset: async next => sessionStore3.create({
+            adapterKind: 'acp:agy:agy',
+            modelName: 'claude',
+            systemHash: '',
+            providerSessionId: null,
+            cursorMs: next.cursorMs,
+            seedSummary: next.summary ?? null,
+            lastFedEventId: 0,
+            lastInputTokens: 0,
+            interrupted: false,
+            needsSeed: true,
+          }),
+          dispose: async () => {},
+        },
+        eventStore: eventStore3,
+        sessionStore: sessionStore3,
+        probeStore: probeStore3,
+        compactionStore: compactionStore3,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId3),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId3, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore3.loadMessageSnapshot,
+        }),
+        logger,
+      });
+      chatSession3.start();
+
+      const chatter = makeMessageEvent(chatId3, '1', 'random chatter', Date.now());
+      const pChatter = eventStore3.persistEvent(chatter);
+      chatSession3.onEvent(pChatter.id, chatter);
+      await probe3StartedP;
+
+      const reportDuringProbe: ChatEvent = {
+        chatId: chatId3,
+        receivedAtMs: Date.now() + 5,
+        timestampSec: Math.floor(Date.now() / 1000),
+        utcOffsetMin: 0,
+        payload: {
+          type: 'agent_message',
+          fromAgentId: 'sa-1',
+          messageType: 'result',
+          content: 'Arrived during probe',
+          final: true,
+        },
+      };
+      const pReport = eventStore3.persistEvent(reportDuringProbe);
+      chatSession3.onEvent(pReport.id, reportDuringProbe);
+
+      releaseProbe3();
+      await waitUntil(() => primary3Runs === 1);
+      expect(probe3Calls).toBe(1);
+
+      await chatSession3.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('prevents direct_primary agent_message replay on restart, restores persisted activationAction, and preserves restart warning across transient recovery failure', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const fake = makeFakePlatform();
+      const chatId = '-1016';
+      const chatConfig = makeChatConfig();
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+
+      // Persist an agent_message that was already processed by primary (lastFedEventId = 1),
+      // while probeStore lags at 0 (no probe_logs written for direct_primary).
+      const persistedReport = eventStore.persistEvent({
+        chatId,
+        receivedAtMs: Date.now() - 200,
+        timestampSec: Math.floor((Date.now() - 200) / 1000),
+        utcOffsetMin: 0,
+        payload: {
+          type: 'agent_message',
+          fromAgentId: 'sa-1',
+          messageType: 'result',
+          content: 'Already handled before restart',
+          final: true,
+        },
+      });
+      sessionStore.create({
+        adapterKind: 'llm:anthropic-messages',
+        modelName: 'primary-model',
+        systemHash: '',
+        providerSessionId: null,
+        cursorMs: 0,
+        seedSummary: null,
+        lastFedEventId: persistedReport.id,
+        lastInputTokens: 50,
+        interrupted: false,
+        activationAction: null,
+        needsSeed: false,
+      });
+
+      const laggingProbeStore = {
+        ...probeStore,
+        loadLatestProcessedEventId: () => 0,
+      };
+      const noReplayRuns = vi.fn(async () => {});
+      const noReplaySession = createChatSession({
+        chatId,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, chatConfig, fake.platform, eventStore),
+        agentSession: {
+          adapterKind: 'llm:anthropic-messages',
+          modelDisplayName: 'primary-model',
+          hasActiveSession: () => true,
+          getLastFedEventId: () => persistedReport.id,
+          getActiveImageCount: () => 0,
+          runTurn: noReplayRuns,
+          reset: async next => sessionStore.create({
+            adapterKind: 'llm:anthropic-messages',
+            modelName: 'primary-model',
+            systemHash: '',
+            providerSessionId: null,
+            cursorMs: next.cursorMs,
+            seedSummary: next.summary ?? null,
+            lastFedEventId: 0,
+            lastInputTokens: 0,
+            interrupted: false,
+            needsSeed: true,
+          }),
+          dispose: async () => {},
+        },
+        eventStore,
+        sessionStore,
+        probeStore: laggingProbeStore,
+        compactionStore,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        }),
+        logger,
+      });
+      noReplaySession.start();
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(noReplayRuns).not.toHaveBeenCalled();
+      expect(mockCallLlm).not.toHaveBeenCalled();
+      await noReplaySession.dispose();
+
+      // Now test interrupted restart recovery with persisted activationAction='send_message'
+      // conflicting with latest probe_logs decision='any', AND a transient failure on the first
+      // recovery attempt that must keep pendingRestartRecovery intact until recovery succeeds.
+      const chatId2 = '-1017';
+      const eventStore2 = createEventStore(db, chatId2);
+      const sessionStore2 = createAgentSessionStore(db, chatId2);
+      const probeStore2 = createProbeStore(db, chatId2);
+      const compactionStore2 = createCompactionStore(db, chatId2);
+      const now = Date.now();
+
+      const p1 = eventStore2.persistEvent(makeMessageEvent(chatId2, '1', 'reply required question', now - 100));
+      probeStore2.persistLog({
+        requestedAtMs: now - 90,
+        fedUpToEventId: p1.id,
+        decision: 'any',
+        reason: 'stale probe log',
+        modelName: 'probe-model',
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        createdAt: now - 90,
+      });
+      const interruptedRow = sessionStore2.create({
+        adapterKind: 'llm:anthropic-messages',
+        modelName: 'primary-model',
+        systemHash: '',
+        providerSessionId: null,
+        cursorMs: 0,
+        seedSummary: null,
+        lastFedEventId: p1.id,
+        lastInputTokens: 30,
+        interrupted: true,
+        activationAction: 'send_message',
+        needsSeed: false,
+      });
+
+      const seenEnvelopes: string[] = [];
+      let attempts = 0;
+      const recoverySession = createChatSession({
+        chatId: chatId2,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId2, chatConfig, fake.platform, eventStore2),
+        agentSession: {
+          adapterKind: 'llm:anthropic-messages',
+          modelDisplayName: 'primary-model',
+          hasActiveSession: () => true,
+          getLastFedEventId: () => p1.id,
+          getActiveImageCount: () => 0,
+          runTurn: async req => {
+            attempts++;
+            seenEnvelopes.push(req.envelopeText);
+            expect(req.activationAction).toBe('send_message');
+            if (attempts === 1) throw new Error('Messages API 503: transient outage');
+            sessionStore2.update(interruptedRow.id, { interrupted: false, activationAction: null });
+            req.hooks.onProcessedEventId((await req.getDelta()).lastFedEventId);
+          },
+          reset: async next => sessionStore2.create({
+            adapterKind: 'llm:anthropic-messages',
+            modelName: 'primary-model',
+            systemHash: '',
+            providerSessionId: null,
+            cursorMs: next.cursorMs,
+            seedSummary: next.summary ?? null,
+            lastFedEventId: 0,
+            lastInputTokens: 0,
+            interrupted: false,
+            needsSeed: true,
+          }),
+          dispose: async () => {},
+        },
+        eventStore: eventStore2,
+        sessionStore: sessionStore2,
+        probeStore: probeStore2,
+        compactionStore: compactionStore2,
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId2),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId2, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore2.loadMessageSnapshot,
+        }),
+        logger,
+      });
+
+      recoverySession.start();
+      await waitUntil(() => attempts === 1);
+      expect(seenEnvelopes[0]).toContain('reply_required');
+      expect(seenEnvelopes[0]).toContain('process restarted mid-turn');
+
+      // Unlock failed phase with a new external event; retry must STILL render restart warning.
+      const ev2 = makeMessageEvent(chatId2, '2', 'ping again', Date.now());
+      const p2 = eventStore2.persistEvent(ev2);
+      recoverySession.onEvent(p2.id, ev2);
+
+      await waitUntil(() => attempts === 2 && !(sessionStore2.loadActive()?.interrupted ?? false));
+      expect(seenEnvelopes[1]).toContain('reply_required');
+      expect(seenEnvelopes[1]).toContain('process restarted mid-turn');
+      expect(mockCallLlm).not.toHaveBeenCalled();
+
+      await recoverySession.dispose();
     } finally {
       db.$client.close();
     }

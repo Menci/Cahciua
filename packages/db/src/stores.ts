@@ -8,6 +8,8 @@ import type {
   MessageSnapshot,
   ProbeLogRecord,
   StoredChatEvent,
+  SubagentInboxMessage,
+  SubagentRecord,
 } from '@cahciua/contracts';
 
 import {
@@ -22,6 +24,7 @@ import type {
   CreateAgentSessionInput,
   UpdateAgentSessionPatch,
 } from './agent-sessions';
+import { inTransaction } from './client';
 import type { DB } from './client';
 import { insertCompaction, loadLatestCompaction } from './compactions';
 import type { CompactionRecord } from './compactions';
@@ -36,11 +39,30 @@ import {
 } from './events';
 import { messageExists } from './messages';
 import {
-  loadLatestActivatedProbeDecision,
   loadLatestProcessedEventId,
   loadProbeCheckpoints,
   persistProbeLog,
 } from './probe-logs';
+import {
+  createSubagentRecord,
+  insertSubagentMessage,
+  loadActiveSubagents,
+  loadLatestDeliveredSubagentMessageId,
+  loadPendingSubagentMessages,
+  loadRecentSubagents,
+  loadRunningSubagents,
+  loadSubagent,
+  loadSubagentIds,
+  loadSubagentMessages,
+  markSubagentMessagesDeliveredUpTo,
+  updateSubagentRecord,
+} from './subagents';
+import type {
+  ActiveSubagentRecord,
+  CreateSubagentInput,
+  InsertSubagentMessageInput,
+  UpdateSubagentPatch,
+} from './subagents';
 
 export interface EventStore {
   loadEvents: (sinceMs?: number) => StoredChatEvent[];
@@ -74,6 +96,7 @@ export interface AgentSessionStore {
   update: (sessionId: number, patch: UpdateAgentSessionPatch) => void;
   loadEntries: (sessionId: number) => AgentSessionEntryRecord[];
   appendEntries: (sessionId: number, entries: AgentSessionEntryRecord[]) => void;
+  inTransaction: <T>(fn: () => T) => T;
 }
 
 export const createAgentSessionStore = (
@@ -86,20 +109,19 @@ export const createAgentSessionStore = (
   update: (sessionId, patch) => updateAgentSessionRecord(db, sessionId, patch),
   loadEntries: sessionId => loadAgentSessionEntries(db, sessionId),
   appendEntries: (sessionId, entries) => appendAgentSessionEntries(db, sessionId, entries),
+  inTransaction: fn => inTransaction(db, fn),
 });
 
 export interface ProbeStore {
   persistLog: (record: Omit<ProbeLogRecord, 'chatId'>) => void;
   loadCheckpoints: (sinceMs: number) => number[];
   loadLatestProcessedEventId: () => number;
-  loadLatestActivatedDecision: () => 'send_message' | 'any' | null;
 }
 
 export const createProbeStore = (db: DB, chatId: string): ProbeStore => ({
   persistLog: record => persistProbeLog(db, { ...record, chatId }),
   loadCheckpoints: sinceMs => loadProbeCheckpoints(db, chatId, sinceMs),
   loadLatestProcessedEventId: () => loadLatestProcessedEventId(db, chatId),
-  loadLatestActivatedDecision: () => loadLatestActivatedProbeDecision(db, chatId),
 });
 
 export interface CompactionStore {
@@ -110,4 +132,35 @@ export interface CompactionStore {
 export const createCompactionStore = (db: DB, chatId: string): CompactionStore => ({
   loadLatest: () => loadLatestCompaction(db, chatId),
   persist: meta => insertCompaction(db, chatId, meta),
+});
+
+export interface SubagentStore {
+  create: (input: Omit<CreateSubagentInput, 'chatId'>) => SubagentRecord;
+  update: (subagentId: string, patch: UpdateSubagentPatch) => void;
+  load: (subagentId: string) => SubagentRecord | null;
+  loadRunning: () => SubagentRecord[];
+  loadActive: () => ActiveSubagentRecord[];
+  loadRecent: (limit?: number) => SubagentRecord[];
+  loadIds: () => string[];
+  insertMessage: (input: Omit<InsertSubagentMessageInput, 'chatId'>) => SubagentInboxMessage;
+  loadMessages: (subagentId: string, afterMessageId?: number) => SubagentInboxMessage[];
+  loadPendingMessages: (subagentId: string) => SubagentInboxMessage[];
+  loadLatestDeliveredMessageId: (subagentId: string) => number;
+  markMessagesDeliveredUpTo: (subagentId: string, upToMessageId: number) => void;
+}
+
+export const createSubagentStore = (db: DB, chatId: string): SubagentStore => ({
+  create: input => createSubagentRecord(db, { ...input, chatId }),
+  update: (subagentId, patch) => updateSubagentRecord(db, chatId, subagentId, patch),
+  load: subagentId => loadSubagent(db, chatId, subagentId),
+  loadRunning: () => loadRunningSubagents(db, chatId),
+  loadActive: () => loadActiveSubagents(db, chatId),
+  loadRecent: limit => loadRecentSubagents(db, chatId, limit),
+  loadIds: () => loadSubagentIds(db, chatId),
+  insertMessage: input => insertSubagentMessage(db, { ...input, chatId }),
+  loadMessages: (subagentId, afterMessageId) => loadSubagentMessages(db, chatId, subagentId, afterMessageId),
+  loadPendingMessages: subagentId => loadPendingSubagentMessages(db, chatId, subagentId),
+  loadLatestDeliveredMessageId: subagentId => loadLatestDeliveredSubagentMessageId(db, chatId, subagentId),
+  markMessagesDeliveredUpTo: (subagentId, upToMessageId) =>
+    markSubagentMessagesDeliveredUpTo(db, chatId, subagentId, upToMessageId),
 });

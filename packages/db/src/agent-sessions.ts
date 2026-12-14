@@ -1,4 +1,4 @@
-import type { AgentSessionRecord } from '@cahciua/contracts';
+import type { AgentActivationAction, AgentSessionRecord } from '@cahciua/contracts';
 import { and, desc, eq, sql } from 'drizzle-orm';
 
 import { inTransaction } from './client';
@@ -10,7 +10,10 @@ export interface AgentSessionEntryRecord {
   entry: Record<string, unknown>;
 }
 
-export type CreateAgentSessionInput = Omit<AgentSessionRecord, 'id' | 'active' | 'createdAt' | 'updatedAt'>;
+export type CreateAgentSessionInput =
+  Omit<AgentSessionRecord, 'id' | 'active' | 'activationAction' | 'createdAt' | 'updatedAt'> & {
+    activationAction?: AgentActivationAction | null;
+  };
 export type UpdateAgentSessionPatch = Partial<Omit<AgentSessionRecord, 'id' | 'chatId' | 'role' | 'createdAt' | 'updatedAt'>>;
 
 export const loadActiveAgentSession = (db: DB, chatId: string, role = 'primary'): AgentSessionRecord | null =>
@@ -38,14 +41,17 @@ export const createAgentSessionRecord = (
         eq(agentSessions.active, true),
       ))
       .run();
+    const activationAction = init.activationAction ?? null;
     const res = db.insert(agentSessions).values({
       ...init,
+      activationAction,
       active: true,
       createdAt: now,
       updatedAt: now,
     }).run();
     return {
       ...init,
+      activationAction,
       id: Number(res.lastInsertRowid),
       active: true,
       createdAt: now,

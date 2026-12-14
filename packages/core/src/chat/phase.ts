@@ -12,16 +12,14 @@ export type ChatPhase =
   | { kind: 'failed'; failedAtExternalEventId: number }
   | { kind: 'disposed' };
 
-export interface TriggerClassification {
-  triggers: boolean;
-  senderId?: string;
-}
+type TriggerClassification =
+  | { kind: 'none' }
+  | { kind: 'probe'; senderId?: string }
+  | { kind: 'direct_primary' };
 
-export interface PendingTrigger {
-  triggerSenderId?: string;
-  triggerLatestMs: number;
-  latestExternalEventId: number;
-}
+type PendingTrigger =
+  | { kind: 'direct_primary' }
+  | { kind: 'probe'; triggerSenderId?: string; triggerLatestMs: number; latestExternalEventId: number };
 
 export const computeDebounceDelayMs = (
   debouncing: Extract<ChatPhase, { kind: 'debouncing' }>,
@@ -42,18 +40,19 @@ export const classifyTrigger = (
 ): TriggerClassification => {
   const classifyActor = (actorId?: string): TriggerClassification =>
     isExternalActor(actorId, botUserId, blocked)
-      ? { triggers: true, ...(actorId ? { senderId: actorId } : {}) }
-      : { triggers: false };
+      ? { kind: 'probe', ...(actorId ? { senderId: actorId } : {}) }
+      : { kind: 'none' };
 
   const p = event.payload;
   if (p.type === 'message')
-    return p.isSelfSent ? { triggers: false } : classifyActor(p.sender?.id);
+    return p.isSelfSent ? { kind: 'none' } : classifyActor(p.sender?.id);
   if (p.type === 'service')
     return classifyActor(p.actor?.id);
   if (p.type === 'chat_profile')
-    return p.origin === 'sync' ? { triggers: false } : classifyActor(p.actor?.id);
-  if (p.type === 'task_completed') return { triggers: true };
-  return { triggers: false };
+    return p.origin === 'sync' ? { kind: 'none' } : classifyActor(p.actor?.id);
+  if (p.type === 'task_completed') return { kind: 'probe' };
+  if (p.type === 'agent_message') return { kind: 'direct_primary' };
+  return { kind: 'none' };
 };
 
 export const findLatestExternalEventId = (
@@ -63,7 +62,7 @@ export const findLatestExternalEventId = (
 ): number => {
   let latestId = 0;
   for (const { id, event } of events) {
-    if (id > latestId && classifyTrigger(event, botUserId, blocked).triggers)
+    if (id > latestId && classifyTrigger(event, botUserId, blocked).kind !== 'none')
       latestId = id;
   }
   return latestId;
@@ -75,35 +74,42 @@ export const findPendingTrigger = (
   botUserId: string,
   blocked: ReadonlySet<string>,
 ): PendingTrigger | undefined => {
-  let triggerEventId: number | undefined;
-  let triggerSenderId: string | undefined;
-  let triggerLatestMs = 0;
+  let probeEventId: number | undefined;
+  let probeSenderId: string | undefined;
+  let probeLatestMs = 0;
   let latestExternalEventId = 0;
 
   for (const { id, event } of events) {
     if (id <= afterEventId) continue;
-    const { triggers, senderId } = classifyTrigger(event, botUserId, blocked);
-    if (!triggers) continue;
+    const classified = classifyTrigger(event, botUserId, blocked);
+    if (classified.kind === 'none') continue;
+    if (classified.kind === 'direct_primary') return { kind: 'direct_primary' };
     if (id > latestExternalEventId) latestExternalEventId = id;
-    if (triggerEventId === undefined || id < triggerEventId) {
-      triggerEventId = id;
-      triggerSenderId = senderId;
-      triggerLatestMs = event.receivedAtMs;
+    if (probeEventId === undefined || id < probeEventId) {
+      probeEventId = id;
+      probeSenderId = classified.senderId;
+      probeLatestMs = event.receivedAtMs;
     }
   }
 
-  if (triggerEventId === undefined) return undefined;
+  if (probeEventId === undefined) return undefined;
 
   for (const { id, event } of events) {
     if (id <= afterEventId) continue;
-    const { triggers, senderId } = classifyTrigger(event, botUserId, blocked);
-    if (triggers && senderId === triggerSenderId && event.receivedAtMs > triggerLatestMs)
-      triggerLatestMs = event.receivedAtMs;
+    const classified = classifyTrigger(event, botUserId, blocked);
+    if (
+      classified.kind === 'probe'
+      && classified.senderId === probeSenderId
+      && event.receivedAtMs > probeLatestMs
+    ) {
+      probeLatestMs = event.receivedAtMs;
+    }
   }
 
   return {
-    ...(triggerSenderId !== undefined ? { triggerSenderId } : {}),
-    triggerLatestMs,
+    kind: 'probe',
+    ...(probeSenderId !== undefined ? { triggerSenderId: probeSenderId } : {}),
+    triggerLatestMs: probeLatestMs,
     latestExternalEventId,
   };
 };

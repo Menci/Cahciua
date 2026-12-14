@@ -7,6 +7,8 @@ import type { LlmEndpoint } from '@cahciua/llm';
 import * as v from 'valibot';
 import { parse as parseYaml } from 'yaml';
 
+import { SUBAGENT_INTERNAL_TOOL_NAMES } from '../tools';
+import type { SubagentInternalToolName } from '../tools';
 import type { WebFetchConfig, WebSearchConfig } from '../tools/web';
 
 export interface DebounceConfig {
@@ -50,25 +52,49 @@ export const DEFAULT_LINK_PREVIEW_CONFIG: LinkPreviewConfig = {
   rewriteRules: [],
 };
 
-export type PrimaryBackendConfig =
-  | { kind: 'llm'; model: LlmEndpoint }
+export type AgentBackendConfig =
+  | { kind: 'llm'; modelKey: string; model: LlmEndpoint }
   | { kind: 'acp'; acp: AcpEndpoint };
+
+export interface ResolvedSubagentPresetConfig {
+  name: string;
+  backend: AgentBackendConfig;
+  tools?: SubagentInternalToolName[];
+  description?: string;
+}
+
+export interface ResolvedSubagentsConfig {
+  backend: AgentBackendConfig;
+  maxConcurrent: number;
+  presets: ReadonlyMap<string, ResolvedSubagentPresetConfig>;
+}
 
 export type { AcpEndpoint, AcpProviderKind };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+type ReplaceWholePath = readonly string[];
+
+const matchesReplaceWholePath = (
+  path: readonly string[],
+  patterns: readonly ReplaceWholePath[],
+): boolean =>
+  patterns.some(pattern => pattern.length === path.length
+    && pattern.every((segment, index) => segment === '*' || segment === path[index]));
+
 const deepMerge = (
   base: Record<string, unknown>,
   override: Record<string, unknown>,
-  replaceWholeKeys: ReadonlySet<string>,
+  replaceWholePaths: readonly ReplaceWholePath[],
+  path: readonly string[] = [],
 ): Record<string, unknown> => {
   const merged: Record<string, unknown> = { ...base };
   for (const [key, value] of Object.entries(override)) {
     const prev = merged[key];
-    merged[key] = !replaceWholeKeys.has(key) && isPlainObject(prev) && isPlainObject(value)
-      ? deepMerge(prev, value, replaceWholeKeys)
+    const nextPath = [...path, key];
+    merged[key] = !matchesReplaceWholePath(nextPath, replaceWholePaths) && isPlainObject(prev) && isPlainObject(value)
+      ? deepMerge(prev, value, replaceWholePaths, nextPath)
       : value;
   }
   return merged;
@@ -77,14 +103,14 @@ const deepMerge = (
 /**
  * Expands `{ profiles, entries }` sections into plain named maps by merging each
  * entry's `use` profiles in order followed by the entry's own fields. Plain
- * objects merge recursively (except `replaceWholeKeys`); arrays, primitives,
+ * objects merge recursively (except `replaceWholePaths`); arrays, primitives,
  * and `null` replace whole. Sections without `profiles`/`entries` pass through
  * as flat maps.
  */
 const expandProfiles = (
   section: unknown,
   sectionName: string,
-  replaceWholeKeys: ReadonlySet<string> = new Set(),
+  replaceWholePaths: readonly ReplaceWholePath[] = [],
 ): unknown => {
   if (!isPlainObject(section)) return section;
   if (!('profiles' in section) && !('entries' in section)) return section;
@@ -120,10 +146,10 @@ const expandProfiles = (
         const profile = rawProfiles[profileName];
         if (!isPlainObject(profile))
           throw new Error(`Unknown profile "${profileName}" used by "${sectionName}.entries.${entryName}"`);
-        merged = deepMerge(merged, profile, replaceWholeKeys);
+        merged = deepMerge(merged, profile, replaceWholePaths);
       }
     }
-    expanded[entryName] = deepMerge(merged, ownFields, replaceWholeKeys);
+    expanded[entryName] = deepMerge(merged, ownFields, replaceWholePaths);
   }
   return expanded;
 };
@@ -244,7 +270,7 @@ const BackgroundTasksSchema = v.optional(v.strictObject({
   retentionCount: v.optional(nonNegativeInt, 20),
 }), () => ({ outputDir: './data/task-outputs', retentionCount: 20 }));
 
-const PrimaryTargetSchema = v.union([
+const AgentBackendTargetSchema = v.union([
   v.strictObject({ model: nonEmptyString }),
   v.strictObject({ acp: nonEmptyString }),
 ]);
@@ -307,8 +333,27 @@ const ChatToolsSchema = v.strictObject({
   })),
 });
 
+const SubagentPresetNameSchema = v.pipe(
+  v.string(),
+  v.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'Subagent preset names must start with an alphanumeric character and contain only letters, digits, ".", "_", or "-"'),
+);
+
+const SubagentInternalToolNameSchema = v.picklist(SUBAGENT_INTERNAL_TOOL_NAMES);
+
+const SubagentPresetSchema = v.strictObject({
+  backend: v.optional(AgentBackendTargetSchema),
+  tools: v.optional(v.array(SubagentInternalToolNameSchema)),
+  description: v.optional(nonEmptyString),
+});
+
+const SubagentsSchema = v.nullish(v.strictObject({
+  backend: v.optional(AgentBackendTargetSchema),
+  maxConcurrent: v.optional(positiveInt, 2),
+  presets: v.optional(v.record(SubagentPresetNameSchema, v.nullable(SubagentPresetSchema)), () => ({})),
+}));
+
 const ChatSchema = v.strictObject({
-  primary: v.optional(PrimaryTargetSchema, () => ({ model: 'primary' })),
+  primary: v.optional(AgentBackendTargetSchema, () => ({ model: 'primary' })),
   systemFiles: v.optional(v.array(nonEmptyString), () => []),
   sendTypingAction: v.optional(v.boolean(), true),
   blockedUserIds: v.optional(v.array(v.string()), () => []),
@@ -318,6 +363,7 @@ const ChatSchema = v.strictObject({
   imageToText: ImageMediaSchema,
   animationToText: FrameMediaSchema,
   linkPreview: LinkPreviewSchema,
+  subagents: SubagentsSchema,
   tools: v.optional(ChatToolsSchema, () => ({ banSpammer: false, bash: { defaultWaitMs: 10000 } })),
 });
 
@@ -352,7 +398,7 @@ export type BackgroundTasksConfig = RawConfig['backgroundTasks'];
 export type TelegramConfig = RawConfig['telegram'];
 
 export interface ResolvedChatConfig {
-  primary: PrimaryBackendConfig;
+  primary: AgentBackendConfig;
   systemFiles: { filename: string; content: string }[];
   sendTypingAction: boolean;
   blockedUserIds: string[];
@@ -362,6 +408,7 @@ export interface ResolvedChatConfig {
   imageToText?: ImageMediaConfig;
   animationToText?: FrameMediaConfig;
   linkPreview?: LinkPreviewConfig;
+  subagents?: ResolvedSubagentsConfig;
   tools: {
     banSpammer: boolean;
     bash: { defaultWaitMs: number };
@@ -381,7 +428,11 @@ export interface AppConfig {
   chats: ReadonlyMap<string, ResolvedChatConfig>;
 }
 
-const CHAT_REPLACE_WHOLE_KEYS = new Set(['primary']);
+const CHAT_REPLACE_WHOLE_PATHS: readonly ReplaceWholePath[] = [
+  ['primary'],
+  ['subagents', 'backend'],
+  ['subagents', 'presets', '*', 'backend'],
+];
 
 const WEB_SEARCH_PROVIDER_KEY: Record<WebSearchConfig['provider'], keyof RawWebProviders> = {
   'tavily': 'tavily',
@@ -400,6 +451,40 @@ const requireAcp = (acp: ReadonlyMap<string, AcpEndpoint>, name: string): AcpEnd
   const endpoint = acp.get(name);
   if (!endpoint) throw new Error(`Unknown ACP backend "${name}" — not found in acp registry`);
   return endpoint;
+};
+
+const resolveBackendTarget = (
+  target: v.InferOutput<typeof AgentBackendTargetSchema>,
+  models: ReadonlyMap<string, LlmEndpoint>,
+  acp: ReadonlyMap<string, AcpEndpoint>,
+): AgentBackendConfig =>
+  'acp' in target
+    ? { kind: 'acp', acp: requireAcp(acp, target.acp) }
+    : { kind: 'llm', modelKey: target.model, model: requireModel(models, target.model) };
+
+const resolveSubagentsConfig = (
+  raw: RawConfig['chats'][string]['subagents'],
+  primary: AgentBackendConfig,
+  models: ReadonlyMap<string, LlmEndpoint>,
+  acp: ReadonlyMap<string, AcpEndpoint>,
+): ResolvedSubagentsConfig | undefined => {
+  if (!raw) return undefined;
+  const backend = raw.backend ? resolveBackendTarget(raw.backend, models, acp) : primary;
+  const presets = new Map<string, ResolvedSubagentPresetConfig>();
+  for (const [name, rawPreset] of Object.entries(raw.presets)) {
+    if (!rawPreset) continue;
+    presets.set(name, {
+      name,
+      backend: rawPreset.backend ? resolveBackendTarget(rawPreset.backend, models, acp) : backend,
+      ...(rawPreset.tools !== undefined ? { tools: [...new Set(rawPreset.tools)] } : {}),
+      ...(rawPreset.description !== undefined ? { description: rawPreset.description } : {}),
+    });
+  }
+  return {
+    backend,
+    maxConcurrent: raw.maxConcurrent,
+    presets,
+  };
 };
 
 const resolveWebTools = (
@@ -438,7 +523,7 @@ export const parseConfig = (
         ...raw,
         ...('models' in raw ? { models: expandProfiles(raw.models, 'models') } : {}),
         ...('acp' in raw ? { acp: expandProfiles(raw.acp, 'acp') } : {}),
-        ...('chats' in raw ? { chats: expandProfiles(raw.chats, 'chats', CHAT_REPLACE_WHOLE_KEYS) } : {}),
+        ...('chats' in raw ? { chats: expandProfiles(raw.chats, 'chats', CHAT_REPLACE_WHOLE_PATHS) } : {}),
       }
     : raw;
 
@@ -451,9 +536,7 @@ export const parseConfig = (
 
   const chats = new Map<string, ResolvedChatConfig>();
   for (const [chatId, chat] of Object.entries(parsed.chats)) {
-    const primary: PrimaryBackendConfig = 'acp' in chat.primary
-      ? { kind: 'acp', acp: requireAcp(acp, chat.primary.acp) }
-      : { kind: 'llm', model: requireModel(models, chat.primary.model) };
+    const primary = resolveBackendTarget(chat.primary, models, acp);
 
     const resolveFallbackModel = (field: 'probe.model' | 'compaction.model', name?: string): LlmEndpoint => {
       if (name) return requireModel(models, name);
@@ -490,18 +573,29 @@ export const parseConfig = (
       );
     }
 
+    const webTools = resolveWebTools(chatId, chat.tools.web, parsed.web);
+    const subagents = resolveSubagentsConfig(chat.subagents, primary, models, acp);
+
     const cappedRoles: string[] = [];
-    const primaryMaxImages = primary.kind === 'acp' ? primary.acp.maxImagesAllowed : primary.model.maxImagesAllowed;
+    const backendMaxImages = (backend: AgentBackendConfig): number | undefined =>
+      backend.kind === 'acp' ? backend.acp.maxImagesAllowed : backend.model.maxImagesAllowed;
+    const primaryMaxImages = backendMaxImages(primary);
     if (primaryMaxImages !== undefined) cappedRoles.push(`primary (maxImagesAllowed=${primaryMaxImages})`);
     if (probeModel.maxImagesAllowed !== undefined) cappedRoles.push(`probe (maxImagesAllowed=${probeModel.maxImagesAllowed})`);
     if (compactionModel.maxImagesAllowed !== undefined) cappedRoles.push(`compaction (maxImagesAllowed=${compactionModel.maxImagesAllowed})`);
+    if (subagents) {
+      const subagentMaxImages = backendMaxImages(subagents.backend);
+      if (subagentMaxImages !== undefined) cappedRoles.push(`subagents.backend (maxImagesAllowed=${subagentMaxImages})`);
+      for (const preset of subagents.presets.values()) {
+        const presetMaxImages = backendMaxImages(preset.backend);
+        if (presetMaxImages !== undefined) cappedRoles.push(`subagents.presets.${preset.name} (maxImagesAllowed=${presetMaxImages})`);
+      }
+    }
     if (cappedRoles.length > 0 && !imageToText) {
       throw new Error(
         `Chat ${chatId}: imageToText must be configured when referenced endpoints set maxImagesAllowed (${cappedRoles.join(', ')})`,
       );
     }
-
-    const webTools = resolveWebTools(chatId, chat.tools.web, parsed.web);
 
     chats.set(chatId, {
       primary,
@@ -521,6 +615,7 @@ export const parseConfig = (
       ...(imageToText ? { imageToText } : {}),
       ...(animationToText ? { animationToText } : {}),
       ...(chat.linkPreview ? { linkPreview: chat.linkPreview } : {}),
+      ...(subagents ? { subagents } : {}),
       tools: {
         banSpammer: chat.tools.banSpammer,
         bash: chat.tools.bash,

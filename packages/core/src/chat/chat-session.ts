@@ -1,4 +1,6 @@
 import type {
+  ActiveSubagentInfo,
+  AgentActivationAction,
   AgentSeedContext,
   AgentSession,
   AgentTurnDelta,
@@ -23,7 +25,7 @@ import {
 } from './phase';
 import type { ChatPhase } from './phase';
 import { runProbe } from './probe';
-import { maybeCompactChat } from '../agent/compaction';
+import { maybeCompactChat } from '../agent';
 import type { ActiveTaskInfo } from '../background-task';
 import type { ResolvedChatConfig } from '../config/config';
 import { buildContextWithImageBudget, formatTimestamp } from '../context';
@@ -43,6 +45,7 @@ export interface ChatSessionDeps {
   probeStore: ProbeStore;
   compactionStore: CompactionStore;
   getActiveBackgroundTasks: () => ActiveTaskInfo[];
+  getActiveSubagents?: () => ActiveSubagentInfo[];
   sendTypingAction: () => Promise<void>;
   setTypingPolling: (active: boolean) => void;
   buildContextParams: (cursorMs?: number) => ContextBuildParams;
@@ -99,6 +102,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
     probeStore,
     compactionStore,
     getActiveBackgroundTasks,
+    getActiveSubagents,
     sendTypingAction,
     setTypingPolling,
     buildContextParams,
@@ -114,9 +118,13 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
 
   let phase: ChatPhase = { kind: 'idle' };
   let started = false;
+  let pendingRestartRecovery = false;
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let inFlightTurn: Promise<void> | null = null;
-  let lastProcessedEventId = probeStore.loadLatestProcessedEventId();
+  let lastProcessedEventId = Math.max(
+    probeStore.loadLatestProcessedEventId(),
+    sessionStore.loadActive()?.lastFedEventId ?? 0,
+  );
 
   const isDisposed = (): boolean => phase.kind === 'disposed';
 
@@ -212,6 +220,11 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
       return;
     }
 
+    if (pending?.kind === 'direct_primary') {
+      void fireTurn();
+      return;
+    }
+
     const nowMs = Date.now();
     enterDebounce(pending?.triggerSenderId, pending?.triggerLatestMs ?? nowMs, nowMs);
   };
@@ -242,11 +255,12 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
     summary?: string;
     renderParams: ContextBuildParams;
     backgroundTasks: ActiveTaskInfo[];
+    activeSubagents: ActiveSubagentInfo[];
     timeNow: string;
     nowMs: number;
-    activationAction: 'send_message' | 'any';
+    activationAction: AgentActivationAction;
     probeReason?: string;
-    interrupted: boolean;
+    interruptReason?: 'new_messages' | 'restart';
   }): Promise<void> => {
     const typing = createTypingController(chatConfig.sendTypingAction, sendTypingAction, log);
     typing.start();
@@ -264,8 +278,9 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         timeNow: turn.timeNow,
         nowMs: turn.nowMs,
         mustSendMessage: turn.activationAction === 'send_message',
-        isInterrupted: turn.interrupted,
+        ...(turn.interruptReason ? { interruptReason: turn.interruptReason } : {}),
         activeBackgroundTasks: turn.backgroundTasks,
+        activeSubagents: turn.activeSubagents,
         ...(turn.probeReason ? { probeReason: turn.probeReason } : {}),
       });
       if (isDisposed()) return;
@@ -374,6 +389,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         getDelta,
         envelopeText,
         cursorMs: turn.cursorMs,
+        activationAction: turn.activationAction,
         getSeedContext,
         hooks: {
           onToolStart: () => { typing.start(); },
@@ -427,22 +443,37 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         startedAtExternalEventId = findLatestExternalEventId(events, botUserId, blockedUserIds);
         const activeSession = sessionStore.loadActive();
         const interrupted = activeSession?.interrupted ?? false;
+        const interruptReason = interrupted
+          ? (pendingRestartRecovery ? 'restart' : 'new_messages')
+          : undefined;
 
         if (events.length === 0 && !summary) {
-          if (interrupted && activeSession) sessionStore.update(activeSession.id, { interrupted: false });
+          if (interrupted && activeSession)
+            sessionStore.update(activeSession.id, { interrupted: false, activationAction: null });
+          pendingRestartRecovery = false;
           reconcileFromStore();
           return;
         }
 
+        const pendingTrigger = findPendingTrigger(events, lastProcessedEventId, botUserId, blockedUserIds);
+        const hasPendingDirectPrimary = pendingTrigger?.kind === 'direct_primary';
+
         const renderParams = buildContextParams(cursorMs);
         const backgroundTasks = getActiveBackgroundTasks();
+        const activeSubagents = getActiveSubagents?.() ?? [];
         const nowMs = Date.now();
         const timeNow = formatTimestamp(Math.floor(nowMs / 1000), -new Date(nowMs).getTimezoneOffset());
 
-        let activationAction: 'send_message' | 'any';
+        let activationAction: AgentActivationAction;
         let probeReason: string | undefined;
 
-        if (!interrupted) {
+        if (interrupted) {
+          activationAction = activeSession?.activationAction ?? 'any';
+        } else if (hasPendingDirectPrimary) {
+          pendingRestartRecovery = false;
+          activationAction = 'any';
+        } else {
+          pendingRestartRecovery = false;
           setPhase({ kind: 'probing', startedAtExternalEventId });
           const probeSinceMs = compactionStore.loadLatest()?.createdAt ?? 0;
           const frozenCheckpoints = probeStore.loadCheckpoints(probeSinceMs);
@@ -459,6 +490,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
             timeNow,
             nowMs,
             activeBackgroundTasks: backgroundTasks,
+            activeSubagents,
             lastProcessedEventId,
             probeStore,
             isDisposed,
@@ -473,11 +505,6 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
           }
           activationAction = outcome.action;
           probeReason = outcome.reason;
-        } else {
-          const decision = probeStore.loadLatestActivatedDecision();
-          if (!decision)
-            throw new Error(`Interrupted session for chat ${chatId} has no activated probe log`);
-          activationAction = decision;
         }
 
         setPhase({ kind: 'running_primary', startedAtExternalEventId });
@@ -486,14 +513,16 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
           summary,
           renderParams,
           backgroundTasks,
+          activeSubagents,
           timeNow,
           nowMs,
           activationAction,
           probeReason,
-          interrupted,
+          interruptReason,
         });
 
         if (isDisposed()) return;
+        pendingRestartRecovery = false;
         if (!(sessionStore.loadActive()?.interrupted ?? false))
           await runCompactionPhase();
 
@@ -511,6 +540,10 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
               blockedUserIds,
             );
             if (pendingAfterFailure) {
+              if (pendingAfterFailure.kind === 'direct_primary') {
+                void fireTurn();
+                return;
+              }
               enterDebounce(pendingAfterFailure.triggerSenderId, pendingAfterFailure.triggerLatestMs);
               return;
             }
@@ -530,6 +563,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
   const start = (): void => {
     if (started || phase.kind === 'disposed') return;
     started = true;
+    pendingRestartRecovery = sessionStore.loadActive()?.interrupted ?? false;
     reconcileFromStore();
   };
 
@@ -545,16 +579,21 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
       return;
 
     const trigger = classifyTrigger(event, botUserId, blockedUserIds);
-    if (!trigger.triggers) return;
+    if (trigger.kind === 'none') return;
+
+    const barrier = phase.kind === 'failed' ? phase.failedAtExternalEventId : lastProcessedEventId;
+    if (eventId <= barrier) return;
+
+    if (trigger.kind === 'direct_primary') {
+      void fireTurn();
+      return;
+    }
 
     if (phase.kind === 'failed' || phase.kind === 'idle') {
-      const barrier = phase.kind === 'failed' ? phase.failedAtExternalEventId : lastProcessedEventId;
-      if (eventId <= barrier) return;
       enterDebounce(trigger.senderId, event.receivedAtMs);
       return;
     }
 
-    if (eventId <= lastProcessedEventId) return;
     if (trigger.senderId === phase.triggerSenderId) {
       const nextLatestMs = Math.max(phase.triggerLatestMs, event.receivedAtMs);
       scheduleDebounce({ ...phase, triggerLatestMs: nextLatestMs }, Date.now());
@@ -569,8 +608,11 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
 
   const dispose = async (): Promise<void> => {
     setPhase({ kind: 'disposed' });
-    await agentSession.dispose();
-    await inFlightTurn;
+    try {
+      await agentSession.dispose();
+    } finally {
+      await inFlightTurn;
+    }
   };
 
   return {

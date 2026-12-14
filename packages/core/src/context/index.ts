@@ -4,6 +4,8 @@ export {
   estimateSegmentsTokens,
   formatTimestamp,
   IMAGE_TOKENS,
+  renderMailboxMessageXml,
+  renderTaskCompletedXml,
 } from './format';
 export type {
   ContextBuildParams,

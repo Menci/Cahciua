@@ -1,5 +1,6 @@
 import { emojiCacheKey } from '@cahciua/contracts';
 import type {
+  AgentMessagePayload,
   ChatAttachment,
   ChatForwardInfo,
   ChatLinkPreview,
@@ -13,6 +14,7 @@ import type {
   MessageSnapshot,
   ProfileAvatar,
   RichTextNode,
+  SubagentInboxMessage,
   TaskCompletedPayload,
   ToolCallPayload,
 } from '@cahciua/contracts';
@@ -656,6 +658,29 @@ export const renderToolCallXml = (payload: ToolCallPayload, receivedAtMs: number
       ? cdata(truncateToolText(payload.result))
       : '[no result — interrupted]'),
   ]));
+
+export const renderAgentMessageXml = (
+  payload: AgentMessagePayload,
+  timestampSec: number,
+  utcOffsetMin: number,
+): string =>
+  renderXml(block('agent-message', {
+    from: payload.fromAgentId,
+    type: payload.messageType,
+    final: payload.final,
+    t: formatTimestamp(timestampSec, utcOffsetMin),
+  }, payload.content));
+
+export const renderMailboxMessageXml = (msg: SubagentInboxMessage, utcOffsetMin: number): string => {
+  if (msg.messageType === 'task_completed') return msg.content;
+  return renderXml(block('mailbox-message', {
+    id: msg.id,
+    from: 'main',
+    to: msg.subagentId,
+    type: msg.messageType,
+    t: formatTimestamp(Math.floor(msg.createdAt / 1000), utcOffsetMin),
+  }, msg.content));
+};
 
 export const segmentsToXml = (segments: readonly ContextSegment[]): string =>
   segments

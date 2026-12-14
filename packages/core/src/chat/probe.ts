@@ -1,4 +1,4 @@
-import type { ContextPass, ImageDescriber, ProbeLogRecord, StoredChatEvent } from '@cahciua/contracts';
+import type { ActiveSubagentInfo, ContextPass, ImageDescriber, ProbeLogRecord, StoredChatEvent } from '@cahciua/contracts';
 import type { ProbeStore } from '@cahciua/db';
 import { callLlm } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
@@ -35,6 +35,7 @@ export const runProbe = async (params: {
   timeNow: string;
   nowMs?: number;
   activeBackgroundTasks: ActiveTaskInfo[];
+  activeSubagents: ActiveSubagentInfo[];
   lastProcessedEventId: number;
   probeStore: ProbeStore;
   isDisposed?: () => boolean;
@@ -69,6 +70,7 @@ export const runProbe = async (params: {
     timeNow: params.timeNow,
     ...(params.nowMs !== undefined ? { nowMs: params.nowMs } : {}),
     activeBackgroundTasks: params.activeBackgroundTasks,
+    activeSubagents: params.activeSubagents,
   });
 
   const requestedAtMs = Date.now();

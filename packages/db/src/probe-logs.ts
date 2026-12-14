@@ -1,5 +1,5 @@
 import type { ProbeLogRecord } from '@cahciua/contracts';
-import { and, desc, eq, gt, gte, inArray, sql } from 'drizzle-orm';
+import { and, eq, gt, gte, sql } from 'drizzle-orm';
 
 import type { DB } from './client';
 import { agentSessions, probeLogs } from './schema';
@@ -35,24 +35,11 @@ export const loadProbeCheckpoints = (db: DB, chatId: string, sinceMs: number): n
 export const loadLatestProcessedEventId = (db: DB, chatId: string): number => {
   const sessionRow = db.select({ maxId: sql<number | null>`max(${agentSessions.lastFedEventId})` })
     .from(agentSessions)
-    .where(eq(agentSessions.chatId, chatId))
+    .where(and(eq(agentSessions.chatId, chatId), eq(agentSessions.role, 'primary')))
     .get();
   const probeRow = db.select({ maxId: sql<number | null>`max(${probeLogs.fedUpToEventId})` })
     .from(probeLogs)
     .where(eq(probeLogs.chatId, chatId))
     .get();
   return Math.max(sessionRow?.maxId ?? 0, probeRow?.maxId ?? 0);
-};
-
-export const loadLatestActivatedProbeDecision = (db: DB, chatId: string): 'send_message' | 'any' | null => {
-  const row = db.select({ decision: probeLogs.decision })
-    .from(probeLogs)
-    .where(and(eq(probeLogs.chatId, chatId), inArray(probeLogs.decision, ['send_message', 'any'])))
-    .orderBy(desc(probeLogs.id))
-    .limit(1)
-    .get();
-  if (!row) return null;
-  if (row.decision !== 'send_message' && row.decision !== 'any')
-    throw new Error(`Unexpected activated probe decision: ${row.decision}`);
-  return row.decision;
 };

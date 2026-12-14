@@ -4,12 +4,16 @@ import type { WriteStream } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { ChatEvent, TaskCompletedPayload } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createBackgroundCommandManager } from './background-task';
+import {
+  createBackgroundCommandManager,
+  formatSubagentOwnerKey,
+  parseSubagentOwnerKey,
+} from './background-task';
+import type { BackgroundCommandManager, BackgroundTaskCompletion } from './background-task';
 
 let onNextWriteStream: ((stream: WriteStream) => void) | undefined;
 let nextExecaOverride: (() => unknown) | undefined;
@@ -54,8 +58,6 @@ const createSpyLogger = () => {
   return { logger: stub as unknown as Logger, error, log };
 };
 
-type BackgroundCommandManager = ReturnType<typeof createBackgroundCommandManager>;
-
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('background-task-test');
 const SHELL = ['/bin/bash', '-c'];
@@ -71,22 +73,22 @@ const waitForCondition = async (predicate: () => boolean, timeoutMs = 5000): Pro
 describe('createBackgroundCommandManager', () => {
   let rootDir: string;
   let outputDir: string;
-  let completedEvents: Array<{ chatId: string; event: ChatEvent<TaskCompletedPayload> }>;
+  let completedEvents: Array<{ ownerKey: string; completion: BackgroundTaskCompletion }>;
   let managers: BackgroundCommandManager[];
 
   const createManager = (options: {
     retentionCount?: number;
     shell?: string[];
     logger?: Logger;
-    onTaskCompleted?: (chatId: string, event: ChatEvent<TaskCompletedPayload>) => void;
+    onTaskCompleted?: (ownerKey: string, completion: BackgroundTaskCompletion) => void;
   } = {}): BackgroundCommandManager => {
     const manager = createBackgroundCommandManager({
       shell: options.shell ?? SHELL,
       outputDir,
       retentionCount: options.retentionCount ?? 10,
       logger: options.logger ?? logger,
-      onTaskCompleted: options.onTaskCompleted ?? ((chatId, event) => {
-        completedEvents.push({ chatId, event });
+      onTaskCompleted: options.onTaskCompleted ?? ((ownerKey, completion) => {
+        completedEvents.push({ ownerKey, completion });
       }),
     });
     managers.push(manager);
@@ -241,15 +243,15 @@ describe('createBackgroundCommandManager', () => {
     });
 
     await waitForCondition(() => completedEvents.length === 1);
-    const { chatId, event } = completedEvents[0]!;
-    expect(chatId).toBe('chat-1');
-    expect(event.chatId).toBe('chat-1');
-    expect(event.payload.type).toBe('task_completed');
-    expect(event.payload.taskId).toBe(1);
-    expect(event.payload.taskType).toBe('shell_execute');
-    expect(event.payload.intention).toBe('multi-stage output');
-    expect(event.payload.hasFullOutput).toBe(true);
-    expect(event.payload.finalSummary).toContain('line1\nline2\nline3\nline4');
+    const { ownerKey, completion } = completedEvents[0]!;
+    expect(ownerKey).toBe('chat-1');
+    expect(completion.ownerKey).toBe('chat-1');
+    expect(completion.payload.type).toBe('task_completed');
+    expect(completion.payload.taskId).toBe(1);
+    expect(completion.payload.taskType).toBe('shell_execute');
+    expect(completion.payload.intention).toBe('multi-stage output');
+    expect(completion.payload.hasFullOutput).toBe(true);
+    expect(completion.payload.finalSummary).toContain('line1\nline2\nline3\nline4');
 
     expect(readFileSync(logPath, 'utf-8')).toBe('line1\nline2\nline3\nline4\n');
 
@@ -284,7 +286,7 @@ describe('createBackgroundCommandManager', () => {
     expect(started.taskId).toBe(1);
 
     await waitForCondition(() => completedEvents.length === 1);
-    const payload = completedEvents[0]!.event.payload;
+    const payload = completedEvents[0]!.completion.payload;
     expect(payload.taskId).toBe(1);
     expect(payload.intention).toBeUndefined();
     expect(payload.hasFullOutput).toBe(true);
@@ -353,7 +355,7 @@ describe('createBackgroundCommandManager', () => {
     expect(manager.killTask('chat-a', res.taskId)).toEqual({ ok: true });
 
     await waitForCondition(() => completedEvents.length === 1);
-    const payload = completedEvents[0]!.event.payload;
+    const payload = completedEvents[0]!.completion.payload;
     expect(payload.taskId).toBe(res.taskId);
 
     const summary = manager.listTasks('chat-a')[0]!;
@@ -376,7 +378,7 @@ describe('createBackgroundCommandManager', () => {
     if (res.status !== 'running') return;
 
     await waitForCondition(() => completedEvents.length === 1);
-    const payload = completedEvents[0]!.event.payload;
+    const payload = completedEvents[0]!.completion.payload;
     expect(payload.taskId).toBe(res.taskId);
     expect(payload.hasFullOutput).toBe(false);
 
@@ -571,5 +573,61 @@ describe('createBackgroundCommandManager', () => {
 
     await waitForCondition(() => bgSpy.error.mock.calls.length === 1);
     expect(bgSpy.error).toHaveBeenCalledWith('Failed to finalize command');
+  });
+
+  it('isolates subagent owner keys from primary and reaps only the target owner without emitting spurious completions', async () => {
+    expect(parseSubagentOwnerKey('-1001')).toBeNull();
+    expect(parseSubagentOwnerKey(formatSubagentOwnerKey('-1001', 'sa-2'))).toEqual({
+      chatId: '-1001',
+      subagentId: 'sa-2',
+    });
+
+    const manager = createManager();
+    const primaryKey = '-1001';
+    const subKey = formatSubagentOwnerKey('-1001', 'sa-1');
+
+    const primaryBg = await manager.runCommand(primaryKey, {
+      command: 'echo primary-bg; sleep 30',
+      waitMs: 0,
+      timeoutMs: 30_000,
+    });
+    const subDone = await manager.runCommand(subKey, {
+      command: 'echo sub-done',
+      waitMs: 0,
+      timeoutMs: 5_000,
+    });
+    expect(primaryBg.status).toBe('running');
+    expect(subDone.status).toBe('running');
+    if (primaryBg.status !== 'running' || subDone.status !== 'running') return;
+
+    await waitForCondition(() => completedEvents.length === 1);
+    expect(completedEvents[0]!.ownerKey).toBe(subKey);
+
+    const subRunning = await manager.runCommand(subKey, {
+      command: 'echo sub-running; sleep 30',
+      waitMs: 0,
+      timeoutMs: 30_000,
+    });
+    expect(subRunning.status).toBe('running');
+    if (subRunning.status !== 'running') return;
+
+    expect(manager.getActiveTasks(primaryKey).map(t => t.id)).toEqual([primaryBg.taskId]);
+    expect(manager.listTasks(primaryKey).map(t => t.id)).toEqual([primaryBg.taskId]);
+    expect(manager.getActiveTasks(subKey).map(t => t.id)).toEqual([subRunning.taskId]);
+    expect(manager.listTasks(subKey).map(t => t.id)).toEqual([subDone.taskId, subRunning.taskId]);
+    expect(manager.killTask(primaryKey, subRunning.taskId)).toEqual({ error: `No task with id ${subRunning.taskId}` });
+
+    manager.reapOwner(subKey);
+    expect(manager.listTasks(subKey)).toEqual([]);
+    expect(manager.getActiveTasks(subKey)).toEqual([]);
+    expect(manager.getActiveTasks(primaryKey).map(t => t.id)).toEqual([primaryBg.taskId]);
+
+    await waitForCondition(() => !existsSync(join(outputDir, `${subRunning.taskId}.log`)));
+    expect(existsSync(join(outputDir, `${subDone.taskId}.log`))).toBe(false);
+    expect(completedEvents).toHaveLength(1);
+
+    expect(manager.killTask(primaryKey, primaryBg.taskId)).toEqual({ ok: true });
+    await waitForCondition(() => completedEvents.length === 2);
+    expect(completedEvents[1]!.ownerKey).toBe(primaryKey);
   });
 });

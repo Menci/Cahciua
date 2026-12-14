@@ -28,7 +28,6 @@ export { migrateV2ToV3 } from './migrate-v3';
 export type { MigrationStats } from './migrate-v3';
 export { createPlatformStore } from './platform-store';
 export {
-  loadLatestActivatedProbeDecision,
   loadLatestProcessedEventId,
   loadProbeCheckpoints,
   persistProbeLog,
@@ -38,10 +37,12 @@ export {
   createCompactionStore,
   createEventStore,
   createProbeStore,
+  createSubagentStore,
 } from './stores';
 export type {
   AgentSessionStore,
   CompactionStore,
   EventStore,
   ProbeStore,
+  SubagentStore,
 } from './stores';

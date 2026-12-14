@@ -71,6 +71,75 @@ const extractAssistantText = (content: unknown): string => {
     .join('');
 };
 
+const coalesceUserEntries = (entries: NativeEntry[]): NativeEntry[] => {
+  const out: NativeEntry[] = [];
+  for (const entry of entries) {
+    const prev = out.at(-1);
+    if (prev?.role === 'user' && entry.role === 'user') {
+      out[out.length - 1] = {
+        ...prev,
+        content: [...requireContentBlocks(prev.content), ...requireContentBlocks(entry.content)],
+      };
+      continue;
+    }
+    out.push(entry);
+  }
+  return out;
+};
+
+const parseChatToolCall = (tc: unknown): ToolCall => {
+  if (
+    !isRecord(tc)
+    || typeof tc.id !== 'string'
+    || !isRecord(tc.function)
+    || typeof tc.function.name !== 'string'
+    || typeof tc.function.arguments !== 'string'
+  ) {
+    throw new Error('Invalid Chat Completions tool_calls item: missing string id, function.name, or function.arguments');
+  }
+  return {
+    callId: tc.id,
+    name: tc.function.name,
+    args: tc.function.arguments,
+  };
+};
+
+/**
+ * Chat Completions requires all `role: 'tool'` responses contiguously after
+ * their `assistant` `tool_calls` message; per-tool persistence can interleave
+ * hoisted image `role: 'user'` entries between sibling tool calls.
+ */
+const normalizeChatEntries = (entries: NativeEntry[]): NativeEntry[] => {
+  const out: NativeEntry[] = [];
+  let i = 0;
+  while (i < entries.length) {
+    const entry = entries[i]!;
+    if (entry.role === 'assistant' && Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) {
+      out.push(entry);
+      const toolEntries: NativeEntry[] = [];
+      const userEntries: NativeEntry[] = [];
+      let j = i + 1;
+      while (j < entries.length) {
+        const next = entries[j]!;
+        if (next.role === 'tool') {
+          toolEntries.push(next);
+        } else if (next.role === 'user') {
+          userEntries.push(next);
+        } else {
+          break;
+        }
+        j++;
+      }
+      out.push(...toolEntries, ...coalesceUserEntries(userEntries));
+      i = j;
+      continue;
+    }
+    out.push(entry);
+    i++;
+  }
+  return out;
+};
+
 export const openaiChatProtocol: LlmProtocol = {
   makeUserMessage: (parts: InputPart[]): NativeEntry => ({
     role: 'user',
@@ -82,8 +151,9 @@ export const openaiChatProtocol: LlmProtocol = {
     const hoistedMessages: NativeEntry[] = [];
 
     // OpenAI Chat Completions rejects images inside `role: 'tool'` messages.
-    // Emit all tool messages first and hoist images into trailing user messages
-    // so turn-based gateways keep parallel tool calls paired with their responses.
+    // Emit all `role: 'tool'` messages in this batch before hoisted image
+    // `role: 'user'` messages so batched parallel tool calls stay paired with
+    // their responses (per-tool calls are regrouped on the wire by `normalizeChatEntries`).
     for (const r of results) {
       if (typeof r.payload === 'string') {
         toolMessages.push({
@@ -133,6 +203,29 @@ export const openaiChatProtocol: LlmProtocol = {
     return [...entries, msg];
   },
 
+  findPendingToolCalls: (entries: NativeEntry[]): ToolCall[] => {
+    const pending = new Map<string, ToolCall>();
+    for (const entry of entries) {
+      if (entry.role === 'assistant') {
+        if (entry.tool_calls != null) {
+          if (!Array.isArray(entry.tool_calls))
+            throw new Error('Persisted Chat Completions assistant tool_calls must be an array');
+          for (const tc of entry.tool_calls) {
+            const parsed = parseChatToolCall(tc);
+            pending.set(parsed.callId, parsed);
+          }
+        }
+      } else if (entry.role === 'tool') {
+        if (typeof entry.tool_call_id !== 'string')
+          throw new Error('Persisted Chat Completions tool entry missing string tool_call_id');
+        pending.delete(entry.tool_call_id);
+      } else if (entry.role !== 'user' && entry.role !== 'system' && entry.role !== 'developer') {
+        throw new Error(`Unexpected Chat Completions persisted entry role: ${String(entry.role)}`);
+      }
+    }
+    return [...pending.values()];
+  },
+
   stripReasoning: (entry: NativeEntry): NativeEntry | null => {
     if (entry.role !== 'assistant') return entry;
 
@@ -168,13 +261,14 @@ export const openaiChatProtocol: LlmProtocol = {
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
     const { endpoint, entries, system, tools, forceToolChoice: requestedForce, signal, log, label, dumpId } = params;
     const forcing = resolveForcing(endpoint, requestedForce, tools);
+    const prepared = normalizeChatEntries(entries);
     const wireTools = forcing.tools?.map(toChatToolSchema);
 
     const requestBody: Record<string, unknown> = {
       model: endpoint.model,
       messages: [
         ...(system ? [{ role: 'system', content: system }] : []),
-        ...entries,
+        ...prepared,
       ],
       ...(wireTools ? { tools: wireTools } : {}),
       ...(endpoint.reasoningEffort ? { reasoning_effort: endpoint.reasoningEffort } : {}),
@@ -214,24 +308,15 @@ export const openaiChatProtocol: LlmProtocol = {
     if (reasoning) log.withFields({ label, reasoning }).log('reasoning');
 
     const toolCalls: ToolCall[] = [];
-    if (Array.isArray(msg.tool_calls)) {
+    if (msg.tool_calls != null) {
+      if (!Array.isArray(msg.tool_calls))
+        throw new Error('Chat Completions assistant tool_calls must be an array');
       for (const tc of msg.tool_calls) {
-        if (
-          isRecord(tc)
-          && typeof tc.id === 'string'
-          && isRecord(tc.function)
-          && typeof tc.function.name === 'string'
-          && typeof tc.function.arguments === 'string'
-        ) {
-          toolCalls.push({
-            callId: tc.id,
-            name: tc.function.name,
-            args: tc.function.arguments,
-          });
-          let args: unknown = tc.function.arguments;
-          try { args = JSON.parse(tc.function.arguments); } catch { /* keep raw string */ }
-          log.withFields({ label, tool: tc.function.name, args }).log('tool call');
-        }
+        const parsed = parseChatToolCall(tc);
+        toolCalls.push(parsed);
+        let args: unknown = parsed.args;
+        try { args = JSON.parse(parsed.args); } catch { /* keep raw string */ }
+        log.withFields({ label, tool: parsed.name, args }).log('tool call');
       }
     }
 

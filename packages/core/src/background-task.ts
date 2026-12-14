@@ -10,7 +10,7 @@ import type { WriteStream } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
-import type { ChatEvent, TaskCompletedPayload } from '@cahciua/contracts';
+import type { TaskCompletedPayload } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import { execa } from 'execa';
 
@@ -21,6 +21,28 @@ const SUMMARY_TAIL_MAX_BYTES = 512;
 const SIGKILL_GRACE_MS = 5000;
 const DEFAULT_READ_LIMIT = 200;
 const TASK_TYPE_SHELL = 'shell_execute';
+const SUBAGENT_OWNER_MARKER = ':subagent:';
+
+export const formatSubagentOwnerKey = (chatId: string, subagentId: string): string =>
+  `${chatId}${SUBAGENT_OWNER_MARKER}${subagentId}`;
+
+export const parseSubagentOwnerKey = (
+  ownerKey: string,
+): { chatId: string; subagentId: string } | null => {
+  const idx = ownerKey.lastIndexOf(SUBAGENT_OWNER_MARKER);
+  if (idx <= 0) return null;
+  const subagentId = ownerKey.slice(idx + SUBAGENT_OWNER_MARKER.length);
+  if (subagentId.length === 0) return null;
+  return { chatId: ownerKey.slice(0, idx), subagentId };
+};
+
+export interface BackgroundTaskCompletion {
+  ownerKey: string;
+  receivedAtMs: number;
+  timestampSec: number;
+  utcOffsetMin: number;
+  payload: TaskCompletedPayload;
+}
 
 export interface ActiveTaskInfo {
   id: number;
@@ -78,7 +100,7 @@ export type KillTaskResult = { ok: true } | { error: string };
 
 interface BackgroundCommandManagerDeps {
   shell: string[];
-  onTaskCompleted: (chatId: string, event: ChatEvent<TaskCompletedPayload>) => void;
+  onTaskCompleted: (ownerKey: string, completion: BackgroundTaskCompletion) => void;
   outputDir: string;
   retentionCount: number;
   logger: Logger;
@@ -88,7 +110,7 @@ type KillReason = 'timeout' | 'tool_call';
 
 interface TaskRecordBase {
   id: number;
-  chatId: string;
+  ownerKey: string;
   command: string;
   intention?: string;
   startedMs: number;
@@ -113,6 +135,11 @@ interface CompletedTaskRecord extends TaskRecordBase {
 }
 
 type TaskRecord = RunningTaskRecord | CompletedTaskRecord;
+
+interface RunningProcessEntry {
+  ownerKey: string;
+  stop: (reap: boolean) => void;
+}
 
 const captureUtcOffset = (): number => -new Date().getTimezoneOffset();
 
@@ -244,15 +271,15 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
 
   const log = deps.logger.withContext('bg-task');
   const tasks = new Map<number, TaskRecord>();
-  const runningStoppers = new Set<() => void>();
+  const runningEntries = new Set<RunningProcessEntry>();
   let nextTaskId = 0;
   let spillSeq = 0;
   let isShutDown = false;
 
-  const evictCompletedTasks = (chatId: string): void => {
+  const evictCompletedTasks = (ownerKey: string): void => {
     if (deps.retentionCount <= 0) return;
     const completed = [...tasks.values()]
-      .filter((task): task is CompletedTaskRecord => task.chatId === chatId && task.status === 'completed')
+      .filter((task): task is CompletedTaskRecord => task.ownerKey === ownerKey && task.status === 'completed')
       .sort((a, b) => a.completedMs - b.completedMs || a.id - b.id);
     const overflow = completed.length - deps.retentionCount;
     for (const task of completed.slice(0, Math.max(0, overflow))) {
@@ -261,7 +288,7 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
     }
   };
 
-  const runCommand = async (chatId: string, params: RunCommandParams): Promise<RunCommandResult> => {
+  const runCommand = async (ownerKey: string, params: RunCommandParams): Promise<RunCommandResult> => {
     if (isShutDown) throw new Error('BackgroundCommandManager has been shut down');
 
     const startedMs = Date.now();
@@ -273,6 +300,7 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
     let promotedTask: RunningTaskRecord | null = null;
     let killReason: KillReason | null = null;
     let settled = false;
+    let reaped = false;
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     let onForegroundSettle: ((result: RunCommandResult) => void) | undefined;
@@ -304,15 +332,16 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
 
     const timeoutTimer = setTimeout(() => {
       if (settled) return;
-      log.withFields({ chatId, taskId: promotedTask?.id }).log('Command timed out, terminating');
+      log.withFields({ ownerKey, taskId: promotedTask?.id }).log('Command timed out, terminating');
       terminateProcess('timeout');
     }, params.timeoutMs);
 
     const onStreamError = (err: Error): void => {
-      log.withError(err).withFields({ chatId, taskId: promotedTask?.id }).error('Task log stream error');
+      log.withError(err).withFields({ ownerKey, taskId: promotedTask?.id }).error('Task log stream error');
     };
 
-    const forceStop = (): void => {
+    const forceStop = (markReaped: boolean): void => {
+      if (markReaped) reaped = true;
       if (waitTimer) clearTimeout(waitTimer);
       clearTimeout(timeoutTimer);
       if (graceTimer) clearTimeout(graceTimer);
@@ -320,7 +349,8 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
       if (logStream && !logStream.destroyed) logStream.end();
       if (spillPath) { unlinkIgnoringEnoent(spillPath, log); spillPath = undefined; }
     };
-    runningStoppers.add(forceStop);
+    const runningEntry: RunningProcessEntry = { ownerKey, stop: forceStop };
+    runningEntries.add(runningEntry);
 
     subprocess.all.on('data', (rawChunk: Buffer | string) => {
       const chunk = typeof rawChunk === 'string' ? Buffer.from(rawChunk) : rawChunk;
@@ -330,7 +360,7 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
         if (!logStream.writableEnded && !logStream.destroyed) logStream.write(chunk);
         return;
       }
-      if (isShutDown) return;
+      if (isShutDown || reaped) return;
 
       pendingChunks.push(chunk);
       pendingBytes += chunk.length;
@@ -363,7 +393,7 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
 
       promotedTask = {
         id,
-        chatId,
+        ownerKey,
         command: params.command,
         ...(params.intention !== undefined ? { intention: params.intention } : {}),
         startedMs,
@@ -376,7 +406,7 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
         kill: terminateProcess,
       };
       tasks.set(id, promotedTask);
-      log.withFields({ id, chatId, timeoutMs: params.timeoutMs }).log('Command promoted to background task');
+      log.withFields({ id, ownerKey, timeoutMs: params.timeoutMs }).log('Command promoted to background task');
 
       return { status: 'running', taskId: id, output, truncated, totalLines, totalBytes };
     };
@@ -389,7 +419,7 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
         settled = true;
         clearTimeout(timeoutTimer);
         if (graceTimer) clearTimeout(graceTimer);
-        runningStoppers.delete(forceStop);
+        runningEntries.delete(runningEntry);
       }
 
       const outcome = classifyOutcome(result, killReason);
@@ -411,6 +441,10 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
         await endWriteStream(logStream);
         logStream = undefined;
       }
+      if (reaped) {
+        unlinkIgnoringEnoent(promotedTask.logPath, log);
+        return;
+      }
       if (isShutDown) return;
 
       const meta = `${outcome.reason}. ${totalLines} lines, ${totalBytes} bytes output.`;
@@ -420,7 +454,7 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
 
       const completedTask: CompletedTaskRecord = {
         id: promotedTask.id,
-        chatId: promotedTask.chatId,
+        ownerKey: promotedTask.ownerKey,
         command: promotedTask.command,
         ...(promotedTask.intention !== undefined ? { intention: promotedTask.intention } : {}),
         startedMs: promotedTask.startedMs,
@@ -434,10 +468,10 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
       };
       tasks.set(promotedTask.id, completedTask);
 
-      evictCompletedTasks(chatId);
+      evictCompletedTasks(ownerKey);
 
-      const event: ChatEvent<TaskCompletedPayload> = {
-        chatId,
+      const completion: BackgroundTaskCompletion = {
+        ownerKey,
         receivedAtMs: completedMs,
         timestampSec: Math.floor(completedMs / 1000),
         utcOffsetMin: captureUtcOffset(),
@@ -451,8 +485,8 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
         },
       };
 
-      log.withFields({ id: promotedTask.id, chatId, exitCode: outcome.exitCode }).log('Background task completed');
-      deps.onTaskCompleted(chatId, event);
+      log.withFields({ id: promotedTask.id, ownerKey, exitCode: outcome.exitCode }).log('Background task completed');
+      deps.onTaskCompleted(ownerKey, completion);
     };
 
     void finalize().catch(error => {
@@ -460,15 +494,15 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
         onForegroundReject(error);
         return;
       }
-      log.withError(error).withFields({ chatId, taskId: promotedTask?.id }).error('Failed to finalize command');
+      log.withError(error).withFields({ ownerKey, taskId: promotedTask?.id }).error('Failed to finalize command');
     });
 
     if (params.waitMs <= 0) {
       try {
         return promoteToBackground();
       } catch (err) {
-        forceStop();
-        runningStoppers.delete(forceStop);
+        forceStop(false);
+        runningEntries.delete(runningEntry);
         throw err;
       }
     }
@@ -493,12 +527,12 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
       };
 
       waitTimer = setTimeout(() => {
-        if (settled || isShutDown) return;
+        if (settled || isShutDown || reaped) return;
         try {
           finishForeground(promoteToBackground());
         } catch (err) {
-          forceStop();
-          runningStoppers.delete(forceStop);
+          forceStop(false);
+          runningEntries.delete(runningEntry);
           failForeground(err);
         }
       }, params.waitMs);
@@ -508,9 +542,9 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
     });
   };
 
-  const listTasks = (chatId: string): TaskSummaryItem[] =>
+  const listTasks = (ownerKey: string): TaskSummaryItem[] =>
     [...tasks.values()]
-      .filter(task => task.chatId === chatId)
+      .filter(task => task.ownerKey === ownerKey)
       .map(task => ({
         id: task.id,
         status: task.status,
@@ -523,9 +557,9 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
           : { completedMs: task.completedMs, lines: task.lines, bytes: task.bytes, exitCode: task.exitCode }),
       }));
 
-  const getActiveTasks = (chatId: string): ActiveTaskInfo[] =>
+  const getActiveTasks = (ownerKey: string): ActiveTaskInfo[] =>
     [...tasks.values()]
-      .filter((task): task is RunningTaskRecord => task.chatId === chatId && task.status === 'running')
+      .filter((task): task is RunningTaskRecord => task.ownerKey === ownerKey && task.status === 'running')
       .map(task => ({
         id: task.id,
         command: task.command,
@@ -537,17 +571,17 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
       }));
 
   const readTaskOutput = async (
-    chatId: string,
+    ownerKey: string,
     taskId: number,
     offset = 0,
     limit = DEFAULT_READ_LIMIT,
   ): Promise<ReadTaskOutputResult> => {
     const task = tasks.get(taskId);
-    if (task?.chatId !== chatId) return { error: `No task with id ${taskId}` };
+    if (task?.ownerKey !== ownerKey) return { error: `No task with id ${taskId}` };
 
     if (task.status === 'running') await flushWriteStream(task.logStream);
     const current = tasks.get(taskId);
-    if (!current) return { error: `No task with id ${taskId}` };
+    if (current?.ownerKey !== ownerKey) return { error: `No task with id ${taskId}` };
 
     const status = current.status;
     let totalLines = 0;
@@ -567,22 +601,37 @@ export const createBackgroundCommandManager = (deps: BackgroundCommandManagerDep
     return { status, content: collected.join('\n'), totalLines, truncated: offset + limit < totalLines };
   };
 
-  const killTask = (chatId: string, taskId: number): KillTaskResult => {
+  const killTask = (ownerKey: string, taskId: number): KillTaskResult => {
     const task = tasks.get(taskId);
-    if (task?.chatId !== chatId) return { error: `No task with id ${taskId}` };
+    if (task?.ownerKey !== ownerKey) return { error: `No task with id ${taskId}` };
     if (task.status !== 'running') return { error: `Task ${taskId} is already completed` };
     task.kill('tool_call');
     return { ok: true };
   };
 
+  const reapOwner = (ownerKey: string): void => {
+    for (const entry of [...runningEntries]) {
+      if (entry.ownerKey !== ownerKey) continue;
+      entry.stop(true);
+      runningEntries.delete(entry);
+    }
+    for (const [id, task] of [...tasks.entries()]) {
+      if (task.ownerKey !== ownerKey) continue;
+      tasks.delete(id);
+      if (task.status === 'completed') unlinkIgnoringEnoent(task.logPath, log);
+    }
+  };
+
   const shutdown = (): void => {
     if (isShutDown) return;
     isShutDown = true;
-    for (const stop of [...runningStoppers]) stop();
-    runningStoppers.clear();
+    for (const entry of [...runningEntries]) entry.stop(false);
+    runningEntries.clear();
     tasks.clear();
     log.log('All background tasks shut down');
   };
 
-  return { runCommand, listTasks, getActiveTasks, readTaskOutput, killTask, shutdown };
+  return { runCommand, listTasks, getActiveTasks, readTaskOutput, killTask, reapOwner, shutdown };
 };
+
+export type BackgroundCommandManager = ReturnType<typeof createBackgroundCommandManager>;

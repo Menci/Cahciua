@@ -1,18 +1,26 @@
 import type {
   AgentSession,
+  AgentSessionRecord,
   CompactionMeta,
   ContextPass,
   ContextSegment,
   ImageDescriber,
 } from '@cahciua/contracts';
-import type { AgentSessionStore, CompactionStore, EventStore } from '@cahciua/db';
+import type {
+  AgentSessionEntryRecord,
+  AgentSessionStore,
+  CompactionStore,
+  EventStore,
+  SubagentStore,
+} from '@cahciua/db';
 import { callLlm } from '@cahciua/llm';
-import type { LlmEndpoint } from '@cahciua/llm';
+import type { InputPart, LlmEndpoint } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
 import type { CompactionConfig } from '../config/config';
 import {
   buildFlattenedParts,
+  CHARS_PER_TOKEN,
   estimatePiecesTokens,
   estimateSegmentsTokens,
   projectContext,
@@ -21,7 +29,123 @@ import type { ContextBuildParams } from '../context';
 import { renderCompactionSystemPrompt, renderCompactionUserInstruction } from '../prompt';
 
 const COMPACT_MAX_TOKENS = 200_000;
+const SUBAGENT_ENTRY_MAX_CHARS = 4_000;
 const MAX_RETRIES = 3;
+
+const SUBAGENT_COMPACTION_SYSTEM_PROMPT = [
+  'You compact the working transcript of an autonomous background subagent so it can resume seamlessly in a fresh context window.',
+  'Produce a dense, factual progress summary preserving:',
+  '1. Exact progress completed so far and key findings or results.',
+  '2. Important file paths, command outputs, message IDs, URLs, and errors observed.',
+  '3. Any messages already sent to `main` and pending instructions from `main`.',
+  '4. Concrete next steps and remaining work.',
+  'Do not invent facts or omit unresolved errors or unknown states.',
+].join('\n');
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const truncateMiddle = (text: string, maxChars: number): string => {
+  if (text.length <= maxChars) return text;
+  const half = Math.floor(maxChars / 2);
+  return `${text.slice(0, half)}\n... [truncated ${text.length - maxChars} chars] ...\n${text.slice(-half)}`;
+};
+
+const stringifyCompactContent = (value: unknown): string =>
+  typeof value === 'string'
+    ? value
+    : (Array.isArray(value) ? value.map(stringifyCompactBlock).filter(Boolean).join('\n') : '');
+
+const stringifyCompactBlock = (block: unknown): string => {
+  if (typeof block === 'string') return block;
+  if (!isRecord(block)) return '';
+  if (block.type === 'text' || block.type === 'input_text' || block.type === 'output_text')
+    return typeof block.text === 'string' ? block.text : '';
+  if (block.type === 'image' || block.type === 'input_image' || block.type === 'image_url')
+    return '[image]';
+  if (block.type === 'tool_use')
+    return `[tool_call ${String(block.name ?? '')}(${JSON.stringify(block.input ?? {})})]`;
+  if (block.type === 'tool_result') {
+    const content = stringifyCompactContent(block.content);
+    return `[tool_result ${String(block.tool_use_id ?? '')}]: ${truncateMiddle(content, SUBAGENT_ENTRY_MAX_CHARS)}`;
+  }
+  if (block.type === 'thinking' || block.type === 'redacted_thinking')
+    return '';
+  return JSON.stringify(block);
+};
+
+const formatSessionEntryForCompaction = (row: AgentSessionEntryRecord): string => {
+  const { entry } = row;
+  if (entry.type === 'function_call')
+    return `assistant: [tool_call ${String(entry.name ?? '')}(${String(entry.arguments ?? '')})]`;
+  if (entry.type === 'function_call_output') {
+    const output = stringifyCompactContent(entry.output);
+    return `tool(${String(entry.call_id ?? '')}): ${truncateMiddle(output, SUBAGENT_ENTRY_MAX_CHARS)}`;
+  }
+  if (entry.type === 'reasoning')
+    return '';
+
+  const role = typeof entry.role === 'string' ? entry.role : row.modelName;
+  const parts: string[] = [];
+  const contentText = stringifyCompactContent(entry.content);
+  if (contentText) parts.push(truncateMiddle(contentText, SUBAGENT_ENTRY_MAX_CHARS));
+  if (Array.isArray(entry.tool_calls)) {
+    for (const tc of entry.tool_calls) {
+      if (isRecord(tc) && isRecord(tc.function))
+        parts.push(`[tool_call ${String(tc.function.name ?? '')}(${String(tc.function.arguments ?? '')})]`);
+    }
+  }
+  if (parts.length === 0) return '';
+  const prefix = role === 'tool' && typeof entry.tool_call_id === 'string'
+    ? `tool(${entry.tool_call_id})`
+    : role;
+  return `${prefix}: ${parts.join('\n')}`;
+};
+
+const runCompactionLlm = async (params: {
+  endpoint: LlmEndpoint;
+  system: string;
+  userParts: InputPart[];
+  label: string;
+  dumpId: string;
+  logFields: Record<string, unknown>;
+  log: Logger;
+}): Promise<{
+  summary: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}> => {
+  let summary = '';
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    const result = await callLlm({
+      endpoint: params.endpoint,
+      system: params.system,
+      userParts: params.userParts,
+      log: params.log,
+      label: params.label,
+      dumpId: params.dumpId,
+    });
+    summary = result.text;
+    inputTokens += result.usage.inputTokens;
+    outputTokens += result.usage.outputTokens;
+    cacheReadTokens += result.usage.cacheReadTokens;
+    cacheWriteTokens += result.usage.cacheWriteTokens;
+    if (summary) break;
+    params.log.withFields({ ...params.logFields, attempt, maxRetries: MAX_RETRIES })
+      .warn('Compaction LLM returned empty content, retrying');
+  }
+
+  if (!summary) throw new Error('compaction produced empty summary');
+
+  return { summary, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
+};
 
 /**
  * Walk backward through timeline segments until `budgetTokens` is exceeded.
@@ -40,57 +164,6 @@ const findWorkingWindowCursor = (
     if (accum > budgetTokens) return seg.receivedAtMs + 1;
   }
   return sorted.at(-1)!.receivedAtMs;
-};
-
-const runCompactionLlm = async (params: {
-  chatId: string;
-  endpoint: LlmEndpoint;
-  segmentsWindow: ContextSegment[];
-  existingSummary?: string;
-  log: Logger;
-}): Promise<{
-  summary: string;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-}> => {
-  const [systemPrompt, userInstruction] = await Promise.all([
-    renderCompactionSystemPrompt(),
-    renderCompactionUserInstruction(),
-  ]);
-
-  const historyParts = buildFlattenedParts(params.segmentsWindow, COMPACT_MAX_TOKENS, params.existingSummary);
-  if (!historyParts) throw new Error('compaction window is empty');
-
-  let summary = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheReadTokens = 0;
-  let cacheWriteTokens = 0;
-
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    const result = await callLlm({
-      endpoint: params.endpoint,
-      system: systemPrompt,
-      userParts: [...historyParts, { kind: 'text', text: userInstruction }],
-      log: params.log,
-      label: `compact:${params.chatId}`,
-      dumpId: `${params.chatId}.compact`,
-    });
-    summary = result.text;
-    inputTokens += result.usage.inputTokens;
-    outputTokens += result.usage.outputTokens;
-    cacheReadTokens += result.usage.cacheReadTokens;
-    cacheWriteTokens += result.usage.cacheWriteTokens;
-    if (summary) break;
-    params.log.withFields({ chatId: params.chatId, attempt, maxRetries: MAX_RETRIES })
-      .warn('Compaction LLM returned empty content, retrying');
-  }
-
-  if (!summary) throw new Error('compaction produced empty summary');
-
-  return { summary, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
 };
 
 export const maybeCompactChat = async (params: {
@@ -154,11 +227,20 @@ export const maybeCompactChat = async (params: {
       })
       : segmentsWindow;
 
+    const [systemPrompt, userInstruction] = await Promise.all([
+      renderCompactionSystemPrompt(),
+      renderCompactionUserInstruction(),
+    ]);
+    const historyParts = buildFlattenedParts(budgetedWindow, COMPACT_MAX_TOKENS, existingSummary);
+    if (!historyParts) throw new Error('compaction window is empty');
+
     const llmResult = await runCompactionLlm({
-      chatId: params.chatId,
       endpoint: params.compaction.model,
-      segmentsWindow: budgetedWindow,
-      existingSummary,
+      system: systemPrompt,
+      userParts: [...historyParts, { kind: 'text', text: userInstruction }],
+      label: `compact:${params.chatId}`,
+      dumpId: `${params.chatId}.compact`,
+      logFields: { chatId: params.chatId },
       log: params.log,
     });
     meta = { oldCursorMs, newCursorMs, ...llmResult };
@@ -207,4 +289,86 @@ export const maybeCompactChat = async (params: {
   }).log('Compaction complete; started new agent session');
 
   return true;
+};
+
+export const shouldCompactSubagentSession = (
+  session: AgentSessionRecord | null,
+  maxContextEstTokens: number,
+): session is AgentSessionRecord =>
+  session !== null && !session.needsSeed && session.lastInputTokens > maxContextEstTokens;
+
+export const compactSubagent = async (params: {
+  chatId: string;
+  subagentId: string;
+  task: string;
+  context: string | null;
+  expectedOutput: string | null;
+  compaction: CompactionConfig;
+  activeSession: Pick<AgentSessionRecord, 'id' | 'seedSummary' | 'lastInputTokens'>;
+  sessionStore: AgentSessionStore;
+  subagentStore: SubagentStore;
+  agentSession: Pick<AgentSession, 'reset'>;
+  log: Logger;
+}): Promise<void> => {
+  const { activeSession } = params;
+
+  const latestDeliveredMessageId = params.subagentStore.loadLatestDeliveredMessageId(params.subagentId);
+  const existingCompactedUpTo = params.subagentStore.load(params.subagentId)?.compactedUpToMessageId ?? 0;
+  const compactedUpToMessageId = Math.max(existingCompactedUpTo, latestDeliveredMessageId);
+
+  const rows = params.sessionStore.loadEntries(activeSession.id);
+  const transcriptLines = rows
+    .map(formatSessionEntryForCompaction)
+    .filter(line => line.length > 0);
+
+  const headerLines = [
+    `Subagent ID: ${params.subagentId}`,
+    `Task: ${params.task}`,
+    ...(params.context ? [`Context:\n${params.context}`] : []),
+    ...(params.expectedOutput ? [`Expected output:\n${params.expectedOutput}`] : []),
+    ...(activeSession.seedSummary ? [`Previous progress summary:\n${activeSession.seedSummary}`] : []),
+  ];
+
+  const transcript = truncateMiddle(
+    transcriptLines.join('\n\n'),
+    COMPACT_MAX_TOKENS * CHARS_PER_TOKEN,
+  );
+
+  params.log.withFields({
+    chatId: params.chatId,
+    subagentId: params.subagentId,
+    lastInputTokens: activeSession.lastInputTokens,
+    triggerAt: params.compaction.maxContextEstTokens,
+  }).log('Triggering subagent compaction');
+
+  const llmResult = await runCompactionLlm({
+    endpoint: params.compaction.model,
+    system: SUBAGENT_COMPACTION_SYSTEM_PROMPT,
+    userParts: [
+      { kind: 'text', text: headerLines.join('\n\n') },
+      ...(transcript ? [{ kind: 'text' as const, text: `Session transcript:\n${transcript}` }] : []),
+      { kind: 'text', text: 'Summarize the progress and state above so this subagent can resume cleanly.' },
+    ],
+    label: `compact:${params.chatId}:${params.subagentId}`,
+    dumpId: `${params.chatId}.${params.subagentId}.compact`,
+    logFields: { chatId: params.chatId, subagentId: params.subagentId },
+    log: params.log,
+  });
+
+  const nextSession = await params.agentSession.reset({
+    cursorMs: 0,
+    summary: llmResult.summary,
+  });
+  if (compactedUpToMessageId > 0) {
+    params.subagentStore.update(params.subagentId, { compactedUpToMessageId });
+  }
+
+  params.log.withFields({
+    chatId: params.chatId,
+    subagentId: params.subagentId,
+    fromSessionId: activeSession.id,
+    toSessionId: nextSession.id,
+    compactedUpToMessageId,
+    summaryLength: llmResult.summary.length,
+  }).log('Subagent compaction complete; started new agent session');
 };

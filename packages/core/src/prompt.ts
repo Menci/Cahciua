@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import type { ActiveSubagentInfo } from '@cahciua/contracts';
 import { renderMarkdownString } from '@velin-dev/core-vue';
 
 import type { ActiveTaskInfo } from './background-task';
@@ -41,6 +42,7 @@ const systemPromptTemplate = loadPrompt('system.velin.md');
 const lateBindingTemplate = loadPrompt('late-binding.velin.md');
 const compactionSystemTemplate = loadPrompt('compaction-system.velin.md');
 const compactionUserTemplate = loadPrompt('compaction-late-binding.velin.md');
+const subagentSystemTemplate = loadPrompt('subagent-system.velin.md');
 
 interface SystemPromptParams {
   modelName: string;
@@ -81,8 +83,9 @@ export const renderPrimaryLateBindingPrompt = async (params: {
   timeNow: string;
   nowMs?: number;
   mustSendMessage: boolean;
-  isInterrupted: boolean;
+  interruptReason?: 'new_messages' | 'restart';
   activeBackgroundTasks: ActiveTaskInfo[];
+  activeSubagents: ActiveSubagentInfo[];
   probeReason?: string;
 }): Promise<string> =>
   cleanVelinOutput((await renderMarkdownString(lateBindingTemplate, { ...params, mode: 'primary' }, basePath)).rendered);
@@ -91,8 +94,16 @@ export const renderProbeLateBindingPrompt = async (params: {
   timeNow: string;
   nowMs?: number;
   activeBackgroundTasks: ActiveTaskInfo[];
+  activeSubagents: ActiveSubagentInfo[];
 }): Promise<string> =>
   cleanVelinOutput((await renderMarkdownString(lateBindingTemplate, { ...params, mode: 'probe' }, basePath)).rendered);
+
+export const renderSubagentSystemPrompt = async (params: {
+  subagentId: string;
+  modelName: string;
+  preset?: string;
+}): Promise<string> =>
+  cleanVelinOutput((await renderMarkdownString(subagentSystemTemplate, params, basePath)).rendered);
 
 export const renderCompactionSystemPrompt = async (): Promise<string> =>
   cleanVelinOutput((await renderMarkdownString(compactionSystemTemplate, {}, basePath)).rendered);

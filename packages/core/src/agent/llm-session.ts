@@ -23,6 +23,9 @@ const LLM_ADAPTER_KIND: Record<ProviderFormat, string> = {
   'openai-chat': 'llm:openai-chat',
 };
 
+const INTERRUPTED_TOOL_RESULT_ERROR =
+  'Tool execution was interrupted by a process restart before completion; side effects and final state are unknown. Inspect current state before retrying.';
+
 const materializeWorkingEntries = (
   rows: readonly AgentSessionEntryRecord[],
   currentModel: string,
@@ -52,6 +55,7 @@ const buildTurnInputParts = (pieces: ContextPiece[], envelopeText: string): Inpu
 
 export interface LlmAgentSessionDeps {
   chatId: string;
+  subagentId?: string;
   endpoint: LlmEndpoint;
   maxContextEstTokens: number;
   store: AgentSessionStore;
@@ -69,7 +73,10 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
 
   const adapterKind = LLM_ADAPTER_KIND[deps.endpoint.apiFormat];
   const protocol = getLlmProtocol(deps.endpoint.apiFormat);
-  const log = deps.logger.withContext('agent-llm');
+  const log = deps.logger.withContext(
+    deps.subagentId ? `agent-llm:${deps.chatId}:${deps.subagentId}` : 'agent-llm',
+  );
+  const dumpId = deps.subagentId ? `${deps.chatId}.${deps.subagentId}` : deps.chatId;
   let disposed = false;
   let activeAbort: AbortController | null = null;
   let cachedSessionId: number | null = null;
@@ -123,6 +130,29 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
         const delta = await request.getDelta();
         if (disposed) return;
         persistedRows = ctx.store.loadEntries(warmSession.id);
+        const history = materializeWorkingEntries(persistedRows, deps.endpoint.model, protocol);
+
+        const pendingCalls = protocol.findPendingToolCalls(history);
+        if (pendingCalls.length > 0) {
+          const interruptedAtMs = Date.now();
+          const errorPayload = JSON.stringify({ error: INTERRUPTED_TOOL_RESULT_ERROR });
+          const syntheticEntries = protocol.makeToolResultEntries(
+            pendingCalls.map(tc => ({ callId: tc.callId, payload: errorPayload })),
+          );
+          const syntheticRows = syntheticEntries.map(entry => ({ modelName: 'tool', entry }));
+          ctx.store.appendEntries(warmSession.id, syntheticRows);
+          persistedRows = [...persistedRows, ...syntheticRows];
+          for (const tc of pendingCalls) {
+            request.hooks.onToolCall?.({
+              requestedAtMs: interruptedAtMs,
+              callId: tc.callId,
+              name: tc.name,
+              args: tc.args,
+              result: errorPayload,
+            });
+          }
+        }
+
         const priorImages = protocol.countEntryImages(persistedRows.map(r => r.entry));
         cachedSessionId = warmSession.id;
         cachedImageCount = priorImages;
@@ -162,7 +192,7 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
             signal: turnAbort.signal,
             log,
             label: `step:${step}`,
-            dumpId: deps.chatId,
+            dumpId,
           });
         } catch (error) {
           if (disposed) return;
@@ -170,32 +200,72 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
         }
         if (disposed) return;
 
+        // Write-ahead durability: allocate the session row (if needed), persist
+        // the seed/turn input + assistant message, and commit the step atomically
+        // BEFORE executing any tool so a crash cannot leave an orphan empty row
+        // or dangling unpersisted assistant state.
+        const hasToolCalls = result.toolCalls.length > 0;
+        const assistantBatch: AgentSessionEntryRecord[] = [
+          ...pendingPrefix,
+          ...result.entries.map(entry => ({ modelName: deps.endpoint.model, entry })),
+        ];
+
+        const activeSessionId = ctx.store.inTransaction(() => {
+          const id = sessionId ?? ctx.createNeedsSeedRow({
+            cursorMs: targetCursorMs,
+            seedSummary: targetSummary,
+          }).id;
+          ctx.store.appendEntries(id, assistantBatch);
+          ctx.commitSession({
+            sessionId: id,
+            cursorMs: targetCursorMs,
+            seedSummary: targetSummary,
+            lastFedEventId: targetLastFedEventId,
+            lastInputTokens: result.usage.inputTokens,
+            interrupted: hasToolCalls,
+            activationAction: hasToolCalls ? (request.activationAction ?? null) : null,
+          });
+          return id;
+        });
+        sessionId = activeSessionId;
+        persistedRows.push(...assistantBatch);
+        pendingPrefix = [];
+        cachedSessionId = activeSessionId;
+        cachedImageCount = turnImageCount;
+        request.hooks.onProcessedEventId(targetLastFedEventId);
+
         const toolResults: ExecutedToolResult[] = [];
         for (const tc of result.toolCalls) {
           if (disposed) return;
-          request.hooks.onToolStart(tc.name);
-          const toolResult = await executeToolCall(tc.callId, tc.name, tc.args, request.tools, log);
-          if (disposed) return;
+          request.hooks.onToolStart?.(tc.name);
+          const rawToolResult = await executeToolCall(tc.callId, tc.name, tc.args, request.tools, log);
+          const budgetedSingle = await enforceToolResultsImageBudget(
+            [rawToolResult],
+            remainingImageBudget(imageBudget, turnImageCount),
+          );
+          const toolResult = budgetedSingle.results[0]!;
+          turnImageCount += budgetedSingle.keptImages;
+          // Persist completed tool results and report outcomes even if dispose()
+          // fired while the tool was finishing so completed side effects are never
+          // misreported as interrupted/unknown state on restart.
+          const singleEntries = protocol.makeToolResultEntries([toolResult]);
+          const singleRows = singleEntries.map(entry => ({ modelName: 'tool', entry }));
+          ctx.store.appendEntries(activeSessionId, singleRows);
+          persistedRows.push(...singleRows);
+          if (!disposed) cachedImageCount = turnImageCount;
           reportToolCallOutcome(request.hooks, {
             requestedAtMs: stepRequestedAtMs,
             callId: tc.callId,
             name: tc.name,
             args: tc.args,
-            result: toolResult,
+            result: rawToolResult,
           });
+          if (disposed) return;
           toolResults.push(toolResult);
         }
 
-        const budgetedTools = await enforceToolResultsImageBudget(
-          toolResults,
-          remainingImageBudget(imageBudget, turnImageCount),
-        );
-        if (disposed) return;
-        turnImageCount += budgetedTools.keptImages;
-
-        const toolResultEntries = protocol.makeToolResultEntries(budgetedTools.results);
-        const hasToolCalls = result.toolCalls.length > 0;
         const anyRequiresFollowUp = toolResults.some(item => item.requiresFollowUp);
+        const interruptedNow = hasToolCalls && anyRequiresFollowUp;
 
         log.withFields({
           chatId: deps.chatId,
@@ -204,43 +274,24 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
           usage: result.usage,
         }).log('Step completed');
 
-        const stepNewRows: AgentSessionEntryRecord[] = [
-          ...pendingPrefix,
-          ...result.entries.map(entry => ({ modelName: deps.endpoint.model, entry })),
-          ...toolResultEntries.map(entry => ({ modelName: 'tool', entry })),
-        ];
-
-        // Defer session row allocation until step 1 succeeds so a failed step 1
-        // neither archives the prior active row nor leaves an empty session.
-        sessionId ??= ctx.createNeedsSeedRow({
-          cursorMs: targetCursorMs,
-          seedSummary: targetSummary,
-        }).id;
-
-        ctx.store.appendEntries(sessionId, stepNewRows);
-        persistedRows.push(...stepNewRows);
-        pendingPrefix = [];
-        cachedSessionId = sessionId;
-        cachedImageCount = turnImageCount;
-
-        const interruptedNow = hasToolCalls && anyRequiresFollowUp;
-        ctx.commitSession({
-          sessionId,
-          cursorMs: targetCursorMs,
-          seedSummary: targetSummary,
-          lastFedEventId: targetLastFedEventId,
-          lastInputTokens: result.usage.inputTokens,
-          interrupted: interruptedNow,
-        });
-        request.hooks.onProcessedEventId(targetLastFedEventId);
-
         if (!interruptedNow) {
-          if (hasToolCalls) log.withFields({ chatId: deps.chatId, step }).log('All tool calls completed without follow-up');
+          if (hasToolCalls) {
+            ctx.commitSession({
+              sessionId: activeSessionId,
+              cursorMs: targetCursorMs,
+              seedSummary: targetSummary,
+              lastFedEventId: targetLastFedEventId,
+              lastInputTokens: result.usage.inputTokens,
+              interrupted: false,
+              activationAction: null,
+            });
+            log.withFields({ chatId: deps.chatId, step }).log('All tool calls completed without follow-up');
+          }
           break;
         }
 
         if (request.hooks.checkInterrupt?.()) {
-          log.withFields({ chatId: deps.chatId, step }).log('Turn interrupted by new messages');
+          log.withFields({ chatId: deps.chatId, step }).log('Turn interrupted before next step');
           break;
         }
 

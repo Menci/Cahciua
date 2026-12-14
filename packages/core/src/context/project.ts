@@ -11,6 +11,7 @@ import type {
 import {
   collectBodyImageSlots,
   isMessageSuppressed,
+  renderAgentMessageXml,
   renderDeleteDeltaXml,
   renderEditDeltaSegment,
   renderMessageSegment,
@@ -308,6 +309,19 @@ const projectWorkingEntries = (
         segment: {
           receivedAtMs: event.receivedAtMs,
           content: [{ type: 'text', text: renderTaskCompletedXml(p, event.timestampSec, event.utcOffsetMin) }],
+        },
+      });
+      hasExternalEvents = true;
+      return true;
+    }
+
+    if (p.type === 'agent_message') {
+      if (!emit) return false;
+      entries.push({
+        kind: 'segment',
+        segment: {
+          receivedAtMs: event.receivedAtMs,
+          content: [{ type: 'text', text: renderAgentMessageXml(p, event.timestampSec, event.utcOffsetMin) }],
         },
       });
       hasExternalEvents = true;

@@ -1,4 +1,10 @@
-import type { AgentSession, AgentSessionRecord, AgentTurnRequest } from '@cahciua/contracts';
+import type {
+  AgentActivationAction,
+  AgentDisposeOptions,
+  AgentSession,
+  AgentSessionRecord,
+  AgentTurnRequest,
+} from '@cahciua/contracts';
 import type { AgentSessionStore } from '@cahciua/db';
 
 import type { CahciuaTool } from '../tools';
@@ -12,6 +18,7 @@ export interface SessionCommitInput {
   lastFedEventId: number;
   lastInputTokens: number;
   interrupted: boolean;
+  activationAction?: AgentActivationAction | null;
 }
 
 export interface ManagedTurnContext {
@@ -38,7 +45,7 @@ export interface ManagedAgentBackend {
   runTurn: (ctx: ManagedTurnContext) => Promise<void>;
   notifyNewEvents?: () => void;
   onReset?: (saved: AgentSessionRecord | null) => Promise<void>;
-  dispose: () => Promise<void>;
+  dispose: (options?: AgentDisposeOptions) => Promise<void>;
 }
 
 /**
@@ -65,6 +72,7 @@ export const createManagedAgentSession = (
       lastFedEventId: 0,
       lastInputTokens: 0,
       interrupted: false,
+      activationAction: null,
       needsSeed: true,
     });
 
@@ -78,6 +86,7 @@ export const createManagedAgentSession = (
       lastFedEventId: input.lastFedEventId,
       lastInputTokens: input.lastInputTokens,
       interrupted: input.interrupted,
+      activationAction: input.interrupted ? (input.activationAction ?? null) : null,
       needsSeed: false,
     };
     if (input.sessionId == null) {

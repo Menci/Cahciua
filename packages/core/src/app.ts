@@ -1,5 +1,5 @@
 import { createAcpClientPool, createLoopbackMcpServer } from '@cahciua/acp';
-import type { AgentSession, ImageDescriber } from '@cahciua/contracts';
+import type { ChatEvent, ImageDescriber, TaskCompletedPayload } from '@cahciua/contracts';
 import {
   createAgentSessionStore,
   createCompactionStore,
@@ -7,6 +7,7 @@ import {
   createEventStore,
   createPlatformStore,
   createProbeStore,
+  createSubagentStore,
   loadAvatar,
   loadMediaDescription,
   persistAvatar,
@@ -23,8 +24,13 @@ import {
   resolveBotSessionPath,
 } from '@cahciua/platform-telegram';
 
-import { createAcpAgentSession, createLlmAgentSession } from './agent';
-import { createBackgroundCommandManager } from './background-task';
+import {
+  createAgentSession,
+  createSubagentManager,
+} from './agent';
+import type { SubagentManager } from './agent';
+import { createBackgroundCommandManager, parseSubagentOwnerKey } from './background-task';
+import type { RunCommandParams } from './background-task';
 import { createChatSession } from './chat';
 import type { ChatSession } from './chat';
 import { loadConfig } from './config/config';
@@ -41,8 +47,8 @@ import {
 } from './inbound/enrichment-pipeline';
 import { createLinkPreviewer } from './link-preview';
 import { createWorkspaceFileReader } from './runtime-file';
-import { createPrimaryTools } from './tools';
-import type { CahciuaTool } from './tools';
+import { createInternalTools, createPrimaryTools } from './tools';
+import type { InternalToolsDependencies } from './tools';
 
 interface DisposalStack {
   defer: (op: () => void | Promise<void>) => void;
@@ -162,12 +168,31 @@ export const startApp = async (): Promise<void> => {
     disposal.defer(() => platform.stop());
 
     const sessions = new Map<string, ChatSession>();
+    const subagentManagers = new Map<string, SubagentManager>();
 
     const backgroundTasks = createBackgroundCommandManager({
       shell: config.runtime.shell,
-      onTaskCompleted: (chatId, event) => {
+      onTaskCompleted: (ownerKey, completion) => {
+        const subagentOwner = parseSubagentOwnerKey(ownerKey);
+        if (subagentOwner) {
+          void subagentManagers.get(subagentOwner.chatId)
+            ?.onBackgroundTaskCompleted(subagentOwner.subagentId, completion)
+            .catch(error => {
+              logger.withError(error)
+                .withFields({ chatId: subagentOwner.chatId, subagentId: subagentOwner.subagentId })
+                .error('Failed to deliver background task completion to subagent');
+            });
+          return;
+        }
+        const event: ChatEvent<TaskCompletedPayload> = {
+          chatId: ownerKey,
+          receivedAtMs: completion.receivedAtMs,
+          timestampSec: completion.timestampSec,
+          utcOffsetMin: completion.utcOffsetMin,
+          payload: completion.payload,
+        };
         const { id } = persistEvent(db, event);
-        sessions.get(chatId)?.onEvent(id, event);
+        sessions.get(ownerKey)?.onEvent(id, event);
       },
       outputDir: config.backgroundTasks.outputDir,
       retentionCount: config.backgroundTasks.retentionCount,
@@ -175,15 +200,17 @@ export const startApp = async (): Promise<void> => {
     });
     disposal.defer(() => { backgroundTasks.shutdown(); });
 
-    const acpResources = [...config.chats.values()].some(cc => cc.primary.kind === 'acp')
-      ? (() => {
-          const mcpServer = createLoopbackMcpServer({ logger });
-          disposal.defer(() => mcpServer.close());
-          const acpPool = createAcpClientPool({ logger });
-          disposal.defer(() => acpPool.disposeAll());
-          return { mcpServer, acpPool };
-        })()
-      : undefined;
+    const mcpServer = createLoopbackMcpServer({ logger });
+    disposal.defer(() => mcpServer.close());
+    const acpPool = createAcpClientPool({ logger });
+    disposal.defer(() => acpPool.disposeAll());
+    const acpResources = { mcpServer, acpPool };
+
+    disposal.defer(async () => {
+      const managers = [...subagentManagers.values()];
+      subagentManagers.clear();
+      await Promise.all(managers.map(manager => manager.dispose()));
+    });
 
     disposal.defer(async () => {
       const active = [...sessions.values()];
@@ -229,16 +256,19 @@ export const startApp = async (): Promise<void> => {
         };
       };
 
-      const tools = createPrimaryTools({
+      const makeBackgroundTaskDeps = (ownerKey: string): InternalToolsDependencies['backgroundTask'] => ({
+        runCommand: (params: RunCommandParams) => backgroundTasks.runCommand(ownerKey, params),
+        listTasks: () => backgroundTasks.listTasks(ownerKey),
+        readTaskOutput: (taskId, offset, limit) => backgroundTasks.readTaskOutput(ownerKey, taskId, offset, limit),
+        killTask: taskId => backgroundTasks.killTask(ownerKey, taskId),
+      });
+
+      const sharedInternalToolDeps = {
         chatId,
         toolsConfig: chatConfig.tools,
         runtimeConfig: config.runtime,
-        sendMessage: (text, replyTo, attachments) => platform.sendMessage(chatId, text, replyTo, attachments),
-        banSpammer: messageId => platform.banSpammer(chatId, messageId),
-        setMessageReaction: (messageId, emoji) => platform.setMessageReaction(chatId, messageId, emoji),
         loadMessageAttachments: eventStore.loadMessageAttachments,
         loadMessageLinkPreviews: eventStore.loadMessageLinkPreviews,
-        messageExists: eventStore.messageExists,
         downloadMessageMedia: messageId => platform.downloadMessageMedia(chatId, messageId),
         downloadWebPagePhoto: messageId => platform.downloadWebPagePhoto?.(chatId, messageId) ?? Promise.resolve(undefined),
         downloadPreviewImage: linkPreviewer.downloadPreviewImage,
@@ -248,35 +278,56 @@ export const startApp = async (): Promise<void> => {
           : {}),
         readOldMessages: messageIds =>
           renderOldMessagesXml(eventStore.loadEventsByMessageIds(messageIds), buildContextParams(), describeImage),
-        backgroundTask: {
-          runCommand: params => backgroundTasks.runCommand(chatId, params),
-          listTasks: () => backgroundTasks.listTasks(chatId),
-          readTaskOutput: (taskId, offset, limit) => backgroundTasks.readTaskOutput(chatId, taskId, offset, limit),
-          killTask: taskId => backgroundTasks.killTask(chatId, taskId),
-        },
         log: chatLog,
+      } satisfies Omit<InternalToolsDependencies, 'backgroundTask'>;
+
+      const internalToolDeps = {
+        ...sharedInternalToolDeps,
+        backgroundTask: makeBackgroundTaskDeps(chatId),
+      } satisfies InternalToolsDependencies;
+
+      const subagentManager = chatConfig.subagents
+        ? createSubagentManager({
+            chatId,
+            config: chatConfig.subagents,
+            compaction: chatConfig.compaction,
+            models: config.models,
+            acp: { endpoints: config.acp, ...acpResources },
+            ...(describeImage ? { describeImage } : {}),
+            createInternalTools: ownerKey => createInternalTools({
+              ...sharedInternalToolDeps,
+              backgroundTask: makeBackgroundTaskDeps(ownerKey),
+            }),
+            reapBackgroundTasks: ownerKey => { backgroundTasks.reapOwner(ownerKey); },
+            subagentStore: createSubagentStore(db, chatId),
+            createSessionStore: role => createAgentSessionStore(db, chatId, role),
+            onAgentMessageEvent: event => {
+              const { id } = eventStore.persistEvent(event);
+              sessions.get(chatId)?.onEvent(id, event);
+            },
+            logger,
+          })
+        : undefined;
+      if (subagentManager) subagentManagers.set(chatId, subagentManager);
+
+      const tools = createPrimaryTools({
+        ...internalToolDeps,
+        sendMessage: (text, replyTo, attachments) => platform.sendMessage(chatId, text, replyTo, attachments),
+        banSpammer: messageId => platform.banSpammer(chatId, messageId),
+        setMessageReaction: (messageId, emoji) => platform.setMessageReaction(chatId, messageId, emoji),
+        messageExists: eventStore.messageExists,
+        ...(subagentManager ? { subagents: subagentManager } : {}),
       });
 
-      const agentSession: AgentSession<CahciuaTool> = chatConfig.primary.kind === 'acp'
-        ? (() => {
-            if (!acpResources) throw new Error(`Chat ${chatId}: ACP resources were not initialized`);
-            return createAcpAgentSession({
-              chatId,
-              client: acpResources.acpPool.getClient(chatConfig.primary.acp),
-              mcpServer: acpResources.mcpServer,
-              store: sessionStore,
-              ...(describeImage ? { describeImage } : {}),
-              logger,
-            });
-          })()
-        : createLlmAgentSession({
-            chatId,
-            endpoint: chatConfig.primary.model,
-            maxContextEstTokens: chatConfig.compaction.maxContextEstTokens,
-            store: sessionStore,
-            ...(describeImage ? { describeImage } : {}),
-            logger,
-          });
+      const agentSession = createAgentSession({
+        chatId,
+        backend: chatConfig.primary,
+        maxContextEstTokens: chatConfig.compaction.maxContextEstTokens,
+        store: sessionStore,
+        acpResources,
+        ...(describeImage ? { describeImage } : {}),
+        logger,
+      });
 
       sessions.set(chatId, createChatSession({
         chatId,
@@ -290,6 +341,7 @@ export const startApp = async (): Promise<void> => {
         probeStore,
         compactionStore,
         getActiveBackgroundTasks: () => backgroundTasks.getActiveTasks(chatId),
+        ...(subagentManager ? { getActiveSubagents: subagentManager.getActiveSubagents } : {}),
         sendTypingAction: () => platform.sendTypingAction(chatId),
         setTypingPolling: active => platform.setTypingPolling(chatId, active),
         buildContextParams,
@@ -309,6 +361,7 @@ export const startApp = async (): Promise<void> => {
     if (disposal.disposed) return;
 
     for (const session of sessions.values()) session.start();
+    for (const manager of subagentManagers.values()) manager.start();
     logger.withFields({ chats: sessions.size }).log('Cahciua is running');
   } catch (error) {
     process.removeListener('SIGINT', handleSignal);

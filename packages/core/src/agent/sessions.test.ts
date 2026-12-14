@@ -522,7 +522,11 @@ describe('createLlmAgentSession', () => {
 
       const step2Entries = anthropicCall.mock.calls[2]![0].entries;
       expect(anthropicProtocol.countEntryImages(step2Entries)).toBe(2);
-      const toolResultBlocks = (step2Entries.at(-1)!.content as Array<{ tool_use_id: string; content: unknown[] }>);
+      const toolResultBlocks = step2Entries
+        .flatMap(entry => (entry.role === 'user' && Array.isArray(entry.content) ? entry.content : []))
+        .filter((block): block is { type: 'tool_result'; tool_use_id: string; content: unknown[] } =>
+          typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'tool_result');
+      expect(toolResultBlocks).toHaveLength(2);
       expect(toolResultBlocks[0]!.content).toEqual([expect.objectContaining({ type: 'image' })]);
       expect(toolResultBlocks[1]!.content).toEqual([{ type: 'text', text: expect.stringContaining('high:img-b') }]);
 
@@ -674,6 +678,208 @@ describe('createLlmAgentSession', () => {
       db.$client.close();
     }
   });
+
+  it('persists assistant and completed tool results write-ahead (including tools finishing during dispose), rolls back atomic startup tears, and synthesizes unknown-state error only for unexecuted tool calls on restart', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1010');
+      const endpoint = makeLlmEndpoint('durable-model', 'anthropic-messages');
+
+      // Atomic startup write-ahead: if appendEntries throws during initial commit,
+      // inTransaction rolls back the newly allocated agent_sessions row cleanly.
+      const appendSpy = vi.spyOn(store, 'appendEntries').mockImplementationOnce(() => {
+        throw new Error('simulated disk error');
+      });
+      anthropicCall.mockResolvedValueOnce({
+        entries: [{ role: 'assistant', content: [{ type: 'text', text: 'aborted' }] }],
+        text: 'aborted',
+        toolCalls: [],
+        usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        forceApplied: false,
+      });
+      const failingSession = createLlmAgentSession({
+        chatId: '-1010',
+        endpoint,
+        maxContextEstTokens: 100_000,
+        store,
+        logger,
+      });
+      await expect(failingSession.runTurn({
+        systemPrompt: 'sys',
+        tools: [],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV_FAIL',
+        cursorMs: 0,
+        activationAction: 'send_message',
+        getSeedContext: async () => ({
+          segments: [{ receivedAtMs: 900, content: [{ type: 'text', text: 'seed' }] }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks: { onProcessedEventId: () => {} },
+      })).rejects.toThrow('simulated disk error');
+      appendSpy.mockRestore();
+      expect(store.loadActive()).toBeNull();
+
+      let tool1SawPersistedAssistant = false;
+      let tool2Started!: () => void;
+      const tool2StartedP = new Promise<void>(r => { tool2Started = r; });
+      let releaseTool2!: () => void;
+      const tool2Gate = new Promise<void>(r => { releaseTool2 = r; });
+      let tool3Executed = false;
+
+      const tool1 = createTool({
+        name: 'read_image',
+        description: 'tool 1',
+        schema: v.object({ id: v.string() }),
+        execute: () => {
+          const active = store.loadActive();
+          tool1SawPersistedAssistant = active !== null
+            && active.interrupted === true
+            && active.activationAction === 'send_message'
+            && store.loadEntries(active.id).length >= 2;
+          return { content: 'real-tool-1-output', requiresFollowUp: true };
+        },
+      });
+      const tool2 = createTool({
+        name: 'bash',
+        description: 'tool 2',
+        schema: v.object({ cmd: v.string() }),
+        execute: async () => {
+          tool2Started();
+          await tool2Gate;
+          return { content: 'completed-during-dispose-output', requiresFollowUp: true };
+        },
+      });
+      const tool3 = createTool({
+        name: 'web_fetch',
+        description: 'tool 3',
+        schema: v.object({ url: v.string() }),
+        execute: () => {
+          tool3Executed = true;
+          return { content: 'should-not-run', requiresFollowUp: true };
+        },
+      });
+
+      anthropicCall
+        .mockResolvedValueOnce({
+          entries: [{
+            role: 'assistant',
+            content: [
+              { type: 'tool_use', id: 'tc_1', name: 'read_image', input: { id: '1' } },
+              { type: 'tool_use', id: 'tc_2', name: 'bash', input: { cmd: 'echo done' } },
+              { type: 'tool_use', id: 'tc_3', name: 'web_fetch', input: { url: 'https://example.test' } },
+            ],
+          }],
+          text: '',
+          toolCalls: [
+            { callId: 'tc_1', name: 'read_image', args: '{"id":"1"}' },
+            { callId: 'tc_2', name: 'bash', args: '{"cmd":"echo done"}' },
+            { callId: 'tc_3', name: 'web_fetch', args: '{"url":"https://example.test"}' },
+          ],
+          usage: { inputTokens: 40, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          forceApplied: false,
+        })
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'text', text: 'checked state and recovered' }] }],
+          text: 'checked state and recovered',
+          toolCalls: [],
+          usage: { inputTokens: 70, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          forceApplied: false,
+        });
+
+      const session1 = createLlmAgentSession({
+        chatId: '-1010',
+        endpoint,
+        maxContextEstTokens: 100_000,
+        store,
+        logger,
+      });
+
+      const turn1ToolEvents: ToolCallEventRecord[] = [];
+      const turn1P = session1.runTurn({
+        systemPrompt: 'sys',
+        tools: [tool1, tool2, tool3],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV_1',
+        cursorMs: 0,
+        activationAction: 'send_message',
+        getSeedContext: async () => ({
+          segments: [{ receivedAtMs: 1000, content: [{ type: 'text', text: 'run tools' }] }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks: {
+          onToolCall: rec => { turn1ToolEvents.push(rec); },
+          onProcessedEventId: () => {},
+        },
+      });
+
+      await tool2StartedP;
+      expect(tool1SawPersistedAssistant).toBe(true);
+      await session1.dispose();
+      releaseTool2();
+      await turn1P;
+
+      expect(tool3Executed).toBe(false);
+      // Both tc_1 and tc_2 actually completed, so both outcomes are recorded truthfully.
+      expect(turn1ToolEvents.map(e => [e.callId, e.result])).toEqual([
+        ['tc_1', 'real-tool-1-output'],
+        ['tc_2', 'completed-during-dispose-output'],
+      ]);
+      const crashedRow = store.loadActive()!;
+      expect(crashedRow.interrupted).toBe(true);
+      expect(crashedRow.activationAction).toBe('send_message');
+      const entriesAfterCrash = store.loadEntries(crashedRow.id);
+      expect(JSON.stringify(entriesAfterCrash)).toContain('real-tool-1-output');
+      expect(JSON.stringify(entriesAfterCrash)).toContain('completed-during-dispose-output');
+      expect(JSON.stringify(entriesAfterCrash)).not.toContain('should-not-run');
+
+      const resumeToolEvents: ToolCallEventRecord[] = [];
+      const session2 = createLlmAgentSession({
+        chatId: '-1010',
+        endpoint,
+        maxContextEstTokens: 100_000,
+        store,
+        logger,
+      });
+
+      await session2.runTurn({
+        systemPrompt: 'sys',
+        tools: [tool1, tool2, tool3],
+        getDelta: async () => ({ pieces: [], lastFedEventId: 1, hasExternalContent: false }),
+        envelopeText: 'ENV_RESTART',
+        cursorMs: 0,
+        activationAction: 'send_message',
+        getSeedContext: async () => { throw new Error('should resume warm'); },
+        hooks: {
+          onToolCall: rec => { resumeToolEvents.push(rec); },
+          onProcessedEventId: () => {},
+        },
+      });
+
+      expect(store.loadActive()).toMatchObject({ interrupted: false, activationAction: null });
+      expect(resumeToolEvents).toHaveLength(1);
+      expect(resumeToolEvents[0]).toMatchObject({
+        callId: 'tc_3',
+        name: 'web_fetch',
+        args: '{"url":"https://example.test"}',
+      });
+      const synthesizedResult = resumeToolEvents[0]!.result!;
+      const parsedError = JSON.parse(synthesizedResult) as { error?: unknown };
+      expect(typeof parsedError.error).toBe('string');
+      expect((parsedError.error as string).length).toBeGreaterThan(0);
+
+      const resumedEntriesJson = JSON.stringify(anthropicCall.mock.calls[2]![0].entries);
+      expect(resumedEntriesJson).toContain('real-tool-1-output');
+      expect(resumedEntriesJson).toContain('completed-during-dispose-output');
+      expect(resumedEntriesJson).toContain(JSON.stringify(synthesizedResult));
+      expect(resumedEntriesJson).toContain('ENV_RESTART');
+    } finally {
+      db.$client.close();
+    }
+  });
 });
 
 describe('createAcpAgentSession', () => {
@@ -694,6 +900,7 @@ describe('createAcpAgentSession', () => {
       let turnHandler!: (mcpUrl: string) => Promise<AcpPromptResult>;
 
       const cancelled: string[] = [];
+      const closed: string[] = [];
       let resumeError: Error | null = null;
       const client: AcpClient = {
         provider: createAgyProvider(),
@@ -718,7 +925,7 @@ describe('createAcpAgentSession', () => {
           }
           mcpUrls.set(sid, p.mcpServers[0]!.url);
         },
-        closeSession: async () => {},
+        closeSession: async sid => { closed.push(sid); },
         setConfigOption: async () => {},
         cancelSession: sid => { cancelled.push(sid); },
         runTurn: async sid => await turnHandler(mcpUrls.get(sid)!),
@@ -864,7 +1071,7 @@ describe('createAcpAgentSession', () => {
       expect(throwExpired).toBe(false);
       expect(created).toEqual(['acp-1', 'acp-2']);
 
-      // Disposing during an active turn cancels the remote ACP turn and skips DB writes on settlement.
+      // Default dispose during an active turn cancels (without closing) the remote ACP turn and skips the completion commit, preserving the write-ahead interrupted state.
       let releaseCancelTurn!: () => void;
       const cancelTurnGate = new Promise<void>(r => { releaseCancelTurn = r; });
       let turnStarted!: () => void;
@@ -897,11 +1104,14 @@ describe('createAcpAgentSession', () => {
         },
       });
       await turnStartedP;
+      expect(store.loadActive()?.interrupted).toBe(true);
       await session2.dispose();
       expect(cancelled).toEqual(['acp-2']);
+      expect(closed).not.toContain('acp-2');
       releaseCancelTurn();
       await cancelP;
-      expect(store.loadActive()?.lastFedEventId).toBe(4);
+      expect(store.loadActive()?.interrupted).toBe(true);
+      expect(store.loadActive()?.lastInputTokens).toBe(20);
       expect(cancelProcessedIds).toEqual([]);
       await session.dispose();
     } finally {
@@ -1409,6 +1619,117 @@ describe('createAcpAgentSession', () => {
       expect(session.getActiveImageCount()).toBe(0);
 
       await session.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('blocks steering after any requiresFollowUp=false tool and closes uncommitted remote ACP sessions on closeRemote dispose', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const store = createAgentSessionStore(db, '-1007');
+      const mcpServer = createLoopbackMcpServer({ logger });
+      mcpServers.push(mcpServer);
+      const endpoint = makeAcpEndpoint();
+
+      let nextSid = 1;
+      const mcpUrls = new Map<string, string>();
+      const steers: AcpContentBlock[][] = [];
+      const cancelled: string[] = [];
+      const closed: string[] = [];
+      let toolDone!: () => void;
+      const toolDoneP = new Promise<void>(r => { toolDone = r; });
+      let releaseTurn!: () => void;
+      const turnGate = new Promise<void>(r => { releaseTurn = r; });
+
+      const turnHandler = async (mcpUrl: string): Promise<AcpPromptResult> => {
+        await fetch(mcpUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'message_subagent', arguments: { text: 'continue' } },
+          }),
+        });
+        toolDone();
+        await turnGate;
+        return {
+          stopReason: 'cancelled',
+          text: '',
+          thoughts: '',
+          usage: { inputTokens: 10, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 12 },
+        };
+      };
+
+      const client: AcpClient = {
+        provider: createAgyProvider(),
+        endpoint,
+        ensureWorkspace: async () => endpoint.workspaceDir,
+        ensureStarted: async () => { throw new Error('unused'); },
+        createSession: async p => {
+          const sid = `acp-${nextSid++}`;
+          mcpUrls.set(sid, p.mcpServers[0]!.url);
+          return sid;
+        },
+        resumeSession: async (sid, p: { cwd: string; mcpServers: AcpMcpServerConfig[] }) => {
+          mcpUrls.set(sid, p.mcpServers[0]!.url);
+        },
+        closeSession: async sid => { closed.push(sid); },
+        setConfigOption: async () => {},
+        cancelSession: sid => { cancelled.push(sid); },
+        runTurn: async sid => await turnHandler(mcpUrls.get(sid)!),
+        steerTurn: (_sid, blocks) => {
+          steers.push(blocks);
+          return true;
+        },
+        touchTurnActivity: () => {},
+        dispose: async () => {},
+      };
+
+      const messageSubagentTool = createTool({
+        name: 'message_subagent',
+        description: 'message subagent',
+        schema: v.object({ text: v.string() }),
+        execute: () => ({ content: '{"ok":true}', requiresFollowUp: false }),
+      });
+
+      const session = createAcpAgentSession({ chatId: '-1007', client, mcpServer, store, logger });
+
+      let pendingDelta: AgentTurnDelta = { pieces: [], lastFedEventId: 1, hasExternalContent: false };
+      const runP = session.runTurn({
+        systemPrompt: 'sys',
+        tools: [messageSubagentTool],
+        getDelta: async () => pendingDelta,
+        envelopeText: 'ENV',
+        cursorMs: 0,
+        getSeedContext: async () => ({
+          segments: [{ receivedAtMs: 1000, content: [{ type: 'text', text: 'seed' }] }],
+          lastFedEventId: 1,
+          cursorMs: 0,
+        }),
+        hooks: { onProcessedEventId: () => {} },
+      });
+
+      await toolDoneP;
+      pendingDelta = {
+        pieces: [{ type: 'text', text: 'arrived during wind-down' }],
+        lastFedEventId: 2,
+        hasExternalContent: true,
+      };
+      session.notifyNewEvents!();
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(steers).toEqual([]);
+
+      expect(store.loadActive()).toMatchObject({ providerSessionId: 'acp-1', interrupted: true });
+      await session.dispose({ closeRemote: true });
+      expect(cancelled).toEqual(['acp-1']);
+      expect(closed).toEqual(['acp-1']);
+
+      releaseTurn();
+      await runP;
     } finally {
       db.$client.close();
     }

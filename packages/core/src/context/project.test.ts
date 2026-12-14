@@ -749,4 +749,58 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     expect(capped.segments[1]!.content.filter(p => p.type === 'image')).toHaveLength(1);
     expect(avatarSegment.content[1]).toEqual({ type: 'image', data: avatarBytes, mimeType: 'image/webp' });
   });
+
+  it('renders <agent-message> events with final="true" only when final and emits them as external in warm deltas', () => {
+    const events: StoredChatEvent[] = [
+      msg(1, '10', 'hey research this'),
+      {
+        id: 2,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 2000,
+          timestampSec: 2,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'agent_message',
+            fromAgentId: 'sa-1',
+            messageType: 'update',
+            content: 'Checking <docs> & notes',
+            final: false,
+          },
+        },
+      },
+      {
+        id: 3,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 3000,
+          timestampSec: 3,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'agent_message',
+            fromAgentId: 'sa-1',
+            messageType: 'result',
+            content: 'Done: 3 matches found.',
+            final: true,
+          },
+        },
+      },
+    ];
+
+    const firstPass = buildContext(events.slice(0, 2), {}, { frozenCheckpoints: [1] });
+    expect(segmentsToXml(firstPass.segments)).toContain([
+      '<agent-message from="sa-1" type="update" t="1970-01-01T00:00:02+00:00">',
+      'Checking &lt;docs&gt; &amp; notes',
+      '</agent-message>',
+    ].join('\n'));
+
+    const delta = buildContext(events, {}, { frozenCheckpoints: [2], emitAfterId: 2, excludeSelfActions: true });
+    expect(delta.hasExternalEvents).toBe(true);
+    expect(delta.lastFedEventId).toBe(3);
+    expect(segmentsToXml(delta.segments)).toBe([
+      '<agent-message from="sa-1" type="result" final="true" t="1970-01-01T00:00:03+00:00">',
+      'Done: 3 matches found.',
+      '</agent-message>',
+    ].join('\n'));
+  });
 });

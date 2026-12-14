@@ -1,4 +1,6 @@
 export type {
+  AgentActivationAction,
+  AgentDisposeOptions,
   AgentSeedContext,
   AgentSession,
   AgentSessionRecord,
@@ -29,6 +31,7 @@ export type {
 } from './enrich';
 export { chatPinnedMessagesEqual, mergeLinkPreviews, normalizeUrlKey } from './events';
 export type {
+  AgentMessagePayload,
   ChatAttachment,
   ChatAttachmentType,
   ChatDeletePayload,
@@ -79,3 +82,15 @@ export type {
   PlatformStore,
   SendMessageAttachment,
 } from './platform';
+export type {
+  ActiveSubagentInfo,
+  MainToSubagentMessageType,
+  SubagentBackendRef,
+  SubagentConfigSnapshot,
+  SubagentInboxMessage,
+  SubagentInboxMessageType,
+  SubagentRecord,
+  SubagentRole,
+  SubagentStatus,
+  SubagentToMainMessageType,
+} from './subagent';

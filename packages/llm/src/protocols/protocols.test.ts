@@ -277,6 +277,25 @@ describe('openaiResponsesProtocol', () => {
     expect(openaiResponsesProtocol.stripReasoning({ type: 'reasoning', id: 'rs_1', summary: [] })).toBeNull();
     const fc: NativeEntry = { type: 'function_call', call_id: 'c1', name: 'f', arguments: '{}' };
     expect(openaiResponsesProtocol.stripReasoning(fc)).toBe(fc);
+
+    const pending = openaiResponsesProtocol.findPendingToolCalls([
+      { type: 'function_call', call_id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' },
+      { type: 'function_call', call_id: 'c2', name: 'web_fetch', arguments: '{"url":"https://a"}' },
+      { type: 'function_call_output', call_id: 'c1', output: 'ok' },
+    ]);
+    expect(pending).toEqual([
+      { callId: 'c2', name: 'web_fetch', args: '{"url":"https://a"}' },
+    ]);
+
+    expect(() => openaiResponsesProtocol.findPendingToolCalls([
+      { role: 'user' },
+    ])).toThrow('Persisted Responses API entry missing string type');
+    expect(() => openaiResponsesProtocol.findPendingToolCalls([
+      { type: 'function_call', call_id: 'c1', name: 'bash' },
+    ])).toThrow('Responses API function_call entry missing string call_id, name, or arguments');
+    expect(() => openaiResponsesProtocol.findPendingToolCalls([
+      { type: 'function_call_output', output: 'ok' },
+    ])).toThrow('Persisted Responses API function_call_output entry missing string call_id');
   });
 
   it('preserves assistant output items verbatim, counts entry images, and rejects incomplete responses', async () => {
@@ -513,6 +532,102 @@ describe('openaiChatProtocol', () => {
       log: createNoopLogger(),
       label: 'chat',
     })).rejects.toThrow('Chat Completions response contained no choices');
+  });
+
+  it('finds pending tool_calls and normalizes interleaved per-tool results and hoisted image user messages on the wire', async () => {
+    const entries: NativeEntry[] = [
+      openaiChatProtocol.makeUserMessage([{ kind: 'text', text: 'check both' }]),
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          { id: 'c1', type: 'function', function: { name: 'read_image', arguments: '{"id":"1"}' } },
+          { id: 'c2', type: 'function', function: { name: 'read_image', arguments: '{"id":"2"}' } },
+        ],
+      },
+      ...openaiChatProtocol.makeToolResultEntries([
+        { callId: 'c1', payload: [{ kind: 'image', data: pngBytes, mimeType: 'image/png' }] },
+      ]),
+    ];
+
+    expect(openaiChatProtocol.findPendingToolCalls(entries)).toEqual([
+      { callId: 'c2', name: 'read_image', args: '{"id":"2"}' },
+    ]);
+
+    const completed: NativeEntry[] = [
+      ...entries,
+      ...openaiChatProtocol.makeToolResultEntries([
+        { callId: 'c2', payload: [{ kind: 'image', data: jpgBytes, mimeType: 'image/jpeg' }] },
+      ]),
+      openaiChatProtocol.makeUserMessage([{ kind: 'text', text: 'follow-up' }]),
+    ];
+    expect(openaiChatProtocol.findPendingToolCalls(completed)).toEqual([]);
+
+    let capturedBody: Record<string, unknown> = {};
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({
+        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'done' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      }), { status: 200 });
+    }));
+
+    const snapshot = structuredClone(completed);
+    await openaiChatProtocol.call({
+      endpoint: { apiBaseUrl: 'https://api.example.com/v1', apiKey: 'k', model: 'm', apiFormat: 'openai-chat' },
+      entries: completed,
+      system: 'sys',
+      log: createNoopLogger(),
+      label: 'chat',
+    });
+
+    expect(completed).toEqual(snapshot);
+    const sent = capturedBody.messages as NativeEntry[];
+    expect(sent.map(m => m.role)).toEqual(['system', 'user', 'assistant', 'tool', 'tool', 'user']);
+    expect(sent[3]!.tool_call_id).toBe('c1');
+    expect(sent[4]!.tool_call_id).toBe('c2');
+    const coalescedUser = sent[5]!.content as Record<string, unknown>[];
+    expect(coalescedUser).toHaveLength(5);
+    expect(coalescedUser[0]).toEqual({ type: 'text', text: '(Images from tool result c1:)' });
+    expect(coalescedUser[2]).toEqual({ type: 'text', text: '(Images from tool result c2:)' });
+    expect(coalescedUser[4]).toEqual({ type: 'text', text: 'follow-up' });
+
+    // Legitimate assistant entries with tool_calls: null pass, while corrupted entries throw loudly.
+    expect(openaiChatProtocol.findPendingToolCalls([
+      { role: 'assistant', content: 'ok', tool_calls: null },
+    ])).toEqual([]);
+    expect(() => openaiChatProtocol.findPendingToolCalls([
+      { role: 'unknown', content: 'x' },
+    ])).toThrow('Unexpected Chat Completions persisted entry role');
+    expect(() => openaiChatProtocol.findPendingToolCalls([
+      { role: 'assistant', content: null, tool_calls: 'corrupted' },
+    ])).toThrow('Persisted Chat Completions assistant tool_calls must be an array');
+    expect(() => openaiChatProtocol.findPendingToolCalls([
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', function: { name: 'bash' } }] },
+    ])).toThrow('Invalid Chat Completions tool_calls item');
+    expect(() => openaiChatProtocol.findPendingToolCalls([
+      { role: 'tool', content: 'ok' },
+    ])).toThrow('Persisted Chat Completions tool entry missing string tool_call_id');
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(openaiChatProtocol.call({
+      endpoint: { apiBaseUrl: 'https://api.example.com/v1', apiKey: 'k', model: 'm', apiFormat: 'openai-chat' },
+      entries: [
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_image', arguments: '{}' } }],
+        },
+        { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+        { role: 'user', content: 'corrupted-string' },
+        openaiChatProtocol.makeUserMessage([{ kind: 'text', text: 'next' }]),
+      ],
+      system: 'sys',
+      log: createNoopLogger(),
+      label: 'chat',
+    })).rejects.toThrow('Expected user message content to be an array');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

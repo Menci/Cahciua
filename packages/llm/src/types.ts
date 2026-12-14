@@ -83,6 +83,7 @@ export interface LlmProtocol {
   makeUserMessage: (parts: InputPart[]) => NativeEntry;
   makeToolResultEntries: (results: ToolResult[]) => NativeEntry[];
   appendUserMessage: (entries: NativeEntry[], msg: NativeEntry) => NativeEntry[];
+  findPendingToolCalls: (entries: NativeEntry[]) => ToolCall[];
   stripReasoning: (entry: NativeEntry) => NativeEntry | null;
   countEntryImages: (entries: readonly NativeEntry[]) => number;
   call: (params: LlmProtocolCallParams) => Promise<LlmCallResult>;

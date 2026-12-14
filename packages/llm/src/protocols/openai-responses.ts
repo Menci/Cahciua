@@ -48,6 +48,21 @@ const toResponsesToolSchema = (tool: ToolSchema) => ({
   strict: false,
 });
 
+const requireFunctionCall = (entry: NativeEntry): ToolCall => {
+  if (
+    typeof entry.call_id !== 'string'
+    || typeof entry.name !== 'string'
+    || typeof entry.arguments !== 'string'
+  ) {
+    throw new Error('Responses API function_call entry missing string call_id, name, or arguments');
+  }
+  return {
+    callId: entry.call_id,
+    name: entry.name,
+    args: entry.arguments,
+  };
+};
+
 export const openaiResponsesProtocol: LlmProtocol = {
   makeUserMessage: (parts: InputPart[]): NativeEntry => ({
     type: 'message',
@@ -71,6 +86,23 @@ export const openaiResponsesProtocol: LlmProtocol = {
       ];
     }
     return [...entries, msg];
+  },
+
+  findPendingToolCalls: (entries: NativeEntry[]): ToolCall[] => {
+    const pending = new Map<string, ToolCall>();
+    for (const entry of entries) {
+      if (typeof entry.type !== 'string')
+        throw new Error(`Persisted Responses API entry missing string type: ${String(entry.type)}`);
+      if (entry.type === 'function_call') {
+        const parsed = requireFunctionCall(entry);
+        pending.set(parsed.callId, parsed);
+      } else if (entry.type === 'function_call_output') {
+        if (typeof entry.call_id !== 'string')
+          throw new Error('Persisted Responses API function_call_output entry missing string call_id');
+        pending.delete(entry.call_id);
+      }
+    }
+    return [...pending.values()];
   },
 
   stripReasoning: (entry: NativeEntry): NativeEntry | null =>
@@ -154,20 +186,12 @@ export const openaiResponsesProtocol: LlmProtocol = {
             log.withFields({ label, text: block.text }).log('content');
           }
         }
-      } else if (
-        item.type === 'function_call'
-        && typeof item.call_id === 'string'
-        && typeof item.name === 'string'
-        && typeof item.arguments === 'string'
-      ) {
-        toolCalls.push({
-          callId: item.call_id,
-          name: item.name,
-          args: item.arguments,
-        });
-        let args: unknown = item.arguments;
-        try { args = JSON.parse(item.arguments); } catch { /* keep raw string */ }
-        log.withFields({ label, tool: item.name, args }).log('tool call');
+      } else if (item.type === 'function_call') {
+        const parsedCall = requireFunctionCall(item);
+        toolCalls.push(parsedCall);
+        let args: unknown = parsedCall.args;
+        try { args = JSON.parse(parsedCall.args); } catch { /* keep raw string */ }
+        log.withFields({ label, tool: parsedCall.name, args }).log('tool call');
       } else if (item.type === 'reasoning' && Array.isArray(item.summary)) {
         const reasoning = item.summary
           .filter((s): s is Record<string, unknown> & { text: string } => isRecord(s) && typeof s.text === 'string')

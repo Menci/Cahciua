@@ -338,4 +338,78 @@ describe('createPrimaryTools', () => {
     await expect(nativeReadImage.execute({ file_id: 'chat-avatar:chat-1:missing' })).rejects.toThrow();
     await expect(nativeReadImage.execute({ file_id: 'user-avatar:123:missing' })).rejects.toThrow();
   });
+
+  it('wires subagent tools with preset summaries and still_working semantics when configured', async () => {
+    const { deps } = createFixture();
+
+    deps.subagents = {
+      presets: [{ name: 'research', description: 'Web research' }],
+      startSubagent: vi.fn(() => ({ ok: true as const, subagentId: 'sa-1', status: 'running' as const, preset: 'research' })),
+      messageSubagent: vi.fn(async () => ({ ok: true as const, subagentId: 'sa-1', status: 'running' as const })),
+      listSubagents: vi.fn(() => [{
+        subagentId: 'sa-1',
+        status: 'running' as const,
+        preset: 'research',
+        backend: 'llm:gpt-5',
+        taskExcerpt: 'Find docs',
+        createdAt: 1000,
+        updatedAt: 2000,
+        startedAt: 1500,
+        currentTool: 'web_search',
+        lastTool: 'bash',
+        toolCallCount: 2,
+      }]),
+      killSubagent: vi.fn(async () => ({ ok: true as const, subagentId: 'sa-1', status: 'killed' as const })),
+    };
+
+    const withSubagents = createPrimaryTools(deps);
+    const startTool = findTool(withSubagents, 'start_subagent');
+    expect(startTool.description).toContain('research (Web research)');
+    expect(startTool.execute({ task: 'Find docs', preset: 'research' })).toEqual({
+      content: JSON.stringify({ ok: true, subagent_id: 'sa-1', status: 'running', preset: 'research' }),
+      requiresFollowUp: true,
+    });
+
+    const msgTool = findTool(withSubagents, 'message_subagent');
+    await expect(msgTool.execute({
+      subagent_id: 'sa-1',
+      type: 'instruction',
+      message: 'Focus on v3',
+    })).resolves.toEqual({
+      content: JSON.stringify({ ok: true, subagent_id: 'sa-1', status: 'running' }),
+      requiresFollowUp: false,
+    });
+    await expect(msgTool.execute({
+      subagent_id: 'sa-1',
+      type: 'status_request',
+      message: 'Status?',
+      still_working: true,
+    })).resolves.toMatchObject({ requiresFollowUp: true });
+
+    const listTool = findTool(withSubagents, 'list_subagents');
+    expect(listTool.execute({})).toEqual({
+      content: JSON.stringify({
+        subagents: [{
+          subagent_id: 'sa-1',
+          status: 'running',
+          preset: 'research',
+          backend: 'llm:gpt-5',
+          task_excerpt: 'Find docs',
+          created_ms: 1000,
+          updated_ms: 2000,
+          run_started_ms: 1500,
+          current_tool: 'web_search',
+          last_tool: 'bash',
+          tool_call_count: 2,
+        }],
+      }),
+      requiresFollowUp: true,
+    });
+
+    const killTool = findTool(withSubagents, 'kill_subagent');
+    await expect(killTool.execute({ subagent_id: 'sa-1' })).resolves.toEqual({
+      content: JSON.stringify({ ok: true, subagent_id: 'sa-1', status: 'killed' }),
+      requiresFollowUp: true,
+    });
+  });
 });

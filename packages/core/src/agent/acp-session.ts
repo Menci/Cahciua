@@ -12,6 +12,7 @@ import type {
   RegisteredMcpEndpoint,
 } from '@cahciua/acp';
 import type {
+  AgentDisposeOptions,
   AgentSeedContext,
   AgentSession,
   AgentSessionRecord,
@@ -127,6 +128,7 @@ const buildAcpSeedBlocks = async (
 };
 
 interface ActiveTurnRuntime {
+  dbSessionId: number;
   providerSessionId: string;
   tools: CahciuaTool[];
   hooks: AgentTurnHooks;
@@ -139,6 +141,7 @@ interface ActiveTurnRuntime {
 
 export interface AcpAgentSessionDeps {
   chatId: string;
+  subagentId?: string;
   client: AcpClient;
   mcpServer: LoopbackMcpServer;
   store: AgentSessionStore;
@@ -158,7 +161,10 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
   const adapterKind = `acp:${endpoint.provider}:${endpoint.name}`;
   const modelDisplayName = endpoint.model ?? `acp:${endpoint.provider}`;
   const modelKey = formatModelKey(endpoint);
-  const log = deps.logger.withContext(`agent-acp:${deps.chatId}`);
+  const log = deps.logger.withContext(
+    deps.subagentId ? `agent-acp:${deps.chatId}:${deps.subagentId}` : `agent-acp:${deps.chatId}`,
+  );
+  const mcpKey = deps.subagentId ? `${deps.chatId}:subagent:${deps.subagentId}` : deps.chatId;
 
   let mcpEndpoint: RegisteredMcpEndpoint | null = null;
   let currentTools: CahciuaTool[] = [];
@@ -169,6 +175,10 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
   let steerInFlight = false;
   let steerQueued = false;
   let disposed = false;
+  let remoteClosed = false;
+
+  const resolveRemoteProviderSessionId = (saved: AgentSessionRecord | null): string | null =>
+    activeProviderSessionId ?? (saved?.adapterKind === adapterKind ? saved.providerSessionId : null);
 
   const resetActiveImageCount = (nextCount: number): void => {
     sessionEpoch++;
@@ -222,6 +232,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
             if (deps.client.steerTurn(turn.providerSessionId, blocks)) {
               steered = true;
               turn.lastFedEventId = delta.lastFedEventId;
+              deps.store.update(turn.dbSessionId, { lastFedEventId: delta.lastFedEventId });
               turn.hooks.onProcessedEventId(delta.lastFedEventId);
               log.withFields({
                 providerSessionId: turn.providerSessionId,
@@ -257,7 +268,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
     deps.client.touchTurnActivity(turn.providerSessionId);
     turn.inFlightTools++;
     turn.turnWindingDown = false;
-    turn.hooks.onToolStart(name);
+    turn.hooks.onToolStart?.(name);
 
     let result: ExecutedToolResult | undefined;
     try {
@@ -295,7 +306,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       if (!disposed && activeTurn === turn)
         deps.client.touchTurnActivity(turn.providerSessionId);
       turn.inFlightTools = Math.max(0, turn.inFlightTools - 1);
-      if (name === 'send_message' && result && !result.requiresFollowUp && turn.inFlightTools === 0)
+      if (result && !result.requiresFollowUp && turn.inFlightTools === 0)
         turn.turnWindingDown = true;
     }
   };
@@ -303,7 +314,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
   const ensureMcpBinding = async (tools: CahciuaTool[]): Promise<AcpMcpServerConfig[]> => {
     currentTools = tools;
     const instructions = deps.client.provider.buildMcpInstructions(tools, MCP_SERVER_NAME);
-    mcpEndpoint ??= await deps.mcpServer.registerChat(deps.chatId, {
+    mcpEndpoint ??= await deps.mcpServer.registerChat(mcpKey, {
       get tools() { return currentTools; },
       callTool: handleMcpToolCall,
       instructions,
@@ -318,7 +329,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
 
   const onReset = async (saved: AgentSessionRecord | null): Promise<void> => {
     resetActiveImageCount(0);
-    const oldProviderId = activeProviderSessionId ?? (saved?.adapterKind === adapterKind ? saved.providerSessionId : null);
+    const oldProviderId = resolveRemoteProviderSessionId(saved);
     activeProviderSessionId = null;
     if (oldProviderId) await deps.client.closeSession(oldProviderId);
   };
@@ -347,6 +358,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
           modelName: warmSession.modelName,
           cursorMs: warmSession.cursorMs,
           seedSummary: warmSession.seedSummary,
+          lastInputTokens: warmSession.lastInputTokens,
         }
       : null;
 
@@ -383,7 +395,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
 
     if (!reusableSession) {
       if (!resumeClearedOld) {
-        const oldProviderId = activeProviderSessionId ?? (saved?.adapterKind === adapterKind ? saved.providerSessionId : null);
+        const oldProviderId = resolveRemoteProviderSessionId(saved);
         activeProviderSessionId = null;
         resetActiveImageCount(0);
         if (oldProviderId) await deps.client.closeSession(oldProviderId);
@@ -437,7 +449,22 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       initialLastFedEventId = delta.lastFedEventId;
     }
 
+    // Write-ahead commit before awaiting the remote turn so a mid-turn crash
+    // leaves `providerSessionId` and `lastFedEventId` durable and marks the session interrupted.
+    const committedDbSessionId = ctx.commitSession({
+      sessionId: dbSessionId,
+      systemHash,
+      providerSessionId,
+      cursorMs: targetCursorMs,
+      seedSummary: targetSummary,
+      lastFedEventId: initialLastFedEventId,
+      lastInputTokens: reusableSession?.lastInputTokens ?? 0,
+      interrupted: true,
+      activationAction: request.activationAction ?? null,
+    });
+
     const turnRuntime: ActiveTurnRuntime = {
+      dbSessionId: committedDbSessionId,
       providerSessionId,
       tools: request.tools,
       hooks: request.hooks,
@@ -461,13 +488,11 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
         activeProviderSessionId = null;
         if (disposed) throw error;
         await deps.client.closeSession(providerSessionId);
-        if (reusableSession) {
-          ctx.createNeedsSeedRow({
-            cursorMs: targetCursorMs,
-            seedSummary: targetSummary,
-            systemHash,
-          });
-        }
+        ctx.createNeedsSeedRow({
+          cursorMs: targetCursorMs,
+          seedSummary: targetSummary,
+          systemHash,
+        });
         throw error;
       }
     } finally {
@@ -484,7 +509,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
     }).log('ACP turn completed');
 
     ctx.commitSession({
-      sessionId: dbSessionId,
+      sessionId: committedDbSessionId,
       systemHash,
       providerSessionId,
       cursorMs: targetCursorMs,
@@ -492,19 +517,27 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       lastFedEventId: turnRuntime.lastFedEventId,
       lastInputTokens: inputTokens,
       interrupted: false,
+      activationAction: null,
     });
     request.hooks.onProcessedEventId(turnRuntime.lastFedEventId);
   };
 
-  const dispose = async (): Promise<void> => {
+  const dispose = async (options?: AgentDisposeOptions): Promise<void> => {
     disposed = true;
     resetActiveImageCount(0);
+    const remoteProviderId = options?.closeRemote && !remoteClosed
+      ? (activeProviderSessionId ?? resolveRemoteProviderSessionId(deps.store.loadActive()))
+      : null;
     if (activeTurn) deps.client.cancelSession(activeTurn.providerSessionId);
     activeProviderSessionId = null;
     activeTurn = null;
     if (mcpEndpoint) {
       mcpEndpoint.unregister();
       mcpEndpoint = null;
+    }
+    if (remoteProviderId) {
+      remoteClosed = true;
+      await deps.client.closeSession(remoteProviderId);
     }
   };
 

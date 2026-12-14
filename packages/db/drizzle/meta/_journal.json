@@ -15,6 +15,13 @@
       "when": 1797194412294,
       "tag": "0001_avatars",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797266360340,
+      "tag": "0002_add_subagents",
+      "breakpoints": true
     }
   ]
 }

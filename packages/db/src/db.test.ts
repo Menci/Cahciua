@@ -27,13 +27,14 @@ import { persistMessage } from './messages';
 import { migrateV2ToV3 } from './migrate-v3';
 import { findModerationAuthor, loadModerationMessageIds } from './moderation';
 import { createPlatformStore } from './platform-store';
-import { loadLatestActivatedProbeDecision, loadLatestProcessedEventId, loadProbeCheckpoints, persistProbeLog } from './probe-logs';
+import { loadLatestProcessedEventId, loadProbeCheckpoints, persistProbeLog } from './probe-logs';
 import { messages, users } from './schema';
 import {
   createAgentSessionStore,
   createCompactionStore,
   createEventStore,
   createProbeStore,
+  createSubagentStore,
 } from './stores';
 
 initLogger(LogLevel.Error, Format.Pretty);
@@ -211,7 +212,6 @@ describe('@cahciua/db v3 schema & persistence', () => {
         createdAt: 3100,
       });
       expect(loadProbeCheckpoints(db, '-1001', 0)).toEqual([2]);
-      expect(loadLatestActivatedProbeDecision(db, '-1001')).toBe('any');
 
       persistMediaDescription(db, { hash: 'm1', altText: 'initial' });
       persistMediaDescription(db, { hash: 'm1', altText: 'updated', stickerSetName: 'pack' });
@@ -426,7 +426,6 @@ describe('@cahciua/db v3 schema & persistence', () => {
 
       expect(loadProbeCheckpoints(migrated, '-1001', 0)).toEqual([1]);
       expect(loadLatestProcessedEventId(migrated, '-1001')).toBe(1);
-      expect(loadLatestActivatedProbeDecision(migrated, '-1001')).toBe('any');
       expect(loadLatestCompaction(migrated, '-1001')?.summary).toBe('earlier summary');
       expect(loadMediaDescription(migrated, 'hash1')).toEqual({ hash: 'hash1', altText: 'a cat' });
       expect(loadMediaDescription(migrated, 'inline-anim')).toEqual({ hash: 'inline-anim', altText: 'inline alt' });
@@ -601,13 +600,38 @@ describe('@cahciua/db v3 schema & persistence', () => {
       expect(helperSessions.loadActive()).toBeNull();
       expect(otherChatSessions.loadActive()).toBeNull();
 
-      primarySessions.update(s1.id, { lastFedEventId: 5, lastInputTokens: 250, interrupted: true });
+      primarySessions.update(s1.id, {
+        lastFedEventId: 5,
+        lastInputTokens: 250,
+        interrupted: true,
+        activationAction: 'send_message',
+      });
       expect(primarySessions.loadActive()).toMatchObject({
         id: s1.id,
         lastFedEventId: 5,
         lastInputTokens: 250,
         interrupted: true,
+        activationAction: 'send_message',
       });
+
+      // inTransaction rolls back all nested session/entry writes atomically on failure.
+      expect(() => primarySessions.inTransaction(() => {
+        const created = primarySessions.create({
+          adapterKind: 'llm',
+          modelName: 'gpt-5',
+          systemHash: 'h-abort',
+          providerSessionId: null,
+          cursorMs: 0,
+          seedSummary: null,
+          lastFedEventId: 0,
+          lastInputTokens: 0,
+          interrupted: false,
+          needsSeed: true,
+        });
+        primarySessions.appendEntries(created.id, [{ modelName: 'input', entry: { role: 'user', content: [] } }]);
+        throw new Error('abort tx');
+      })).toThrow('abort tx');
+      expect(primarySessions.loadActive()?.id).toBe(s1.id);
 
       primarySessions.appendEntries(s1.id, [{
         modelName: 'input',
@@ -639,7 +663,6 @@ describe('@cahciua/db v3 schema & persistence', () => {
 
       // Chat B has no session or probe logs yet -> 0.
       expect(chatBProbe.loadLatestProcessedEventId()).toBe(0);
-      expect(chatBProbe.loadLatestActivatedDecision()).toBeNull();
       // Chat A has agent_sessions.lastFedEventId = 5 > no probe logs.
       expect(chatAProbe.loadLatestProcessedEventId()).toBe(5);
 
@@ -657,7 +680,6 @@ describe('@cahciua/db v3 schema & persistence', () => {
       });
       // Session max (5) still exceeds probe max (3).
       expect(chatAProbe.loadLatestProcessedEventId()).toBe(5);
-      expect(chatAProbe.loadLatestActivatedDecision()).toBe('send_message');
 
       chatAProbe.persistLog({
         requestedAtMs: 2000,
@@ -675,8 +697,6 @@ describe('@cahciua/db v3 schema & persistence', () => {
       expect(chatAProbe.loadLatestProcessedEventId()).toBe(9);
       expect(chatAProbe.loadCheckpoints(0)).toEqual([3, 9]);
       expect(chatAProbe.loadCheckpoints(1500)).toEqual([9]);
-      // Latest *activated* decision ignores 'no_action'.
-      expect(chatAProbe.loadLatestActivatedDecision()).toBe('send_message');
 
       // --- CompactionStore ---
       const chatACompactions = createCompactionStore(db, '-1001');
@@ -1077,6 +1097,248 @@ describe('@cahciua/db v3 schema & persistence', () => {
           plainText: 'Edited only',
           timestampSec: 1700000035,
         },
+      });
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('persists subagents with config snapshots, inbox messages, running queries, and isolates primary processed event watermark from subagent roles', () => {
+    const dir = makeTempDir();
+    const db = createDatabase(join(dir, 'subagents.db'), logger);
+    try {
+      runMigrations(db, logger);
+
+      const chatA = createSubagentStore(db, '-1001');
+      const chatB = createSubagentStore(db, '-1002');
+      const chatAEvents = createEventStore(db, '-1001');
+
+      expect(chatA.loadIds()).toEqual([]);
+
+      const sa1 = chatA.create({
+        subagentId: 'sa-1',
+        status: 'running',
+        preset: 'research',
+        backend: 'llm:gpt-5',
+        configSnapshot: {
+          backendRef: { kind: 'llm', modelKey: 'primary' },
+          toolNames: ['web_search', 'web_fetch'],
+        },
+        task: 'Inspect release notes',
+        context: 'v5.8',
+        expectedOutput: 'bullets',
+      });
+      chatA.create({
+        subagentId: 'sa-2',
+        status: 'idle',
+        preset: null,
+        backend: 'acp:agy/claude-sonnet',
+        configSnapshot: {
+          backendRef: { kind: 'acp', acpKey: 'agy' },
+          toolNames: ['bash'],
+        },
+        task: 'Idle task',
+        context: null,
+        expectedOutput: null,
+      });
+      const sa3 = chatA.create({
+        subagentId: 'sa-3',
+        status: 'killed',
+        preset: null,
+        backend: 'llm:gpt-5',
+        configSnapshot: {
+          backendRef: { kind: 'llm', modelKey: 'primary' },
+          toolNames: [],
+        },
+        task: 'Killed task',
+        context: null,
+        expectedOutput: null,
+      });
+      chatA.update(sa3.subagentId, { finalizedAt: sa3.createdAt + 50 });
+
+      chatB.create({
+        subagentId: 'sa-1',
+        status: 'running',
+        preset: null,
+        backend: 'llm:gpt-5',
+        configSnapshot: {
+          backendRef: { kind: 'llm', modelKey: 'primary' },
+          toolNames: ['bash'],
+        },
+        task: 'Other chat task',
+        context: null,
+        expectedOutput: null,
+      });
+
+      expect(chatA.loadIds()).toEqual(['sa-1', 'sa-2', 'sa-3']);
+      expect(chatB.loadIds()).toEqual(['sa-1']);
+      expect(chatA.loadRunning().map(s => s.subagentId)).toEqual(['sa-1']);
+      expect(chatA.loadActive().map(s => s.subagentId)).toEqual(['sa-1', 'sa-2']);
+      expect(chatA.loadRecent(10).map(s => ({ id: s.subagentId, status: s.status }))).toEqual([
+        { id: 'sa-1', status: 'running' },
+        { id: 'sa-2', status: 'idle' },
+        { id: 'sa-3', status: 'killed' },
+      ]);
+      expect(chatA.load(sa1.subagentId)?.configSnapshot).toEqual({
+        backendRef: { kind: 'llm', modelKey: 'primary' },
+        toolNames: ['web_search', 'web_fetch'],
+      });
+
+      const primaryStore = createAgentSessionStore(db, '-1001', 'primary');
+      const subagentSessionStore = createAgentSessionStore(db, '-1001', 'subagent:sa-1');
+      primaryStore.create({
+        adapterKind: 'llm:anthropic-messages',
+        modelName: 'primary',
+        systemHash: '',
+        providerSessionId: null,
+        cursorMs: 0,
+        seedSummary: null,
+        lastFedEventId: 4,
+        lastInputTokens: 100,
+        interrupted: false,
+        needsSeed: false,
+      });
+      subagentSessionStore.create({
+        adapterKind: 'llm:anthropic-messages',
+        modelName: 'gpt-5',
+        systemHash: '',
+        providerSessionId: null,
+        cursorMs: 0,
+        seedSummary: null,
+        lastFedEventId: 999,
+        lastInputTokens: 50,
+        interrupted: false,
+        needsSeed: false,
+      });
+      expect(loadLatestProcessedEventId(db, '-1001')).toBe(4);
+
+      const m1 = chatA.insertMessage({
+        subagentId: sa1.subagentId,
+        messageType: 'task',
+        content: 'Inspect release notes',
+      });
+      const m2 = chatA.insertMessage({
+        subagentId: sa1.subagentId,
+        messageType: 'instruction',
+        content: 'Focus on breaking changes',
+      });
+
+      expect(chatA.loadLatestDeliveredMessageId('sa-1')).toBe(0);
+      expect(chatA.loadPendingMessages('sa-1').map(m => m.id)).toEqual([m1.id, m2.id]);
+      chatA.markMessagesDeliveredUpTo('sa-1', m1.id);
+      expect(chatA.loadLatestDeliveredMessageId('sa-1')).toBe(m1.id);
+      expect(chatA.loadMessages('sa-1', m1.id).map(m => m.id)).toEqual([m2.id]);
+      expect(chatA.loadPendingMessages('sa-1').map(m => m.id)).toEqual([m2.id]);
+      chatB.markMessagesDeliveredUpTo('sa-1', m2.id);
+      expect(chatA.loadPendingMessages('sa-1').map(m => m.id)).toEqual([m2.id]);
+      expect(chatA.loadMessages('sa-1').map(m => ({ id: m.id, deliveredAt: m.deliveredAt }))).toEqual([
+        { id: m1.id, deliveredAt: expect.any(Number) },
+        { id: m2.id, deliveredAt: null },
+      ]);
+
+      expect(chatA.load('sa-1')?.compactedUpToMessageId).toBeNull();
+      chatA.update('sa-1', { compactedUpToMessageId: m1.id });
+      expect(chatA.load('sa-1')?.compactedUpToMessageId).toBe(m1.id);
+
+      const ev = chatAEvents.persistEvent({
+        chatId: '-1001',
+        receivedAtMs: 5000,
+        timestampSec: 5,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'agent_message',
+          fromAgentId: 'sa-1',
+          messageType: 'result',
+          content: 'All done',
+          final: true,
+        },
+      });
+      expect(ev.deduplicatedEcho).toBe(false);
+      expect(chatAEvents.loadEvents()).toHaveLength(1);
+      expect(chatAEvents.loadEvents()[0]!.event.payload).toEqual({
+        type: 'agent_message',
+        fromAgentId: 'sa-1',
+        messageType: 'result',
+        content: 'All done',
+        final: true,
+      });
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('upgrades an existing 0000_init-only v3 database cleanly via runMigrations', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'existing-v3.db');
+    const sqlite = new Database(dbPath);
+    try {
+      const initSql = readFileSync(resolve(__dirname, '../drizzle/0000_init.sql'), 'utf-8');
+      for (const stmt of initSql.split('--> statement-breakpoint')) {
+        const trimmed = stmt.trim();
+        if (trimmed) sqlite.exec(trimmed);
+      }
+      // Seed Drizzle's migration ledger with 0000_init's `when` timestamp from `../drizzle/meta/_journal.json`;
+      // Drizzle's SQLite migrator checks `created_at` alone to skip applied migrations.
+      sqlite.exec(`
+        CREATE TABLE "__drizzle_migrations" (
+          id SERIAL PRIMARY KEY,
+          hash text NOT NULL,
+          created_at numeric
+        );
+      `);
+      sqlite.prepare('INSERT INTO "__drizzle_migrations" (hash, created_at) VALUES (?, ?)').run(
+        '0000_init_hash',
+        1797156880046,
+      );
+      sqlite.prepare(
+        'INSERT INTO events (chat_id, type, received_at, timestamp, utc_offset_min, payload) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run('-1001', 'delete', 1000, 1, 0, JSON.stringify({ type: 'delete', messageIds: ['1'] }));
+    } finally {
+      sqlite.close();
+    }
+
+    const db = createDatabase(dbPath, logger);
+    try {
+      runMigrations(db, logger);
+      expect(loadEvents(db, '-1001')).toHaveLength(1);
+
+      const store = createSubagentStore(db, '-1001');
+      const created = store.create({
+        subagentId: 'sa-1',
+        status: 'idle',
+        preset: null,
+        backend: 'llm:gpt-5',
+        configSnapshot: {
+          backendRef: { kind: 'llm', modelKey: 'primary' },
+          toolNames: ['bash'],
+        },
+        task: 'Upgraded DB test',
+        context: null,
+        expectedOutput: null,
+      });
+      store.update(created.subagentId, { compactedUpToMessageId: 42 });
+      expect(store.load(created.subagentId)).toMatchObject({
+        task: 'Upgraded DB test',
+        compactedUpToMessageId: 42,
+      });
+
+      const sessionStore = createAgentSessionStore(db, '-1001');
+      const upgradedSession = sessionStore.create({
+        adapterKind: 'llm:anthropic-messages',
+        modelName: 'gpt-5',
+        systemHash: '',
+        providerSessionId: null,
+        cursorMs: 0,
+        seedSummary: null,
+        lastFedEventId: 1,
+        lastInputTokens: 10,
+        interrupted: true,
+        activationAction: 'any',
+        needsSeed: false,
+      });
+      expect(sessionStore.loadActive()).toMatchObject({
+        id: upgradedSession.id,
+        activationAction: 'any',
       });
     } finally {
       db.$client.close();

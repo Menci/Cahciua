@@ -39,8 +39,8 @@ models:
       # How a forced tool call is requested: none | anyToolOnly | full.
       # forceToolChoiceSupport: full
 
-# Optional ACP primary backends (primary only; probe, compaction, and media
-# description always use LLM endpoints from `models`).
+# Optional ACP backends (supported for primary and subagents; probe, compaction,
+# and media description always use LLM endpoints from `models`).
 # acp:
 #   agy:
 #     provider: "agy"
@@ -112,8 +112,8 @@ chats:
 
       # Fallback vision model used lazily when images exceed a referenced
       # endpoint's `maxImagesAllowed` (including `0`) or when `read_old_messages`
-      # renders images. Required whenever the endpoint used by `primary`, `probe`,
-      # or `compaction` sets `maxImagesAllowed`.
+      # renders images. Required whenever an endpoint referenced by `primary`,
+      # `probe`, `compaction`, or `subagents` sets `maxImagesAllowed`.
       imageToText:
         model: "primary"
         maxConcurrency: 3
@@ -134,6 +134,21 @@ chats:
       #   totalTimeoutMs: 5000
       #   rewriteRules:
       #     - ["^https?://(?:www\\.)?x\\.com/(.*)", "https://fixupx.com/$1"]
+
+      # Optional subagents (disabled when omitted or null).
+      # subagents:
+      #   # Choose either `model:` (from `models`) or `acp:` (from `acp`); defaults to `primary`.
+      #   backend:
+      #     model: "primary"
+      #   maxConcurrent: 2
+      #   presets:
+      #     research:
+      #       description: "Focused web research and synthesis"
+      #       tools: ["web_search", "web_fetch"]
+      #     coder:
+      #       description: "Shell and repository analysis"
+      #       backend: { acp: "agy" }
+      #       tools: ["bash", "manage_task"]
 
       tools:
         # Enable per chat only; moderation policy belongs in that chat's systemFiles.

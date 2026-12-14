@@ -274,6 +274,13 @@ Active running tasks are listed in the turn status envelope after your chatlog. 
   <note>Full output available. Use manage_task(action="output") to view.</note>
 </runtime-event>
 ```
+
+When subagents are enabled, active or idle subagents are listed in the turn status envelope and messages from subagents appear in your chatlog as `<agent-message>` elements:
+```xml
+<agent-message from="sa-1" type="result" final="true" t="...">
+Summary of findings from the subagent.
+</agent-message>
+```
 </template>
 <template v-else-if="mode === 'probe'">
 
@@ -295,6 +302,14 @@ The chatbot can launch background tasks (`bash` waits synchronously up to `wait_
 ```
 
 When a background task completes, the chatbot is highly likely to send a message to report the results, unless the results are not worth reporting.
+
+Subagent updates and results are also interleaved as `<agent-message>` elements:
+```xml
+<agent-message from="sa-1" type="result" final="true" t="...">
+Summary of findings from the subagent.
+</agent-message>
+```
+When a subagent reports a final result (`final="true"`), the chatbot typically sends a message (`send_message`) to share the findings; when a subagent asks a question or sends an intermediate update, the chatbot may reply silently (`any`) to instruct the subagent or send a message if relevant to the chat.
 
 </template>
 

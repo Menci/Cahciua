@@ -1,5 +1,7 @@
 import type { ContextPiece, ContextSegment } from './context';
 
+export type AgentActivationAction = 'send_message' | 'any';
+
 export interface AgentSessionRecord {
   id: number;
   chatId: string;
@@ -13,6 +15,7 @@ export interface AgentSessionRecord {
   lastFedEventId: number;
   lastInputTokens: number;
   interrupted: boolean;
+  activationAction: AgentActivationAction | null;
   needsSeed: boolean;
   active: boolean;
   createdAt: number;
@@ -41,10 +44,10 @@ export interface ToolCallEventRecord {
 }
 
 export interface AgentTurnHooks {
-  onToolStart: (toolName: string) => void;
-  onSendMessageCompleted: (stillWorking: boolean) => void;
+  onToolStart?: (toolName: string) => void;
+  onSendMessageCompleted?: (stillWorking: boolean) => void;
   checkInterrupt?: () => boolean;
-  onToolCall: (record: ToolCallEventRecord) => void;
+  onToolCall?: (record: ToolCallEventRecord) => void;
   onProcessedEventId: (eventId: number) => void;
 }
 
@@ -54,8 +57,14 @@ export interface AgentTurnRequest<TTool = unknown> {
   getDelta: () => Promise<AgentTurnDelta>;
   envelopeText: string;
   cursorMs: number;
+  activationAction?: AgentActivationAction;
   getSeedContext: () => Promise<AgentSeedContext>;
   hooks: AgentTurnHooks;
+}
+
+export interface AgentDisposeOptions {
+  /** Also close any persisted remote provider session on terminal teardown; defaults to keeping it resumable. */
+  closeRemote?: boolean;
 }
 
 /**
@@ -71,7 +80,7 @@ export interface AgentSession<TTool = unknown> {
   runTurn: (request: AgentTurnRequest<TTool>) => Promise<void>;
   notifyNewEvents?: () => void;
   reset: (next: { cursorMs: number; summary?: string }) => Promise<AgentSessionRecord>;
-  dispose: () => Promise<void>;
+  dispose: (options?: AgentDisposeOptions) => Promise<void>;
 }
 
 export interface ProbeLogRecord {
