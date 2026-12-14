@@ -239,4 +239,88 @@ describe('ingress metadata resolution', () => {
     expect(resolved.entities![0]!.customEmojiSetName).toBe('unknown');
     expect(input.entities![0]!.customEmojiSetName).toBeUndefined();
   });
+
+  it('aborts promptly on AbortSignal without poisoning co-waiters, leaking rejections, or issuing follow-up RPCs', async () => {
+    // Pre-aborted signal issues zero RPCs.
+    const idleRpc = makeClient();
+    const idleResolver = createMetadataResolver(idleRpc as never);
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('pre-aborted'));
+    await expect(idleResolver.resolveMessageMetadata(stickerMessage(1), preAborted.signal))
+      .rejects.toThrow('pre-aborted');
+    await expect(idleResolver.resolveMessageMetadata(customEmojiMessage('9001', 2), preAborted.signal))
+      .rejects.toThrow('pre-aborted');
+    expect(idleRpc.getStickerSet).not.toHaveBeenCalled();
+    expect(idleRpc.getCustomEmojiDocuments).not.toHaveBeenCalled();
+
+    // Mid-flight sticker set abort unblocks immediately, silences late RPC disconnect rejection, and preserves retry.
+    const stickerDeferred = createDeferred<Api.messages.StickerSet>();
+    const stickerRpc = makeClient();
+    stickerRpc.getStickerSet
+      .mockImplementationOnce(() => stickerDeferred.promise)
+      .mockResolvedValueOnce(reachable('AfterDisconnect'));
+    const stickerResolver = createMetadataResolver(stickerRpc as never);
+
+    const stickerAbort = new AbortController();
+    const pendingSticker = stickerResolver.resolveMessageMetadata(stickerMessage(1), stickerAbort.signal);
+    expect(stickerRpc.getStickerSet).toHaveBeenCalledTimes(1);
+    stickerAbort.abort(new Error('shutdown'));
+    await expect(pendingSticker).rejects.toThrow('shutdown');
+
+    // Late rejection from orphaned teleproto RPC during disconnect must evict cache without unhandled rejection.
+    stickerDeferred.reject(new Error('client destroyed'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    const recoveredSticker = await stickerResolver.resolveMessageMetadata(stickerMessage(2));
+    expect(recoveredSticker.attachments![0]!.stickerSetName).toBe('AfterDisconnect');
+    expect(stickerRpc.getStickerSet).toHaveBeenCalledTimes(2);
+
+    // Aborting the sole custom-emoji waiter skips the follow-up getStickerSet RPC and evicts the cache entry.
+    const emojiDeferred = createDeferred<Api.TypeDocument[]>();
+    const emojiRpc = makeClient();
+    emojiRpc.getCustomEmojiDocuments
+      .mockImplementationOnce(() => emojiDeferred.promise)
+      .mockResolvedValueOnce([customEmojiDocument('9001', 42, 1)]);
+    const emojiResolver = createMetadataResolver(emojiRpc as never);
+
+    const emojiAbort = new AbortController();
+    const pendingEmoji = emojiResolver.resolveMessageMetadata(customEmojiMessage('9001', 1), emojiAbort.signal);
+    expect(emojiRpc.getCustomEmojiDocuments).toHaveBeenCalledTimes(1);
+    emojiAbort.abort(new Error('emoji cancelled'));
+    await expect(pendingEmoji).rejects.toThrow('emoji cancelled');
+
+    emojiDeferred.resolve([customEmojiDocument('9001', 42, 1)]);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(emojiRpc.getStickerSet).not.toHaveBeenCalled();
+
+    const retriedEmoji = await emojiResolver.resolveMessageMetadata(customEmojiMessage('9001', 2));
+    expect(retriedEmoji.entities![0]!.customEmojiSetName).toBe(TITLE);
+    expect(emojiRpc.getCustomEmojiDocuments).toHaveBeenCalledTimes(2);
+    expect(emojiRpc.getStickerSet).toHaveBeenCalledTimes(1);
+
+    // Aborting one co-waiter does not poison another live caller sharing the same deduplicated lookup.
+    const sharedEmojiDeferred = createDeferred<Api.TypeDocument[]>();
+    const sharedStickerDeferred = createDeferred<Api.messages.StickerSet>();
+    const sharedRpc = makeClient({
+      getCustomEmojiDocuments: () => sharedEmojiDeferred.promise,
+      getStickerSet: () => sharedStickerDeferred.promise,
+    });
+    const sharedResolver = createMetadataResolver(sharedRpc as never);
+
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const waiter1 = sharedResolver.resolveMessageMetadata(customEmojiMessage('9002', 1), ac1.signal);
+    const waiter2 = sharedResolver.resolveMessageMetadata(customEmojiMessage('9002', 2), ac2.signal);
+
+    ac1.abort(new Error('waiter 1 cancelled'));
+    await expect(waiter1).rejects.toThrow('waiter 1 cancelled');
+
+    sharedEmojiDeferred.resolve([customEmojiDocument('9002', 99, 1)]);
+    sharedStickerDeferred.resolve(reachable('LiveCoWaiterPack'));
+
+    const res2 = await waiter2;
+    expect(res2.entities![0]!.customEmojiSetName).toBe('LiveCoWaiterPack');
+    expect(sharedRpc.getCustomEmojiDocuments).toHaveBeenCalledTimes(1);
+    expect(sharedRpc.getStickerSet).toHaveBeenCalledTimes(1);
+  });
 });

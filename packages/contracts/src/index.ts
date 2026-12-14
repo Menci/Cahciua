@@ -17,13 +17,13 @@ export type {
   MessageSnapshot,
 } from './context';
 export type {
+  InboundBestEffortEnrichTarget,
   InboundEnrichmentPipeline,
-  InboundEnrichStage,
-  InboundEnrichTarget,
+  InboundRequiredEnrichTarget,
   NativeWebPageData,
   NativeWebPageHint,
 } from './enrich';
-export { mergeLinkPreviews } from './events';
+export { mergeLinkPreviews, normalizeUrlKey } from './events';
 export type {
   ChatAttachment,
   ChatAttachmentType,

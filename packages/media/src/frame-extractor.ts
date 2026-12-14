@@ -81,12 +81,20 @@ const resizeFrame = (buffer: Buffer): Promise<Buffer> =>
 
 // --- GIF extraction via sharp ---
 
-const extractGifFrames = async (buffer: Buffer, maxFrames: number): Promise<{ frames: Buffer[]; frameTimestamps?: number[] }> => {
+const extractGifFrames = async (
+  buffer: Buffer,
+  maxFrames: number,
+  signal?: AbortSignal,
+): Promise<{ frames: Buffer[]; frameTimestamps?: number[] }> => {
+  signal?.throwIfAborted();
   const meta = await sharp(buffer).metadata();
+  signal?.throwIfAborted();
   const totalFrames = meta.pages ?? 1;
   const indices = pickFrameIndices(totalFrames, maxFrames);
   const frames = await Promise.all(indices.map(async idx => {
+    signal?.throwIfAborted();
     const raw = await sharp(buffer, { page: idx }).png().toBuffer();
+    signal?.throwIfAborted();
     return await resizeFrame(raw);
   }));
   // GIF: no reliable FPS source → omit timestamps
@@ -99,14 +107,22 @@ const extractGifFrames = async (buffer: Buffer, maxFrames: number): Promise<{ fr
 // what the decoder emits: an edit list from a stream-copied cut hides leading
 // packets, and VFR streams report a timebase-like rate. `select` numbers the
 // decoded frames, so we index and timestamp exactly those, from one decode pass.
-const probeDecodedFrameTimes = async (filePath: string): Promise<number[]> => {
+const probeDecodedFrameTimes = async (filePath: string, signal?: AbortSignal): Promise<number[]> => {
+  signal?.throwIfAborted();
   const ffprobe = await getFfprobePath();
-  const { stdout } = await execFileAsync(ffprobe, [
-    '-v', 'error', '-select_streams', 'v:0',
-    '-show_entries', 'frame=best_effort_timestamp_time',
-    '-of', 'csv=p=0',
-    filePath,
-  ], { maxBuffer: 10 * 1024 * 1024 });
+  signal?.throwIfAborted();
+  let stdout: string;
+  try {
+    ({ stdout } = await execFileAsync(ffprobe, [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'frame=best_effort_timestamp_time',
+      '-of', 'csv=p=0',
+      filePath,
+    ], { maxBuffer: 10 * 1024 * 1024, ...(signal ? { signal } : {}) }));
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  }
   const times = stdout.split('\n').filter(line => line.trim() !== '').map(line => {
     const time = Number(line.trim().replace(/,$/, ''));
     if (!Number.isFinite(time)) throw new Error(`ffprobe returned a non-numeric frame time: ${line}`);
@@ -116,14 +132,21 @@ const probeDecodedFrameTimes = async (filePath: string): Promise<number[]> => {
   return times;
 };
 
-const extractVideoFrames = async (buffer: Buffer, maxFrames: number): Promise<{ frames: Buffer[]; frameTimestamps: number[] }> => {
+const extractVideoFrames = async (
+  buffer: Buffer,
+  maxFrames: number,
+  signal?: AbortSignal,
+): Promise<{ frames: Buffer[]; frameTimestamps: number[] }> => {
+  signal?.throwIfAborted();
   const ffmpeg = await getFfmpegPath();
+  signal?.throwIfAborted();
   const dir = await mkdtemp(join(tmpdir(), 'cahciua-frames-'));
   const inputPath = join(dir, 'input');
-  await writeFile(inputPath, buffer);
 
   try {
-    const frameTimes = await probeDecodedFrameTimes(inputPath);
+    await writeFile(inputPath, buffer, signal ? { signal } : undefined);
+    const frameTimes = await probeDecodedFrameTimes(inputPath, signal);
+    signal?.throwIfAborted();
     const indices = pickFrameIndices(frameTimes.length, maxFrames);
     const selectExpr = indices.map(n => `eq(n\\,${n})`).join('+');
     const outputPattern = join(dir, 'frame_%d.png');
@@ -133,18 +156,23 @@ const extractVideoFrames = async (buffer: Buffer, maxFrames: number): Promise<{ 
       '-vf', `select='${selectExpr}'`,
       '-vsync', 'vfr',
       outputPattern,
-    ], { maxBuffer: 50 * 1024 * 1024 });
+    ], { maxBuffer: 50 * 1024 * 1024, ...(signal ? { signal } : {}) });
 
     // ffmpeg outputs 1-indexed: frame_1.png, frame_2.png, ...
     const frames: Buffer[] = [];
     for (let i = 1; i <= indices.length; i++) {
+      signal?.throwIfAborted();
       const raw = await sharp(join(dir, `frame_${i}.png`)).png().toBuffer();
+      signal?.throwIfAborted();
       frames.push(await resizeFrame(raw));
     }
 
     const startTime = frameTimes[0]!;
     const frameTimestamps = indices.map(i => frameTimes[i]! - startTime);
     return { frames, frameTimestamps };
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -152,7 +180,12 @@ const extractVideoFrames = async (buffer: Buffer, maxFrames: number): Promise<{ 
 
 // --- TGS (Lottie) extraction via lottie-frame ---
 
-const extractTgsFrames = async (buffer: Buffer, maxFrames: number): Promise<{ frames: Buffer[]; frameTimestamps?: number[] }> => {
+const extractTgsFrames = async (
+  buffer: Buffer,
+  maxFrames: number,
+  signal?: AbortSignal,
+): Promise<{ frames: Buffer[]; frameTimestamps?: number[] }> => {
+  signal?.throwIfAborted();
   const lottieJson = gunzipSync(buffer);
   const parsed = JSON.parse(lottieJson.toString('utf-8')) as Record<string, unknown>;
   const numberField = (name: string): number => {
@@ -176,8 +209,10 @@ const extractTgsFrames = async (buffer: Buffer, maxFrames: number): Promise<{ fr
 
   // lottie-frame is a CJS native addon
   const { exportFrame } = await import('lottie-frame');
+  signal?.throwIfAborted();
 
   const frames = await Promise.all(indices.map(async frameIdx => {
+    signal?.throwIfAborted();
     // lottie-frame uses 0-based absolute frame indices (not Lottie's ip..op range)
     const png: Buffer = await exportFrame(lottieJson, {
       frame: frameIdx,
@@ -185,6 +220,7 @@ const extractTgsFrames = async (buffer: Buffer, maxFrames: number): Promise<{ fr
       height: Math.min(height, FRAME_MAX_EDGE),
       quality: 80,
     });
+    signal?.throwIfAborted();
     return await resizeFrame(png);
   }));
 
@@ -196,7 +232,9 @@ export const extractFrames = async (
   buffer: Buffer,
   att: FrameCandidate,
   maxFrames = DEFAULT_MAX_FRAMES,
+  signal?: AbortSignal,
 ): Promise<FrameExtractionResult> => {
+  signal?.throwIfAborted();
   if (buffer.length > MAX_FILE_SIZE)
     throw new Error(`Animation file too large: ${buffer.length} bytes (max ${MAX_FILE_SIZE})`);
 
@@ -208,15 +246,16 @@ export const extractFrames = async (
   let result: { frames: Buffer[]; frameTimestamps?: number[] };
   if (isGzip) {
     // TGS (gzipped Lottie JSON)
-    result = await extractTgsFrames(buffer, maxFrames);
+    result = await extractTgsFrames(buffer, maxFrames, signal);
   } else if (att.mimeType === 'image/gif') {
     // Native GIF (rare — Telegram usually converts to MP4)
-    result = await extractGifFrames(buffer, maxFrames);
+    result = await extractGifFrames(buffer, maxFrames, signal);
   } else {
     // MP4 (animation/GIF) or WEBM (video sticker)
-    result = await extractVideoFrames(buffer, maxFrames);
+    result = await extractVideoFrames(buffer, maxFrames, signal);
   }
 
+  signal?.throwIfAborted();
   if (result.frames.length === 0)
     throw new Error('No frames extracted from animation');
 

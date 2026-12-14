@@ -5,8 +5,9 @@ import type {
   ChatPlatform,
   ChatPlatformHandlers,
   CustomEmojiItem,
+  InboundBestEffortEnrichTarget,
   InboundEnrichmentPipeline,
-  InboundEnrichTarget,
+  InboundRequiredEnrichTarget,
   NativeWebPageData,
   NativeWebPageHint,
   PlatformArchiveMessage,
@@ -20,7 +21,7 @@ import PQueue from 'p-queue';
 import pRetry from 'p-retry';
 import type { StringSession } from 'teleproto/sessions';
 
-import { adaptDelete, adaptEdit, adaptMessage, adaptServiceEvent } from './adaptation';
+import { adaptDelete, adaptEdit, adaptMessage, adaptMessageContent, adaptMessageEnrich, adaptServiceEvent } from './adaptation';
 import { createBotClient } from './bot';
 import type { BotClient, SentMessage } from './bot';
 import { captureIngressMetadata } from './ingress-meta';
@@ -37,7 +38,7 @@ import { createMetadataResolver } from './message/resolve-metadata';
 import { createModerationService } from './moderation';
 import { createModerationApi } from './moderation-api';
 import { createUserbotClient } from './userbot';
-import type { TypingEvent, UserbotClient, WebPageUpdateEvent } from './userbot';
+import type { TypingEvent, UserbotClient } from './userbot';
 
 export interface TelegramClientOptions {
   apiId: number;
@@ -80,14 +81,16 @@ type PreparedItem =
     message: IngressTelegramMessage;
     linkPreviews: ChatLinkPreview[];
     fromRecovery?: boolean;
-    lateWebPagePending?: { webPageId: string };
+    pendingWebPageId?: string;
   }
   | {
     kind: 'edit';
     edit: IngressTelegramMessageEdit;
     linkPreviews: ChatLinkPreview[];
-    lateWebPagePending?: { webPageId: string };
+    pendingWebPageId?: string;
   };
+
+type ResolvedTelegramWebPage = Exclude<TelegramWebPage, { kind: 'pending' }>;
 
 const MEDIA_GROUP_TYPES = new Set(['photo', 'video', 'audio', 'document']);
 const INBOUND_PREPARE_CONCURRENCY = 8;
@@ -147,7 +150,7 @@ const collectCustomEmojis = (
 
 const mergeAttachmentEnrichments = (
   attachments: Attachment[] | undefined,
-  enrichments: InboundEnrichTarget['attachmentEnrichments'],
+  enrichments: InboundRequiredEnrichTarget['attachmentEnrichments'],
 ): Attachment[] | undefined => {
   if (!attachments) return undefined;
   return attachments.map((att, i) => {
@@ -170,16 +173,14 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   const recoveredTopByChat = new Map<string, number>();
 
   let heldInbound: InboundItem[] | undefined;
-  let activeHandlersRef: ChatPlatformHandlers | undefined;
 
   const stopController = new AbortController();
-  const prepareLimit = pLimit(INBOUND_PREPARE_CONCURRENCY);
+  const prepareLimit = pLimit({ concurrency: INBOUND_PREPARE_CONCURRENCY, rejectOnClear: true });
   const commitQueues = new Map<string, PQueue>();
 
-  // --- WebPagePending tracker (handles early updates, blocking waiters, and 60s late patches) ---
-  const recentWebPages = new Map<string, { webPage: TelegramWebPage; expiresAt: number }>();
-  const webPageWaiters = new Map<string, Set<(webPage: TelegramWebPage) => void>>();
-  const lateWebPageTargets = new Map<string, { chatId: string; messageId: string; expiresAt: number }>();
+  const recentWebPages = new Map<string, { webPage: ResolvedTelegramWebPage; expiresAt: number }>();
+  const webPageWaiters = new Map<string, Set<(webPage: ResolvedTelegramWebPage) => void>>();
+  const lateWebPageTargets = new Map<string, { chatId: string; messageId: number; expiresAt: number }>();
 
   const pruneWebPageMaps = (now: number): void => {
     for (const [id, entry] of recentWebPages) {
@@ -202,11 +203,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     ...(page.description ? { description: page.description } : {}),
     ...(page.author ? { author: page.author } : {}),
     ...(page.hasPhoto
-      ? {
-          downloadPhoto: async () =>
-            (await userbot.downloadWebPagePhotoById?.(page.id))
-            ?? (await userbot.downloadWebPagePhoto?.(chatId, messageId)),
-        }
+      ? { downloadPhoto: () => userbot.downloadWebPagePhoto(chatId, messageId, page.id) }
       : {}),
   });
 
@@ -224,63 +221,58 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
   const dispatchLateWebPageEnrich = (
     chatId: string,
-    messageId: string,
+    messageId: number,
     page: TelegramWebPageReady,
+    activeHandlers: ChatPlatformHandlers,
   ): void => {
-    if (stopController.signal.aborted || !deps.enricher?.enrichLateWebPage || !deps.configuredChatIds.has(chatId))
-      return;
-    const handlers = activeHandlersRef;
-    if (!handlers) return;
+    const enricher = deps.enricher;
+    if (!enricher) return;
 
-    const msgNum = Number(messageId);
-    const nativePage = toNativeWebPageData(page, chatId, Number.isFinite(msgNum) ? msgNum : 0);
+    const messageIdStr = String(messageId);
+    const nativePage = toNativeWebPageData(page, chatId, messageId);
     const enrichPromise = prepareLimit(async () => {
       if (stopController.signal.aborted) return null;
       try {
-        return await deps.enricher!.enrichLateWebPage!({ chatId, messageId, page: nativePage });
+        return await enricher.enrichLateWebPage({
+          chatId,
+          page: nativePage,
+          signal: stopController.signal,
+        });
       } catch (error) {
         if (!stopController.signal.aborted)
-          log.withError(error).withFields({ chatId, messageId }).warn('Late web page enrichment failed');
+          log.withError(error).withFields({ chatId, messageId: messageIdStr }).warn('Late web page enrichment failed');
         return null;
       }
     });
-    void enrichPromise.catch(() => undefined);
+    void enrichPromise.catch(() => null);
 
     const queue = getCommitQueue(chatId);
     void queue.add(async () => {
       const preview = await enrichPromise;
       if (!preview || stopController.signal.aborted) return;
 
-      const existing = deps.store.loadMessageLinkPreviews(chatId, messageId);
+      const existing = deps.store.loadMessageLinkPreviews(chatId, messageIdStr);
       const merged = mergeLinkPreviews(existing, [preview]);
       if (!merged.changed) return;
 
-      const nowMs = Date.now();
-      const event: ChatEvent = {
+      const event = adaptMessageEnrich(captureIngressMetadata({
         chatId,
-        receivedAtMs: nowMs,
-        timestampSec: Math.floor(nowMs / 1000),
-        utcOffsetMin: -new Date(nowMs).getTimezoneOffset(),
-        payload: {
-          type: 'message_enrich',
-          messageId,
-          linkPreviews: [preview],
-        },
-      };
+        messageId: messageIdStr,
+        linkPreviews: [preview],
+      }));
       const persisted = deps.store.persistEvent(event);
-      handlers.onEvent(chatId, persisted.id, event);
+      activeHandlers.onEvent(chatId, persisted.id, event);
     }).catch(error => {
       if (!stopController.signal.aborted)
-        log.withError(error).withFields({ chatId, messageId }).error('Failed to commit late web page enrichment');
+        log.withError(error).withFields({ chatId, messageId: messageIdStr }).error('Failed to commit late web page enrichment');
     });
   };
 
-  const handleWebPageUpdate = (update: WebPageUpdateEvent): void => {
+  const handleWebPageUpdate = (webPage: TelegramWebPage, activeHandlers: ChatPlatformHandlers): void => {
     if (stopController.signal.aborted) return;
     const now = Date.now();
     pruneWebPageMaps(now);
 
-    const { webPage } = update;
     if (webPage.kind === 'pending') return;
 
     recentWebPages.set(webPage.id, { webPage, expiresAt: now + WEB_PAGE_TRACKER_TTL_MS });
@@ -295,7 +287,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     if (lateTarget) {
       lateWebPageTargets.delete(webPage.id);
       if (webPage.kind === 'ready')
-        dispatchLateWebPageEnrich(lateTarget.chatId, lateTarget.messageId, webPage);
+        dispatchLateWebPageEnrich(lateTarget.chatId, lateTarget.messageId, webPage, activeHandlers);
     }
   };
 
@@ -305,48 +297,43 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     messageId: number,
   ): { hint?: NativeWebPageHint; pendingTracker?: { webPageId: string; wasConsumed: () => boolean } } => {
     if (!webPage) return {};
-    if (webPage.kind === 'ready')
-      return { hint: { kind: 'ready', page: toNativeWebPageData(webPage, chatId, messageId) } };
-    if (webPage.kind === 'empty')
-      return { hint: { kind: 'empty', ...(webPage.url ? { url: webPage.url } : {}) } };
 
-    // Pending: check if UpdateChannelWebPage already arrived before prepare started.
-    const recent = recentWebPages.get(webPage.id);
-    if (recent && recent.expiresAt > Date.now()) {
-      if (recent.webPage.kind === 'ready')
-        return { hint: { kind: 'ready', page: toNativeWebPageData(recent.webPage, chatId, messageId) } };
-      if (recent.webPage.kind === 'empty')
-        return { hint: { kind: 'empty', ...(recent.webPage.url ? { url: recent.webPage.url } : {}) } };
-    }
+    // UpdateChannelWebPage/UpdateWebPage can arrive before prepare runs (e.g. while held at startup or waiting on prepareLimit).
+    const recent = webPage.kind === 'pending' ? recentWebPages.get(webPage.id) : undefined;
+    const effective = recent && recent.expiresAt > Date.now() ? recent.webPage : webPage;
+    if (effective.kind === 'ready')
+      return { hint: { kind: 'ready', page: toNativeWebPageData(effective, chatId, messageId) } };
+    if (effective.kind === 'empty') return {};
 
     let consumed = false;
     const waitForUpdate = (signal: AbortSignal): Promise<NativeWebPageData | null> => {
-      const hit = recentWebPages.get(webPage.id);
+      const hit = recentWebPages.get(effective.id);
       if (hit && hit.expiresAt > Date.now()) {
         consumed = true;
         return Promise.resolve(
           hit.webPage.kind === 'ready' ? toNativeWebPageData(hit.webPage, chatId, messageId) : null,
         );
       }
-      if (signal.aborted) return Promise.resolve(null);
+      const effectiveSignal = AbortSignal.any([signal, stopController.signal]);
+      if (effectiveSignal.aborted) return Promise.resolve(null);
 
       return new Promise<NativeWebPageData | null>(resolve => {
-        const settle = (updated: TelegramWebPage): void => {
-          signal.removeEventListener('abort', onAbort);
+        const settle = (updated: ResolvedTelegramWebPage): void => {
+          effectiveSignal.removeEventListener('abort', onAbort);
           consumed = true;
           resolve(updated.kind === 'ready' ? toNativeWebPageData(updated, chatId, messageId) : null);
         };
         const onAbort = (): void => {
-          const set = webPageWaiters.get(webPage.id);
+          const set = webPageWaiters.get(effective.id);
           set?.delete(settle);
-          if (set?.size === 0) webPageWaiters.delete(webPage.id);
+          if (set?.size === 0) webPageWaiters.delete(effective.id);
           resolve(null);
         };
-        signal.addEventListener('abort', onAbort, { once: true });
-        let set = webPageWaiters.get(webPage.id);
+        effectiveSignal.addEventListener('abort', onAbort, { once: true });
+        let set = webPageWaiters.get(effective.id);
         if (!set) {
           set = new Set();
-          webPageWaiters.set(webPage.id, set);
+          webPageWaiters.set(effective.id, set);
         }
         set.add(settle);
       });
@@ -355,36 +342,46 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     return {
       hint: {
         kind: 'pending',
-        webPageId: webPage.id,
-        ...(webPage.url ? { url: webPage.url } : {}),
+        ...(effective.url ? { url: effective.url } : {}),
         waitForUpdate,
       },
       pendingTracker: {
-        webPageId: webPage.id,
+        webPageId: effective.id,
         wasConsumed: () => consumed,
       },
     };
   };
 
-  const registerLateWebPageIfNeeded = (chatId: string, messageId: string, webPageId: string): void => {
+  const registerLateWebPageIfNeeded = (
+    chatId: string,
+    messageId: number,
+    webPageId: string,
+    activeHandlers: ChatPlatformHandlers,
+  ): void => {
     const now = Date.now();
     pruneWebPageMaps(now);
     const recent = recentWebPages.get(webPageId);
-    if (recent && recent.expiresAt > now) {
+    if (recent) {
       if (recent.webPage.kind === 'ready')
-        dispatchLateWebPageEnrich(chatId, messageId, recent.webPage);
+        dispatchLateWebPageEnrich(chatId, messageId, recent.webPage, activeHandlers);
       return;
     }
     lateWebPageTargets.set(webPageId, { chatId, messageId, expiresAt: now + WEB_PAGE_TRACKER_TTL_MS });
   };
 
-  const runRetryable = async <T>(chatId: string, fn: () => Promise<T>): Promise<T> =>
+  const isRecoveredDuplicate = (chatId: string, messageId: number, fromRecovery?: boolean): boolean => {
+    const recoveredTop = recoveredTopByChat.get(chatId);
+    return !fromRecovery && recoveredTop != null && messageId <= recoveredTop
+      && deps.store.messageExists(chatId, String(messageId));
+  };
+
+  const runRetryable = async <T>(chatId: string, signal: AbortSignal, fn: () => Promise<T>): Promise<T> =>
     await pRetry(fn, {
       retries: Infinity,
       minTimeout: 1_000,
       maxTimeout: 30_000,
       randomize: true,
-      signal: stopController.signal,
+      signal,
       onFailedAttempt: context => {
         log.withError(context.error).withFields({
           chatId,
@@ -394,144 +391,103 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       },
     });
 
+  const prepareEnrichedRecord = async <T extends IngressTelegramMessage | IngressTelegramMessageEdit>(
+    record: T,
+    getExtraSpans?: (resolved: T) => Array<{ text: string; entities?: MessageEntity[] }>,
+  ): Promise<{ record: T; linkPreviews: ChatLinkPreview[]; pendingWebPageId?: string }> => {
+    const enricher = deps.configuredChatIds.has(record.chatId) ? deps.enricher : undefined;
+    if (!enricher) {
+      const resolved = await runRetryable(
+        record.chatId,
+        stopController.signal,
+        () => metadataResolver.resolveMessageMetadata(record, stopController.signal),
+      );
+      return { record: resolved, linkPreviews: [] };
+    }
+
+    const messageIdStr = String(record.messageId);
+    const { hint, pendingTracker } = createNativeWebPageHint(record.webPage, record.chatId, record.messageId);
+    const bestEffortTarget: InboundBestEffortEnrichTarget = {
+      chatId: record.chatId,
+      messageId: messageIdStr,
+      content: adaptMessageContent(record).content,
+      ...(hint ? { nativeWebPage: hint } : {}),
+      linkPreviews: [],
+    };
+
+    const recordAbort = new AbortController();
+    const recordSignal = AbortSignal.any([stopController.signal, recordAbort.signal]);
+    const requiredPromise = runRetryable(record.chatId, recordSignal, async () => {
+      const resolved = await metadataResolver.resolveMessageMetadata(record, recordSignal);
+      recordSignal.throwIfAborted();
+      const mediaTarget: InboundRequiredEnrichTarget = {
+        chatId: resolved.chatId,
+        messageId: messageIdStr,
+        plainText: resolved.text,
+        attachments: resolved.attachments ?? [],
+        customEmojis: collectCustomEmojis(resolved.text, resolved.entities, getExtraSpans?.(resolved)),
+        downloadMedia: () => userbot.downloadMessageMedia(resolved.chatId, resolved.messageId),
+        attachmentEnrichments: [],
+      };
+      await enricher.enrichRequired(mediaTarget, recordSignal);
+      const enrichedAttachments = mergeAttachmentEnrichments(resolved.attachments, mediaTarget.attachmentEnrichments);
+      return enrichedAttachments !== undefined ? { ...resolved, attachments: enrichedAttachments } : resolved;
+    });
+
+    const bestEffortPromise = enricher.enrichBestEffort(bestEffortTarget, recordSignal);
+
+    let enrichedRecord: T;
+    try {
+      [enrichedRecord] = await Promise.all([requiredPromise, bestEffortPromise]);
+    } catch (error) {
+      recordAbort.abort(error);
+      void requiredPromise.catch(() => undefined);
+      void bestEffortPromise.catch(() => undefined);
+      throw error;
+    }
+
+    return {
+      record: enrichedRecord,
+      linkPreviews: bestEffortTarget.linkPreviews,
+      ...(pendingTracker && !pendingTracker.wasConsumed() ? { pendingWebPageId: pendingTracker.webPageId } : {}),
+    };
+  };
+
   const prepareMessageOrEdit = async (
     item: Extract<InboundItem, { kind: 'message' | 'edit' }>,
   ): Promise<PreparedItem | undefined> => {
     if (stopController.signal.aborted) return undefined;
 
     if (item.kind === 'message') {
-      const msg = item.message;
-      const recoveredTop = recoveredTopByChat.get(msg.chatId);
-      if (!item.fromRecovery && recoveredTop != null && msg.messageId <= recoveredTop
-        && deps.store.messageExists(msg.chatId, String(msg.messageId)))
+      if (isRecoveredDuplicate(item.message.chatId, item.message.messageId, item.fromRecovery))
         return undefined;
 
-      const isConfigured = deps.configuredChatIds.has(msg.chatId);
-      const previewEvent = adaptMessage(msg);
-      const { hint, pendingTracker } = isConfigured && deps.enricher
-        ? createNativeWebPageHint(msg.webPage, msg.chatId, msg.messageId)
-        : {};
-
-      const bestEffortTarget: InboundEnrichTarget = {
-        chatId: msg.chatId,
-        messageId: String(msg.messageId),
-        content: previewEvent.payload.content,
-        plainText: previewEvent.payload.plainText,
-        attachments: msg.attachments ?? [],
-        customEmojis: [],
-        downloadMedia: () => userbot.downloadMessageMedia(msg.chatId, msg.messageId),
-        ...(hint ? { nativeWebPage: hint } : {}),
-        attachmentEnrichments: [],
-        linkPreviews: [],
-      };
-
-      // Run required stages (metadata + media, with infinite retry) concurrently
-      // with best-effort stages (link preview, bounded once without infinite retry).
-      const requiredPromise = runRetryable(msg.chatId, async () => {
-        const resolved = await metadataResolver.resolveMessageMetadata(msg);
-        if (!isConfigured || !deps.enricher) return resolved;
-
-        const extraSpans = [
-          ...(resolved.replyQuote ? [resolved.replyQuote] : []),
-          ...(resolved.externalReply?.quote ? [resolved.externalReply.quote] : []),
-        ];
-        const mediaTarget: InboundEnrichTarget = {
-          chatId: resolved.chatId,
-          messageId: String(resolved.messageId),
-          content: previewEvent.payload.content,
-          plainText: resolved.text,
-          attachments: resolved.attachments ?? [],
-          customEmojis: collectCustomEmojis(resolved.text, resolved.entities, extraSpans),
-          downloadMedia: () => userbot.downloadMessageMedia(resolved.chatId, resolved.messageId),
-          attachmentEnrichments: [],
-          linkPreviews: [],
-        };
-        await deps.enricher.enrichRequired(mediaTarget, stopController.signal);
-        const enrichedAttachments = mergeAttachmentEnrichments(resolved.attachments, mediaTarget.attachmentEnrichments);
-        return enrichedAttachments !== undefined ? { ...resolved, attachments: enrichedAttachments } : resolved;
-      });
-
-      const bestEffortPromise = isConfigured && deps.enricher
-        ? deps.enricher.enrichBestEffort(bestEffortTarget, stopController.signal)
-        : Promise.resolve();
-
-      const [enrichedMsg] = await Promise.all([requiredPromise, bestEffortPromise]);
-      const lateWebPagePending = pendingTracker?.wasConsumed() === false
-        ? { webPageId: pendingTracker.webPageId }
-        : undefined;
-
+      const prepared = await prepareEnrichedRecord(item.message, resolved => [
+        ...(resolved.replyQuote ? [resolved.replyQuote] : []),
+        ...(resolved.externalReply?.quote ? [resolved.externalReply.quote] : []),
+      ]);
       return {
         kind: 'message',
-        message: enrichedMsg,
-        linkPreviews: bestEffortTarget.linkPreviews,
+        message: prepared.record,
+        linkPreviews: prepared.linkPreviews,
         ...(item.fromRecovery ? { fromRecovery: true } : {}),
-        ...(lateWebPagePending ? { lateWebPagePending } : {}),
+        ...(prepared.pendingWebPageId ? { pendingWebPageId: prepared.pendingWebPageId } : {}),
       };
     }
 
-    const edit = item.edit;
-    const isConfigured = deps.configuredChatIds.has(edit.chatId);
-    const previewEvent = adaptEdit(edit);
-    const { hint, pendingTracker } = isConfigured && deps.enricher
-      ? createNativeWebPageHint(edit.webPage, edit.chatId, edit.messageId)
-      : {};
-
-    const bestEffortTarget: InboundEnrichTarget = {
-      chatId: edit.chatId,
-      messageId: String(edit.messageId),
-      content: previewEvent.payload.content,
-      plainText: previewEvent.payload.plainText,
-      attachments: edit.attachments ?? [],
-      customEmojis: [],
-      downloadMedia: () => userbot.downloadMessageMedia(edit.chatId, edit.messageId),
-      ...(hint ? { nativeWebPage: hint } : {}),
-      attachmentEnrichments: [],
-      linkPreviews: [],
-    };
-
-    const requiredPromise = runRetryable(edit.chatId, async () => {
-      const resolved = await metadataResolver.resolveMessageMetadata(edit);
-      if (!isConfigured || !deps.enricher) return resolved;
-
-      const mediaTarget: InboundEnrichTarget = {
-        chatId: resolved.chatId,
-        messageId: String(resolved.messageId),
-        content: previewEvent.payload.content,
-        plainText: resolved.text,
-        attachments: resolved.attachments ?? [],
-        customEmojis: collectCustomEmojis(resolved.text, resolved.entities),
-        downloadMedia: () => userbot.downloadMessageMedia(resolved.chatId, resolved.messageId),
-        attachmentEnrichments: [],
-        linkPreviews: [],
-      };
-      await deps.enricher.enrichRequired(mediaTarget, stopController.signal);
-      const enrichedAttachments = mergeAttachmentEnrichments(resolved.attachments, mediaTarget.attachmentEnrichments);
-      return enrichedAttachments !== undefined ? { ...resolved, attachments: enrichedAttachments } : resolved;
-    });
-
-    const bestEffortPromise = isConfigured && deps.enricher
-      ? deps.enricher.enrichBestEffort(bestEffortTarget, stopController.signal)
-      : Promise.resolve();
-
-    const [enrichedEdit] = await Promise.all([requiredPromise, bestEffortPromise]);
-    const lateWebPagePending = pendingTracker && !pendingTracker.wasConsumed()
-      ? { webPageId: pendingTracker.webPageId }
-      : undefined;
-
+    const prepared = await prepareEnrichedRecord(item.edit);
     return {
       kind: 'edit',
-      edit: enrichedEdit,
-      linkPreviews: bestEffortTarget.linkPreviews,
-      ...(lateWebPagePending ? { lateWebPagePending } : {}),
+      edit: prepared.record,
+      linkPreviews: prepared.linkPreviews,
+      ...(prepared.pendingWebPageId ? { pendingWebPageId: prepared.pendingWebPageId } : {}),
     };
   };
 
   const commitPrepared = (prepared: PreparedItem, activeHandlers: ChatPlatformHandlers): void => {
     if (prepared.kind === 'message') {
       const msg = prepared.message;
-      const recoveredTop = recoveredTopByChat.get(msg.chatId);
-      if (!prepared.fromRecovery && recoveredTop != null && msg.messageId <= recoveredTop
-        && deps.store.messageExists(msg.chatId, String(msg.messageId)))
+      if (isRecoveredDuplicate(msg.chatId, msg.messageId, prepared.fromRecovery))
         return;
 
       const event = adaptServiceEvent(msg) ?? adaptMessage(msg, prepared.linkPreviews);
@@ -539,9 +495,9 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
         deps.store.persistMessage(toArchiveMessage(msg));
         return deps.store.persistEvent(event);
       });
-      if (prepared.lateWebPagePending && !persisted.deduplicatedEcho && deps.configuredChatIds.has(msg.chatId))
-        registerLateWebPageIfNeeded(msg.chatId, String(msg.messageId), prepared.lateWebPagePending.webPageId);
       if (persisted.deduplicatedEcho || !deps.configuredChatIds.has(msg.chatId)) return;
+      if (prepared.pendingWebPageId)
+        registerLateWebPageIfNeeded(msg.chatId, msg.messageId, prepared.pendingWebPageId, activeHandlers);
       activeHandlers.onEvent(msg.chatId, persisted.id, event);
       return;
     }
@@ -571,9 +527,9 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       });
       return deps.store.persistEvent(event);
     });
-    if (prepared.lateWebPagePending && deps.configuredChatIds.has(edit.chatId))
-      registerLateWebPageIfNeeded(edit.chatId, String(edit.messageId), prepared.lateWebPagePending.webPageId);
     if (!deps.configuredChatIds.has(edit.chatId)) return;
+    if (prepared.pendingWebPageId)
+      registerLateWebPageIfNeeded(edit.chatId, edit.messageId, prepared.pendingWebPageId, activeHandlers);
     activeHandlers.onEvent(edit.chatId, persisted.id, event);
   };
 
@@ -596,7 +552,6 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
     if (item.kind === 'delete') {
       void commitQueue.add(() => {
-        if (stopController.signal.aborted) return;
         const persisted = persistDelete(item.del);
         if (!deps.configuredChatIds.has(item.del.chatId)) return;
         activeHandlers.onEvent(item.del.chatId, persisted.id, persisted.event);
@@ -607,8 +562,6 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       return;
     }
 
-    // Start enrichment immediately in the bounded parallel pool while preserving
-    // strict per-chat commit order via `commitQueue`.
     const preparedPromise = prepareLimit(async () => {
       try {
         return await prepareMessageOrEdit(item);
@@ -633,7 +586,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     await userbot.downloadMessageMedia(chatId, parseTelegramMessageId(messageId));
 
   const downloadWebPagePhoto = async (chatId: string, messageId: string): Promise<Buffer | undefined> =>
-    await userbot.downloadWebPagePhoto?.(chatId, parseTelegramMessageId(messageId));
+    await userbot.downloadWebPagePhoto(chatId, parseTelegramMessageId(messageId));
 
   const dispatchOrHold = (item: InboundItem, activeHandlers: ChatPlatformHandlers): void => {
     if (heldInbound) heldInbound.push(item);
@@ -752,7 +705,6 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   };
 
   const start = async (activeHandlers: ChatPlatformHandlers): Promise<void> => {
-    activeHandlersRef = activeHandlers;
     heldInbound = [];
 
     userbot.onMessage(msg => {
@@ -778,7 +730,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     userbot.onTyping((event: TypingEvent) => {
       if (deps.configuredChatIds.has(event.chatId)) activeHandlers.onTyping(event.chatId);
     });
-    userbot.onWebPageUpdate?.(handleWebPageUpdate);
+    userbot.onWebPageUpdate(webPage => handleWebPageUpdate(webPage, activeHandlers));
 
     // Capture reconnect time before userbot.start() so recovered messages always
     // sort at or before live messages held while getDialogs() warms the cache.
@@ -801,6 +753,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
   const stop = async (): Promise<void> => {
     stopController.abort();
+    prepareLimit.clearQueue();
     webPageWaiters.clear();
     lateWebPageTargets.clear();
     recentWebPages.clear();

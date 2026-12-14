@@ -5,8 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BotAttachment, BotClient, MediaSendOptions, SentMessage } from './bot';
 import { createTelegramGateway } from './gateway';
-import type { MessageEntity, TelegramMessage, TelegramMessageEdit } from './message';
-import type { UserbotClient, WebPageUpdateEvent } from './userbot';
+import type { MessageEntity, TelegramMessage, TelegramMessageEdit, TelegramWebPage } from './message';
+import type { UserbotClient } from './userbot';
 
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('telegram-gateway-test');
@@ -106,10 +106,12 @@ const createFakeClients = (opts: {
   fetchedByRange?: Map<string, TelegramMessage[]>;
   onSend?: (chatId: string, text: string) => SentMessage;
   onSendAttachment?: (chatId: string, attachment: BotAttachment, options?: MediaSendOptions) => SentMessage;
+  userbotRaw?: Record<string, unknown>;
+  onUserbotStop?: () => Promise<void> | void;
 }) => {
   let onUserbotMessage: ((m: TelegramMessage) => void) | undefined;
   let onUserbotEdit: ((e: TelegramMessageEdit) => void) | undefined;
-  let onUserbotWebPage: ((u: WebPageUpdateEvent) => void) | undefined;
+  let onUserbotWebPage: ((w: TelegramWebPage) => void) | undefined;
   let fetchGate: { promise: Promise<void>; release: () => void } | undefined;
 
   const bot = {
@@ -129,29 +131,28 @@ const createFakeClients = (opts: {
 
   const userbot = {
     start: async () => {},
-    stop: async () => {},
+    stop: async () => { await opts.onUserbotStop?.(); },
     onMessage: (fn: (m: TelegramMessage) => void) => { onUserbotMessage = fn; },
     onMessageEdit: (fn: (e: TelegramMessageEdit) => void) => { onUserbotEdit = fn; },
     onMessageDelete: () => {},
     onTyping: () => {},
-    onWebPageUpdate: (fn: (u: WebPageUpdateEvent) => void) => { onUserbotWebPage = fn; },
+    onWebPageUpdate: (fn: (w: TelegramWebPage) => void) => { onUserbotWebPage = fn; },
     dialogTopMessageIds: () => opts.dialogTopIds ?? new Map(),
     fetchMessageRange: async (chatId: string, afterId: number, throughId: number) => {
       if (fetchGate) await fetchGate.promise;
       return opts.fetchedByRange?.get(`${chatId}:${afterId}:${throughId}`) ?? [];
     },
     downloadMessageMedia: async () => undefined,
-    downloadWebPagePhotoById: async () => undefined,
     downloadWebPagePhoto: async () => undefined,
     openChat: async () => {},
-    raw: () => ({} as never),
+    raw: () => ((opts.userbotRaw ?? {}) as never),
   } as unknown as UserbotClient;
 
   return {
     clients: { bot, userbot },
     emitLiveMessage: (m: TelegramMessage) => onUserbotMessage?.(m),
     emitLiveEdit: (e: TelegramMessageEdit) => onUserbotEdit?.(e),
-    emitWebPageUpdate: (u: WebPageUpdateEvent) => onUserbotWebPage?.(u),
+    emitWebPageUpdate: (w: TelegramWebPage) => onUserbotWebPage?.(w),
     holdFetch: () => {
       let release!: () => void;
       const promise = new Promise<void>(resolve => { release = resolve; });
@@ -289,6 +290,7 @@ describe('createTelegramGateway', () => {
         }
       },
       enrichBestEffort: async () => {},
+      enrichLateWebPage: async () => null,
     };
 
     const gateway = createTelegramGateway({
@@ -314,7 +316,6 @@ describe('createTelegramGateway', () => {
     fake.emitLiveMessage(msg(chatB, 1, 'other-chat'));
 
     await vi.advanceTimersByTimeAsync(0);
-    // Both chatA messages start enriching concurrently, while chatA:2 waits to commit behind chatA:1.
     expect(started).toContain(`${chatA}:first`);
     expect(started).toContain(`${chatA}:second`);
     expect(firstAttempts).toBe(1);
@@ -340,6 +341,7 @@ describe('createTelegramGateway', () => {
         throw new Error('persistent outage');
       },
       enrichBestEffort: async () => {},
+      enrichLateWebPage: async () => null,
     };
 
     const gateway = createTelegramGateway({
@@ -454,9 +456,7 @@ describe('createTelegramGateway', () => {
         if (target.attachments.length > 0)
           target.attachmentEnrichments = [{ thumbnailWebp: 'thumb-b64', animationHash: 'anim-hash' }];
       },
-      enrichBestEffort: async () => {
-        // Simulate blocking window finishing before Telegram pushes UpdateChannelWebPage.
-      },
+      enrichBestEffort: async () => {},
       enrichLateWebPage: async ({ page }) => ({
         url: page.url,
         ...(page.siteName ? { siteName: page.siteName } : {}),
@@ -497,18 +497,14 @@ describe('createTelegramGateway', () => {
       attachments: [{ type: 'animation', mimeType: 'video/mp4', thumbnailWebp: 'thumb-b64', animationHash: 'anim-hash' }],
     });
 
-    // Late UpdateChannelWebPage arrives after commit -> emits message_enrich event.
     fake.emitWebPageUpdate({
-      chatId,
-      webPage: {
-        kind: 'ready',
-        id: 'wp-99',
-        url: 'https://example.com/clip',
-        siteName: 'Example',
-        title: 'Late Resolved Title',
-        description: 'Late description',
-        hasPhoto: false,
-      },
+      kind: 'ready',
+      id: 'wp-99',
+      url: 'https://example.com/clip',
+      siteName: 'Example',
+      title: 'Late Resolved Title',
+      description: 'Late description',
+      hasPhoto: false,
     });
     await new Promise(resolve => setTimeout(resolve, 25));
 
@@ -533,5 +529,204 @@ describe('createTelegramGateway', () => {
     }]);
 
     await gateway.stop();
+  });
+
+  it('links stopController.signal into pending webPage waiters and late webPage enrichment so stop() does not hang', async () => {
+    const chatId = '-1008';
+    const mem = createMemoryPlatformStore();
+    const fake = createFakeClients({});
+
+    let waitStarted!: () => void;
+    const waitReady = new Promise<void>(resolve => { waitStarted = resolve; });
+    let lateStarted!: () => void;
+    const lateReady = new Promise<void>(resolve => { lateStarted = resolve; });
+    let lateSignalAborted = false;
+
+    const enricher: InboundEnrichmentPipeline = {
+      enrichRequired: async () => {},
+      enrichBestEffort: async target => {
+        if (target.nativeWebPage?.kind === 'pending') {
+          waitStarted();
+          // Intentionally pass an unlinked signal; gateway must still unblock on stop().
+          await target.nativeWebPage.waitForUpdate(new AbortController().signal);
+        }
+      },
+      enrichLateWebPage: async ({ signal }) => {
+        lateStarted();
+        await new Promise<void>(resolve => {
+          if (signal?.aborted) {
+            lateSignalAborted = true;
+            resolve();
+            return;
+          }
+          signal?.addEventListener('abort', () => {
+            lateSignalAborted = true;
+            resolve();
+          }, { once: true });
+        });
+        return null;
+      },
+    };
+
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      enricher,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+
+    await gateway.start({
+      onEvent: () => {},
+      onTyping: () => {},
+    });
+
+    // First message registers a late webPage tracker, then receives a ready update that waits on signal.
+    fake.emitLiveMessage({
+      ...msg(chatId, 1, 'https://example.com/late'),
+      entities: [{ type: 'url', offset: 0, length: 24 }],
+      webPage: { kind: 'pending', id: 'wp-late', url: 'https://example.com/late' },
+    });
+    await waitReady;
+
+    // Stop unblocks the pending waiter even with an unlinked caller signal.
+    await gateway.stop();
+
+    // Verify enrichLateWebPage receives an AbortSignal linked to stop().
+    const gateway2 = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      enricher: {
+        ...enricher,
+        enrichBestEffort: async () => {},
+      },
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+    await gateway2.start({ onEvent: () => {}, onTyping: () => {} });
+    fake.emitLiveMessage({
+      ...msg(chatId, 2, 'https://example.com/late2'),
+      entities: [{ type: 'url', offset: 0, length: 25 }],
+      webPage: { kind: 'pending', id: 'wp-late-2', url: 'https://example.com/late2' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    fake.emitWebPageUpdate({
+      kind: 'ready',
+      id: 'wp-late-2',
+      url: 'https://example.com/late2',
+      title: 'Late Title',
+      hasPhoto: false,
+    });
+    await lateReady;
+
+    await gateway2.stop();
+    expect(lateSignalAborted).toBe(true);
+  });
+
+  it('aborts in-flight MetadataResolver RPCs and required enrichment on stop() without hanging or error logs', async () => {
+    const chatId = '-1009';
+    const mem = createMemoryPlatformStore();
+
+    let rejectStickerRpc!: (error: unknown) => void;
+    let stickerRpcCalled!: () => void;
+    const stickerRpcReady = new Promise<void>(resolve => { stickerRpcCalled = resolve; });
+    const getStickerSet = vi.fn(() => {
+      stickerRpcCalled();
+      return new Promise((_resolve, reject) => {
+        rejectStickerRpc = reject;
+      });
+    });
+
+    const fakeNoEnricher = createFakeClients({
+      userbotRaw: { getStickerSet },
+      onUserbotStop: () => {
+        rejectStickerRpc(new Error('client destroyed during stop'));
+      },
+    });
+
+    const spyLogger = {
+      withContext: vi.fn(),
+      withFields: vi.fn(),
+      withError: vi.fn(),
+      error: vi.fn(),
+      warn: vi.fn(),
+      log: vi.fn(),
+      debug: vi.fn(),
+    };
+    for (const method of [spyLogger.withContext, spyLogger.withFields, spyLogger.withError])
+      method.mockReturnValue(spyLogger);
+
+    const gateway1 = createTelegramGateway({
+      clients: fakeNoEnricher.clients,
+      store: mem.store,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger: spyLogger as never,
+    });
+
+    const delivered: ChatEvent[] = [];
+    await gateway1.start({
+      onEvent: (_id, _eid, event) => delivered.push(event),
+      onTyping: () => {},
+    });
+
+    fakeNoEnricher.emitLiveMessage({
+      ...msg(chatId, 1, ''),
+      attachments: [{ type: 'sticker', stickerSetId: '42', stickerSetAccessHash: '1' }],
+    });
+    await stickerRpcReady;
+
+    // stop() must unblock before userbot.stop() destroys the client, and silence the late disconnect error.
+    await gateway1.stop();
+    expect(getStickerSet).toHaveBeenCalledTimes(1);
+    expect(delivered).toHaveLength(0);
+    expect(spyLogger.error).not.toHaveBeenCalled();
+    expect(spyLogger.warn).not.toHaveBeenCalled();
+
+    // Verify enrichRequired receives a signal aborted by stop() and unblocks stop() cleanly.
+    let enrichStarted!: () => void;
+    const enrichReady = new Promise<void>(resolve => { enrichStarted = resolve; });
+    let requiredSignal: AbortSignal | undefined;
+    const fakeWithEnricher = createFakeClients({});
+
+    const gateway2 = createTelegramGateway({
+      clients: fakeWithEnricher.clients,
+      store: mem.store,
+      enricher: {
+        enrichRequired: async (_target, signal) => {
+          requiredSignal = signal;
+          enrichStarted();
+          await new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        },
+        enrichBestEffort: async () => {},
+        enrichLateWebPage: async () => null,
+      },
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger: spyLogger as never,
+    });
+
+    await gateway2.start({
+      onEvent: (_id, _eid, event) => delivered.push(event),
+      onTyping: () => {},
+    });
+    fakeWithEnricher.emitLiveMessage(msg(chatId, 2, 'photo caption'));
+    await enrichReady;
+    expect(requiredSignal?.aborted).toBe(false);
+
+    await gateway2.stop();
+    expect(requiredSignal?.aborted).toBe(true);
+    expect(delivered).toHaveLength(0);
+    expect(spyLogger.error).not.toHaveBeenCalled();
+    expect(spyLogger.warn).not.toHaveBeenCalled();
   });
 });

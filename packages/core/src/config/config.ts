@@ -7,8 +7,6 @@ import type { LlmEndpoint } from '@cahciua/llm';
 import * as v from 'valibot';
 import { parse as parseYaml } from 'yaml';
 
-import { DEFAULT_LINK_PREVIEW_CONFIG } from '../link-preview';
-import type { LinkPreviewConfig } from '../link-preview';
 import type { WebFetchConfig, WebSearchConfig } from '../tools/web';
 
 export interface DebounceConfig {
@@ -33,6 +31,24 @@ export interface FrameMediaConfig {
   maxFrames: number;
   maxConcurrency: number;
 }
+
+export interface LinkPreviewConfig {
+  maxUrlsPerMessage: number;
+  maxConcurrency: number;
+  nativeWaitMs: number;
+  fetchTimeoutMs: number;
+  totalTimeoutMs: number;
+  rewriteRules: ReadonlyArray<readonly [string, string]>;
+}
+
+export const DEFAULT_LINK_PREVIEW_CONFIG: LinkPreviewConfig = {
+  maxUrlsPerMessage: 3,
+  maxConcurrency: 4,
+  nativeWaitMs: 1_500,
+  fetchTimeoutMs: 3_500,
+  totalTimeoutMs: 5_000,
+  rewriteRules: [],
+};
 
 export type PrimaryBackendConfig =
   | { kind: 'llm'; model: LlmEndpoint }

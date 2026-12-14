@@ -25,14 +25,14 @@ export const normalizeMetaText = (raw: string): string =>
 const extractCharsetFromContentType = (contentType: string | null): string | undefined => {
   if (!contentType) return undefined;
   const match = /charset\s*=\s*["']?([^"';\s]+)/i.exec(contentType);
-  return match?.[1]?.trim().toLowerCase();
+  return match?.[1]?.toLowerCase();
 };
 
-const safeDecode = (buffer: Buffer, charset: string): string => {
+const tryCreateDecoder = (charset: string): InstanceType<typeof TextDecoder> | undefined => {
   try {
-    return new TextDecoder(charset).decode(buffer);
+    return new TextDecoder(charset);
   } catch {
-    return new TextDecoder('utf-8').decode(buffer);
+    return undefined;
   }
 };
 
@@ -131,12 +131,12 @@ export const parseHtmlMetadata = (
   contentTypeHeader: string | null,
 ): ParsedHtmlMeta => {
   const headerCharset = extractCharsetFromContentType(contentTypeHeader);
-  const firstCharset = headerCharset ?? 'utf-8';
-  let extracted = parsePass(safeDecode(body, firstCharset));
+  const firstDecoder = (headerCharset ? tryCreateDecoder(headerCharset) : undefined) ?? new TextDecoder('utf-8');
+  let extracted = parsePass(firstDecoder.decode(body));
 
-  const detectedCharset = extracted.charset ?? headerCharset;
-  if (detectedCharset && detectedCharset !== firstCharset && detectedCharset !== 'utf-8' && detectedCharset !== 'utf8')
-    extracted = parsePass(safeDecode(body, detectedCharset));
+  const metaDecoder = extracted.charset ? tryCreateDecoder(extracted.charset) : undefined;
+  if (metaDecoder && metaDecoder.encoding !== firstDecoder.encoding)
+    extracted = parsePass(metaDecoder.decode(body));
 
   const { meta, canonical, titleTag, h1Tag } = extracted;
 
@@ -158,7 +158,7 @@ export const parseHtmlMetadata = (
     meta.get('name:author'),
     meta.get('property:article:author'),
   );
-  // Skip URLs stuffed into `article:author` (common on WordPress / Facebook profiles).
+  // Skip http(s) URLs in author metadata (common in `article:author` on WordPress / Facebook profiles).
   const author = rawAuthor && !/^https?:\/\//i.test(rawAuthor) ? rawAuthor : undefined;
   const imageUrl = resolveRelativeUrl(
     meta.get('property:og:image')
@@ -200,16 +200,12 @@ export const isShellOrBlockPage = (meta: ParsedHtmlMeta, finalUrl: string): bool
   if (!title && !desc) return true;
   if (BLOCK_PAGE_TITLES.some(re => re.test(title))) return true;
 
-  try {
-    const host = new URL(finalUrl).hostname.toLowerCase();
-    if (host === 'm.youtube.com' && title === 'YouTube') return true;
-    if ((host === 'www.xiaohongshu.com' || host === 'xiaohongshu.com') && title.startsWith('小红书') && !desc)
-      return true;
-    if ((host === 'www.zhihu.com' || host === 'zhihu.com') && title.startsWith('知乎 - 有问题'))
-      return true;
-  } catch {
-    return false;
-  }
+  const host = new URL(finalUrl).hostname.toLowerCase();
+  if (host === 'm.youtube.com' && title === 'YouTube') return true;
+  if ((host === 'www.xiaohongshu.com' || host === 'xiaohongshu.com') && title.startsWith('小红书') && !desc)
+    return true;
+  if ((host === 'www.zhihu.com' || host === 'zhihu.com') && title.startsWith('知乎 - 有问题'))
+    return true;
 
   return false;
 };

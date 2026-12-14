@@ -61,8 +61,11 @@ const createFixture = () => {
     banSpammer: async () => ({ status: 'rejected' as const, reason: 'unknown_message' as const }),
     setMessageReaction: vi.fn(async () => {}),
     loadMessageAttachments: vi.fn(() => [{ type: 'photo' as const }]),
+    loadMessageLinkPreviews: vi.fn(() => undefined),
     messageExists: vi.fn(() => true),
     downloadMessageMedia: vi.fn(async () => undefined),
+    downloadWebPagePhoto: vi.fn(async () => undefined),
+    downloadPreviewImage: vi.fn(async () => Buffer.alloc(0)),
     readOldMessages: vi.fn(() => ''),
     backgroundTask: {
       runCommand: vi.fn(async () => ({

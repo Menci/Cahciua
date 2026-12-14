@@ -1,8 +1,11 @@
+import { normalizeUrlKey } from '@cahciua/contracts';
 import type {
   ChatLinkPreview,
-  InboundEnrichTarget,
+  ChatLinkPreviewImage,
+  InboundBestEffortEnrichTarget,
   MediaDescriber,
   NativeWebPageData,
+  NativeWebPageHint,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import pLimit from 'p-limit';
@@ -12,38 +15,16 @@ import { isShellOrBlockPage, normalizeMetaText, parseHtmlMetadata } from './html
 import type { ParsedHtmlMeta } from './html-meta';
 import { guardedFetch } from './ssrf';
 import type { DnsLookupFn } from './ssrf';
-import {
-  cleanResolvedUrl,
-  extractBilibiliBvid,
-  extractMessageUrls,
-  isLikelyJunkImageUrl,
-  isTelegramHost,
-  normalizeUrlKey,
-  shouldEmitResolvedUrl,
-} from './url-utils';
-
-export interface LinkPreviewConfig {
-  maxUrlsPerMessage: number;
-  maxConcurrency: number;
-  nativeWaitMs: number;
-  fetchTimeoutMs: number;
-  totalTimeoutMs: number;
-  rewriteRules: ReadonlyArray<readonly [string, string]>;
-}
-
-export const DEFAULT_LINK_PREVIEW_CONFIG: LinkPreviewConfig = {
-  maxUrlsPerMessage: 3,
-  maxConcurrency: 4,
-  nativeWaitMs: 1_500,
-  fetchTimeoutMs: 3_500,
-  totalTimeoutMs: 5_000,
-  rewriteRules: [],
-};
+import { cleanResolvedUrl, extractMessageUrls, shouldEmitResolvedUrl } from './url';
+import type { LinkPreviewConfig } from '../config/config';
 
 const BOT_USER_AGENT = 'TelegramBot (like TwitterBot)';
 const BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const ACCEPT_LANGUAGE = 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7';
 const BROWSER_FIRST_HOSTS = new Set(['mp.weixin.qq.com']);
+const TELEGRAM_DEEP_LINK_HOSTS = new Set(['t.me', 'telegram.me', 'telegram.dog']);
+const JUNK_IMAGE_HOSTS = new Set(['opengraph.githubassets.com']);
+const JUNK_IMAGE_EXTENSIONS = /\.(?:svg|ico)(?:$|\?)/i;
 
 const HTML_MAX_BYTES = 512 * 1024;
 const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
@@ -70,7 +51,7 @@ interface CacheEntry {
   expiresAt: number;
 }
 
-export interface LinkPreviewerDeps {
+interface LinkPreviewerDeps {
   configs: ReadonlyMap<string, LinkPreviewConfig>;
   media: Pick<MediaDescriber, 'enrichImageBuffer'>;
   logger: Logger;
@@ -79,7 +60,7 @@ export interface LinkPreviewerDeps {
 }
 
 export interface LinkPreviewer {
-  enrichTarget: (target: InboundEnrichTarget, signal: AbortSignal) => Promise<void>;
+  enrichTarget: (target: InboundBestEffortEnrichTarget, signal: AbortSignal) => Promise<void>;
   buildPreviewFromNativePage: (params: {
     chatId: string;
     page: NativeWebPageData;
@@ -94,19 +75,58 @@ const createTimeoutSignal = (ms: number, parent?: AbortSignal): AbortSignal => {
   return parent ? AbortSignal.any([parent, timeout]) : timeout;
 };
 
-const delayWithSignal = (ms: number, signal: AbortSignal): Promise<boolean> =>
+const createAbortError = (signal?: AbortSignal): unknown =>
+  signal?.reason ?? new DOMException('Aborted', 'AbortError');
+
+const isAbortError = (error: unknown, ...signals: Array<AbortSignal | undefined>): boolean =>
+  signals.some(s => s?.aborted)
+  || (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError'));
+
+type HedgeOutcome =
+  | { ok: true; value: ChatLinkPreview | null }
+  | { ok: false; error: unknown };
+
+const settleHedgeBranch = (promise: Promise<ChatLinkPreview | null>): Promise<HedgeOutcome> =>
+  promise.then(
+    value => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
+
+const candidateNativeKeys = (native: NativeWebPageHint): ReadonlySet<string> => {
+  const keys = new Set<string>();
+  const addUrl = (raw: string | undefined): void => {
+    if (!raw) return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    if (/^https?:\/\//i.test(trimmed)) {
+      keys.add(normalizeUrlKey(trimmed));
+    } else {
+      keys.add(normalizeUrlKey(`https://${trimmed}`));
+      keys.add(normalizeUrlKey(`http://${trimmed}`));
+    }
+  };
+  if (native.kind === 'ready') {
+    addUrl(native.page.url);
+    addUrl(native.page.displayUrl);
+  } else {
+    addUrl(native.url);
+  }
+  return keys;
+};
+
+const delayWithSignal = (ms: number, signal: AbortSignal): Promise<void> =>
   new Promise(resolve => {
     if (signal.aborted) {
-      resolve(false);
+      resolve();
       return;
     }
     const timer = setTimeout(() => {
       signal.removeEventListener('abort', onAbort);
-      resolve(true);
+      resolve();
     }, ms);
     const onAbort = (): void => {
       clearTimeout(timer);
-      resolve(false);
+      resolve();
     };
     signal.addEventListener('abort', onAbort, { once: true });
   });
@@ -115,71 +135,28 @@ const isImageAcceptable = (width: number, height: number): boolean =>
   Math.min(width, height) >= MIN_PREVIEW_IMAGE_SHORT_EDGE
   && Math.max(width, height) >= MIN_PREVIEW_IMAGE_LONG_EDGE;
 
-export const downloadGuardedImage = async (
-  imageUrl: string,
-  options: {
-    referer?: string;
-    signal?: AbortSignal;
-    lookup?: DnsLookupFn;
-    fetchFn?: typeof fetch;
-  } = {},
-): Promise<Buffer> => {
-  const signal = createTimeoutSignal(IMAGE_TIMEOUT_MS, options.signal);
-  const res = await guardedFetch(imageUrl, {
-    headers: {
-      'User-Agent': BROWSER_USER_AGENT,
-      Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8',
-      ...(options.referer ? { Referer: options.referer } : {}),
-    },
-    signal,
-    maxBytes: IMAGE_MAX_BYTES,
-    truncateOnLimit: false,
-    lookup: options.lookup,
-    fetchFn: options.fetchFn,
-  });
-  if (res.status < 200 || res.status >= 300)
-    throw new Error(`Preview image HTTP ${res.status}`);
-  const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
-  if (contentType && !contentType.startsWith('image/') && !contentType.includes('octet-stream'))
-    throw new Error(`Preview image unexpected content-type: ${contentType}`);
-  if (contentType.includes('svg') || contentType.includes('icon'))
-    throw new Error(`Skipped vector/icon preview image: ${contentType}`);
-  return res.body;
+const isTelegramHost = (rawUrl: string): boolean => {
+  try {
+    return TELEGRAM_DEEP_LINK_HOSTS.has(new URL(rawUrl).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
 };
 
-const fetchBilibiliApiMeta = async (
-  bvid: string,
-  originalUrl: string,
-  signal: AbortSignal,
-  lookup?: DnsLookupFn,
-  fetchFn?: typeof fetch,
-): Promise<CachedMeta | null> => {
-  const apiUrl = `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`;
-  const res = await guardedFetch(apiUrl, {
-    headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' },
-    signal,
-    maxBytes: 128 * 1024,
-    truncateOnLimit: false,
-    lookup,
-    fetchFn,
-  });
-  if (res.status !== 200) return null;
-  const parsed = JSON.parse(res.body.toString('utf8')) as {
-    code?: number;
-    data?: { title?: string; desc?: string; pic?: string; owner?: { name?: string } };
-  };
-  if (parsed.code !== 0 || !parsed.data?.title) return null;
-  const cleaned = cleanResolvedUrl(`https://www.bilibili.com/video/${bvid}`);
-  const desc = parsed.data.desc ? normalizeMetaText(parsed.data.desc) : undefined;
-  const pic = parsed.data.pic?.replace(/^http:\/\//i, 'https://');
-  return {
-    ...(shouldEmitResolvedUrl(originalUrl, cleaned) ? { resolvedUrl: cleaned } : {}),
-    siteName: 'bilibili',
-    title: normalizeMetaText(parsed.data.title),
-    ...(desc && desc !== '-' ? { description: desc } : {}),
-    ...(parsed.data.owner?.name ? { author: parsed.data.owner.name } : {}),
-    ...(pic ? { imageUrl: pic } : {}),
-  };
+const isLikelyJunkImageUrl = (rawUrl: string): boolean => {
+  const parsed = new URL(rawUrl);
+  return JUNK_IMAGE_HOSTS.has(parsed.hostname.toLowerCase()) || JUNK_IMAGE_EXTENSIONS.test(parsed.pathname);
+};
+
+const extractBilibiliBvid = (rawUrl: string): string | undefined => {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'bilibili.com' && !host.endsWith('.bilibili.com')) return undefined;
+    return /\/video\/(BV[A-Za-z0-9]+)/.exec(parsed.pathname)?.[1];
+  } catch {
+    return undefined;
+  }
 };
 
 export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
@@ -194,10 +171,12 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
 
   const compiledRewrites = new Map<string, Array<{ re: RegExp; replacement: string }>>();
   for (const [chatId, cfg] of deps.configs) {
-    compiledRewrites.set(
-      chatId,
-      cfg.rewriteRules.map(([pattern, replacement]) => ({ re: new RegExp(pattern), replacement })),
-    );
+    if (cfg.rewriteRules.length > 0) {
+      compiledRewrites.set(
+        chatId,
+        cfg.rewriteRules.map(([pattern, replacement]) => ({ re: new RegExp(pattern), replacement })),
+      );
+    }
   }
 
   const getCached = (key: string): CachedMeta | null | undefined => {
@@ -207,7 +186,6 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
       cache.delete(key);
       return undefined;
     }
-    // Refresh LRU order.
     cache.delete(key);
     cache.set(key, entry);
     return entry.value;
@@ -226,11 +204,69 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
 
   const applyRewrite = (chatId: string, url: string): string => {
     const rules = compiledRewrites.get(chatId);
-    if (!rules || rules.length === 0) return url;
+    if (!rules) return url;
     let current = url;
     for (const { re, replacement } of rules)
       current = current.replace(re, replacement);
     return current;
+  };
+
+  const downloadPreviewImage: LinkPreviewer['downloadPreviewImage'] = async (imageUrl, referer, parentSignal) => {
+    const signal = createTimeoutSignal(IMAGE_TIMEOUT_MS, parentSignal);
+    const res = await guardedFetch(imageUrl, {
+      headers: {
+        'User-Agent': BROWSER_USER_AGENT,
+        Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8',
+        ...(referer ? { Referer: referer } : {}),
+      },
+      signal,
+      maxBytes: IMAGE_MAX_BYTES,
+      truncateOnLimit: false,
+      lookup: deps.lookup,
+      fetchFn: deps.fetchFn,
+    });
+    if (res.status < 200 || res.status >= 300)
+      throw new Error(`Preview image HTTP ${res.status}`);
+    const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
+    if (contentType && !contentType.startsWith('image/') && !contentType.includes('octet-stream'))
+      throw new Error(`Preview image unexpected content-type: ${contentType}`);
+    if (contentType.includes('svg') || contentType.includes('icon'))
+      throw new Error(`Skipped vector/icon preview image: ${contentType}`);
+    return res.body;
+  };
+
+  const fetchBilibiliApiMeta = async (
+    bvid: string,
+    originalUrl: string,
+    signal: AbortSignal,
+  ): Promise<CachedMeta | null> => {
+    const apiUrl = `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`;
+    const res = await guardedFetch(apiUrl, {
+      headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' },
+      signal,
+      maxBytes: 128 * 1024,
+      truncateOnLimit: false,
+      lookup: deps.lookup,
+      fetchFn: deps.fetchFn,
+    });
+    if (res.status !== 200) return null;
+    const parsed = JSON.parse(res.body.toString('utf8')) as {
+      code?: number;
+      data?: { title?: string; desc?: string; pic?: string; owner?: { name?: string } };
+    };
+    const title = parsed.data?.title ? normalizeMetaText(parsed.data.title) : '';
+    if (parsed.code !== 0 || !title) return null;
+    const canonical = `https://www.bilibili.com/video/${bvid}`;
+    const desc = parsed.data?.desc ? normalizeMetaText(parsed.data.desc) : undefined;
+    const pic = parsed.data?.pic?.replace(/^http:\/\//i, 'https://');
+    return {
+      ...(shouldEmitResolvedUrl(originalUrl, canonical) ? { resolvedUrl: canonical } : {}),
+      siteName: 'bilibili',
+      title,
+      ...(desc && desc !== '-' ? { description: desc } : {}),
+      ...(parsed.data?.owner?.name ? { author: parsed.data.owner.name } : {}),
+      ...(pic ? { imageUrl: pic } : {}),
+    };
   };
 
   const fetchHtmlOnce = async (
@@ -261,67 +297,79 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
     return { finalUrl: res.url, status: res.status, meta };
   };
 
-  const fetchL1MetaUncached = async (
+  const fetchDirectMetaUncached = async (
     originalUrl: string,
     fetchUrl: string,
     timeoutMs: number,
     parentSignal: AbortSignal,
-  ): Promise<CachedMeta | null> => {
+  ): Promise<{ meta: CachedMeta | null; cacheable: boolean }> => {
     const signal = createTimeoutSignal(timeoutMs, parentSignal);
-    const host = (() => {
-      try { return new URL(fetchUrl).hostname.toLowerCase(); } catch { return ''; }
-    })();
+    const host = new URL(fetchUrl).hostname.toLowerCase();
     const firstUa = BROWSER_FIRST_HOSTS.has(host) ? BROWSER_USER_AGENT : BOT_USER_AGENT;
     const secondUa = firstUa === BOT_USER_AGENT ? BROWSER_USER_AGENT : BOT_USER_AGENT;
 
     let attempt = await fetchHtmlOnce(fetchUrl, firstUa, signal);
     let usable = attempt.meta !== null && !isShellOrBlockPage(attempt.meta, attempt.finalUrl);
+    let transientError = false;
 
-    if (!usable && attempt.status !== 404 && attempt.status !== 410 && !signal.aborted) {
+    if (!usable && attempt.status !== 404 && attempt.status !== 410) {
+      if (signal.aborted) throw createAbortError(signal);
       try {
         const retry = await fetchHtmlOnce(fetchUrl, secondUa, signal);
         if (retry.meta !== null && !isShellOrBlockPage(retry.meta, retry.finalUrl)) {
           attempt = retry;
           usable = true;
         }
-      } catch {
-        // Keep outcome of first attempt.
+      } catch (error) {
+        if (isAbortError(error, signal, parentSignal)) throw error;
+        transientError = true;
+        log.withError(error).withFields({ url: originalUrl }).debug('Link preview UA retry failed');
       }
     }
 
     if (!usable) {
       const bvid = extractBilibiliBvid(attempt.finalUrl) ?? extractBilibiliBvid(originalUrl);
-      if (bvid && !signal.aborted) {
+      if (bvid) {
+        if (signal.aborted) throw createAbortError(signal);
         try {
-          const apiMeta = await fetchBilibiliApiMeta(bvid, originalUrl, signal, deps.lookup, deps.fetchFn);
-          if (apiMeta) return apiMeta;
-        } catch {
-          // Ignore Bilibili API fallback failure.
+          const apiMeta = await fetchBilibiliApiMeta(bvid, originalUrl, signal);
+          if (apiMeta) return { meta: apiMeta, cacheable: true };
+        } catch (error) {
+          if (isAbortError(error, signal, parentSignal)) throw error;
+          transientError = true;
+          log.withError(error).withFields({ url: originalUrl, bvid }).debug('Bilibili link preview API fallback failed');
         }
       }
-      return null;
+      if (signal.aborted) throw createAbortError(signal);
+      return { meta: null, cacheable: !transientError };
     }
 
     const meta = attempt.meta!;
-    const cleanedFinal = cleanResolvedUrl(
-      fetchUrl === originalUrl ? (meta.canonicalUrl ?? attempt.finalUrl) : originalUrl,
-    );
+    const candidateResolved = fetchUrl === originalUrl
+      ? cleanResolvedUrl(meta.canonicalUrl ?? attempt.finalUrl)
+      : undefined;
     return {
-      ...(shouldEmitResolvedUrl(originalUrl, cleanedFinal) ? { resolvedUrl: cleanedFinal } : {}),
-      ...(meta.siteName ? { siteName: meta.siteName } : {}),
-      ...(meta.title ? { title: meta.title } : {}),
-      ...(meta.description ? { description: meta.description } : {}),
-      ...(meta.author ? { author: meta.author } : {}),
-      ...(meta.imageUrl && !isLikelyJunkImageUrl(meta.imageUrl) ? { imageUrl: meta.imageUrl } : {}),
+      meta: {
+        ...(candidateResolved && shouldEmitResolvedUrl(originalUrl, candidateResolved)
+          ? { resolvedUrl: candidateResolved }
+          : {}),
+        ...(meta.siteName ? { siteName: meta.siteName } : {}),
+        ...(meta.title ? { title: meta.title } : {}),
+        ...(meta.description ? { description: meta.description } : {}),
+        ...(meta.author ? { author: meta.author } : {}),
+        ...(meta.imageUrl && !isLikelyJunkImageUrl(meta.imageUrl) ? { imageUrl: meta.imageUrl } : {}),
+      },
+      cacheable: true,
     };
   };
 
-  const fetchL1Meta = async (
+  const fetchDirectMeta = async (
     chatId: string,
     originalUrl: string,
     timeoutMs: number,
     parentSignal: AbortSignal,
   ): Promise<CachedMeta | null> => {
+    if (parentSignal.aborted) throw createAbortError(parentSignal);
     const fetchUrl = applyRewrite(chatId, originalUrl);
     const cacheKey = normalizeUrlKey(fetchUrl);
     const hit = getCached(cacheKey);
@@ -330,18 +378,21 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
     let running = inflight.get(cacheKey);
     if (!running) {
       running = fetchLimit(async () => {
+        if (parentSignal.aborted) throw createAbortError(parentSignal);
         try {
-          const result = await fetchL1MetaUncached(originalUrl, fetchUrl, timeoutMs, parentSignal);
-          setCached(cacheKey, result);
-          return result;
+          const { meta, cacheable } = await fetchDirectMetaUncached(originalUrl, fetchUrl, timeoutMs, parentSignal);
+          if (cacheable) setCached(cacheKey, meta);
+          return meta;
         } catch (error) {
-          if (!parentSignal.aborted)
-            log.withError(error).withFields({ url: originalUrl }).debug('L1 link preview fetch failed');
+          if (parentSignal.aborted || (error instanceof Error && error.name === 'AbortError'))
+            throw error;
+          log.withError(error).withFields({ url: originalUrl }).debug('Direct link preview fetch failed');
           return null;
         }
       });
       inflight.set(cacheKey, running);
-      void running.finally(() => { inflight.delete(cacheKey); });
+      const cleanup = (): void => { inflight.delete(cacheKey); };
+      running.then(cleanup, cleanup);
     }
     return await running;
   };
@@ -351,12 +402,15 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
     buffer: Buffer,
     caption: string,
     meta: { imageUrl?: string; fromPlatformWebPage?: boolean },
-  ): Promise<ChatLinkPreview['image'] | undefined> => {
+    signal?: AbortSignal,
+  ): Promise<ChatLinkPreviewImage | undefined> => {
     try {
+      signal?.throwIfAborted();
       const dims = await sharp(buffer).metadata();
+      signal?.throwIfAborted();
       if (dims.width == null || dims.height == null || !isImageAcceptable(dims.width, dims.height))
         return undefined;
-      const enriched = await deps.media.enrichImageBuffer({ chatId, buffer, caption });
+      const enriched = await deps.media.enrichImageBuffer({ chatId, buffer, caption, signal });
       return {
         width: enriched.width,
         height: enriched.height,
@@ -365,44 +419,76 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
         ...(meta.fromPlatformWebPage ? { fromPlatformWebPage: true } : {}),
       };
     } catch (error) {
+      if (signal?.aborted) throw error;
       log.withError(error).withFields({ chatId }).debug('Preview image enrichment skipped');
       return undefined;
     }
   };
 
-  const materializeL1Preview = async (
-    chatId: string,
-    originalUrl: string,
-    meta: CachedMeta,
-    signal: AbortSignal,
-  ): Promise<ChatLinkPreview | null> => {
-    if (!meta.title && !meta.description) return null;
-    let image: ChatLinkPreview['image'] | undefined;
-    if (meta.imageUrl && !signal.aborted) {
+  const buildLinkPreview = async (params: {
+    chatId: string;
+    url: string;
+    resolvedUrl?: string;
+    siteName?: string;
+    title?: string;
+    description?: string;
+    author?: string;
+    downloadImage?: () => Promise<Buffer | undefined>;
+    imageMeta?: { imageUrl?: string; fromPlatformWebPage?: boolean };
+    imageErrorMsg: string;
+    signal?: AbortSignal;
+  }): Promise<ChatLinkPreview | null> => {
+    if (!params.title && !params.description) return null;
+    let image: ChatLinkPreviewImage | undefined;
+    if (params.downloadImage && !params.signal?.aborted) {
       try {
-        const buffer = await downloadGuardedImage(meta.imageUrl, {
-          referer: meta.resolvedUrl ?? originalUrl,
-          signal,
-          lookup: deps.lookup,
-          fetchFn: deps.fetchFn,
-        });
-        const caption = [meta.title, meta.description].filter(Boolean).join(' — ');
-        image = await enrichPreviewImageBuffer(chatId, buffer, caption, { imageUrl: meta.imageUrl });
+        const buffer = await params.downloadImage();
+        if (params.signal?.aborted) throw createAbortError(params.signal);
+        if (buffer) {
+          const caption = [params.title, params.description].filter(Boolean).join(' — ');
+          image = await enrichPreviewImageBuffer(params.chatId, buffer, caption, params.imageMeta ?? {}, params.signal);
+        }
       } catch (error) {
-        log.withError(error).withFields({ url: originalUrl }).debug('Preview image download skipped');
+        if (params.signal?.aborted || (error instanceof Error && error.name === 'AbortError'))
+          throw error;
+        log.withError(error).withFields({ chatId: params.chatId, url: params.url }).debug(params.imageErrorMsg);
       }
     }
 
     return {
-      url: originalUrl,
-      ...(meta.resolvedUrl ? { resolvedUrl: meta.resolvedUrl } : {}),
-      ...(meta.siteName ? { siteName: meta.siteName } : {}),
-      ...(meta.title ? { title: meta.title } : {}),
-      ...(meta.description ? { description: meta.description } : {}),
-      ...(meta.author ? { author: meta.author } : {}),
+      url: params.url,
+      ...(params.resolvedUrl ? { resolvedUrl: params.resolvedUrl } : {}),
+      ...(params.siteName ? { siteName: params.siteName } : {}),
+      ...(params.title ? { title: params.title } : {}),
+      ...(params.description ? { description: params.description } : {}),
+      ...(params.author ? { author: params.author } : {}),
       ...(image ? { image } : {}),
     };
   };
+
+  const buildPreviewFromDirectMeta = async (
+    chatId: string,
+    originalUrl: string,
+    meta: CachedMeta,
+    signal: AbortSignal,
+  ): Promise<ChatLinkPreview | null> =>
+    await buildLinkPreview({
+      chatId,
+      url: originalUrl,
+      resolvedUrl: meta.resolvedUrl,
+      siteName: meta.siteName,
+      title: meta.title,
+      description: meta.description,
+      author: meta.author,
+      ...(meta.imageUrl && !signal.aborted
+        ? {
+            downloadImage: () => downloadPreviewImage(meta.imageUrl!, meta.resolvedUrl ?? originalUrl, signal),
+            imageMeta: { imageUrl: meta.imageUrl },
+          }
+        : {}),
+      imageErrorMsg: 'Preview image download skipped',
+      signal,
+    });
 
   const buildPreviewFromNativePage: LinkPreviewer['buildPreviewFromNativePage'] = async ({
     chatId,
@@ -410,36 +496,26 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
     originalUrl,
     signal,
   }) => {
-    const title = page.title ? normalizeMetaText(page.title) : undefined;
-    const description = page.description ? normalizeMetaText(page.description) : undefined;
-    const siteName = page.siteName ? normalizeMetaText(page.siteName) : undefined;
-    const author = page.author ? normalizeMetaText(page.author) : undefined;
-    if (!title && !description) return null;
-
+    if (signal?.aborted) throw createAbortError(signal);
     const baseUrl = originalUrl ?? page.url;
     const cleanedResolved = cleanResolvedUrl(page.url);
-    let image: ChatLinkPreview['image'] | undefined;
-    if (page.downloadPhoto && !signal?.aborted) {
-      try {
-        const buffer = await page.downloadPhoto();
-        if (buffer) {
-          const caption = [title, description].filter(Boolean).join(' — ');
-          image = await enrichPreviewImageBuffer(chatId, buffer, caption, { fromPlatformWebPage: true });
-        }
-      } catch (error) {
-        log.withError(error).withFields({ chatId, url: baseUrl }).debug('Native web page photo download skipped');
-      }
-    }
-
-    return {
+    return await buildLinkPreview({
+      chatId,
       url: baseUrl,
       ...(shouldEmitResolvedUrl(baseUrl, cleanedResolved) ? { resolvedUrl: cleanedResolved } : {}),
-      ...(siteName ? { siteName } : {}),
-      ...(title ? { title } : {}),
-      ...(description ? { description } : {}),
-      ...(author ? { author } : {}),
-      ...(image ? { image } : {}),
-    };
+      siteName: page.siteName ? normalizeMetaText(page.siteName) : undefined,
+      title: page.title ? normalizeMetaText(page.title) : undefined,
+      description: page.description ? normalizeMetaText(page.description) : undefined,
+      author: page.author ? normalizeMetaText(page.author) : undefined,
+      ...(page.downloadPhoto && !signal?.aborted
+        ? {
+            downloadImage: page.downloadPhoto,
+            imageMeta: { fromPlatformWebPage: true },
+          }
+        : {}),
+      imageErrorMsg: 'Native web page photo download skipped',
+      signal,
+    });
   };
 
   const resolvePendingNativeWithHedge = async (
@@ -449,111 +525,191 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
     cfg: LinkPreviewConfig,
     stageSignal: AbortSignal,
   ): Promise<ChatLinkPreview | null> => {
+    if (stageSignal.aborted) throw createAbortError(stageSignal);
+
     if (isTelegramHost(originalUrl)) {
       const tgSignal = createTimeoutSignal(TELEGRAM_NATIVE_WAIT_MS, stageSignal);
       const page = await waitForUpdate(tgSignal);
+      if (stageSignal.aborted) throw createAbortError(stageSignal);
       if (!page) return null;
       return await buildPreviewFromNativePage({ chatId, page, originalUrl, signal: stageSignal });
     }
 
-    // Start L0 waiter scoped to the full stage budget so it remains alive if L1 hedge launches.
-    const l0Promise = waitForUpdate(stageSignal).then(async page => {
+    const nativeController = new AbortController();
+    const nativeSignal = AbortSignal.any([stageSignal, nativeController.signal]);
+
+    // Start native waiter scoped to the full stage budget so it remains alive if direct fetch hedge launches.
+    const nativeOutcome = settleHedgeBranch((async () => {
+      const page = await waitForUpdate(nativeSignal);
+      if (nativeSignal.aborted) throw createAbortError(nativeSignal);
       if (!page) return null;
-      return await buildPreviewFromNativePage({ chatId, page, originalUrl, signal: stageSignal });
-    }).catch(() => null);
+      return await buildPreviewFromNativePage({ chatId, page, originalUrl, signal: nativeSignal });
+    })());
 
-    // Phase 1: wait up to `nativeWaitMs` for Telegram L0 (short-circuit immediately on `WebPageEmpty`).
-    const first = await Promise.race<ChatLinkPreview | null | 'phase-timeout'>([
-      l0Promise,
-      delayWithSignal(cfg.nativeWaitMs, stageSignal).then(() => 'phase-timeout' as const),
-    ]);
-    if (first !== 'phase-timeout' && first !== null) return first;
-    if (stageSignal.aborted) return null;
+    try {
+      const first = await Promise.race<HedgeOutcome | 'phase-timeout'>([
+        nativeOutcome,
+        delayWithSignal(cfg.nativeWaitMs, stageSignal).then(() => 'phase-timeout' as const),
+      ]);
 
-    // Phase 2: launch L1 fetch in parallel while keeping pending L0 alive (unless L0 already returned null).
-    const l1Promise = fetchL1Meta(chatId, originalUrl, cfg.fetchTimeoutMs, stageSignal)
-      .then(async meta => (meta ? await materializeL1Preview(chatId, originalUrl, meta, stageSignal) : null))
-      .catch(() => null);
+      if (stageSignal.aborted) throw createAbortError(stageSignal);
 
-    if (first === null) return await l1Promise;
-
-    // Race remaining L0 and L1; accept the first non-null preview.
-    return await new Promise<ChatLinkPreview | null>(resolve => {
-      let settled = false;
-      let pending = 2;
-      const finish = (value: ChatLinkPreview | null): void => {
-        if (settled) return;
-        if (value) {
-          settled = true;
-          resolve(value);
-          return;
+      let nativeError: unknown;
+      let hasNativeError = false;
+      if (first !== 'phase-timeout') {
+        if (first.ok) {
+          if (first.value) return first.value;
+        } else {
+          if (isAbortError(first.error, stageSignal)) throw first.error;
+          nativeError = first.error;
+          hasNativeError = true;
         }
-        pending--;
-        if (pending === 0) {
-          settled = true;
-          resolve(null);
+      }
+
+      const directOutcome = settleHedgeBranch((async () => {
+        const meta = await fetchDirectMeta(chatId, originalUrl, cfg.fetchTimeoutMs, stageSignal);
+        if (!meta) return null;
+        return await buildPreviewFromDirectMeta(chatId, originalUrl, meta, stageSignal);
+      })());
+
+      if (first !== 'phase-timeout') {
+        const direct = await directOutcome;
+        if (stageSignal.aborted) throw createAbortError(stageSignal);
+        if (direct.ok) {
+          if (direct.value) {
+            if (hasNativeError) {
+              log.withError(nativeError).withFields({ chatId, url: originalUrl })
+                .warn('Native link preview wait failed; used direct fetch fallback');
+            }
+            return direct.value;
+          }
+          if (hasNativeError) throw nativeError;
+          return null;
         }
-      };
-      void l0Promise.then(finish);
-      void l1Promise.then(finish);
-    });
+        throw direct.error;
+      }
+
+      return await new Promise<ChatLinkPreview | null>((resolve, reject) => {
+        let settled = false;
+        let pending = 2;
+        let branchError: unknown;
+        let hasBranchError = false;
+
+        const onStageAbort = (): void => {
+          if (settled) return;
+          settled = true;
+          reject(createAbortError(stageSignal));
+        };
+        stageSignal.addEventListener('abort', onStageAbort, { once: true });
+
+        const finish = (fn: () => void): void => {
+          if (settled) return;
+          settled = true;
+          stageSignal.removeEventListener('abort', onStageAbort);
+          fn();
+        };
+
+        const onOutcome = (branch: 'native' | 'direct', outcome: HedgeOutcome): void => {
+          if (settled) {
+            const branchSignal = branch === 'native' ? nativeSignal : stageSignal;
+            if (!outcome.ok && !isAbortError(outcome.error, branchSignal)) {
+              log.withError(outcome.error).withFields({ chatId, url: originalUrl, branch })
+                .warn('Losing link preview hedge branch failed');
+            }
+            return;
+          }
+
+          if (outcome.ok) {
+            if (outcome.value) {
+              if (hasBranchError) {
+                log.withError(branchError).withFields({ chatId, url: originalUrl })
+                  .warn('Other link preview hedge branch failed; using winning preview');
+              }
+              finish(() => resolve(outcome.value));
+              return;
+            }
+          } else {
+            if (isAbortError(outcome.error, stageSignal)) {
+              finish(() => reject(outcome.error));
+              return;
+            }
+            if (!hasBranchError) {
+              branchError = outcome.error;
+              hasBranchError = true;
+            }
+          }
+
+          pending--;
+          if (pending === 0) {
+            if (hasBranchError) finish(() => reject(branchError));
+            else finish(() => resolve(null));
+          }
+        };
+
+        void nativeOutcome.then(outcome => onOutcome('native', outcome));
+        void directOutcome.then(outcome => onOutcome('direct', outcome));
+      });
+    } finally {
+      nativeController.abort();
+    }
   };
 
   const enrichTarget: LinkPreviewer['enrichTarget'] = async (target, signal) => {
     const cfg = deps.configs.get(target.chatId);
     if (!cfg) return;
+    if (signal.aborted) throw createAbortError(signal);
     const budgetSignal = createTimeoutSignal(cfg.totalTimeoutMs, signal);
 
     const urls = extractMessageUrls(target.content, cfg.maxUrlsPerMessage);
     const native = target.nativeWebPage;
 
-    // Include native ready/pending URL if message entities missed it (e.g. link-only updates).
+    // Fall back to a ready/pending native URL when content yields no http(s) URL (e.g. schemeless links or attached web pages).
     const nativeUrl = native?.kind === 'ready' ? native.page.url : native?.url;
-    if (urls.length === 0 && nativeUrl && native?.kind !== 'empty')
+    if (urls.length === 0 && nativeUrl)
       urls.push(nativeUrl);
     if (urls.length === 0) return;
 
-    const nativeKey = nativeUrl ? normalizeUrlKey(nativeUrl) : undefined;
-    const nativeIdx = nativeKey
+    const nativeIdx = native
       ? (() => {
-          const exact = urls.findIndex(u => normalizeUrlKey(u) === nativeKey);
-          return exact !== -1 ? exact : (native?.kind === 'ready' || native?.kind === 'pending' ? 0 : -1);
+          const keys = candidateNativeKeys(native);
+          const exact = keys.size > 0 ? urls.findIndex(u => keys.has(normalizeUrlKey(u))) : -1;
+          if (exact !== -1) return exact;
+          return urls.length === 1 ? 0 : -1;
         })()
-      : (native?.kind === 'ready' || native?.kind === 'pending' ? 0 : -1);
+      : -1;
 
     const results = await Promise.all(urls.map(async (url, idx): Promise<ChatLinkPreview | null> => {
-      if (idx === nativeIdx && native?.kind === 'ready') {
-        const fromNative = await buildPreviewFromNativePage({
-          chatId: target.chatId,
-          page: native.page,
-          originalUrl: url,
-          signal: budgetSignal,
-        });
-        if (fromNative) return fromNative;
+      try {
+        if (idx === nativeIdx && native?.kind === 'ready') {
+          const fromNative = await buildPreviewFromNativePage({
+            chatId: target.chatId,
+            page: native.page,
+            originalUrl: url,
+            signal: budgetSignal,
+          });
+          if (fromNative) return fromNative;
+        }
+
+        if (idx === nativeIdx && native?.kind === 'pending')
+          return await resolvePendingNativeWithHedge(target.chatId, url, native.waitForUpdate, cfg, budgetSignal);
+
+        if (isTelegramHost(url)) return null;
+        const meta = await fetchDirectMeta(target.chatId, url, cfg.fetchTimeoutMs, budgetSignal);
+        if (!meta) return null;
+        return await buildPreviewFromDirectMeta(target.chatId, url, meta, budgetSignal);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (budgetSignal.aborted) return null;
+        throw error;
       }
-
-      if (idx === nativeIdx && native?.kind === 'pending')
-        return await resolvePendingNativeWithHedge(target.chatId, url, native.waitForUpdate, cfg, budgetSignal);
-
-      if (isTelegramHost(url)) return null;
-      const meta = await fetchL1Meta(target.chatId, url, cfg.fetchTimeoutMs, budgetSignal);
-      if (!meta) return null;
-      return await materializeL1Preview(target.chatId, url, meta, budgetSignal);
     }));
 
-    const previews = results.filter((p): p is ChatLinkPreview => p !== null);
-    if (previews.length > 0) target.linkPreviews = previews;
+    target.linkPreviews = results.filter((p): p is ChatLinkPreview => p !== null);
   };
 
   return {
     enrichTarget,
     buildPreviewFromNativePage,
-    downloadPreviewImage: (imageUrl, referer, signal) =>
-      downloadGuardedImage(imageUrl, {
-        referer,
-        signal,
-        lookup: deps.lookup,
-        fetchFn: deps.fetchFn,
-      }),
+    downloadPreviewImage,
   };
 };

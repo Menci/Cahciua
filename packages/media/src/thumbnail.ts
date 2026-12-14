@@ -6,7 +6,9 @@ import sharp from 'sharp';
 // aspect-ratio-preserving resize (`fit: 'inside'`).
 const THUMBNAIL_MAX_PIXELS = 75000;
 
-export const generateThumbnail = async (buffer: Buffer): Promise<string> => {
+export const generateThumbnail = async (
+  buffer: Buffer,
+): Promise<{ thumbnailWebp: string; width: number; height: number }> => {
   const meta = await sharp(buffer).metadata();
   if (meta.width == null || meta.height == null)
     throw new Error('Thumbnail source has no raster dimensions');
@@ -26,7 +28,7 @@ export const generateThumbnail = async (buffer: Buffer): Promise<string> => {
     .resize(maxLongEdge, maxLongEdge, { fit: 'inside', withoutEnlargement: true })
     .webp({ quality: 80 })
     .toBuffer();
-  return webp.toString('base64');
+  return { thumbnailWebp: webp.toString('base64'), width: w, height: h };
 };
 
 const THUMBNAIL_TYPES = new Set(['photo', 'sticker']);

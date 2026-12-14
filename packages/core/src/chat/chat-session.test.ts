@@ -88,8 +88,11 @@ const makeTools = (
   banSpammer: messageId => platform.banSpammer(chatId, messageId),
   setMessageReaction: (messageId, emoji) => platform.setMessageReaction(chatId, messageId, emoji),
   loadMessageAttachments: messageId => eventStore.loadMessageAttachments(messageId),
+  loadMessageLinkPreviews: messageId => eventStore.loadMessageLinkPreviews(messageId),
   messageExists: messageId => eventStore.messageExists(messageId),
   downloadMessageMedia: messageId => platform.downloadMessageMedia(chatId, messageId),
+  downloadWebPagePhoto: messageId => platform.downloadWebPagePhoto?.(chatId, messageId) ?? Promise.resolve(undefined),
+  downloadPreviewImage: async () => Buffer.alloc(0),
   readOldMessages: messageIds =>
     renderOldMessagesXml(eventStore.loadEventsByMessageIds(messageIds), {
       botUserId: platform.botUserId,

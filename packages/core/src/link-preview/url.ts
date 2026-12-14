@@ -1,6 +1,5 @@
+import { normalizeUrlKey } from '@cahciua/contracts';
 import type { RichTextNode } from '@cahciua/contracts';
-
-const TELEGRAM_HOSTS = new Set(['t.me', 'telegram.me', 'telegram.dog']);
 
 const TRACKING_QUERY_PARAMS = new Set([
   'fbclid',
@@ -29,32 +28,14 @@ const TRACKING_QUERY_PARAMS = new Set([
   'si',
 ]);
 
-const JUNK_IMAGE_HOSTS = new Set([
-  'opengraph.githubassets.com',
-]);
-
-const JUNK_IMAGE_EXTENSIONS = /\.(?:svg|ico)(?:$|\?)/i;
-
 const BARE_URL_RE = /https?:\/\/[^\s<>"')\]]+/gi;
 
-export const isTelegramHost = (rawUrl: string): boolean => {
+const isHttpUrl = (rawUrl: string): boolean => {
   try {
-    const host = new URL(rawUrl).hostname.toLowerCase();
-    return TELEGRAM_HOSTS.has(host);
+    const protocol = new URL(rawUrl).protocol;
+    return protocol === 'http:' || protocol === 'https:';
   } catch {
     return false;
-  }
-};
-
-export const normalizeUrlKey = (rawUrl: string): string => {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return rawUrl.trim();
-    // Preserve SPA hash-router paths such as `music.163.com/#/song?id=...`.
-    if (!parsed.hash.startsWith('#/')) parsed.hash = '';
-    return parsed.href.replace(/\/+$/, '');
-  } catch {
-    return rawUrl.trim();
   }
 };
 
@@ -85,53 +66,14 @@ export const shouldEmitResolvedUrl = (originalUrl: string, resolvedUrl: string):
   }
 };
 
-export const isLikelyJunkImageUrl = (rawUrl: string): boolean => {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true;
-    if (JUNK_IMAGE_HOSTS.has(parsed.hostname.toLowerCase())) return true;
-    if (JUNK_IMAGE_EXTENSIONS.test(parsed.pathname)) return true;
-    return false;
-  } catch {
-    return true;
-  }
-};
-
-export const extractBilibiliBvid = (rawUrl: string): string | undefined => {
-  try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase();
-    if (host !== 'bilibili.com' && !host.endsWith('.bilibili.com')) return undefined;
-    const match = /\/video\/(BV[A-Za-z0-9]+)/.exec(parsed.pathname);
-    return match?.[1];
-  } catch {
-    return undefined;
-  }
-};
-
-const isHttpUrl = (raw: string): boolean => {
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-};
-
-/**
- * Extracts unique http(s) URLs from RichText nodes (skipping `code` / `pre`),
- * preserving appearance order and capping at `maxUrls`.
- */
 export const extractMessageUrls = (
   nodes: readonly RichTextNode[],
   maxUrls: number,
 ): string[] => {
-  if (maxUrls <= 0) return [];
   const urls: string[] = [];
   const seen = new Set<string>();
 
   const push = (raw: string): void => {
-    if (urls.length >= maxUrls) return;
     const trimmed = raw.trim();
     if (!isHttpUrl(trimmed)) return;
     const key = normalizeUrlKey(trimmed);

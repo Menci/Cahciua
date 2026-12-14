@@ -11,7 +11,9 @@ export const callDescriptionLlm = async (params: {
   images: Buffer[];
   log: Logger;
   label: string;
+  signal?: AbortSignal;
 }): Promise<string> => {
+  params.signal?.throwIfAborted();
   const result = await callLlm({
     endpoint: params.model,
     system: params.system,
@@ -24,6 +26,7 @@ export const callDescriptionLlm = async (params: {
         detail: 'high' as const,
       })),
     ],
+    ...(params.signal ? { signal: params.signal } : {}),
     log: params.log,
     label: params.label,
   });
@@ -36,8 +39,11 @@ export const describeImage = async (params: {
   buffer: Buffer;
   detail: 'low' | 'high';
   log: Logger;
+  signal?: AbortSignal;
 }): Promise<string> => {
+  params.signal?.throwIfAborted();
   const system = await renderImageToTextSystemPrompt({ caption: '', detail: params.detail });
+  params.signal?.throwIfAborted();
   const text = await callDescriptionLlm({
     model: params.model,
     system,
@@ -45,6 +51,7 @@ export const describeImage = async (params: {
     images: [params.buffer],
     log: params.log,
     label: 'read-image',
+    ...(params.signal ? { signal: params.signal } : {}),
   });
   return text.trim();
 };

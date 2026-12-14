@@ -64,7 +64,7 @@ export interface ChatLinkPreviewImage {
   thumbnailWebp?: string;
   /** Source image URL for direct HTTP previews, enabling on-demand full-res reads. */
   imageUrl?: string;
-  /** True when the image originates from platform-native web page media (e.g. Telegram WebPage.photo). */
+  /** Routes on-demand full-res downloads to `ChatPlatform.downloadWebPagePhoto`. */
   fromPlatformWebPage?: boolean;
 }
 
@@ -164,13 +164,14 @@ export interface StoredChatEvent {
   event: ChatEvent;
 }
 
-const previewMatchKey = (url: string): string => {
+export const normalizeUrlKey = (rawUrl: string): string => {
   try {
-    const parsed = new URL(url);
-    parsed.hash = '';
+    const parsed = new URL(rawUrl);
+    // Preserve SPA hash-router paths such as `music.163.com/#/song?id=...`.
+    if (!parsed.hash.startsWith('#/')) parsed.hash = '';
     return parsed.href.replace(/\/+$/, '');
   } catch {
-    return url.trim();
+    return rawUrl.trim();
   }
 };
 
@@ -217,10 +218,10 @@ export const mergeLinkPreviews = (
 
   let changed = false;
   for (const next of incoming) {
-    const nextKeys = new Set([previewMatchKey(next.url), ...(next.resolvedUrl ? [previewMatchKey(next.resolvedUrl)] : [])]);
+    const nextKeys = new Set([normalizeUrlKey(next.url), ...(next.resolvedUrl ? [normalizeUrlKey(next.resolvedUrl)] : [])]);
     const idx = out.findIndex(cur =>
-      nextKeys.has(previewMatchKey(cur.url))
-      || (cur.resolvedUrl !== undefined && nextKeys.has(previewMatchKey(cur.resolvedUrl))));
+      nextKeys.has(normalizeUrlKey(cur.url))
+      || (cur.resolvedUrl !== undefined && nextKeys.has(normalizeUrlKey(cur.resolvedUrl))));
     if (idx === -1) {
       out.push({ ...next });
       changed = true;

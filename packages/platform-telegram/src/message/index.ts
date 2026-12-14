@@ -11,7 +11,5 @@ export type {
   TelegramMessageEdit,
   TelegramUser,
   TelegramWebPage,
-  TelegramWebPageEmpty,
-  TelegramWebPagePending,
   TelegramWebPageReady,
 } from './types';

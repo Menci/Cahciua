@@ -13,44 +13,35 @@ export interface NativeWebPageData {
 
 export type NativeWebPageHint =
   | { kind: 'ready'; page: NativeWebPageData }
-  | { kind: 'pending'; webPageId: string; url?: string; waitForUpdate: (signal: AbortSignal) => Promise<NativeWebPageData | null> }
-  | { kind: 'empty'; url?: string };
+  | { kind: 'pending'; url?: string; waitForUpdate: (signal: AbortSignal) => Promise<NativeWebPageData | null> };
 
-export interface InboundEnrichTarget {
+export interface InboundRequiredEnrichTarget {
   readonly chatId: string;
   readonly messageId: string;
-  readonly content: readonly RichTextNode[];
   readonly plainText: string;
   readonly attachments: readonly InboundMediaAttachment[];
   readonly customEmojis: readonly CustomEmojiItem[];
-  readonly downloadMedia: () => Promise<Buffer | undefined>;
-  readonly nativeWebPage?: NativeWebPageHint;
+  readonly downloadMedia: (signal?: AbortSignal) => Promise<Buffer | undefined>;
   attachmentEnrichments: InboundAttachmentEnrichment[];
+}
+
+export interface InboundBestEffortEnrichTarget {
+  readonly chatId: string;
+  readonly messageId: string;
+  readonly content: readonly RichTextNode[];
+  readonly nativeWebPage?: NativeWebPageHint;
   linkPreviews: ChatLinkPreview[];
 }
 
-export interface InboundEnrichStage {
-  readonly name: string;
-  /**
-   * - `required`: errors propagate so callers can retry without silently
-   *   dropping mandatory transforms (e.g. media-to-text).
-   * - `best-effort`: bounded by `timeoutMs`; timeouts or errors are logged and
-   *   partial output is kept so slow external dependencies never stall ingress.
-   */
-  readonly mode: 'required' | 'best-effort';
-  readonly timeoutMs?: number;
-  enrich: (target: InboundEnrichTarget, signal: AbortSignal) => Promise<void>;
-}
-
 export interface InboundEnrichmentPipeline {
-  /** Runs required stages (errors propagate for retry). */
-  enrichRequired: (target: InboundEnrichTarget, signal?: AbortSignal) => Promise<void>;
-  /** Runs best-effort stages with per-stage timeout budgets (never throws on stage failure). */
-  enrichBestEffort: (target: InboundEnrichTarget, signal?: AbortSignal) => Promise<void>;
-  /** Processes a late native web-page update (e.g. Telegram UpdateChannelWebPage) for async patch emission. */
-  enrichLateWebPage?: (params: {
+  /** Errors propagate so callers can retry mandatory transforms (e.g. media-to-text). */
+  enrichRequired: (target: InboundRequiredEnrichTarget, signal?: AbortSignal) => Promise<void>;
+  /** Thrown errors outside parent cancellation are logged and swallowed, keeping partial output on `target`. */
+  enrichBestEffort: (target: InboundBestEffortEnrichTarget, signal?: AbortSignal) => Promise<void>;
+  /** Builds a preview from a native web-page update arriving after initial ingress, for emitting a `message_enrich` event. */
+  enrichLateWebPage: (params: {
     chatId: string;
-    messageId: string;
     page: NativeWebPageData;
+    signal?: AbortSignal;
   }) => Promise<ChatLinkPreview | null>;
 }

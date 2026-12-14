@@ -16,7 +16,7 @@ export const createDownloadFileTool = (deps: {
   schema: v.object({
     file_id: v.pipe(
       v.string(),
-      v.description('The `file-id` attribute of an attachment element. (Typical format: `number:number`)'),
+      v.description('The `file-id` attribute of an `<attachment>` or `<image>` element (including link preview images). Typical formats: `number:number` or `number:lp:number`.'),
     ),
     path: v.pipe(
       v.string(),

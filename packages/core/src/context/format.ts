@@ -289,8 +289,10 @@ const renderLinkPreviews = (
 
   for (let i = 0; i < linkPreviews.length; i++) {
     const lp = linkPreviews[i]!;
-    const title = nonEmpty(lp.title) ? truncatePlain(lp.title!, LINK_PREVIEW_TITLE_MAX_CHARS) : undefined;
-    const desc = nonEmpty(lp.description) ? truncatePlain(lp.description!, LINK_PREVIEW_DESC_MAX_CHARS) : undefined;
+    const rawTitle = nonEmpty(lp.title);
+    const title = rawTitle ? truncatePlain(rawTitle, LINK_PREVIEW_TITLE_MAX_CHARS) : undefined;
+    const rawDesc = nonEmpty(lp.description);
+    const desc = rawDesc ? truncatePlain(rawDesc, LINK_PREVIEW_DESC_MAX_CHARS) : undefined;
     const rawAuthor = nonEmpty(lp.author);
     const author = rawAuthor && !title?.includes(rawAuthor) ? rawAuthor : undefined;
 

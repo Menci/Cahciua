@@ -21,10 +21,12 @@ import type { ContextBuildParams, EditDeltaRenderInput, MessageRenderInput } fro
 export interface ContextBuildOptions {
   /**
    * Ascending event-ID checkpoints already observed by the model.
-   * An edit/delete folds/coalesces/supersedes an earlier entry in place iff
-   * both fall in the same checkpoint bucket; cross-bucket mutations append
-   * `<message-edited>` / `<message-deleted>` deltas so prior prefixes stay
-   * byte-immutable for KV prompt caching. Defaults to `[]` (fold everything).
+   * Same-bucket `edit`, `delete`, and `message_enrich` events fold, coalesce,
+   * or supersede earlier entries in place (`message_enrich` without stamping
+   * `edited`); across buckets, `edit`/`delete` append `<message-edited>` /
+   * `<message-deleted>` deltas and `message_enrich` is ignored so prior
+   * prefixes stay byte-immutable for KV prompt caching. Defaults to `[]` (fold
+   * everything).
    */
   frozenCheckpoints?: readonly number[];
   /** Only emit segments for events strictly after this event ID (incremental delta). */
@@ -85,10 +87,11 @@ const isSameFreezeBucket = (aEventId: number, bEventId: number, checkpoints: rea
  * Projects stored chat events into context segments.
  *
  * - Events with `id <= emitAfterId` advance window & pass state without emitting.
- * - An edit/delete folds, coalesces, or supersedes an earlier entry in place iff
- *   both fall in the same `frozenCheckpoints` bucket; cross-bucket mutations
- *   append `<message-edited>` / `<message-deleted>` deltas so prior prefixes
- *   stay byte-immutable for KV prompt caching.
+ * - Same-bucket `edit`, `delete`, and `message_enrich` events fold, coalesce,
+ *   or supersede earlier entries in place; across `frozenCheckpoints` buckets,
+ *   `edit`/`delete` append `<message-edited>` / `<message-deleted>` deltas and
+ *   `message_enrich` is ignored so prior prefixes stay byte-immutable for KV
+ *   prompt caching.
  */
 export const buildContext = (
   events: readonly StoredChatEvent[],
@@ -201,7 +204,7 @@ export const buildContext = (
           content: p.content,
           plainText: p.plainText,
           attachments: p.attachments,
-          ...(p.linkPreviews ? { linkPreviews: p.linkPreviews } : { linkPreviews: undefined }),
+          linkPreviews: p.linkPreviews,
         };
         target.edited = { atSec: event.timestampSec, utcOffsetMin: event.utcOffsetMin };
         continue;
@@ -259,12 +262,12 @@ export const buildContext = (
       const curBucket = freezeBucket(id, frozenCheckpoints);
       for (const messageId of p.messageIds) {
         const target = byMessageId.get(messageId);
-        if (target && freezeBucket(target.eventId, frozenCheckpoints) === curBucket) {
+        if (target && isSameFreezeBucket(target.eventId, id, frozenCheckpoints)) {
           target.deleted = true;
           continue;
         }
         const pendingEdit = pendingEdits.get(messageId);
-        if (pendingEdit && freezeBucket(pendingEdit.eventId, frozenCheckpoints) === curBucket) {
+        if (pendingEdit && isSameFreezeBucket(pendingEdit.eventId, id, frozenCheckpoints)) {
           const idx = entries.indexOf(pendingEdit);
           if (idx !== -1) entries.splice(idx, 1);
           pendingEdits.delete(messageId);

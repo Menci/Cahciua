@@ -37,11 +37,11 @@ export interface PrimaryToolsDependencies {
   banSpammer: (messageId: string) => Promise<BanSpammerResult>;
   setMessageReaction: (messageId: string, emoji: string | undefined) => Promise<void>;
   loadMessageAttachments: (messageId: string) => ChatAttachment[] | undefined;
-  loadMessageLinkPreviews?: (messageId: string) => ChatLinkPreview[] | undefined;
+  loadMessageLinkPreviews: (messageId: string) => ChatLinkPreview[] | undefined;
   messageExists: (messageId: string) => boolean;
   downloadMessageMedia: (messageId: string) => Promise<Buffer | undefined>;
-  downloadWebPagePhoto?: (messageId: string) => Promise<Buffer | undefined>;
-  downloadPreviewImage?: (imageUrl: string, referer?: string) => Promise<Buffer>;
+  downloadWebPagePhoto: (messageId: string) => Promise<Buffer | undefined>;
+  downloadPreviewImage: (imageUrl: string, referer?: string) => Promise<Buffer>;
   readOldMessages: (messageIds: string[]) => Promise<string> | string;
   backgroundTask: Pick<BashToolDeps, 'runCommand'> & ManageTaskToolDeps;
   log: Logger;
@@ -68,16 +68,11 @@ export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[
   }, deps.messageExists);
 
   const downloadAttachment = createAttachmentDownloader({
-    chatId: deps.chatId,
-    loadMessageAttachments: (_chatId, messageId) => deps.loadMessageAttachments(messageId),
-    downloadMessageMedia: (_chatId, messageId) => deps.downloadMessageMedia(messageId),
-    ...(deps.loadMessageLinkPreviews
-      ? { loadMessageLinkPreviews: (_chatId: string, messageId: string) => deps.loadMessageLinkPreviews!(messageId) }
-      : {}),
-    ...(deps.downloadWebPagePhoto
-      ? { downloadWebPagePhoto: (_chatId: string, messageId: string) => deps.downloadWebPagePhoto!(messageId) }
-      : {}),
-    ...(deps.downloadPreviewImage ? { downloadPreviewImage: deps.downloadPreviewImage } : {}),
+    loadMessageAttachments: deps.loadMessageAttachments,
+    downloadMessageMedia: deps.downloadMessageMedia,
+    loadMessageLinkPreviews: deps.loadMessageLinkPreviews,
+    downloadWebPagePhoto: deps.downloadWebPagePhoto,
+    downloadPreviewImage: deps.downloadPreviewImage,
   });
 
   const tools: CahciuaTool[] = [

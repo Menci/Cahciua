@@ -6,6 +6,7 @@ import type {
   ChatExternalReply,
   ChatForwardInfo,
   ChatLinkPreview,
+  ChatMessageEnrichPayload,
   ChatMessagePayload,
   ChatServiceAction,
   ChatServicePayload,
@@ -13,7 +14,12 @@ import type {
   RichTextNode,
 } from '@cahciua/contracts';
 
-import type { IngressTelegramMessage, IngressTelegramMessageDelete, IngressTelegramMessageEdit } from './ingress-meta';
+import type {
+  IngressMetadata,
+  IngressTelegramMessage,
+  IngressTelegramMessageDelete,
+  IngressTelegramMessageEdit,
+} from './ingress-meta';
 import type { Attachment, ExternalReplyInfo, ForwardInfo, MessageEntity, SharedContact, TelegramUser } from './message';
 
 const adaptUser = (user: TelegramUser): ChatUser => {
@@ -184,7 +190,7 @@ const contactToRichText = (contact: SharedContact): { content: RichTextNode[]; p
   };
 };
 
-const adaptMessageContent = (msg: {
+export const adaptMessageContent = (msg: {
   contact?: SharedContact;
   text: string;
   entities?: MessageEntity[];
@@ -263,6 +269,20 @@ export const adaptDelete = (del: IngressTelegramMessageDelete): ChatEvent<ChatDe
   payload: {
     type: 'delete',
     messageIds: del.messageIds.map(String),
+  },
+});
+
+export const adaptMessageEnrich = (
+  input: IngressMetadata & { chatId: string; messageId: string; linkPreviews: ChatLinkPreview[] },
+): ChatEvent<ChatMessageEnrichPayload> => ({
+  chatId: input.chatId,
+  receivedAtMs: input.receivedAtMs,
+  timestampSec: Math.floor(input.receivedAtMs / 1000),
+  utcOffsetMin: input.utcOffsetMin,
+  payload: {
+    type: 'message_enrich',
+    messageId: input.messageId,
+    linkPreviews: input.linkPreviews,
   },
 });
 

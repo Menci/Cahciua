@@ -108,4 +108,13 @@ describe('extractFrames', () => {
     await expect(extractFrames(huge, { type: 'animation' } as FrameCandidate))
       .rejects.toThrow('too large');
   });
+
+  it('rejects immediately when passed an already-aborted signal', async () => {
+    const ac = new AbortController();
+    ac.abort(new Error('cancelled before extraction'));
+    const lottie = { v: '5.5.2', fr: 30, ip: 0, op: 3, w: 64, h: 64, layers: [] };
+    const tgs = gzipSync(Buffer.from(JSON.stringify(lottie)));
+    await expect(extractFrames(tgs, { type: 'sticker', isAnimatedSticker: true } as FrameCandidate, 5, ac.signal))
+      .rejects.toThrow('cancelled before extraction');
+  });
 });

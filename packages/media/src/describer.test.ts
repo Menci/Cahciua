@@ -331,4 +331,240 @@ describe('createMediaDescriber', () => {
     expect(thumbOnlyPhoto.thumbnailWebp).toBeUndefined();
     expect(mockedCallLlm).not.toHaveBeenCalled();
   });
+
+  it('propagates AbortSignal to downloads and LLM calls without poisoning cache or swallowing aborts', async () => {
+    const cache = new Map<string, MediaDescription>();
+    const png = await makePng(80, 90, 100);
+
+    // Pre-aborted signal short-circuits before download or LLM.
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already stopped'));
+    const downloadSpy = vi.fn(async () => png);
+
+    const describer = createMediaDescriber({
+      policies: new Map([
+        ['c1', { image: { model, maxConcurrency: 1 } }],
+        ['c-thumb-only', {}],
+      ]),
+      logger,
+      lookupDescription: hash => cache.get(hash) ?? null,
+      persistDescription: record => { cache.set(record.hash, record); },
+      getCustomEmojiInfo: async () => [],
+    });
+
+    await expect(describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: Object.freeze([{ type: 'photo' }]),
+      customEmojis: [],
+      caption: '',
+      downloadMedia: downloadSpy,
+      signal: preAborted.signal,
+    })).rejects.toThrow('already stopped');
+    expect(downloadSpy).not.toHaveBeenCalled();
+    expect(mockedCallLlm).not.toHaveBeenCalled();
+
+    // Hanging download in thumbnail-only mode must still abort (never swallowed as warning).
+    const downloadAbort = new AbortController();
+    const hangingDownload = vi.fn(() => new Promise<Buffer | undefined>(() => {}));
+    const thumbOnlyPromise = describer.enrichInboundMedia({
+      chatId: 'c-thumb-only',
+      attachments: Object.freeze([{ type: 'photo' }]),
+      customEmojis: [],
+      caption: '',
+      downloadMedia: hangingDownload,
+      signal: downloadAbort.signal,
+    });
+    await vi.waitFor(() => expect(hangingDownload).toHaveBeenCalledTimes(1));
+    downloadAbort.abort(new Error('stop during download'));
+    await expect(thumbOnlyPromise).rejects.toThrow('stop during download');
+
+    // In-flight LLM call receives task signal, aborts cleanly without caching, and subsequent call succeeds.
+    let receivedSignal: AbortSignal | undefined;
+    mockedCallLlm.mockImplementationOnce(async ({ signal }) => {
+      receivedSignal = signal;
+      return await new Promise<string>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    }).mockResolvedValueOnce('recovered description');
+
+    const llmAbort = new AbortController();
+    const abortedCall = describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: Object.freeze([{ type: 'photo' }]),
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => png,
+      signal: llmAbort.signal,
+    });
+
+    await vi.waitFor(() => expect(receivedSignal).toBeDefined());
+    expect(receivedSignal!.aborted).toBe(false);
+    llmAbort.abort(new Error('stop during llm'));
+    await expect(abortedCall).rejects.toThrow('stop during llm');
+    expect(receivedSignal!.aborted).toBe(true);
+    expect(cache.size).toBe(0);
+
+    const recovered = await describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: Object.freeze([{ type: 'photo' }]),
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => png,
+    });
+    expect(recovered).toEqual([{ thumbnailWebp: expect.any(String) }]);
+    expect(cache.size).toBe(1);
+    expect([...cache.values()][0]?.altText).toBe('recovered description');
+  });
+
+  it('isolates aborts across deduplicated co-waiters and only aborts shared work when the last waiter leaves', async () => {
+    const cache = new Map<string, MediaDescription>();
+    const gate = createDeferred();
+    const signals: Array<AbortSignal | undefined> = [];
+
+    mockedCallLlm.mockImplementation(async ({ signal }) => {
+      signals.push(signal);
+      return await new Promise<string>((resolve, reject) => {
+        const onAbort = (): void => { reject(signal!.reason); };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+        void gate.promise.then(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve('shared result');
+        });
+      });
+    });
+
+    const describer = createMediaDescriber({
+      policies: new Map([
+        ['c1', { image: { model, maxConcurrency: 2 } }],
+        ['c2', { image: { model, maxConcurrency: 2 } }],
+      ]),
+      logger,
+      lookupDescription: hash => cache.get(hash) ?? null,
+      persistDescription: record => { cache.set(record.hash, record); },
+      getCustomEmojiInfo: async () => [],
+    });
+
+    // Two waiters share work: aborting waiter 1 leaves waiter 2 and the shared LLM call alive.
+    const png1 = await makePng(11, 22, 33);
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: Object.freeze([{ type: 'photo' }]),
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => png1,
+      signal: ac1.signal,
+    });
+    const p2 = describer.enrichInboundMedia({
+      chatId: 'c2',
+      attachments: Object.freeze([{ type: 'photo' }]),
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => png1,
+      signal: ac2.signal,
+    });
+
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    ac1.abort(new Error('caller 1 cancelled'));
+    await expect(p1).rejects.toThrow('caller 1 cancelled');
+    expect(signals[0]!.aborted).toBe(false);
+
+    gate.resolve();
+    const res2 = await p2;
+    expect(res2).toEqual([{ thumbnailWebp: expect.any(String) }]);
+    expect(cache.size).toBe(1);
+
+    // Two waiters share work: aborting BOTH aborts the shared LLM call only when the second leaves.
+    const gate2 = createDeferred();
+    mockedCallLlm.mockImplementationOnce(async ({ signal }) => {
+      signals.push(signal);
+      return await new Promise<string>((resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        void gate2.promise.then(() => resolve('should not cache'));
+      });
+    });
+
+    const png2 = await makePng(44, 55, 66);
+    const ac3 = new AbortController();
+    const ac4 = new AbortController();
+    const p3 = describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: Object.freeze([{ type: 'photo' }]),
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => png2,
+      signal: ac3.signal,
+    });
+    const p4 = describer.enrichInboundMedia({
+      chatId: 'c2',
+      attachments: Object.freeze([{ type: 'photo' }]),
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => png2,
+      signal: ac4.signal,
+    });
+
+    await vi.waitFor(() => expect(signals).toHaveLength(2));
+    ac3.abort(new Error('first gone'));
+    await expect(p3).rejects.toThrow('first gone');
+    expect(signals[1]!.aborted).toBe(false);
+
+    ac4.abort(new Error('last gone'));
+    await expect(p4).rejects.toThrow('last gone');
+    expect(signals[1]!.aborted).toBe(true);
+    expect(cache.size).toBe(1);
+  });
+
+  it('aborts queued work waiting on maxConcurrency without invoking the LLM', async () => {
+    const cache = new Map<string, MediaDescription>();
+    const firstGate = createDeferred();
+
+    mockedCallLlm.mockImplementation(async () => {
+      await firstGate.promise;
+      return 'first image';
+    });
+
+    const describer = createMediaDescriber({
+      policies: new Map([['c1', { image: { model, maxConcurrency: 1 } }]]),
+      logger,
+      lookupDescription: hash => cache.get(hash) ?? null,
+      persistDescription: record => { cache.set(record.hash, record); },
+      getCustomEmojiInfo: async () => [],
+    });
+
+    const png1 = await makePng(1, 1, 1);
+    const png2 = await makePng(2, 2, 2);
+
+    const first = describer.enrichInboundMedia({
+      chatId: 'c1',
+      attachments: Object.freeze([{ type: 'photo' }]),
+      customEmojis: [],
+      caption: '',
+      downloadMedia: async () => png1,
+    });
+    await vi.waitFor(() => expect(mockedCallLlm).toHaveBeenCalledTimes(1));
+
+    const acQueued = new AbortController();
+    const queued = describer.enrichImageBuffer({
+      chatId: 'c1',
+      buffer: png2,
+      caption: '',
+      signal: acQueued.signal,
+    });
+
+    // Wait until queued task is past thumbnail generation and waiting on the concurrency slot.
+    await new Promise(resolve => setTimeout(resolve, 15));
+    acQueued.abort(new Error('queued cancelled'));
+    await expect(queued).rejects.toThrow('queued cancelled');
+
+    firstGate.resolve();
+    await first;
+    expect(mockedCallLlm).toHaveBeenCalledTimes(1);
+    expect(cache.size).toBe(1);
+  });
 });

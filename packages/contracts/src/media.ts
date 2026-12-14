@@ -11,7 +11,7 @@ export interface MediaDescription {
 export interface CustomEmojiMedia {
   customEmojiId: string;
   format: 'static' | 'animated' | 'video';
-  download: () => Promise<Buffer>;
+  download: (signal?: AbortSignal) => Promise<Buffer>;
 }
 
 export interface CustomEmojiItem {
@@ -43,12 +43,14 @@ export interface MediaDescriber {
     attachments: readonly InboundMediaAttachment[];
     customEmojis: readonly CustomEmojiItem[];
     caption: string;
-    downloadMedia: () => Promise<Buffer | undefined>;
+    downloadMedia: (signal?: AbortSignal) => Promise<Buffer | undefined>;
+    signal?: AbortSignal;
   }) => Promise<InboundAttachmentEnrichment[]>;
   enrichImageBuffer: (params: {
     chatId: string;
     buffer: Buffer;
-    caption?: string;
+    caption: string;
+    signal?: AbortSignal;
   }) => Promise<{ thumbnailWebp: string; width: number; height: number }>;
 }
 

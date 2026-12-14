@@ -6,10 +6,10 @@ const telegramPathPrefix = (chatId: string): string =>
   chatId.startsWith('-100') ? `https://t.me/c/${chatId.slice(4)}/` : '';
 
 /**
- * Whether an outgoing URL should get a Telegram link preview: enables previews
- * for the current chat's own message deep links and external URLs with a query
- * or at least two path segments, keeping bare domains and other Telegram links
- * inert.
+ * Enables Telegram link previews for `https://t.me/c/<id>/...` deep links into
+ * the current `-100` chat and non-Telegram `http(s)` URLs with a query or at
+ * least two path segments, avoiding preview clutter from homepages,
+ * single-segment paths, and other Telegram links.
  */
 export const qualifiesForPreview = (rawUrl: string, chatId?: string): boolean => {
   if (chatId && telegramPathPrefix(chatId) !== '' && rawUrl.startsWith(telegramPathPrefix(chatId)))

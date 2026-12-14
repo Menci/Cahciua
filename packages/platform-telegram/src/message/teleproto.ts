@@ -241,7 +241,7 @@ const convertContact = (media: Api.MessageMediaContact): SharedContact => ({
 
 export const convertWebPage = (webpage: Api.TypeWebPage): TelegramWebPage | undefined => {
   if (webpage instanceof Api.WebPage) {
-    const hasPhoto = webpage.photo != null && !(webpage.photo instanceof Api.PhotoEmpty);
+    const hasPhoto = webpage.photo instanceof Api.Photo;
     return {
       kind: 'ready',
       id: String(webpage.id),
@@ -430,6 +430,7 @@ export const fromTeleprotoMessage = (
   const chatId = peerIdString(message.peerId)!;
   const content = convertContent(message);
   const reply = convertReply(message.replyTo, chatId, entities);
+  const webPage = extractMessageWebPage(message.media);
   return {
     messageId: message.id,
     chatId,
@@ -443,7 +444,7 @@ export const fromTeleprotoMessage = (
     forwardInfo: convertForwardInfo(message, entities),
     mediaGroupId: message.groupedId?.toString(),
     viaBotId: message.viaBotId == null ? undefined : String(message.viaBotId),
-    ...(extractMessageWebPage(message.media) ? { webPage: extractMessageWebPage(message.media) } : {}),
+    ...(webPage ? { webPage } : {}),
     ...message.media instanceof Api.MessageMediaContact
       ? { contact: convertContact(message.media) }
       : {},
@@ -458,6 +459,7 @@ export const fromTeleprotoEdit = (
   if (!(message instanceof Api.Message) || !message.editDate) return null;
   const entities = effectiveEntities(message, eventEntities);
   const content = convertContent(message);
+  const webPage = extractMessageWebPage(message.media);
   return {
     messageId: message.id,
     chatId: peerIdString(message.peerId)!,
@@ -467,7 +469,7 @@ export const fromTeleprotoEdit = (
     text: content.text,
     entities: content.entities,
     attachments: content.attachments,
-    ...(extractMessageWebPage(message.media) ? { webPage: extractMessageWebPage(message.media) } : {}),
+    ...(webPage ? { webPage } : {}),
     ...message.media instanceof Api.MessageMediaContact
       ? { contact: convertContact(message.media) }
       : {},

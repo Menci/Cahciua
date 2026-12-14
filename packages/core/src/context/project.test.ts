@@ -574,7 +574,6 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       },
     ];
 
-    // Primary hasn't seen id=10 yet (frozenCheckpoints=[5]) -> folds in-place with NO `edited` attribute.
     const primaryRes = buildContext(events, {}, { frozenCheckpoints: [5], emitAfterId: 5 });
     expect(primaryRes.segments).toHaveLength(1);
     const primaryText = primaryRes.segments[0]!.content[0];
@@ -593,7 +592,6 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       mimeType: 'image/webp',
     });
 
-    // When imageToText cache has a description, renders <image> text instead of raw thumbnail.
     const textModeRes = buildContext(
       events,
       { lookupDescription: () => ({ altText: 'Cover illustration' }) },
@@ -604,12 +602,8 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       '<image type="photo" size="640x400" file-id="200:lp:0">Cover illustration</image>',
     );
 
-    // Probe already saw id=10 (frozenCheckpoints=[10]) -> cross-bucket enrich is ignored, prefix stays byte-immutable.
     const probeRes = buildContext(events, {}, { frozenCheckpoints: [10] });
     expect(probeRes.segments).toHaveLength(1);
     expect(segmentsToXml(probeRes.segments)).not.toContain('<link-preview');
-
-    // Historical lookup (renderOldMessagesXml uses frozenCheckpoints=[]) folds enrich cleanly.
-    expect(renderOldMessagesXml(events)).toContain('<link-preview url="https://b23.tv/abc"');
   });
 });

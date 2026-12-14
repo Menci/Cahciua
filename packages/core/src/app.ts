@@ -26,7 +26,7 @@ import { createBackgroundCommandManager } from './background-task';
 import { createChatSession } from './chat';
 import type { ChatSession } from './chat';
 import { loadConfig } from './config/config';
-import type { ResolvedChatConfig } from './config/config';
+import type { LinkPreviewConfig, ResolvedChatConfig } from './config/config';
 import { useLogger } from './config/logger';
 import { loadContacts } from './contacts';
 import { createDescriptionLookup, renderOldMessagesXml } from './context';
@@ -35,9 +35,8 @@ import {
   createInboundEnrichmentPipeline,
   createLinkPreviewEnrichStage,
   createMediaEnrichStage,
-} from './inbound/enrichment-pipeline';
-import { createLinkPreviewer, DEFAULT_LINK_PREVIEW_CONFIG } from './link-preview';
-import type { LinkPreviewConfig } from './link-preview';
+} from './enrichment-pipeline';
+import { createLinkPreviewer } from './link-preview';
 import { createWorkspaceFileReader } from './runtime-file';
 import { createPrimaryTools } from './tools';
 import type { CahciuaTool } from './tools';
@@ -137,17 +136,11 @@ export const startApp = async (): Promise<void> => {
       media,
       logger,
     });
-    const maxLinkPreviewTimeoutMs = Math.max(
-      DEFAULT_LINK_PREVIEW_CONFIG.totalTimeoutMs,
-      ...[...linkPreviewConfigs.values()].map(cfg => cfg.totalTimeoutMs),
-    );
     const enricher = createInboundEnrichmentPipeline({
-      stages: [
-        createMediaEnrichStage(media),
-        createLinkPreviewEnrichStage(linkPreviewer, maxLinkPreviewTimeoutMs),
-      ],
+      requiredStages: [createMediaEnrichStage(media)],
+      bestEffortStages: [createLinkPreviewEnrichStage(linkPreviewer)],
       logger,
-      enrichLateWebPage: ({ chatId, page }) => linkPreviewer.buildPreviewFromNativePage({ chatId, page }),
+      enrichLateWebPage: linkPreviewer.buildPreviewFromNativePage,
     });
 
     const platform = createTelegramGateway({
@@ -220,7 +213,7 @@ export const startApp = async (): Promise<void> => {
         messageExists: eventStore.messageExists,
         downloadMessageMedia: messageId => platform.downloadMessageMedia(chatId, messageId),
         downloadWebPagePhoto: messageId => platform.downloadWebPagePhoto?.(chatId, messageId) ?? Promise.resolve(undefined),
-        downloadPreviewImage: (imageUrl, referer) => linkPreviewer.downloadPreviewImage(imageUrl, referer),
+        downloadPreviewImage: linkPreviewer.downloadPreviewImage,
         readOldMessages: messageIds =>
           renderOldMessagesXml(eventStore.loadEventsByMessageIds(messageIds), buildContextParams()),
         backgroundTask: {

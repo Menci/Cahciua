@@ -128,22 +128,10 @@ export interface TelegramWebPageReady {
   hasPhoto: boolean;
 }
 
-export interface TelegramWebPagePending {
-  kind: 'pending';
-  id: string;
-  url?: string;
-}
-
-export interface TelegramWebPageEmpty {
-  kind: 'empty';
-  id: string;
-  url?: string;
-}
-
 export type TelegramWebPage =
   | TelegramWebPageReady
-  | TelegramWebPagePending
-  | TelegramWebPageEmpty;
+  | { kind: 'pending'; id: string; url?: string }
+  | { kind: 'empty'; id: string; url?: string };
 
 export interface TelegramMessage {
   messageId: number;

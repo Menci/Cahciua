@@ -5,8 +5,40 @@ import { StickersetInvalidError } from 'teleproto/errors';
 import type { Attachment, MessageEntity, ReplyQuote, TelegramMessage, TelegramMessageEdit } from './types';
 
 export interface MetadataResolver {
-  resolveMessageMetadata: <T extends TelegramMessage | TelegramMessageEdit>(msg: T) => Promise<T>;
+  resolveMessageMetadata: <T extends TelegramMessage | TelegramMessageEdit>(
+    msg: T,
+    signal?: AbortSignal,
+  ) => Promise<T>;
 }
+
+interface CustomEmojiEntry {
+  readonly promise: Promise<string>;
+  readonly state: { waiters: number; settled: boolean };
+}
+
+const raceWithAbort = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+};
 
 const collectPendingCustomEmojiIds = (entities: MessageEntity[] | undefined): string[] =>
   (entities ?? [])
@@ -15,7 +47,7 @@ const collectPendingCustomEmojiIds = (entities: MessageEntity[] | undefined): st
 
 export const createMetadataResolver = (client: TelegramClient): MetadataResolver => {
   const stickerSetCache = new Map<string, Promise<string>>();
-  const customEmojiSetCache = new Map<string, Promise<string>>();
+  const customEmojiSetCache = new Map<string, CustomEmojiEntry>();
 
   /**
    * Pack titles are display metadata. A set Telegram reports as invalid can never
@@ -33,18 +65,25 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
     }
   };
 
-  const resolveStickerSetTitle = (inputSet: Api.TypeInputStickerSet): Promise<string> => {
+  const resolveStickerSetTitle = (
+    inputSet: Api.TypeInputStickerSet,
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (inputSet instanceof Api.InputStickerSetEmpty) return Promise.resolve('unknown');
-    if (!(inputSet instanceof Api.InputStickerSetID)) return fetchStickerSetTitle(inputSet);
+    if (!(inputSet instanceof Api.InputStickerSetID))
+      return raceWithAbort(fetchStickerSetTitle(inputSet), signal);
     const key = `${inputSet.id}:${inputSet.accessHash}`;
     const cached = stickerSetCache.get(key);
-    if (cached) return cached;
-    const pending = fetchStickerSetTitle(inputSet).catch(error => {
-      if (stickerSetCache.get(key) === pending) stickerSetCache.delete(key);
+    if (cached) return raceWithAbort(cached, signal);
+    const created = fetchStickerSetTitle(inputSet).catch(error => {
+      if (stickerSetCache.get(key) === created) stickerSetCache.delete(key);
       throw error;
     });
-    stickerSetCache.set(key, pending);
-    return pending;
+    // Teleproto RPCs cannot be cancelled natively; silence late rejections from orphaned calls.
+    void created.catch(() => undefined);
+    stickerSetCache.set(key, created);
+    return raceWithAbort(created, signal);
   };
 
   const primeCustomEmojiCache = (ids: Iterable<string>): void => {
@@ -58,10 +97,15 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
           .filter((doc): doc is Api.Document => doc instanceof Api.Document)
           .map(doc => [String(doc.id), doc]),
       ));
+    void batchDocuments.catch(() => undefined);
 
     for (const id of missingIds) {
-      const pending = batchDocuments
+      const state = { waiters: 0, settled: false };
+      const promise = batchDocuments
         .then(async docsById => {
+          // Avoid issuing a follow-up getStickerSet RPC when all callers already aborted.
+          if (state.waiters === 0)
+            throw new DOMException('Aborted', 'AbortError');
           const document = docsById.get(id);
           if (!document) return 'unknown';
           const custom = document.attributes.find(
@@ -73,55 +117,110 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
           const inputSet = custom?.stickerset ?? sticker?.stickerset;
           return inputSet ? await resolveStickerSetTitle(inputSet) : 'unknown';
         })
-        .catch(error => {
-          if (customEmojiSetCache.get(id) === pending) customEmojiSetCache.delete(id);
-          throw error;
-        });
-      customEmojiSetCache.set(id, pending);
+        .then(
+          title => {
+            state.settled = true;
+            return title;
+          },
+          error => {
+            if (customEmojiSetCache.get(id)?.promise === promise) customEmojiSetCache.delete(id);
+            throw error;
+          },
+        );
+      void promise.catch(() => undefined);
+      customEmojiSetCache.set(id, { promise, state });
     }
   };
 
-  const resolveCustomEmojiSetTitle = (id: string): Promise<string> => {
+  const resolveCustomEmojiSetTitle = (id: string, signal?: AbortSignal): Promise<string> => {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (!customEmojiSetCache.has(id)) primeCustomEmojiCache([id]);
-    return customEmojiSetCache.get(id)!;
+    const entry = customEmojiSetCache.get(id)!;
+    entry.state.waiters++;
+
+    if (!signal) {
+      return entry.promise.finally(() => {
+        entry.state.waiters--;
+      });
+    }
+
+    return new Promise<string>((resolve, reject) => {
+      let settled = false;
+      const detach = (): void => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        entry.state.waiters--;
+      };
+      const onAbort = (): void => {
+        detach();
+        if (entry.state.waiters === 0 && !entry.state.settled && customEmojiSetCache.get(id) === entry)
+          customEmojiSetCache.delete(id);
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(
+        value => {
+          if (settled) return;
+          detach();
+          resolve(value);
+        },
+        error => {
+          if (settled) return;
+          detach();
+          reject(error);
+        },
+      );
+    });
   };
 
   const resolveAttachments = async (
     attachments: Attachment[] | undefined,
+    signal?: AbortSignal,
   ): Promise<Attachment[] | undefined> => {
     if (!attachments) return undefined;
+    signal?.throwIfAborted();
     return await Promise.all(attachments.map(async att => {
       if (!att.stickerSetId || !att.stickerSetAccessHash || att.stickerSetName) return { ...att };
       const stickerSetName = await resolveStickerSetTitle(new Api.InputStickerSetID({
         id: bigInt(att.stickerSetId),
         accessHash: bigInt(att.stickerSetAccessHash),
-      }));
+      }), signal);
       return { ...att, stickerSetName };
     }));
   };
 
   const resolveCustomEmojiEntities = async (
     entities: MessageEntity[] | undefined,
+    signal?: AbortSignal,
   ): Promise<MessageEntity[] | undefined> => {
     if (!entities) return undefined;
+    signal?.throwIfAborted();
     return await Promise.all(entities.map(async entity => {
       if (entity.type !== 'custom_emoji' || !entity.customEmojiId || entity.customEmojiSetName)
         return { ...entity };
-      const customEmojiSetName = await resolveCustomEmojiSetTitle(entity.customEmojiId);
+      const customEmojiSetName = await resolveCustomEmojiSetTitle(entity.customEmojiId, signal);
       return { ...entity, customEmojiSetName };
     }));
   };
 
-  const resolveQuote = async (quote: ReplyQuote | undefined): Promise<ReplyQuote | undefined> => {
+  const resolveQuote = async (
+    quote: ReplyQuote | undefined,
+    signal?: AbortSignal,
+  ): Promise<ReplyQuote | undefined> => {
     if (!quote) return undefined;
-    const entities = await resolveCustomEmojiEntities(quote.entities);
+    const entities = await resolveCustomEmojiEntities(quote.entities, signal);
     return {
       ...quote,
       ...(entities !== undefined ? { entities } : {}),
     };
   };
 
-  const resolveMessageMetadata = async <T extends TelegramMessage | TelegramMessageEdit>(msg: T): Promise<T> => {
+  const resolveMessageMetadata = async <T extends TelegramMessage | TelegramMessageEdit>(
+    msg: T,
+    signal?: AbortSignal,
+  ): Promise<T> => {
+    signal?.throwIfAborted();
     const replyQuote = 'replyQuote' in msg ? msg.replyQuote : undefined;
     const externalReply = 'externalReply' in msg ? msg.externalReply : undefined;
 
@@ -132,11 +231,12 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
     ]);
 
     const [attachments, entities, resolvedReplyQuote, resolvedExternalQuote] = await Promise.all([
-      resolveAttachments(msg.attachments),
-      resolveCustomEmojiEntities(msg.entities),
-      resolveQuote(replyQuote),
-      resolveQuote(externalReply?.quote),
+      resolveAttachments(msg.attachments, signal),
+      resolveCustomEmojiEntities(msg.entities, signal),
+      resolveQuote(replyQuote, signal),
+      resolveQuote(externalReply?.quote, signal),
     ]);
+    signal?.throwIfAborted();
 
     const resolvedExternalReply = externalReply
       ? {

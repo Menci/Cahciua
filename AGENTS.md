@@ -34,8 +34,8 @@ Enforceable repository rules and workspace index for contributors and agents.
 | Doc | `docs/content-aware-frame-selection.md` | Deferred MSE-based key-frame selection notes for animation and video descriptions. |
 | Doc | `docs/next-phase-backlog.md` | Deferred follow-up work for content-aware frame selection, `ContextPass` extensions, multi-agent sessions, and additional providers/platforms. |
 | Package | `packages/acp` | `@cahciua/acp` (`llm`): ACP stdio JSON-RPC client pool (AGY) and loopback HTTP MCP server. |
-| Package | `packages/contracts` | `@cahciua/contracts` (leaf): Zero-dependency platform-neutral domain contracts (`ChatEvent`, `ChatPlatform`, `PlatformStore`, `ContextPass`, `AgentSession`, `MediaDescriber`). |
-| Package | `packages/core` | `@cahciua/core` (all packages): Config, `frozenCheckpoints` context builder, `ChatSession`/Probe/compaction loop, builtin LLM & ACP `AgentSession`s, Valibot-typed tools, in-memory background command manager, and `app.ts` entrypoint. |
+| Package | `packages/contracts` | `@cahciua/contracts` (leaf): Zero-dependency platform-neutral domain contracts (`ChatEvent`, `ChatPlatform`, `PlatformStore`, `ContextPass`, `AgentSession`, `MediaDescriber`, `InboundEnrichmentPipeline`). |
+| Package | `packages/core` | `@cahciua/core` (all packages): Config, inbound enrichment pipeline, link previewer, `frozenCheckpoints` context builder, `ChatSession`/Probe/compaction loop, builtin LLM & ACP `AgentSession`s, Valibot-typed tools, in-memory background command manager, and `app.ts` entrypoint. |
 | Package | `packages/db` | `@cahciua/db` (`contracts`): 8-table Drizzle/SQLite schema, baseline migration, synchronous persistence queries, and lossless v2 -> v3 migration. |
 | Package | `packages/llm` | `@cahciua/llm` (leaf): Native non-streaming LLM protocol drivers (Anthropic Messages, OpenAI Responses, OpenAI Chat Completions) with `AbortSignal` support and request dumps. |
 | Package | `packages/media` | `@cahciua/media` (`contracts`, `llm`): Cross-chat `MediaDescriber`, content-addressed cache deduplication, thumbnails, and animation/TGS/video frame extraction. |
