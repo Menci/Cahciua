@@ -185,3 +185,10 @@ export const toolOutputs = sqliteTable('tool_outputs', {
 }, table => [
   index('tool_outputs_chat_id_idx').on(table.chatId, table.id),
 ]);
+
+export const chatSettings = sqliteTable('chat_settings', {
+  chatId: text('chat_id').primaryKey(),
+  offline: integer('offline', { mode: 'boolean' }).notNull().default(false),
+  lastProcessedEventId: integer('last_processed_event_id').notNull().default(0),
+  updatedAt: integer('updated_at').notNull(),
+});

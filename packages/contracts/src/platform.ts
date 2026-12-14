@@ -54,12 +54,13 @@ export type BanSpammerResult =
 
 export interface ChatPlatformHandlers {
   onEvent: (chatId: string, eventId: number, event: ChatEvent) => void;
-  onTyping: (chatId: string) => void;
+  onTyping: (chatId: string, userId: string, isBot?: boolean) => void;
 }
 
 export interface ChatPlatform {
   readonly channelName: string;
   readonly botUserId: string;
+  readonly botUsername?: string;
   start: (handlers: ChatPlatformHandlers) => Promise<void>;
   stop: () => Promise<void>;
   sendMessage: (

@@ -31,6 +31,7 @@ import { loadLatestProcessedEventId, loadProbeCheckpoints, persistProbeLog } fro
 import { messages, users } from './schema';
 import {
   createAgentSessionStore,
+  createChatSettingsStore,
   createCompactionStore,
   createEventStore,
   createProbeStore,
@@ -1342,6 +1343,47 @@ describe('@cahciua/db v3 schema & persistence', () => {
         activationAction: 'any',
         activeImageCount: 0,
       });
+
+      const settingsStore = createChatSettingsStore(db, '-1001');
+      expect(settingsStore.isOffline()).toBe(false);
+      expect(settingsStore.loadLastProcessedEventId()).toBe(0);
+      settingsStore.setOffline(true);
+      expect(settingsStore.isOffline()).toBe(true);
+      settingsStore.advanceLastProcessedEventId(42);
+      expect(settingsStore.loadLastProcessedEventId()).toBe(42);
+      expect(settingsStore.isOffline()).toBe(true);
+      settingsStore.advanceLastProcessedEventId(10);
+      expect(settingsStore.loadLastProcessedEventId()).toBe(42);
+      settingsStore.setOffline(false);
+      expect(settingsStore.isOffline()).toBe(false);
+      expect(settingsStore.loadLastProcessedEventId()).toBe(42);
+
+      const msgEv = persistEvent(db, {
+        chatId: '-1001',
+        receivedAtMs: 2000,
+        timestampSec: 2,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: '77',
+          content: [{ type: 'text', text: 'hello' }],
+          plainText: 'hello',
+          attachments: [],
+        },
+      });
+      const reactEv = persistEvent(db, {
+        chatId: '-1001',
+        receivedAtMs: 2100,
+        timestampSec: 2,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'reaction',
+          messageId: '77',
+          added: [{ reaction: { kind: 'emoji', emoji: '👍' }, count: 1 }],
+          removed: [],
+        },
+      });
+      expect(loadEventsByMessageIds(db, '-1001', ['77']).map(e => e.id)).toEqual([msgEv.id, reactEv.id]);
     } finally {
       db.$client.close();
     }

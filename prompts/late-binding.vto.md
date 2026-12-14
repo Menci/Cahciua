@@ -32,7 +32,7 @@ const subagentItems = activeSubagents.map((s) => {
 });
 }}
 {{ if mode === 'primary' }}
-[{{ timeNow }}] {{ mustSendMessage ? 'reply_required' : 'reply_optional' }}
+[{{ timeNow }}] {{ replySuggested ? 'reply_suggested' : 'reply_optional' }}
 {{ if probeReason }}
 Hint: {{ probeReason }}
 {{ /if }}

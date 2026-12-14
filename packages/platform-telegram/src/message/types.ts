@@ -1,4 +1,4 @@
-import type { RichTextNode } from '@cahciua/contracts';
+import type { ChatReactionKey, RichTextNode } from '@cahciua/contracts';
 
 // --- Platform types (shared by telegram layer and db schema for JSON columns) ---
 
@@ -147,6 +147,17 @@ export type TelegramWebPage =
   | { kind: 'pending'; id: string; url?: string }
   | { kind: 'empty'; id: string; url?: string };
 
+export type TelegramReactionChange =
+  | { reaction: ChatReactionKey; actor: TelegramUser; count?: undefined }
+  | { reaction: ChatReactionKey; actor?: undefined; count: number };
+
+export interface TelegramReactionUpdate {
+  chatId: string;
+  messageId: number;
+  added: TelegramReactionChange[];
+  removed: TelegramReactionChange[];
+}
+
 export interface TelegramMessage {
   messageId: number;
   chatId: string;
@@ -169,6 +180,7 @@ export interface TelegramMessage {
   mediaGroupId?: string;
   viaBotId?: string;
   attachments?: Attachment[];
+  initialReactions?: TelegramReactionChange[];
   webPage?: TelegramWebPage;
   /**
    * A contact card shared as message media. Messengers deliver it as structured

@@ -10,6 +10,8 @@ import type {
   ChatMessageEnrichPayload,
   ChatMessagePayload,
   ChatPinnedMessage,
+  ChatReactionChange,
+  ChatReactionPayload,
   ChatServiceAction,
   ChatServicePayload,
   ChatUser,
@@ -21,8 +23,18 @@ import type {
   IngressTelegramMessage,
   IngressTelegramMessageDelete,
   IngressTelegramMessageEdit,
+  IngressTelegramReactionUpdate,
 } from './ingress-meta';
-import type { Attachment, ExternalReplyInfo, ForwardInfo, MessageEntity, SharedContact, TelegramMessage, TelegramUser } from './message';
+import type {
+  Attachment,
+  ExternalReplyInfo,
+  ForwardInfo,
+  MessageEntity,
+  SharedContact,
+  TelegramMessage,
+  TelegramReactionChange,
+  TelegramUser,
+} from './message';
 
 export const adaptUser = (user: TelegramUser): ChatUser => {
   const name = [user.firstName, user.lastName].filter(Boolean).join(' ');
@@ -221,6 +233,16 @@ const adaptExternalReply = (reply?: ExternalReplyInfo): ChatExternalReply | unde
   };
 };
 
+const adaptReactionChanges = (changes: readonly TelegramReactionChange[]): ChatReactionChange[] =>
+  changes.map(change => {
+    const reaction = change.reaction.kind === 'custom_emoji'
+      ? { kind: 'custom_emoji' as const, customEmoji: { ...change.reaction.customEmoji } }
+      : { kind: 'emoji' as const, emoji: change.reaction.emoji };
+    return change.actor
+      ? { reaction, actor: adaptUser(change.actor) }
+      : { reaction, count: change.count };
+  });
+
 export const adaptMessage = (
   msg: IngressTelegramMessage,
   linkPreviews?: ChatLinkPreview[],
@@ -247,6 +269,8 @@ export const adaptMessage = (
       ...(replyQuote.length > 0 ? { replyQuote } : {}),
       ...(externalReply ? { externalReply } : {}),
       ...(forwardInfo ? { forwardInfo } : {}),
+      ...(msg.mediaGroupId ? { mediaGroupId: msg.mediaGroupId } : {}),
+      ...(msg.initialReactions ? { initialReactions: adaptReactionChanges(msg.initialReactions) } : {}),
     },
   };
 };
@@ -281,6 +305,21 @@ export const adaptDelete = (del: IngressTelegramMessageDelete): ChatEvent<ChatDe
   payload: {
     type: 'delete',
     messageIds: del.messageIds.map(String),
+  },
+});
+
+export const adaptReaction = (
+  update: IngressTelegramReactionUpdate,
+): ChatEvent<ChatReactionPayload> => ({
+  chatId: update.chatId,
+  receivedAtMs: update.receivedAtMs,
+  timestampSec: Math.floor(update.receivedAtMs / 1000),
+  utcOffsetMin: update.utcOffsetMin,
+  payload: {
+    type: 'reaction',
+    messageId: String(update.messageId),
+    added: adaptReactionChanges(update.added),
+    removed: adaptReactionChanges(update.removed),
   },
 });
 

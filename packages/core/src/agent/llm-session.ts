@@ -309,9 +309,7 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
             const hasActiveOrFollowUpSiblings = remainingToFinish > 0
               || toolResults.some(item => item.requiresFollowUp)
               || completedResults.some((res, i) => i !== idx && res?.requiresFollowUp === true);
-            const reportedResult = tc.name === 'send_message'
-              && !rawToolResult.requiresFollowUp
-              && hasActiveOrFollowUpSiblings
+            const reportedResult = !rawToolResult.requiresFollowUp && hasActiveOrFollowUpSiblings
               ? { ...rawToolResult, requiresFollowUp: true }
               : rawToolResult;
             reportToolCallOutcome(request.hooks, {

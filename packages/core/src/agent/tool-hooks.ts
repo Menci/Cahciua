@@ -17,10 +17,8 @@ export const reportToolCallOutcome = (
     result: ExecutedToolResult;
   },
 ): void => {
-  if (params.name === 'send_message') {
-    hooks.onSendMessageCompleted?.(params.result.requiresFollowUp);
-    return;
-  }
+  hooks.onToolCompleted?.(params.result.requiresFollowUp);
+  if (params.name === 'send_message') return;
   if (!hooks.onToolCall) return;
   hooks.onToolCall({
     requestedAtMs: params.requestedAtMs,

@@ -11,6 +11,7 @@ import type {
 } from '@cahciua/contracts';
 import type {
   AgentSessionStore,
+  ChatSettingsStore,
   CompactionStore,
   EventStore,
   ProbeStore,
@@ -18,18 +19,21 @@ import type {
 import { isContextOverflowError } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
+import { isAuthorizedOperator, parseOperatorCommand } from './commands';
+import type { OperatorCommand } from './commands';
 import {
-  classifyTrigger,
+  classifyEventWakeup,
   computeDebounceDelayMs,
+  extractProbeSenderId,
   findLatestExternalEventId,
   findPendingTrigger,
 } from './phase';
-import type { ChatPhase } from './phase';
+import type { ChatPhase, EventWakeupPolicy } from './phase';
 import { runProbe } from './probe';
 import { maybeCompactChat } from '../agent';
 import type { ActiveTaskInfo } from '../background-task';
 import type { ResolvedChatConfig } from '../config/config';
-import { buildContextWithImageBudget, formatTimestamp } from '../context';
+import { buildContextWithImageBudget, formatTimestamp, isExternalActor } from '../context';
 import type { ContextBuildParams, DescriptionLookup } from '../context';
 import { renderPrimaryLateBindingPrompt, renderPrimarySystemPrompt } from '../prompt';
 import type { CahciuaTool } from '../tools';
@@ -45,6 +49,9 @@ export interface ChatSessionDeps {
   sessionStore: AgentSessionStore;
   probeStore: ProbeStore;
   compactionStore: CompactionStore;
+  chatSettingsStore: ChatSettingsStore;
+  getBotUsername: () => string | undefined;
+  sendOperatorReply: (text: string, replyToMessageId: string) => Promise<void>;
   getActiveBackgroundTasks: () => ActiveTaskInfo[];
   getActiveSubagents?: () => ActiveSubagentInfo[];
   sendTypingAction: () => Promise<void>;
@@ -60,7 +67,7 @@ export interface ChatSession {
   readonly chatId: string;
   start: () => void;
   onEvent: (eventId: number, event: ChatEvent) => void;
-  onTyping: () => void;
+  onTyping: (userId: string, isBot?: boolean) => void;
   dispose: () => Promise<void>;
 }
 
@@ -103,6 +110,9 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
     sessionStore,
     probeStore,
     compactionStore,
+    chatSettingsStore,
+    getBotUsername,
+    sendOperatorReply,
     getActiveBackgroundTasks,
     getActiveSubagents,
     sendTypingAction,
@@ -115,6 +125,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
   } = deps;
   const log = logger.withContext(`chat:${chatId}`);
   const blockedUserIds = new Set(chatConfig.blockedUserIds);
+  const wakeupPolicy: EventWakeupPolicy = { botUserId, blockedUserIds };
   const primaryMaxImagesAllowed = chatConfig.primary.kind === 'acp'
     ? chatConfig.primary.acp.maxImagesAllowed
     : chatConfig.primary.model.maxImagesAllowed;
@@ -123,14 +134,30 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
   let phase: ChatPhase = { kind: 'idle' };
   let started = false;
   let pendingRestartRecovery = false;
+  let pendingManualCompactions = 0;
+  let offline = chatSettingsStore.isOffline();
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let inFlightTurn: Promise<void> | null = null;
   let lastProcessedEventId = Math.max(
     probeStore.loadLatestProcessedEventId(),
     sessionStore.loadActive()?.lastFedEventId ?? 0,
+    chatSettingsStore.loadLastProcessedEventId(),
   );
 
   const isDisposed = (): boolean => phase.kind === 'disposed';
+
+  const setOffline = (next: boolean): void => {
+    offline = next;
+    chatSettingsStore.setOffline(next);
+  };
+
+  const sendReplySafe = async (text: string, replyToMessageId: string): Promise<void> => {
+    try {
+      await sendOperatorReply(text, replyToMessageId);
+    } catch (error) {
+      log.withError(error).warn('Failed to send operator command reply');
+    }
+  };
 
   const clearDebounceTimer = (): void => {
     if (!debounceTimer) return;
@@ -212,11 +239,15 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
   };
 
   const reconcileFromStore = (): void => {
-    if (isDisposed()) return;
+    if (isDisposed() || pendingManualCompactions > 0) return;
+    if (offline) {
+      setPhase({ kind: 'idle' });
+      return;
+    }
 
     const { cursorMs } = currentWindow();
     const events = loadWindowEvents(cursorMs);
-    const pending = findPendingTrigger(events, lastProcessedEventId, botUserId, blockedUserIds);
+    const pending = findPendingTrigger(events, lastProcessedEventId, wakeupPolicy);
     const interrupted = sessionStore.loadActive()?.interrupted ?? false;
 
     if (!pending && !interrupted) {
@@ -296,7 +327,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
       const envelopeText = await renderPrimaryLateBindingPrompt({
         timeNow: turn.timeNow,
         nowMs: turn.nowMs,
-        mustSendMessage: turn.activationAction === 'send_message',
+        replySuggested: turn.activationAction === 'send_message',
         ...(turn.interruptReason ? { interruptReason: turn.interruptReason } : {}),
         activeBackgroundTasks: turn.backgroundTasks,
         activeSubagents: turn.activeSubagents,
@@ -330,7 +361,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
           } else {
             prefetchedDelta = {
               afterEventId,
-              latestExternalEventId: findLatestExternalEventId(initialEvents, botUserId, blockedUserIds),
+              latestExternalEventId: findLatestExternalEventId(initialEvents, wakeupPolicy),
               delta,
             };
           }
@@ -368,7 +399,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         const delta = await computeDelta(latestEvents, afterEventId, turn.renderParams, remainingImages);
         fedExternalEventId = Math.max(
           fedExternalEventId,
-          findLatestExternalEventId(latestEvents, botUserId, blockedUserIds),
+          findLatestExternalEventId(latestEvents, wakeupPolicy),
         );
         return delta;
       };
@@ -387,7 +418,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         });
         fedExternalEventId = Math.max(
           fedExternalEventId,
-          findLatestExternalEventId(latestEvents, botUserId, blockedUserIds),
+          findLatestExternalEventId(latestEvents, wakeupPolicy),
         );
         return {
           ...(turn.summary !== undefined ? { summary: turn.summary } : {}),
@@ -412,7 +443,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         getSeedContext,
         hooks: {
           onToolStart: () => { typing.start(); },
-          onSendMessageCompleted: stillWorking => {
+          onToolCompleted: stillWorking => {
             if (!stillWorking) typing.stop();
           },
           checkInterrupt: () => {
@@ -423,7 +454,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
             const inWindow = turn.cursorMs > 0
               ? recentEvents.filter(e => e.event.receivedAtMs >= turn.cursorMs)
               : recentEvents;
-            return findPendingTrigger(inWindow, barrier, botUserId, blockedUserIds) !== undefined;
+            return findPendingTrigger(inWindow, barrier, wakeupPolicy) !== undefined;
           },
           onToolCall: record => {
             const utcOffsetMin = -new Date(record.requestedAtMs).getTimezoneOffset();
@@ -463,7 +494,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         const { cursorMs, summary } = currentWindow();
         const events = loadWindowEvents(cursorMs);
         eventsLoaded = true;
-        startedAtExternalEventId = findLatestExternalEventId(events, botUserId, blockedUserIds);
+        startedAtExternalEventId = findLatestExternalEventId(events, wakeupPolicy);
         const activeSession = sessionStore.loadActive();
         const interrupted = activeSession?.interrupted ?? false;
         const interruptReason = interrupted
@@ -478,7 +509,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
           return;
         }
 
-        const pendingTrigger = findPendingTrigger(events, lastProcessedEventId, botUserId, blockedUserIds);
+        const pendingTrigger = findPendingTrigger(events, lastProcessedEventId, wakeupPolicy);
         const hasPendingDirectPrimary = pendingTrigger?.kind === 'direct_primary';
 
         const renderParams = buildContextParams(cursorMs);
@@ -525,6 +556,10 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
           if (isDisposed()) return;
           lastProcessedEventId = Math.max(lastProcessedEventId, outcome.lastFedEventId);
           probeInputTokens = outcome.inputTokens;
+          if (offline) {
+            setPhase({ kind: 'idle' });
+            return;
+          }
           if (!outcome.activated) {
             await runCompactionPhase(probeInputTokens);
             reconcileFromStore();
@@ -583,14 +618,17 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
       } catch (error) {
         if (!isDisposed()) {
           log.withError(error).error('Primary turn failed');
-          if (eventsLoaded) {
+          if (offline) {
+            setPhase({ kind: 'idle' });
+            return;
+          }
+          if (eventsLoaded && pendingManualCompactions === 0) {
             const { cursorMs } = currentWindow();
             const latestEvents = loadWindowEvents(cursorMs);
             const pendingAfterFailure = findPendingTrigger(
               latestEvents,
               Math.max(lastProcessedEventId, startedAtExternalEventId),
-              botUserId,
-              blockedUserIds,
+              wakeupPolicy,
             );
             if (pendingAfterFailure) {
               if (pendingAfterFailure.kind === 'direct_primary') {
@@ -613,6 +651,81 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
     return task;
   };
 
+  const detectOperatorCommand = (
+    event: ChatEvent,
+  ): { command: OperatorCommand; messageId: string } | null => {
+    const p = event.payload;
+    if (p.type !== 'message' || p.isSelfSent) return null;
+    if (!isAuthorizedOperator(p.sender)) return null;
+    if (!isExternalActor(p.sender.id, botUserId, blockedUserIds)) return null;
+    const command = parseOperatorCommand(p.plainText, getBotUsername());
+    return command ? { command, messageId: p.messageId } : null;
+  };
+
+  const runManualCompaction = (commandEventId: number, replyToMessageId: string): void => {
+    pendingManualCompactions++;
+    if (phase.kind === 'debouncing') setPhase({ kind: 'idle' });
+    const prev = inFlightTurn;
+    const task = (async () => {
+      try {
+        if (prev) await prev;
+        if (isDisposed()) return;
+        const { cursorMs } = currentWindow();
+        const priorEvents = loadWindowEvents(cursorMs).filter(e => e.id < commandEventId);
+        if (priorEvents.length === 0) {
+          if (phase.kind !== 'idle') setPhase({ kind: 'idle' });
+          await sendReplySafe('Nothing to compact.', replyToMessageId);
+          return;
+        }
+        setPhase({ kind: 'compacting' });
+        try {
+          const compacted = await runMaybeCompact(true);
+          if (isDisposed()) return;
+          await sendReplySafe(compacted ? 'Compaction complete.' : 'Nothing to compact.', replyToMessageId);
+        } catch (error) {
+          if (!isDisposed()) {
+            log.withError(error).error('Manual compaction failed');
+            const detail = error instanceof Error ? error.message : String(error);
+            await sendReplySafe(`Compaction failed: ${detail}`, replyToMessageId);
+          }
+        }
+      } finally {
+        pendingManualCompactions--;
+        reconcileFromStore();
+      }
+    })();
+
+    inFlightTurn = task;
+    void task.finally(() => {
+      if (inFlightTurn === task) inFlightTurn = null;
+    });
+  };
+
+  const handleOperatorCommand = (
+    eventId: number,
+    command: OperatorCommand,
+    messageId: string,
+  ): void => {
+    lastProcessedEventId = Math.max(lastProcessedEventId, eventId);
+    chatSettingsStore.advanceLastProcessedEventId(lastProcessedEventId);
+    if (command === 'offline') {
+      setOffline(true);
+      if (phase.kind === 'debouncing' || phase.kind === 'failed')
+        setPhase({ kind: 'idle' });
+      log.withFields({ messageId }).log('Operator set chat offline');
+      void sendReplySafe('Offline mode enabled. I will stay silent until /online.', messageId);
+      return;
+    }
+    if (command === 'online') {
+      setOffline(false);
+      log.withFields({ messageId }).log('Operator set chat online');
+      void sendReplySafe('Back online.', messageId);
+      return;
+    }
+    log.withFields({ messageId }).log('Operator triggered manual compaction');
+    runManualCompaction(eventId, messageId);
+  };
+
   const start = (): void => {
     if (started || phase.kind === 'disposed') return;
     started = true;
@@ -623,38 +736,49 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
   const onEvent = (eventId: number, event: ChatEvent): void => {
     if (!started || phase.kind === 'disposed') return;
 
+    const operatorCommand = detectOperatorCommand(event);
+    if (operatorCommand) {
+      handleOperatorCommand(eventId, operatorCommand.command, operatorCommand.messageId);
+      return;
+    }
+
+    if (offline) return;
+
+    const tier = classifyEventWakeup(event, wakeupPolicy);
+    if (tier === 'passive') return;
+
     if (phase.kind === 'running_primary') {
       agentSession.notifyNewEvents?.();
       return;
     }
 
-    if (phase.kind === 'probing' || phase.kind === 'compacting')
+    if (phase.kind === 'probing' || phase.kind === 'compacting' || pendingManualCompactions > 0)
       return;
-
-    const trigger = classifyTrigger(event, botUserId, blockedUserIds);
-    if (trigger.kind === 'none') return;
 
     const barrier = phase.kind === 'failed' ? phase.failedAtExternalEventId : lastProcessedEventId;
     if (eventId <= barrier) return;
 
-    if (trigger.kind === 'direct_primary') {
+    if (tier === 'direct_primary') {
       void fireTurn();
       return;
     }
 
+    const senderId = extractProbeSenderId(event);
     if (phase.kind === 'failed' || phase.kind === 'idle') {
-      enterDebounce(trigger.senderId, event.receivedAtMs);
+      enterDebounce(senderId, event.receivedAtMs);
       return;
     }
 
-    if (trigger.senderId === phase.triggerSenderId) {
+    if (senderId === phase.triggerSenderId) {
       const nextLatestMs = Math.max(phase.triggerLatestMs, event.receivedAtMs);
       scheduleDebounce({ ...phase, triggerLatestMs: nextLatestMs }, Date.now());
     }
   };
 
-  const onTyping = (): void => {
+  const onTyping = (userId: string, isBot?: boolean): void => {
     if (!started || phase.kind !== 'debouncing') return;
+    if (userId === botUserId || blockedUserIds.has(userId) || isBot === true) return;
+    if (phase.triggerSenderId !== undefined && userId !== phase.triggerSenderId) return;
     const nowMs = Date.now();
     scheduleDebounce({ ...phase, lastTypingMs: nowMs }, nowMs);
   };

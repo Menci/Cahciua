@@ -123,6 +123,7 @@ describe('createLlmAgentSession', () => {
       });
 
       const toolEvents: ToolCallEventRecord[] = [];
+      const toolCompletedFlags: boolean[] = [];
       const processedEventIds: number[] = [];
       const req = (deltaText: string, id: number, ms: number): AgentTurnRequest<CahciuaTool> => ({
         systemPrompt: 'sys',
@@ -138,7 +139,7 @@ describe('createLlmAgentSession', () => {
         }),
         hooks: {
           onToolStart: () => {},
-          onSendMessageCompleted: () => {},
+          onToolCompleted: stillWorking => { toolCompletedFlags.push(stillWorking); },
           checkInterrupt: () => false,
           onToolCall: rec => { toolEvents.push(rec); },
           onProcessedEventId: eventId => { processedEventIds.push(eventId); },
@@ -204,6 +205,7 @@ describe('createLlmAgentSession', () => {
       expect(toolEvents).toHaveLength(2);
       expect(toolEvents[0]).toMatchObject({ name: 'bash', result: 'hello.txt' });
       expect(toolEvents[1]).toMatchObject({ name: 'read_image', result: 'caption\n[image]' });
+      expect(toolCompletedFlags).toEqual([true, false, false]);
       expect(session.getLastFedEventId()).toBe(2);
 
       expect(anthropicCall.mock.calls[1]![0].entries[1]).toEqual(turn1Assistant);
@@ -268,7 +270,7 @@ describe('createLlmAgentSession', () => {
         },
         hooks: {
           onToolStart: () => {},
-          onSendMessageCompleted: () => {},
+          onToolCompleted: () => {},
           checkInterrupt: () => false,
           onToolCall: () => {},
           onProcessedEventId: () => {},
@@ -348,7 +350,7 @@ describe('createLlmAgentSession', () => {
         }),
         hooks: {
           onToolStart: () => {},
-          onSendMessageCompleted: () => {},
+          onToolCompleted: () => {},
           checkInterrupt: () => false,
           onToolCall: () => {},
           onProcessedEventId: eventId => { processedIds.push(eventId); },
@@ -433,7 +435,7 @@ describe('createLlmAgentSession', () => {
       const imgPiece = (name: string) => ({ type: 'image' as const, data: Buffer.from(name), mimeType: 'image/webp' });
       const hooks = {
         onToolStart: () => {},
-        onSendMessageCompleted: () => {},
+        onToolCompleted: () => {},
         checkInterrupt: () => false,
         onToolCall: () => {},
         onProcessedEventId: () => {},
@@ -644,7 +646,7 @@ describe('createLlmAgentSession', () => {
         }),
         hooks: {
           onToolStart: () => {},
-          onSendMessageCompleted: () => {},
+          onToolCompleted: () => {},
           checkInterrupt: () => false,
           onToolCall: () => {},
           onProcessedEventId: () => {},
@@ -906,7 +908,7 @@ describe('createLlmAgentSession', () => {
       const withFileGate = new Promise<void>(r => { releaseWithFile = r; });
 
       const timeline: string[] = [];
-      const sendCompletedFlags: boolean[] = [];
+      const toolCompletedFlags: boolean[] = [];
 
       const webSearchTool = createTool({
         name: 'web_search',
@@ -1019,7 +1021,7 @@ describe('createLlmAgentSession', () => {
         }),
         hooks: {
           onProcessedEventId: () => {},
-          onSendMessageCompleted: stillWorking => { sendCompletedFlags.push(stillWorking); },
+          onToolCompleted: stillWorking => { toolCompletedFlags.push(stillWorking); },
         },
       });
 
@@ -1041,7 +1043,7 @@ describe('createLlmAgentSession', () => {
       expect(timeline.indexOf('send:end:first')).toBeLessThan(timeline.indexOf('bash:end:gen-plot'));
       expect(timeline.indexOf('bash:end:gen-plot')).toBeLessThan(timeline.indexOf('send:start:with-file'));
       expect(timeline.indexOf('send:end:with-file')).toBeLessThan(timeline.indexOf('send:start:after-file'));
-      expect(sendCompletedFlags).toEqual([true, true, true]);
+      expect(toolCompletedFlags).toEqual([true, true, true, true, true]);
       expect(anthropicCall.mock.calls[0]![0].promptCacheKey).toBe('cahciua:-1011:primary');
 
       const entries = store.loadEntries(store.loadActive()!.id);
@@ -1164,7 +1166,7 @@ describe('createAcpAgentSession', () => {
         }),
         hooks: {
           onToolStart: () => {},
-          onSendMessageCompleted: () => {},
+          onToolCompleted: () => {},
           onToolCall: rec => { toolCalls.push(rec); },
           onProcessedEventId: id => { processedIds.push(id); },
         },
@@ -1218,7 +1220,7 @@ describe('createAcpAgentSession', () => {
         envelopeText: 'ENV',
         cursorMs: 0,
         getSeedContext: async () => ({ segments: [], lastFedEventId: 0, cursorMs: 0 }),
-        hooks: { onToolStart: () => {}, onSendMessageCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} },
+        hooks: { onToolStart: () => {}, onToolCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} },
       })).rejects.toThrow('transient network failure');
       expect(created).toEqual(['acp-1']);
       await sessionErr.dispose();
@@ -1242,7 +1244,7 @@ describe('createAcpAgentSession', () => {
           lastFedEventId: 4,
           cursorMs: 0,
         }),
-        hooks: { onToolStart: () => {}, onSendMessageCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} },
+        hooks: { onToolStart: () => {}, onToolCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} },
       });
       expect(throwExpired).toBe(false);
       expect(created).toEqual(['acp-1', 'acp-2']);
@@ -1274,7 +1276,7 @@ describe('createAcpAgentSession', () => {
         getSeedContext: async () => ({ segments: [], lastFedEventId: 0, cursorMs: 0 }),
         hooks: {
           onToolStart: () => {},
-          onSendMessageCompleted: () => {},
+          onToolCompleted: () => {},
           onToolCall: () => {},
           onProcessedEventId: id => { cancelProcessedIds.push(id); },
         },
@@ -1360,7 +1362,7 @@ describe('createAcpAgentSession', () => {
           lastFedEventId: 1,
           cursorMs: 0,
         }),
-        hooks: { onToolStart: () => {}, onSendMessageCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} },
+        hooks: { onToolStart: () => {}, onToolCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} },
       });
 
       expect(capturedPrompts[0]!.some(b => b.type === 'image')).toBe(false);
@@ -1495,7 +1497,7 @@ describe('createAcpAgentSession', () => {
           lastFedEventId: 1,
           cursorMs: 0,
         }),
-        hooks: { onToolStart: () => {}, onSendMessageCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} },
+        hooks: { onToolStart: () => {}, onToolCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} },
       });
 
       await readyForSteerP;
@@ -1665,7 +1667,7 @@ describe('createAcpAgentSession', () => {
         logger,
       });
 
-      const hooks = { onToolStart: () => {}, onSendMessageCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} };
+      const hooks = { onToolStart: () => {}, onToolCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} };
       await session.runTurn({
         systemPrompt: 'sys',
         tools: [deferredReadImage],
@@ -1759,7 +1761,7 @@ describe('createAcpAgentSession', () => {
         logger,
       });
 
-      const hooks = { onToolStart: () => {}, onSendMessageCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} };
+      const hooks = { onToolStart: () => {}, onToolCompleted: () => {}, onToolCall: () => {}, onProcessedEventId: () => {} };
       await session.runTurn({
         systemPrompt: 'sys-v1',
         tools: [],

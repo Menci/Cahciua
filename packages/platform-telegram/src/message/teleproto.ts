@@ -1,4 +1,5 @@
-import type { RichTextNode } from '@cahciua/contracts';
+import { reactionKeyId } from '@cahciua/contracts';
+import type { ChatReactionKey, RichTextNode } from '@cahciua/contracts';
 import { Api } from 'teleproto';
 
 import { parseRichMessage } from './rich-message';
@@ -13,6 +14,7 @@ import type {
   TelegramMessage,
   TelegramMessageDelete,
   TelegramMessageEdit,
+  TelegramReactionChange,
   TelegramUser,
   TelegramWebPage,
 } from './types';
@@ -89,6 +91,55 @@ export const resolveSender = (
 const resolvePeerUser = (peer: Api.TypePeer | undefined): TelegramUser | undefined => {
   if (peer instanceof Api.PeerUser) return { id: String(peer.userId), firstName: '', isBot: false };
   return undefined;
+};
+
+const resolvePeerSender = (
+  peer: Api.TypePeer,
+  entities?: TeleprotoEntityMap,
+  fallbackEntities?: TeleprotoEntityMap,
+): TelegramUser => {
+  const key = peerIdString(peer)!;
+  const entity = entities?.get(key) ?? fallbackEntities?.get(key);
+  return entityToTelegramSender(entity, key) ?? { id: key, firstName: '', isBot: false };
+};
+
+const convertReactionKey = (reaction: Api.TypeReaction): ChatReactionKey | undefined => {
+  if (reaction instanceof Api.ReactionEmoji && reaction.emoticon !== '')
+    return { kind: 'emoji', emoji: reaction.emoticon };
+  if (reaction instanceof Api.ReactionCustomEmoji)
+    return { kind: 'custom_emoji', customEmoji: { id: String(reaction.documentId) } };
+  return undefined;
+};
+
+export const extractTelegramReactions = (
+  reactions: Api.TypeMessageReactions | undefined,
+  entities?: TeleprotoEntityMap,
+  fallbackEntities?: TeleprotoEntityMap,
+): TelegramReactionChange[] => {
+  if (!reactions) return [];
+
+  const entries: TelegramReactionChange[] = [];
+  const recentCounts = new Map<string, number>();
+
+  for (const peerReaction of reactions.recentReactions ?? []) {
+    const key = convertReactionKey(peerReaction.reaction);
+    if (!key) continue;
+    const actor = resolvePeerSender(peerReaction.peerId, entities, fallbackEntities);
+    const id = reactionKeyId(key);
+    recentCounts.set(id, (recentCounts.get(id) ?? 0) + 1);
+    entries.push({ reaction: key, actor });
+  }
+
+  for (const result of reactions.results) {
+    const key = convertReactionKey(result.reaction);
+    if (!key) continue;
+    const id = reactionKeyId(key);
+    const remaining = result.count - (recentCounts.get(id) ?? 0);
+    if (remaining > 0)
+      entries.push({ reaction: key, count: remaining });
+  }
+
+  return entries;
 };
 
 const ENTITY_TYPES = new Map<string, TelegramEntityType>([
@@ -478,6 +529,7 @@ export const fromTeleprotoMessage = (
   const content = convertContent(message);
   const reply = convertReply(message.replyTo, chatId, entities);
   const webPage = extractMessageWebPage(message.media);
+  const initialReactions = extractTelegramReactions(message.reactions, entities);
   return {
     messageId: message.id,
     chatId,
@@ -489,6 +541,7 @@ export const fromTeleprotoMessage = (
     ...(content.richContent ? { richContent: content.richContent } : {}),
     ...(content.richContentTruncated ? { richContentTruncated: true } : {}),
     attachments: content.attachments,
+    ...(initialReactions.length > 0 ? { initialReactions } : {}),
     ...reply,
     forwardInfo: convertForwardInfo(message, entities),
     mediaGroupId: message.groupedId?.toString(),

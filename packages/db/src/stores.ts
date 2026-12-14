@@ -24,6 +24,12 @@ import type {
   CreateAgentSessionInput,
   UpdateAgentSessionPatch,
 } from './agent-sessions';
+import {
+  advanceChatLastProcessedEventId,
+  isChatOffline,
+  loadChatLastProcessedEventId,
+  setChatOffline,
+} from './chat-settings';
 import { inTransaction } from './client';
 import type { DB } from './client';
 import { insertCompaction, loadLatestCompaction, loadLatestWindowAdvanceCompaction } from './compactions';
@@ -183,4 +189,18 @@ export const createSubagentStore = (db: DB, chatId: string): SubagentStore => ({
   loadLatestDeliveredMessageId: subagentId => loadLatestDeliveredSubagentMessageId(db, chatId, subagentId),
   markMessagesDeliveredUpTo: (subagentId, upToMessageId) =>
     markSubagentMessagesDeliveredUpTo(db, chatId, subagentId, upToMessageId),
+});
+
+export interface ChatSettingsStore {
+  isOffline: () => boolean;
+  setOffline: (offline: boolean) => void;
+  loadLastProcessedEventId: () => number;
+  advanceLastProcessedEventId: (eventId: number) => void;
+}
+
+export const createChatSettingsStore = (db: DB, chatId: string): ChatSettingsStore => ({
+  isOffline: () => isChatOffline(db, chatId),
+  setOffline: offline => setChatOffline(db, chatId, offline),
+  loadLastProcessedEventId: () => loadChatLastProcessedEventId(db, chatId),
+  advanceLastProcessedEventId: eventId => advanceChatLastProcessedEventId(db, chatId, eventId),
 });

@@ -45,7 +45,7 @@ type AnimationPromptParams =
   }
   | {
     kind: 'custom_emoji';
-    fallbackEmoji: string;
+    fallbackEmoji?: string;
     stickerSetName?: string;
     isAnimated: boolean;
     frameCount?: number;

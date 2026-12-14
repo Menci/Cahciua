@@ -1,5 +1,11 @@
 import { mergeLinkPreviews, NonRetriableEnrichmentError } from '@cahciua/contracts';
-import type { ChatEvent, ChatLinkPreview, InboundEnrichmentPipeline, PlatformStore } from '@cahciua/contracts';
+import type {
+  ChatCustomEmoji,
+  ChatEvent,
+  ChatLinkPreview,
+  InboundEnrichmentPipeline,
+  PlatformStore,
+} from '@cahciua/contracts';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
@@ -8,7 +14,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BotAttachment, BotClient, BotSticker, MediaSendOptions, SentMessage, StickerSendOptions } from './bot';
 import { createTelegramGateway } from './gateway';
-import type { MessageEntity, TelegramMessage, TelegramMessageEdit, TelegramWebPage } from './message';
+import type {
+  MessageEntity,
+  TelegramMessage,
+  TelegramMessageEdit,
+  TelegramReactionUpdate,
+  TelegramWebPage,
+} from './message';
 import type {
   ChannelAdminEntry,
   DownloadChatProfilePhotoOptions,
@@ -17,6 +29,7 @@ import type {
   PinnedUpdateEvent,
   RichMessageContent,
   TelegramChatProfile,
+  TypingEvent,
   UserbotClient,
 } from './userbot';
 
@@ -144,15 +157,18 @@ const createFakeClients = (opts: {
   channelAdmins?: Map<string, ChannelAdminEntry[] | null>;
   downloadUserProfilePhoto?: (userId: string, options: DownloadUserProfilePhotoOptions) => Promise<Buffer | undefined>;
   downloadChatProfilePhoto?: (chatId: string, options: DownloadChatProfilePhotoOptions) => Promise<Buffer | undefined>;
-  onSend?: (chatId: string, text: string) => SentMessage;
+  onSend?: (chatId: string, text: string) => SentMessage | SentMessage[];
   onSendAttachment?: (chatId: string, attachment: BotAttachment, options?: MediaSendOptions) => SentMessage;
   onSendSticker?: (chatId: string, sticker: BotSticker, options?: StickerSendOptions) => Promise<SentMessage> | SentMessage;
   downloadMessageMedia?: (chatId: string, messageId: number) => Promise<Buffer | undefined>;
+  onSetTypingPolling?: (chatId: string, active: boolean) => void;
   userbotRaw?: Record<string, unknown>;
   onUserbotStop?: () => Promise<void> | void;
 }) => {
   let onUserbotMessage: ((m: TelegramMessage) => void) | undefined;
   let onUserbotEdit: ((e: TelegramMessageEdit) => void) | undefined;
+  let onUserbotTyping: ((t: TypingEvent) => void) | undefined;
+  let onUserbotReaction: ((r: TelegramReactionUpdate) => void) | undefined;
   let onUserbotWebPage: ((w: TelegramWebPage) => void) | undefined;
   let onUserbotParticipant: ((u: ParticipantUpdateEvent) => void) | undefined;
   let onUserbotPinned: ((u: PinnedUpdateEvent) => void) | undefined;
@@ -163,8 +179,10 @@ const createFakeClients = (opts: {
     stop: async () => {},
     botUserId: () => 'bot1',
     botInfo: () => ({ id: 1, firstName: 'Cahciua', username: 'cahciua_bot' }),
-    sendMessage: async (chatId: string, text: string): Promise<SentMessage> =>
-      opts.onSend?.(chatId, text) ?? { messageId: 900, date: 1_700_001_000, text },
+    sendMessage: async (chatId: string, text: string): Promise<SentMessage[]> => {
+      const res = opts.onSend?.(chatId, text) ?? { messageId: 900, date: 1_700_001_000, text };
+      return Array.isArray(res) ? res : [res];
+    },
     sendAttachment: async (chatId: string, attachment: BotAttachment, options?: MediaSendOptions): Promise<SentMessage> =>
       opts.onSendAttachment?.(chatId, attachment, options)
       ?? { messageId: 901, date: 1_700_001_001, text: options?.caption ?? '' },
@@ -182,7 +200,8 @@ const createFakeClients = (opts: {
     onMessage: (fn: (m: TelegramMessage) => void) => { onUserbotMessage = fn; },
     onMessageEdit: (fn: (e: TelegramMessageEdit) => void) => { onUserbotEdit = fn; },
     onMessageDelete: () => {},
-    onTyping: () => {},
+    onTyping: (fn: (t: TypingEvent) => void) => { onUserbotTyping = fn; },
+    onReactionUpdate: (fn: (r: TelegramReactionUpdate) => void) => { onUserbotReaction = fn; },
     onWebPageUpdate: (fn: (w: TelegramWebPage) => void) => { onUserbotWebPage = fn; },
     onParticipantUpdate: (fn: (u: ParticipantUpdateEvent) => void) => { onUserbotParticipant = fn; },
     onPinnedUpdate: (fn: (u: PinnedUpdateEvent) => void) => { onUserbotPinned = fn; },
@@ -200,7 +219,7 @@ const createFakeClients = (opts: {
     downloadWebPagePhoto: async () => undefined,
     downloadUserProfilePhoto: opts.downloadUserProfilePhoto ?? (async () => undefined),
     downloadChatProfilePhoto: opts.downloadChatProfilePhoto ?? (async () => undefined),
-    openChat: async () => {},
+    setTypingPolling: (chatId: string, active: boolean) => { opts.onSetTypingPolling?.(chatId, active); },
     raw: () => ((opts.userbotRaw ?? {}) as never),
   } as unknown as UserbotClient;
 
@@ -208,6 +227,8 @@ const createFakeClients = (opts: {
     clients: { bot, userbot },
     emitLiveMessage: (m: TelegramMessage) => onUserbotMessage?.(m),
     emitLiveEdit: (e: TelegramMessageEdit) => onUserbotEdit?.(e),
+    emitTyping: (t: TypingEvent) => onUserbotTyping?.(t),
+    emitReactionUpdate: (r: TelegramReactionUpdate) => onUserbotReaction?.(r),
     emitWebPageUpdate: (w: TelegramWebPage) => onUserbotWebPage?.(w),
     emitParticipantUpdate: (u: ParticipantUpdateEvent) => onUserbotParticipant?.(u),
     emitPinnedUpdate: (u: PinnedUpdateEvent) => onUserbotPinned?.(u),
@@ -1515,7 +1536,7 @@ describe('createTelegramGateway', () => {
     const chatId = '-1001031';
     const mem = createMemoryPlatformStore();
     const fake = createFakeClients({});
-    const seenCustomEmojis: Array<{ customEmojiId: string; fallbackEmoji: string; stickerSetName?: string }> = [];
+    const seenCustomEmojis: ChatCustomEmoji[] = [];
     const enricher: InboundEnrichmentPipeline = {
       enrichRequired: async target => {
         seenCustomEmojis.push(...target.customEmojis);
@@ -1550,7 +1571,7 @@ describe('createTelegramGateway', () => {
     await new Promise(resolve => setTimeout(resolve, 25));
 
     expect(seenCustomEmojis).toEqual([
-      { customEmojiId: '9001', fallbackEmoji: '😎', stickerSetName: 'CoolPack' },
+      { id: '9001', fallback: '😎', pack: 'CoolPack' },
     ]);
     expect(delivered).toHaveLength(1);
     expect(delivered[0]!.payload).toMatchObject({
@@ -1584,7 +1605,7 @@ describe('createTelegramGateway', () => {
         return await new Promise<RichMessageContent | undefined>(() => {});
       },
     });
-    const seenCustomEmojis: Array<{ customEmojiId: string; fallbackEmoji: string; stickerSetName?: string }> = [];
+    const seenCustomEmojis: ChatCustomEmoji[] = [];
     const enricher: InboundEnrichmentPipeline = {
       enrichRequired: async target => {
         seenCustomEmojis.push(...target.customEmojis);
@@ -1628,7 +1649,7 @@ describe('createTelegramGateway', () => {
       ['2', 'After'],
     ]);
     expect(seenCustomEmojis).toEqual([
-      { customEmojiId: '9002', fallbackEmoji: '😎', stickerSetName: 'FullPack' },
+      { id: '9002', fallback: '😎', pack: 'FullPack' },
     ]);
 
     fake.emitLiveMessage({
@@ -1793,6 +1814,129 @@ describe('createTelegramGateway', () => {
       profile: {},
     });
     expect(delivered[3]!.payload).toMatchObject({ type: 'message', messageId: '502' });
+
+    await gateway.stop();
+  });
+
+  it('resolves and enriches custom emoji reactions, forwards sender-aware typing + setTypingPolling, and records split sendMessage chunks', async () => {
+    const chatId = '-1001033';
+    const mem = createMemoryPlatformStore();
+    const pollingCalls: Array<[string, boolean]> = [];
+    const fake = createFakeClients({
+      channelAdmins: new Map([[chatId, [{ userId: 'u2', role: 'admin', rank: 'Mod' }]]]),
+      onSetTypingPolling: (cid, active) => { pollingCalls.push([cid, active]); },
+      onSend: () => [
+        { messageId: 910, date: 1_700_002_000, text: 'chunk 1' },
+        { messageId: 911, date: 1_700_002_001, text: 'chunk 2' },
+      ],
+      userbotRaw: {
+        getCustomEmojiDocuments: async () => [new Api.Document({
+          id: bigInt('7777'),
+          accessHash: bigInt(1),
+          fileReference: Buffer.alloc(0),
+          date: 0,
+          mimeType: 'image/webp',
+          size: bigInt(100),
+          dcId: 1,
+          attributes: [
+            new Api.DocumentAttributeCustomEmoji({
+              alt: '🐱',
+              stickerset: new Api.InputStickerSetID({ id: bigInt(55), accessHash: bigInt(9) }),
+            }),
+          ],
+        })],
+        getStickerSet: async () => new Api.messages.StickerSet({
+          set: new Api.StickerSet({
+            id: bigInt(55),
+            accessHash: bigInt(9),
+            title: 'CatPack',
+            shortName: 'catpack',
+            count: 1,
+            hash: 0,
+          }),
+          packs: [],
+          keywords: [],
+          documents: [],
+        }),
+      },
+    });
+
+    const seenCustomEmojis: ChatCustomEmoji[] = [];
+    const enricher: InboundEnrichmentPipeline = {
+      enrichRequired: async target => { seenCustomEmojis.push(...target.customEmojis); },
+      enrichBestEffort: async () => {},
+      enrichAvatar: async () => true,
+      enrichLateWebPage: async () => null,
+    };
+
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      enricher,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+
+    const delivered: ChatEvent[] = [];
+    const typingSeen: Array<[string, string, boolean | undefined]> = [];
+    await gateway.start({
+      onEvent: (_id, _eid, event) => delivered.push(event),
+      onTyping: (cid, uid, isBot) => typingSeen.push([cid, uid, isBot]),
+    });
+
+    expect(gateway.botUsername).toBe('cahciua_bot');
+
+    fake.emitTyping({ chatId, userId: 'bot1' });
+    fake.emitTyping({ chatId, userId: 'u2', isBot: false });
+    expect(typingSeen).toEqual([
+      [chatId, 'bot1', true],
+      [chatId, 'u2', false],
+    ]);
+
+    gateway.setTypingPolling(chatId, true);
+    gateway.setTypingPolling(chatId, false);
+    expect(pollingCalls).toEqual([[chatId, true], [chatId, false]]);
+
+    fake.emitReactionUpdate({
+      chatId,
+      messageId: 1,
+      added: [{
+        reaction: { kind: 'custom_emoji', customEmoji: { id: '7777' } },
+        actor: { id: 'u2', firstName: 'Bob', username: 'bob', isBot: false },
+      }],
+      removed: [{
+        reaction: { kind: 'emoji', emoji: '👍' },
+        actor: { id: 'u1', firstName: 'Alice', isBot: false },
+      }],
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    expect(seenCustomEmojis).toEqual([
+      { id: '7777', pack: 'CatPack', fallback: '🐱' },
+    ]);
+    const reactionEvent = delivered.find(e => e.payload.type === 'reaction');
+    expect(reactionEvent?.payload).toEqual({
+      type: 'reaction',
+      messageId: '1',
+      added: [{
+        reaction: { kind: 'custom_emoji', customEmoji: { id: '7777', pack: 'CatPack', fallback: '🐱' } },
+        actor: { id: 'u2', displayName: 'Bob', username: 'bob', isBot: false, role: 'admin', rank: 'Mod' },
+      }],
+      removed: [{
+        reaction: { kind: 'emoji', emoji: '👍' },
+        actor: { id: 'u1', displayName: 'Alice', isBot: false },
+      }],
+    });
+
+    const sentRes = await gateway.sendMessage(chatId, 'very long text', '1');
+    expect(sentRes).toEqual({ messageId: '910', date: 1_700_002_000 });
+    const selfSent = mem.events.filter(row => row.event.payload.type === 'message' && row.event.payload.isSelfSent);
+    expect(selfSent.map(row => row.event.payload.type === 'message' ? [row.event.payload.messageId, row.event.payload.replyToMessageId] : [])).toEqual([
+      ['910', '1'],
+      ['911', undefined],
+    ]);
 
     await gateway.stop();
   });

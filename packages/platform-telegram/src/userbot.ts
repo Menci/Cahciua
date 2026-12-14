@@ -20,21 +20,26 @@ import { DeletedMessage, EditedMessage, NewMessage, Raw } from 'teleproto/events
 import type { DeletedMessageEvent } from 'teleproto/events';
 import type { StringSession } from 'teleproto/sessions';
 
+import { setLru } from './lru';
 import type {
   TelegramMemberRole,
   TelegramMessage,
   TelegramMessageDelete,
   TelegramMessageEdit,
+  TelegramReactionUpdate,
   TelegramWebPage,
 } from './message';
 import { parseRichMessage } from './message/rich-message';
 import {
   convertWebPage,
+  extractTelegramReactions,
   fromTeleprotoDelete,
   fromTeleprotoEdit,
   fromTeleprotoMessage,
   peerIdString,
 } from './message/teleproto';
+import type { TeleprotoEntityMap } from './message/teleproto';
+import { createReactionTracker } from './reaction-tracker';
 import { createTeleprotoLogger } from './teleproto-logger';
 import { isTypingLikeAction } from './typing-action';
 
@@ -252,6 +257,7 @@ export interface UserbotOptions {
 export interface TypingEvent {
   chatId: string;
   userId: string;
+  isBot?: boolean;
 }
 
 export interface DownloadChatProfilePhotoOptions {
@@ -274,6 +280,7 @@ export interface UserbotClient {
   onMessageEdit: (handler: (edit: TelegramMessageEdit) => void) => void;
   onMessageDelete: (handler: (del: TelegramMessageDelete) => void) => void;
   onTyping: (handler: (event: TypingEvent) => void) => void;
+  onReactionUpdate: (handler: (update: TelegramReactionUpdate) => void) => void;
   onWebPageUpdate: (handler: (webPage: TelegramWebPage) => void) => void;
   onParticipantUpdate: (handler: (event: ParticipantUpdateEvent) => void) => void;
   onPinnedUpdate: (handler: (event: PinnedUpdateEvent) => void) => void;
@@ -290,7 +297,7 @@ export interface UserbotClient {
   downloadWebPagePhoto(chatId: string, messageId: number, webPageId?: string): Promise<Buffer | undefined>;
   downloadUserProfilePhoto: (userId: string, options: DownloadUserProfilePhotoOptions) => Promise<Buffer | undefined>;
   downloadChatProfilePhoto: (chatId: string, options: DownloadChatProfilePhotoOptions) => Promise<Buffer | undefined>;
-  openChat(chatId: string): Promise<void>;
+  setTypingPolling(chatId: string, active: boolean): void;
   raw(): TelegramClient;
 }
 
@@ -316,34 +323,37 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
   const editBus = createChannel<TelegramMessageEdit>('userbot:edit');
   const deleteBus = createChannel<TelegramMessageDelete>('userbot:delete');
   const typingBus = createChannel<TypingEvent>('userbot:typing');
+  const reactionBus = createChannel<TelegramReactionUpdate>('userbot:reaction');
   const webPageBus = createChannel<TelegramWebPage>('userbot:webpage');
   const participantBus = createChannel<ParticipantUpdateEvent>('userbot:participant');
   const pinnedBus = createChannel<PinnedUpdateEvent>('userbot:pinned');
+
+  const reactionTracker = createReactionTracker();
+  const ONLINE_STATUS_INTERVAL_MS = 50_000;
+  const activeTypingChats = new Set<string>();
+  let statusTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastOnlineSentAtMs = 0;
 
   const WEB_PAGE_PHOTO_TTL_MS = 120_000;
   const webPagePhotos = new Map<string, { photo: Api.Photo; expiresAt: number }>();
 
   const MAX_CACHED_USERS = 2048;
   const recentUsers = new Map<string, Api.User>();
+  const MAX_KNOWN_USERS_IS_BOT = 4096;
+  const knownUserIsBot = new Map<string, boolean>();
   const MAX_CACHED_CHAT_PHOTOS = 512;
   const recentChatPhotos = new Map<string, Api.Photo>();
 
-  const setBounded = <V>(cache: Map<string, V>, key: string, value: V, maxSize: number): void => {
-    cache.delete(key);
-    if (cache.size >= maxSize) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
-    }
-    cache.set(key, value);
-  };
-
   const cacheUserEntity = (entity: unknown): void => {
-    if (!shouldCacheUserEntity(entity)) return;
-    setBounded(recentUsers, String(entity.id), entity, MAX_CACHED_USERS);
+    if (!(entity instanceof Api.User)) return;
+    const id = String(entity.id);
+    setLru(knownUserIsBot, id, entity.bot === true, MAX_KNOWN_USERS_IS_BOT);
+    if (shouldCacheUserEntity(entity))
+      setLru(recentUsers, id, entity, MAX_CACHED_USERS);
   };
 
   const cacheChatPhoto = (photo: Api.Photo): void => {
-    setBounded(recentChatPhotos, String(photo.id), photo, MAX_CACHED_CHAT_PHOTOS);
+    setLru(recentChatPhotos, String(photo.id), photo, MAX_CACHED_CHAT_PHOTOS);
   };
 
   const cacheMessageChatPhoto = (message: Api.Message | Api.MessageService): void => {
@@ -391,7 +401,24 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     cacheMessageWebPagePhoto(message);
     cacheMessageChatPhoto(message);
     cacheMessageUsers(message, entities);
-    return fromTeleprotoMessage(message, 'userbot', entities);
+    const adapted = fromTeleprotoMessage(message, 'userbot', entities);
+    if (adapted?.initialReactions)
+      reactionTracker.seed(adapted.chatId, adapted.messageId, adapted.initialReactions);
+    return adapted;
+  };
+
+  const resolveIsBot = (userId: string, entities?: TeleprotoEntityMap): boolean | undefined => {
+    const entity = entities?.get(userId);
+    if (entity instanceof Api.User) return entity.bot === true;
+    return knownUserIsBot.get(userId);
+  };
+
+  const cacheUpdateEntities = (update: Api.TypeUpdate): TeleprotoEntityMap | undefined => {
+    const updateEntities = (update as { _entities?: TeleprotoEntityMap })._entities;
+    if (updateEntities) {
+      for (const entity of updateEntities.values()) cacheUserEntity(entity);
+    }
+    return updateEntities;
   };
 
   const registerHandlers = () => {
@@ -418,16 +445,33 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     }, new DeletedMessage({}));
 
     client.addEventHandler((update: Api.TypeUpdate) => {
-      if (update instanceof Api.UpdateChannelUserTyping) {
-        const chatId = `-100${update.channelId}`;
-        if (update.fromId instanceof Api.PeerUser && isTypingLikeAction(update.action))
-          typingBus.emit({ chatId, userId: String(update.fromId.userId) });
-      } else if (update instanceof Api.UpdateChatUserTyping) {
-        const chatId = `-${update.chatId}`;
-        if (update.fromId instanceof Api.PeerUser && isTypingLikeAction(update.action))
-          typingBus.emit({ chatId, userId: String(update.fromId.userId) });
-      }
+      if (!(update instanceof Api.UpdateChannelUserTyping) && !(update instanceof Api.UpdateChatUserTyping))
+        return;
+      const updateEntities = cacheUpdateEntities(update);
+      if (!(update.fromId instanceof Api.PeerUser) || !isTypingLikeAction(update.action))
+        return;
+      const chatId = update instanceof Api.UpdateChannelUserTyping
+        ? `-100${update.channelId}`
+        : `-${update.chatId}`;
+      const userId = String(update.fromId.userId);
+      const isBot = resolveIsBot(userId, updateEntities);
+      typingBus.emit({ chatId, userId, ...(isBot !== undefined ? { isBot } : {}) });
     }, new Raw({ types: [Api.UpdateChannelUserTyping, Api.UpdateChatUserTyping] }));
+
+    client.addEventHandler((update: Api.TypeUpdate) => {
+      if (!(update instanceof Api.UpdateMessageReactions)) return;
+      const updateEntities = cacheUpdateEntities(update);
+      const chatId = peerIdString(update.peer)!;
+      const entries = extractTelegramReactions(update.reactions, updateEntities, recentUsers);
+      const diff = reactionTracker.applyUpdate(chatId, update.msgId, entries);
+      if (!diff) return;
+      reactionBus.emit({
+        chatId,
+        messageId: update.msgId,
+        added: diff.added,
+        removed: diff.removed,
+      });
+    }, new Raw({ types: [Api.UpdateMessageReactions] }));
 
     client.addEventHandler((update: Api.TypeUpdate) => {
       if (!(update instanceof Api.UpdateChannelWebPage) && !(update instanceof Api.UpdateWebPage))
@@ -463,11 +507,40 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     // chat that moved while we were offline is within this page.
     const dialogs = await client.getDialogs({ limit: 500 });
     for (const dialog of dialogs) {
+      cacheUserEntity(dialog.entity);
       if (dialog.id != null && dialog.message) topMessageIds.set(dialog.id.toString(), dialog.message.id);
     }
   };
 
+  const clearStatusTimer = (): void => {
+    if (statusTimer) {
+      clearTimeout(statusTimer);
+      statusTimer = undefined;
+    }
+  };
+
+  const sendOnlineStatus = (): void => {
+    lastOnlineSentAtMs = Date.now();
+    void client.invoke(new Api.account.UpdateStatus({ offline: false })).catch(error => {
+      log.withError(error).debug('account.UpdateStatus failed');
+    });
+  };
+
+  const scheduleStatusHeartbeat = (): void => {
+    if (statusTimer) return;
+    const remaining = ONLINE_STATUS_INTERVAL_MS - (Date.now() - lastOnlineSentAtMs);
+    if (remaining <= 0) sendOnlineStatus();
+    statusTimer = setTimeout(() => {
+      statusTimer = undefined;
+      scheduleStatusHeartbeat();
+    }, remaining <= 0 ? ONLINE_STATUS_INTERVAL_MS : remaining);
+    statusTimer.unref();
+  };
+
   const stop = async () => {
+    clearStatusTimer();
+    activeTypingChats.clear();
+    reactionTracker.clear();
     log.log('Disconnecting...');
     await client.destroy();
     log.log('Disconnected');
@@ -723,8 +796,22 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     return undefined;
   };
 
-  const openChat = async (chatId: string) => {
-    await client.getInputEntity(chatId);
+  // Telegram only delivers UpdateChatUserTyping / UpdateChannelUserTyping to a
+  // userbot session while the account is marked online and the peer is primed.
+  const setTypingPolling = (chatId: string, active: boolean): void => {
+    if (active) {
+      const wasActive = activeTypingChats.has(chatId);
+      activeTypingChats.add(chatId);
+      if (!wasActive) {
+        void client.getInputEntity(chatId).catch(error => {
+          log.withError(error).withFields({ chatId }).warn('openChat failed');
+        });
+      }
+      scheduleStatusHeartbeat();
+    } else {
+      activeTypingChats.delete(chatId);
+      if (activeTypingChats.size === 0) clearStatusTimer();
+    }
   };
 
   return {
@@ -734,6 +821,7 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     onMessageEdit: editBus.on,
     onMessageDelete: deleteBus.on,
     onTyping: typingBus.on,
+    onReactionUpdate: reactionBus.on,
     onWebPageUpdate: webPageBus.on,
     onParticipantUpdate: participantBus.on,
     onPinnedUpdate: pinnedBus.on,
@@ -748,7 +836,7 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     downloadWebPagePhoto,
     downloadUserProfilePhoto,
     downloadChatProfilePhoto,
-    openChat,
+    setTypingPolling,
     raw: () => client,
   };
 };

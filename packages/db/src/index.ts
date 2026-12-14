@@ -34,6 +34,7 @@ export {
 } from './probe-logs';
 export {
   createAgentSessionStore,
+  createChatSettingsStore,
   createCompactionStore,
   createEventStore,
   createProbeStore,
@@ -42,6 +43,7 @@ export {
 } from './stores';
 export type {
   AgentSessionStore,
+  ChatSettingsStore,
   CompactionStore,
   EventStore,
   ProbeStore,

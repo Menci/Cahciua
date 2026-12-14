@@ -121,6 +121,7 @@ const extractIndexedFields = (
   case 'edit':
     return { messageId: p.messageId, senderId: p.sender?.id ?? null, isSelfSent: false };
   case 'message_enrich':
+  case 'reaction':
     return { messageId: p.messageId, senderId: null, isSelfSent: false };
   case 'service':
   case 'chat_profile':
@@ -319,7 +320,7 @@ export const loadEventsByMessageIds = (db: DB, chatId: string, messageIds: strin
     .where(and(
       eq(events.chatId, chatId),
       or(
-        and(inArray(events.type, ['message', 'edit', 'message_enrich']), inArray(events.messageId, messageIds)),
+        and(inArray(events.type, ['message', 'edit', 'message_enrich', 'reaction']), inArray(events.messageId, messageIds)),
         and(
           eq(events.type, 'delete'),
           sql`exists (select 1 from json_each(json_extract(${events.payload}, '$.messageIds')) where json_each.value in (${idList}))`,

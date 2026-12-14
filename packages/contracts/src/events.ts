@@ -44,6 +44,46 @@ export interface ChatForwardInfo {
   fromUserId?: string;
 }
 
+export interface ChatCustomEmoji {
+  id: string;
+  pack?: string;
+  fallback?: string;
+}
+
+const nonEmpty = (value?: string): string | undefined =>
+  value !== undefined && value !== '' ? value : undefined;
+
+export const mergeCustomEmoji = (
+  base: ChatCustomEmoji,
+  patch: Pick<ChatCustomEmoji, 'pack' | 'fallback'>,
+): ChatCustomEmoji => {
+  const pack = nonEmpty(base.pack) ?? nonEmpty(patch.pack);
+  const fallback = nonEmpty(base.fallback) ?? nonEmpty(patch.fallback);
+  return {
+    id: base.id,
+    ...(pack ? { pack } : {}),
+    ...(fallback ? { fallback } : {}),
+  };
+};
+
+export type ChatReactionKey =
+  | { kind: 'emoji'; emoji: string }
+  | { kind: 'custom_emoji'; customEmoji: ChatCustomEmoji };
+
+export const reactionKeyId = (key: ChatReactionKey): string =>
+  key.kind === 'emoji' ? `e:${key.emoji}` : `ce:${key.customEmoji.id}`;
+
+export type ChatReactionChange =
+  | { reaction: ChatReactionKey; actor: ChatUser; count?: undefined }
+  | { reaction: ChatReactionKey; actor?: undefined; count: number };
+
+export interface ChatReactionPayload {
+  type: 'reaction';
+  messageId: string;
+  added: ChatReactionChange[];
+  removed: ChatReactionChange[];
+}
+
 export interface RichTextListItem {
   checked?: boolean;
   children: RichTextNode[];
@@ -77,7 +117,7 @@ export type RichTextNode =
   | { type: 'table'; caption?: RichTextNode[]; rows: RichTextTableRow[] }
   | { type: 'details'; open?: boolean; summary: RichTextNode[]; children: RichTextNode[] }
   | { type: 'hr' }
-  | { type: 'custom_emoji'; id: string; pack?: string; fallback: string }
+  | ({ type: 'custom_emoji' } & ChatCustomEmoji)
   | { type: 'contact'; name: string; phone: string; uid?: string; vcard?: string };
 
 export const appendRichTextNodes = (target: RichTextNode[], nodes: readonly RichTextNode[]): void => {
@@ -243,6 +283,8 @@ export interface ChatMessagePayload {
   replyQuote?: RichTextNode[];
   externalReply?: ChatExternalReply;
   forwardInfo?: ChatForwardInfo;
+  mediaGroupId?: string;
+  initialReactions?: ChatReactionChange[];
   isSelfSent?: boolean;
 }
 
@@ -303,6 +345,7 @@ export type ChatEventPayload =
   | ChatEditPayload
   | ChatMessageEnrichPayload
   | ChatDeletePayload
+  | ChatReactionPayload
   | ChatServicePayload
   | ChatProfilePayload
   | TaskCompletedPayload

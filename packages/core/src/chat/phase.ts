@@ -12,10 +12,12 @@ export type ChatPhase =
   | { kind: 'failed'; failedAtExternalEventId: number }
   | { kind: 'disposed' };
 
-type TriggerClassification =
-  | { kind: 'none' }
-  | { kind: 'probe'; senderId?: string }
-  | { kind: 'direct_primary' };
+export type EventWakeupTier = 'direct_primary' | 'probe' | 'passive';
+
+export interface EventWakeupPolicy {
+  botUserId: string;
+  blockedUserIds: ReadonlySet<string>;
+}
 
 type PendingTrigger =
   | { kind: 'direct_primary' }
@@ -33,36 +35,51 @@ export const computeDebounceDelayMs = (
   return Math.max(0, fireAtMs - nowMs);
 };
 
-export const classifyTrigger = (
+export const classifyEventWakeup = (
   event: ChatEvent,
-  botUserId: string,
-  blocked: ReadonlySet<string>,
-): TriggerClassification => {
-  const classifyActor = (actorId?: string): TriggerClassification =>
-    isExternalActor(actorId, botUserId, blocked)
-      ? { kind: 'probe', ...(actorId ? { senderId: actorId } : {}) }
-      : { kind: 'none' };
-
+  policy: EventWakeupPolicy,
+): EventWakeupTier => {
+  const { botUserId, blockedUserIds } = policy;
   const p = event.payload;
-  if (p.type === 'message')
-    return p.isSelfSent ? { kind: 'none' } : classifyActor(p.sender?.id);
-  if (p.type === 'service')
-    return classifyActor(p.actor?.id);
-  if (p.type === 'chat_profile')
-    return p.origin === 'sync' ? { kind: 'none' } : classifyActor(p.actor?.id);
-  if (p.type === 'task_completed') return { kind: 'probe' };
-  if (p.type === 'agent_message') return { kind: 'direct_primary' };
-  return { kind: 'none' };
+  switch (p.type) {
+  case 'agent_message':
+  case 'task_completed':
+    return 'direct_primary';
+  case 'message':
+    return !p.isSelfSent && isExternalActor(p.sender?.id, botUserId, blockedUserIds)
+      ? 'probe'
+      : 'passive';
+  case 'edit':
+    return isExternalActor(p.sender?.id, botUserId, blockedUserIds)
+      ? 'probe'
+      : 'passive';
+  case 'chat_profile':
+    return p.origin === 'live' && isExternalActor(p.actor?.id, botUserId, blockedUserIds)
+      ? 'probe'
+      : 'passive';
+  case 'reaction':
+  case 'message_enrich':
+  case 'delete':
+  case 'service':
+  case 'tool_call':
+    return 'passive';
+  }
+};
+
+export const extractProbeSenderId = (event: ChatEvent): string | undefined => {
+  const p = event.payload;
+  if (p.type === 'message' || p.type === 'edit') return p.sender?.id;
+  if (p.type === 'chat_profile') return p.actor?.id;
+  throw new Error(`extractProbeSenderId called on non-probe event type: ${p.type}`);
 };
 
 export const findLatestExternalEventId = (
   events: readonly StoredChatEvent[],
-  botUserId: string,
-  blocked: ReadonlySet<string>,
+  policy: EventWakeupPolicy,
 ): number => {
   let latestId = 0;
   for (const { id, event } of events) {
-    if (id > latestId && classifyTrigger(event, botUserId, blocked).kind !== 'none')
+    if (id > latestId && classifyEventWakeup(event, policy) !== 'passive')
       latestId = id;
   }
   return latestId;
@@ -71,8 +88,7 @@ export const findLatestExternalEventId = (
 export const findPendingTrigger = (
   events: readonly StoredChatEvent[],
   afterEventId: number,
-  botUserId: string,
-  blocked: ReadonlySet<string>,
+  policy: EventWakeupPolicy,
 ): PendingTrigger | undefined => {
   let probeEventId: number | undefined;
   let probeSenderId: string | undefined;
@@ -81,13 +97,13 @@ export const findPendingTrigger = (
 
   for (const { id, event } of events) {
     if (id <= afterEventId) continue;
-    const classified = classifyTrigger(event, botUserId, blocked);
-    if (classified.kind === 'none') continue;
-    if (classified.kind === 'direct_primary') return { kind: 'direct_primary' };
+    const tier = classifyEventWakeup(event, policy);
+    if (tier === 'passive') continue;
+    if (tier === 'direct_primary') return { kind: 'direct_primary' };
     if (id > latestExternalEventId) latestExternalEventId = id;
     if (probeEventId === undefined || id < probeEventId) {
       probeEventId = id;
-      probeSenderId = classified.senderId;
+      probeSenderId = extractProbeSenderId(event);
       probeLatestMs = event.receivedAtMs;
     }
   }
@@ -96,10 +112,9 @@ export const findPendingTrigger = (
 
   for (const { id, event } of events) {
     if (id <= afterEventId) continue;
-    const classified = classifyTrigger(event, botUserId, blocked);
     if (
-      classified.kind === 'probe'
-      && classified.senderId === probeSenderId
+      classifyEventWakeup(event, policy) === 'probe'
+      && extractProbeSenderId(event) === probeSenderId
       && event.receivedAtMs > probeLatestMs
     ) {
       probeLatestMs = event.receivedAtMs;

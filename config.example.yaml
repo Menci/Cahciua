@@ -100,7 +100,7 @@ chats:
       blockedUserIds: []
 
       debounce:
-        initialDelayMs: 1000
+        initialDelayMs: 2500
         typingExtendMs: 5000
         maxDelayMs: 30000
 

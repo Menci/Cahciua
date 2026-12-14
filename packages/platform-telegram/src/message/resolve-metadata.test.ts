@@ -352,4 +352,64 @@ describe('ingress metadata resolution', () => {
       { type: 'bold', children: [{ type: 'custom_emoji', id: '9001', fallback: '😎' }] },
     ]);
   });
+
+  it('unifies custom emoji metadata resolution across message body and reactions in one batch call, populating pack and fallback', async () => {
+    const rpc = makeClient({
+      getCustomEmojiDocuments: async () => [
+        customEmojiDocument('9001', 42, 1),
+        new Api.Document({
+          id: bigInt('9002'),
+          accessHash: bigInt(8),
+          fileReference: Buffer.alloc(0),
+          date: 0,
+          mimeType: 'image/webp',
+          size: bigInt(64),
+          dcId: 1,
+          attributes: [
+            new Api.DocumentAttributeCustomEmoji({
+              alt: '🐱',
+              stickerset: new Api.InputStickerSetID({ id: bigInt(42), accessHash: bigInt(1) }),
+            }),
+          ],
+        }),
+      ],
+      getStickerSet: async () => reachable('CatPack'),
+    });
+    const resolver = createMetadataResolver(rpc as never);
+
+    const msgWithInitialReactions: TelegramMessage = {
+      messageId: 12,
+      chatId: '-1001',
+      date: 0,
+      text: '😎',
+      source: 'userbot',
+      entities: [{ type: 'custom_emoji', offset: 0, length: 2, customEmojiId: '9001' }],
+      initialReactions: [{
+        reaction: { kind: 'custom_emoji', customEmoji: { id: '9002' } },
+        actor: { id: 'u1', firstName: 'Alice', isBot: false },
+      }],
+    };
+
+    const resolvedMsg = await resolver.resolveMessageMetadata(msgWithInitialReactions);
+    expect(rpc.getCustomEmojiDocuments).toHaveBeenCalledTimes(1);
+    expect(rpc.getStickerSet).toHaveBeenCalledTimes(1);
+    expect(resolvedMsg.entities![0]!.customEmojiSetName).toBe('CatPack');
+    expect(resolvedMsg.initialReactions).toEqual([{
+      reaction: { kind: 'custom_emoji', customEmoji: { id: '9002', pack: 'CatPack', fallback: '🐱' } },
+      actor: { id: 'u1', firstName: 'Alice', isBot: false },
+    }]);
+
+    const resolvedReactionUpdate = await resolver.resolveReactionMetadata({
+      chatId: '-1001',
+      messageId: 12,
+      added: [{ reaction: { kind: 'custom_emoji', customEmoji: { id: '9002' } }, count: 1 }],
+      removed: [],
+    });
+    expect(resolvedReactionUpdate.added).toEqual([{
+      reaction: { kind: 'custom_emoji', customEmoji: { id: '9002', pack: 'CatPack', fallback: '🐱' } },
+      count: 1,
+    }]);
+    expect(rpc.getCustomEmojiDocuments).toHaveBeenCalledTimes(1);
+    expect(rpc.getStickerSet).toHaveBeenCalledTimes(1);
+  });
 });

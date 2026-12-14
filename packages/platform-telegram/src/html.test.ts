@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { prepareTelegramCaptionHtml, prepareTelegramHtml } from './html';
+import { prepareTelegramCaptionHtml, prepareTelegramHtml, splitTelegramPlainHtml } from './html';
 
 describe('prepareTelegramHtml', () => {
   it('passes through canonical plain tags and normalizes outbound aliases in plain mode', () => {
@@ -209,5 +209,50 @@ describe('prepareTelegramCaptionHtml', () => {
       '———',
       'End',
     ].join('\n'));
+  });
+});
+
+describe('splitTelegramPlainHtml', () => {
+  it('returns input verbatim when decoded plain text fits within maxChars', () => {
+    const html = '<b>hello &amp; world</b>';
+    expect(splitTelegramPlainHtml(html, 13)).toEqual([html]);
+  });
+
+  it('splits along paragraph, line, and grapheme boundaries while closing and reopening formatting tags', () => {
+    expect(splitTelegramPlainHtml('<b><i>alpha\n\nbeta</i></b>', 8)).toEqual([
+      '<b><i>alpha</i></b>',
+      '<b><i>beta</i></b>',
+    ]);
+
+    expect(splitTelegramPlainHtml('<pre><code class="language-ts">line1\nline2\nline3</code></pre>', 10)).toEqual([
+      '<pre><code class="language-ts">line1</code></pre>',
+      '<pre><code class="language-ts">line2</code></pre>',
+      '<pre><code class="language-ts">line3</code></pre>',
+    ]);
+
+    expect(splitTelegramPlainHtml('<a href="https://example.com/?a=1&amp;b=2">hello\nworld</a>', 7)).toEqual([
+      '<a href="https://example.com/?a=1&amp;b=2">hello</a>',
+      '<a href="https://example.com/?a=1&amp;b=2">world</a>',
+    ]);
+
+    const family = '👨‍👩‍👧‍👦';
+    expect(splitTelegramPlainHtml(`<b>${family}${family}</b>`, 14)).toEqual([
+      `<b>${family}</b>`,
+      `<b>${family}</b>`,
+    ]);
+
+    // Single grapheme longer than maxChars caps at a well-formed UTF-16 boundary <= maxChars.
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    const capped = splitTelegramPlainHtml(`${family}ok`, 4);
+    expect(capped.every(chunk => chunk.length <= 4 && !loneSurrogate.test(chunk))).toBe(true);
+    expect(capped.join('')).toBe(`${family}ok`);
+
+    // Leading paragraph breaks and whitespace-only slices are dropped so Telegram never sees MESSAGE_EMPTY.
+    expect(splitTelegramPlainHtml('<b>\n\nalphab\n\n   \n\nbeta</b>', 6)).toEqual([
+      '<b>alphab</b>',
+      '<b>beta</b>',
+    ]);
+
+    expect(() => splitTelegramPlainHtml('hi', 0)).toThrow(RangeError);
   });
 });

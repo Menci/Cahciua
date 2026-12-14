@@ -184,12 +184,22 @@ describe('createPrimaryTools', () => {
     await expect(sendMessage.execute(
       { text: 'done' },
     )).resolves.toMatchObject({ requiresFollowUp: false });
-    await react.execute(
+    await expect(react.execute(
       { message_id: '42', emoji: '\u{1F44D}' },
-    );
+    )).resolves.toEqual({
+      content: JSON.stringify({ ok: true }),
+      requiresFollowUp: false,
+    });
+    await expect(react.execute(
+      { message_id: '42', emoji: '\u{1F525}', still_working: true },
+    )).resolves.toEqual({
+      content: JSON.stringify({ ok: true }),
+      requiresFollowUp: true,
+    });
 
     expect(deps.sendMessage).toHaveBeenCalledWith(text, '42', attachments);
-    expect(deps.setMessageReaction).toHaveBeenCalledWith('42', '\u{1F44D}');
+    expect(deps.setMessageReaction).toHaveBeenNthCalledWith(1, '42', '\u{1F44D}');
+    expect(deps.setMessageReaction).toHaveBeenNthCalledWith(2, '42', '\u{1F525}');
     expect(logger.withFields).toHaveBeenCalledWith({
       chatId: 'chat-1',
       text: `${'x'.repeat(100)}...`,

@@ -3,6 +3,7 @@ import type { AcpClient, AcpContentBlock, AcpEndpoint } from '@cahciua/acp';
 import type { AgentSession, AgentTurnDelta, ChatEvent, ChatPlatform } from '@cahciua/contracts';
 import {
   createAgentSessionStore,
+  createChatSettingsStore,
   createCompactionStore,
   createDatabase,
   createEventStore,
@@ -18,7 +19,8 @@ import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createChatSession } from './chat-session';
-import { classifyTrigger, computeDebounceDelayMs } from './phase';
+import { isAuthorizedOperator, parseOperatorCommand } from './commands';
+import { classifyEventWakeup, computeDebounceDelayMs } from './phase';
 import { createSubagentManager } from '../agent';
 import { createAcpAgentSession } from '../agent/acp-session';
 import { createLlmAgentSession } from '../agent/llm-session';
@@ -38,15 +40,24 @@ const makeEndpoint = (model = 'model'): LlmEndpoint => ({
   apiFormat: 'anthropic-messages',
 });
 
-const makeChatConfig = (debounce = { initialDelayMs: 10, typingExtendMs: 10, maxDelayMs: 50 }): ResolvedChatConfig => ({
+const makeChatConfig = (
+  debounce = { initialDelayMs: 10, typingExtendMs: 10, maxDelayMs: 50 },
+  blockedUserIds: string[] = [],
+): ResolvedChatConfig => ({
   primary: { kind: 'llm', modelKey: 'primary', model: makeEndpoint('primary-model') },
   probe: { model: makeEndpoint('probe-model') },
   compaction: { maxContextEstTokens: 50_000, workingWindowEstTokens: 10_000 },
   debounce,
   systemFiles: [],
-  blockedUserIds: [],
+  blockedUserIds,
   sendTypingAction: true,
   tools: { bash: { defaultWaitMs: 5000 }, banSpammer: false },
+});
+
+const makeOperatorDeps = (db: ReturnType<typeof createDatabase>, chatId: string) => ({
+  chatSettingsStore: createChatSettingsStore(db, chatId),
+  getBotUsername: () => undefined,
+  sendOperatorReply: async () => {},
 });
 
 const stubCompact: AgentSession<CahciuaTool>['compact'] = async () => ({
@@ -172,7 +183,7 @@ const makeMessageEvent = (
   messageId: string,
   text: string,
   ts: number,
-  options?: { senderId?: string; isSelfSent?: boolean },
+  options?: { senderId?: string; isSelfSent?: boolean; role?: 'creator' | 'admin' },
 ): ChatEvent => ({
   chatId,
   receivedAtMs: ts,
@@ -181,7 +192,12 @@ const makeMessageEvent = (
   payload: {
     type: 'message',
     messageId,
-    sender: { id: options?.senderId ?? 'u1', displayName: 'Alice', isBot: false },
+    sender: {
+      id: options?.senderId ?? 'u1',
+      displayName: 'Alice',
+      isBot: false,
+      ...(options?.role ? { role: options.role } : {}),
+    },
     content: [{ type: 'text', text }],
     plainText: text,
     attachments: [],
@@ -261,34 +277,83 @@ describe('computeDebounceDelayMs', () => {
   });
 });
 
-describe('classifyTrigger', () => {
-  it('triggers on external live chat_profile events and ignores sync, bot, and blocked chat_profile events', () => {
-    const blocked = new Set(['bad1']);
-    const makeProfileEvent = (
-      origin: 'live' | 'sync',
-      actor?: { id: string; displayName: string; isBot: boolean },
-    ): ChatEvent => ({
-      chatId: '-1004',
-      receivedAtMs: 10_000,
-      timestampSec: 10,
-      utcOffsetMin: 480,
-      payload: {
-        type: 'chat_profile',
-        profile: { title: 'Updated Room' },
-        ...(actor ? { actor } : {}),
-        origin,
-      },
-    });
+describe('classifyEventWakeup', () => {
+  it('routes every event payload cleanly into direct_primary, probe, or passive tiers', () => {
+    const policy = { botUserId: 'bot-1', blockedUserIds: new Set(['bad1']) };
+    const base = { chatId: '-1004', receivedAtMs: 10_000, timestampSec: 10, utcOffsetMin: 480 };
+    const alice = { id: 'u1', displayName: 'Alice', isBot: false };
+    const bot = { id: 'bot-1', displayName: 'Bot', isBot: true };
 
-    expect(classifyTrigger(makeProfileEvent('sync'), 'bot-1', blocked)).toEqual({ kind: 'none' });
-    expect(classifyTrigger(makeProfileEvent('live', { id: 'bot-1', displayName: 'Bot', isBot: true }), 'bot-1', blocked))
-      .toEqual({ kind: 'none' });
-    expect(classifyTrigger(makeProfileEvent('live', { id: 'bad1', displayName: 'Spam', isBot: false }), 'bot-1', blocked))
-      .toEqual({ kind: 'none' });
-    expect(classifyTrigger(makeProfileEvent('live', { id: 'u1', displayName: 'Alice', isBot: false }), 'bot-1', blocked))
-      .toEqual({ kind: 'probe', senderId: 'u1' });
-    expect(classifyTrigger(makeProfileEvent('live'), 'bot-1', blocked))
-      .toEqual({ kind: 'probe' });
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'agent_message', fromAgentId: 'sa-1', messageType: 'result', content: 'done', final: true },
+    }, policy)).toBe('direct_primary');
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'task_completed', taskId: 1, taskType: 'shell_execute', finalSummary: 'ok', hasFullOutput: false },
+    }, policy)).toBe('direct_primary');
+
+    expect(classifyEventWakeup(makeMessageEvent('-1004', '1', 'hi', 10_000), policy)).toBe('probe');
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'edit', messageId: '1', sender: alice, content: [{ type: 'text', text: 'ed' }], plainText: 'ed', attachments: [] },
+    }, policy)).toBe('probe');
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'chat_profile', profile: { title: 'Updated Room' }, actor: alice, origin: 'live' },
+    }, policy)).toBe('probe');
+
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'reaction', messageId: '1', added: [{ reaction: { kind: 'emoji', emoji: '👍' }, actor: alice }], removed: [] },
+    }, policy)).toBe('passive');
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'message_enrich', messageId: '1', linkPreviews: [] },
+    }, policy)).toBe('passive');
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'delete', messageIds: ['1'] },
+    }, policy)).toBe('passive');
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'service', actor: alice, action: { action: 'member_left', member: alice } },
+    }, policy)).toBe('passive');
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'tool_call', callId: 'c1', name: 'bash', args: '{}' },
+    }, policy)).toBe('passive');
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'chat_profile', profile: { title: 'Sync' }, origin: 'sync' },
+    }, policy)).toBe('passive');
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'chat_profile', profile: { title: 'Bot' }, actor: bot, origin: 'live' },
+    }, policy)).toBe('passive');
+    expect(classifyEventWakeup(makeMessageEvent('-1004', '2', 'self', 10_000, { isSelfSent: true }), policy)).toBe('passive');
+    expect(classifyEventWakeup(makeMessageEvent('-1004', '3', 'bad', 10_000, { senderId: 'bad1' }), policy)).toBe('passive');
+    expect(classifyEventWakeup({
+      ...base,
+      payload: { type: 'edit', messageId: '2', sender: bot, content: [], plainText: '', attachments: [] },
+    }, policy)).toBe('passive');
+  });
+});
+
+describe('parseOperatorCommand and isAuthorizedOperator', () => {
+  it('matches bare and @botUsername slash commands case-insensitively and gates on creator/admin roles', () => {
+    expect(parseOperatorCommand('/compact')).toBe('compact');
+    expect(parseOperatorCommand('  /OFFLINE@Cahciua_Bot  ', 'cahciua_bot')).toBe('offline');
+    expect(parseOperatorCommand('/Online@cahciua_bot', 'Cahciua_Bot')).toBe('online');
+    expect(parseOperatorCommand('/offline@other_bot', 'cahciua_bot')).toBeNull();
+    expect(parseOperatorCommand('/offline@cahciua_bot', undefined)).toBeNull();
+    expect(parseOperatorCommand('/compact extra')).toBeNull();
+    expect(parseOperatorCommand('/unknown')).toBeNull();
+
+    expect(isAuthorizedOperator({ id: '1', displayName: 'A', isBot: false, role: 'creator' })).toBe(true);
+    expect(isAuthorizedOperator({ id: '2', displayName: 'B', isBot: false, role: 'admin' })).toBe(true);
+    expect(isAuthorizedOperator({ id: '3', displayName: 'C', isBot: false })).toBe(false);
+    expect(isAuthorizedOperator(undefined)).toBe(false);
   });
 });
 
@@ -302,7 +367,7 @@ describe('ChatSession', () => {
 
       const chatId = '-1000';
       const fake = makeFakePlatform();
-      const chatConfig = makeChatConfig({ initialDelayMs: 100, typingExtendMs: 300, maxDelayMs: 250 });
+      const chatConfig = makeChatConfig({ initialDelayMs: 100, typingExtendMs: 300, maxDelayMs: 250 }, ['bad1']);
       const eventStore = createEventStore(db, chatId);
       const sessionStore = createAgentSessionStore(db, chatId);
       const probeStore = createProbeStore(db, chatId);
@@ -326,6 +391,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -341,7 +407,7 @@ describe('ChatSession', () => {
       const ev1 = makeMessageEvent(chatId, '1', 'first', 1_000);
       const p1 = eventStore.persistEvent(ev1);
       session.onEvent(p1.id, ev1);
-      session.onTyping();
+      session.onTyping('u1', false);
       await vi.advanceTimersByTimeAsync(500);
       expect(mockCallLlm).not.toHaveBeenCalled();
       expect(loadEventsSpy).not.toHaveBeenCalled();
@@ -355,7 +421,7 @@ describe('ChatSession', () => {
 
       loadEventsSpy.mockClear();
       vi.setSystemTime(1_050);
-      session.onTyping();
+      session.onTyping('u1', false);
       expect(loadEventsSpy).not.toHaveBeenCalled();
       expect(fake.pollingStates).toEqual([true]);
 
@@ -372,6 +438,20 @@ describe('ChatSession', () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(mockCallLlm).toHaveBeenCalledTimes(1);
       expect(fake.pollingStates).toEqual([true, false]);
+
+      // Typing from bots, blocked users, or other senders must not extend a fresh debounce window.
+      vi.setSystemTime(2_000);
+      const ev3 = makeMessageEvent(chatId, '3', 'third', 2_000);
+      const p3 = eventStore.persistEvent(ev3);
+      session.onEvent(p3.id, ev3);
+      await vi.advanceTimersByTimeAsync(50);
+      session.onTyping('bot-1', false);
+      session.onTyping('bad1', false);
+      session.onTyping('u2', false);
+      session.onTyping('u1', true);
+      mockCallLlm.mockResolvedValueOnce(decideResult('no_action', 'ignored typing'));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(mockCallLlm).toHaveBeenCalledTimes(2);
 
       await session.dispose();
     } finally {
@@ -408,6 +488,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -579,6 +660,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -594,7 +676,6 @@ describe('ChatSession', () => {
       await waitUntil(() => envelope.length > 0);
       expect(mockCallLlm).not.toHaveBeenCalled();
       expect(envelope).toContain('reply_optional');
-      expect(envelope).not.toContain('reply_required');
 
       const ev2 = makeMessageEvent(chatId, '2', 'steer me', now + 50);
       const p2 = eventStore.persistEvent(ev2);
@@ -670,6 +751,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -694,7 +776,7 @@ describe('ChatSession', () => {
       expect(mockCallLlm).toHaveBeenCalledTimes(1);
 
       // Typing and non-triggering events do not unlock failed phase.
-      session.onTyping();
+      session.onTyping('u1', false);
       const selfEv = makeMessageEvent(chatId, '2', 'echo', Date.now(), { senderId: 'bot-1', isSelfSent: true });
       const pSelf = eventStore.persistEvent(selfEv);
       session.onEvent(pSelf.id, selfEv);
@@ -749,6 +831,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -831,6 +914,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -1024,6 +1108,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -1134,6 +1219,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -1230,6 +1316,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -1278,6 +1365,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -1417,6 +1505,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         getActiveSubagents: subagentManager.getActiveSubagents,
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
@@ -1583,6 +1672,7 @@ describe('ChatSession', () => {
         sessionStore: sessionStore2,
         probeStore: probeStore2,
         compactionStore: compactionStore2,
+        ...makeOperatorDeps(db, chatId2),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId2),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId2, active),
@@ -1708,6 +1798,7 @@ describe('ChatSession', () => {
         sessionStore: sessionStore3,
         probeStore: probeStore3,
         compactionStore: compactionStore3,
+        ...makeOperatorDeps(db, chatId3),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId3),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId3, active),
@@ -1829,6 +1920,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore: laggingProbeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -1923,6 +2015,7 @@ describe('ChatSession', () => {
         sessionStore: sessionStore2,
         probeStore: probeStore2,
         compactionStore: compactionStore2,
+        ...makeOperatorDeps(db, chatId2),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId2),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId2, active),
@@ -1936,7 +2029,7 @@ describe('ChatSession', () => {
 
       recoverySession.start();
       await waitUntil(() => attempts === 1);
-      expect(seenEnvelopes[0]).toContain('reply_required');
+      expect(seenEnvelopes[0]).toContain('reply_suggested');
       expect(seenEnvelopes[0]).toContain('process restarted mid-turn');
 
       // Unlock failed phase with a new external event; retry must STILL render restart warning.
@@ -1945,7 +2038,7 @@ describe('ChatSession', () => {
       recoverySession.onEvent(p2.id, ev2);
 
       await waitUntil(() => attempts === 2 && !(sessionStore2.loadActive()?.interrupted ?? false));
-      expect(seenEnvelopes[1]).toContain('reply_required');
+      expect(seenEnvelopes[1]).toContain('reply_suggested');
       expect(seenEnvelopes[1]).toContain('process restarted mid-turn');
       expect(mockCallLlm).not.toHaveBeenCalled();
 
@@ -2009,6 +2102,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -2117,6 +2211,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -2171,6 +2266,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -2311,6 +2407,7 @@ describe('ChatSession', () => {
         sessionStore,
         probeStore,
         compactionStore,
+        ...makeOperatorDeps(db, chatId),
         getActiveBackgroundTasks: () => [],
         sendTypingAction: () => fake.platform.sendTypingAction(chatId),
         setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
@@ -2336,6 +2433,161 @@ describe('ChatSession', () => {
       expect(compactionStore.loadLatest()!.newCursorMs).toBeGreaterThan(t0);
 
       await session.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('handles /offline, /online, and /compact for admins only and persists offline state and processed watermark across restarts', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-10099';
+      const fake = makeFakePlatform();
+      const chatConfig = makeChatConfig();
+      const eventStore = createEventStore(db, chatId);
+      const sessionStore = createAgentSessionStore(db, chatId);
+      const probeStore = createProbeStore(db, chatId);
+      const compactionStore = createCompactionStore(db, chatId);
+      const chatSettingsStore = createChatSettingsStore(db, chatId);
+      const operatorReplies: Array<{ text: string; replyTo: string }> = [];
+
+      const createSessionInstance = () => createChatSession({
+        chatId,
+        chatConfig,
+        channelName: fake.platform.channelName,
+        botUserId: fake.platform.botUserId,
+        tools: makeTools(chatId, chatConfig, fake.platform, eventStore),
+        agentSession: createLlmAgentSession({
+          chatId,
+          endpoint: makeEndpoint('primary-model'),
+          maxContextEstTokens: 50_000,
+          store: sessionStore,
+          logger,
+        }),
+        eventStore,
+        sessionStore,
+        probeStore,
+        compactionStore,
+        chatSettingsStore,
+        getBotUsername: () => 'cahciua_bot',
+        sendOperatorReply: async (text, replyTo) => { operatorReplies.push({ text, replyTo }); },
+        getActiveBackgroundTasks: () => [],
+        sendTypingAction: () => fake.platform.sendTypingAction(chatId),
+        setTypingPolling: active => fake.platform.setTypingPolling(chatId, active),
+        buildContextParams: cursorMs => ({
+          ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
+          botUserId: fake.platform.botUserId,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        }),
+        logger,
+      });
+
+      const session = createSessionInstance();
+      session.start();
+
+      let releaseProbe!: () => void;
+      const probeGate = new Promise<void>(resolve => { releaseProbe = resolve; });
+      mockCallLlm.mockImplementationOnce(async () => {
+        await probeGate;
+        return decideResult('send_message', 'would act if still online');
+      });
+      const nonAdminCmd = makeMessageEvent(chatId, '1', '/offline', 1_000, { senderId: 'u-regular' });
+      const pNonAdmin = eventStore.persistEvent(nonAdminCmd);
+      session.onEvent(pNonAdmin.id, nonAdminCmd);
+      await waitUntil(() => mockCallLlm.mock.calls.length === 1);
+      expect(chatSettingsStore.isOffline()).toBe(false);
+      expect(operatorReplies).toHaveLength(0);
+
+      // Admin /offline arriving mid-Probe must prevent Primary from launching once Probe resolves.
+      const offlineCmd = makeMessageEvent(chatId, '2', '/OFFLINE@Cahciua_Bot', 2_000, { senderId: 'u-admin', role: 'admin' });
+      const pOff = eventStore.persistEvent(offlineCmd);
+      session.onEvent(pOff.id, offlineCmd);
+      await waitUntil(() => operatorReplies.length === 1);
+      expect(chatSettingsStore.isOffline()).toBe(true);
+      expect(operatorReplies[0]!.replyTo).toBe('2');
+      releaseProbe();
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(mockCallLlm).toHaveBeenCalledTimes(1);
+      expect(fake.sent).toHaveLength(0);
+
+      const missedWhileOffline = makeMessageEvent(chatId, '3', 'hello while offline', 3_000, { senderId: 'u-regular' });
+      const pMissed = eventStore.persistEvent(missedWhileOffline);
+      session.onEvent(pMissed.id, missedWhileOffline);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(mockCallLlm).toHaveBeenCalledTimes(1);
+
+      await session.dispose();
+      const restarted = createSessionInstance();
+      restarted.start();
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(mockCallLlm).toHaveBeenCalledTimes(1);
+
+      // /online advances and persists the processed watermark past the offline backlog.
+      const onlineCmd = makeMessageEvent(chatId, '4', '/online', 4_000, { senderId: 'u-creator', role: 'creator' });
+      const pOn = eventStore.persistEvent(onlineCmd);
+      restarted.onEvent(pOn.id, onlineCmd);
+      await waitUntil(() => operatorReplies.length === 2);
+      expect(chatSettingsStore.isOffline()).toBe(false);
+      expect(chatSettingsStore.loadLastProcessedEventId()).toBe(pOn.id);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(mockCallLlm).toHaveBeenCalledTimes(1);
+
+      // Restarting immediately after /online must NOT retroactively probe offline backlog messages.
+      await restarted.dispose();
+      const restartedAfterOnline = createSessionInstance();
+      restartedAfterOnline.start();
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(mockCallLlm).toHaveBeenCalledTimes(1);
+
+      mockCallLlm.mockResolvedValueOnce(decideResult('no_action', 'seen'));
+      const liveAfterOnline = makeMessageEvent(chatId, '5', 'welcome back', 5_000, { senderId: 'u-regular' });
+      const pLive = eventStore.persistEvent(liveAfterOnline);
+      restartedAfterOnline.onEvent(pLive.id, liveAfterOnline);
+      await waitUntil(() => mockCallLlm.mock.calls.length === 2);
+      const probeContext = JSON.stringify(mockCallLlm.mock.calls[1]![0].entries);
+      expect(probeContext).toContain('hello while offline');
+      expect(probeContext).toContain('welcome back');
+
+      // Back-to-back /compact commands serialize: the first compacts, the queued second finds nothing new.
+      let releaseCompact!: () => void;
+      const compactGate = new Promise<void>(resolve => { releaseCompact = resolve; });
+      mockCallLlm.mockImplementationOnce(async () => {
+        await compactGate;
+        return {
+          entries: [{ role: 'assistant', content: [{ type: 'text', text: 'Manual summary' }] }],
+          text: 'Manual summary',
+          toolCalls: [],
+          usage,
+          forceApplied: false,
+        };
+      });
+      const compactCmd = makeMessageEvent(chatId, '6', '/compact', 6_000, { senderId: 'u-admin', role: 'admin' });
+      const pCompact = eventStore.persistEvent(compactCmd);
+      restartedAfterOnline.onEvent(pCompact.id, compactCmd);
+      await waitUntil(() => mockCallLlm.mock.calls.length === 3);
+
+      const compactAgain = makeMessageEvent(chatId, '7', '/compact', 7_000, { senderId: 'u-admin', role: 'admin' });
+      const pCompactAgain = eventStore.persistEvent(compactAgain);
+      restartedAfterOnline.onEvent(pCompactAgain.id, compactAgain);
+      releaseCompact();
+
+      await waitUntil(() => operatorReplies.length === 4);
+      expect(operatorReplies[2]!.replyTo).toBe('6');
+      expect(operatorReplies[3]!.replyTo).toBe('7');
+      expect(operatorReplies[2]!.text).not.toBe(operatorReplies[3]!.text);
+      expect(compactionStore.loadLatest()?.summary).toBe('Manual summary');
+      expect(chatSettingsStore.loadLastProcessedEventId()).toBe(pCompactAgain.id);
+      expect(mockCallLlm).toHaveBeenCalledTimes(3);
+
+      // Restarting after a no-op /compact must not retroactively probe the command message.
+      await restartedAfterOnline.dispose();
+      const restartedAfterCompact = createSessionInstance();
+      restartedAfterCompact.start();
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(mockCallLlm).toHaveBeenCalledTimes(3);
+
+      await restartedAfterCompact.dispose();
     } finally {
       db.$client.close();
     }

@@ -1,9 +1,9 @@
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
-import { FileReferenceExpiredError, StickersetInvalidError, UserNotParticipantError } from 'teleproto/errors';
+import { FileReferenceExpiredError, ReactionInvalidError, StickersetInvalidError, UserNotParticipantError } from 'teleproto/errors';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createBotClient } from './bot';
+import { createBotClient, DisallowedReactionError } from './bot';
 
 const client = vi.hoisted(() => ({
   start: vi.fn(async () => {}),
@@ -107,12 +107,12 @@ describe('teleproto bot client', () => {
       entities: [new Api.MessageEntityBold({ offset: 0, length: 2 })],
     });
     client.sendMessage.mockResolvedValueOnce(sent);
-    await expect(bot().sendMessage('-1001', '<b>hi</b>')).resolves.toEqual({
+    await expect(bot().sendMessage('-1001', '<b>hi</b>')).resolves.toEqual([{
       messageId: 5,
       date: 10,
       text: 'hi',
       entities: [{ type: 'bold', offset: 0, length: 2 }],
-    });
+    }]);
     expect(client.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ className: 'InputPeerChannel' }), {
       message: '<b>hi</b>', parseMode: 'html', replyTo: undefined, linkPreview: false,
     });
@@ -129,12 +129,12 @@ describe('teleproto bot client', () => {
       documents: [],
     });
     client.sendMessage.mockResolvedValueOnce(richSent);
-    await expect(bot().sendMessage('-1001', 'Check <math>x^2</math>')).resolves.toEqual({
+    await expect(bot().sendMessage('-1001', 'Check <math>x^2</math>')).resolves.toEqual([{
       messageId: 6,
       date: 11,
       text: 'x^2',
       richContent: [{ type: 'math_block', text: 'x^2' }],
-    });
+    }]);
     expect(client.sendMessage).toHaveBeenLastCalledWith(
       expect.objectContaining({ className: 'InputPeerChannel' }),
       expect.objectContaining({
@@ -177,11 +177,11 @@ describe('teleproto bot client', () => {
         }),
       });
     });
-    await expect(instance.sendMessage('-1001', 'Hi <a href="tg://user?id=99">Ghost</a>')).resolves.toEqual({
+    await expect(instance.sendMessage('-1001', 'Hi <a href="tg://user?id=99">Ghost</a>')).resolves.toEqual([{
       messageId: 9,
       date: 20,
       text: 'Hi Alice',
-    });
+    }]);
 
     const networkError = new Error('network down');
     client.invoke.mockRejectedValueOnce(networkError);
@@ -549,5 +549,109 @@ describe('teleproto bot client', () => {
     expect(stickerParams).not.toHaveProperty('caption');
     expect(stickerParams).not.toHaveProperty('parseMode');
     expect(client.invoke.mock.calls.filter(([req]) => req instanceof Api.channels.GetParticipant)).toHaveLength(1);
+  });
+
+  it('splits long plain HTML messages across sequential sends with replyTo on the first chunk only', async () => {
+    const b = bot();
+    const firstPart = 'a'.repeat(3000);
+    const secondPart = 'b'.repeat(2500);
+    client.sendMessage
+      .mockResolvedValueOnce(new Api.Message({ id: 201, date: 100, peerId: new Api.PeerChannel({ channelId: bigInt(1) }), message: firstPart }))
+      .mockResolvedValueOnce(new Api.Message({ id: 202, date: 101, peerId: new Api.PeerChannel({ channelId: bigInt(1) }), message: secondPart }));
+
+    const res = await b.sendMessage('-1001', `<b>${firstPart}\n\n${secondPart}</b>`, { replyToMessageId: 42 });
+    expect(res).toEqual([
+      { messageId: 201, date: 100, text: firstPart },
+      { messageId: 202, date: 101, text: secondPart },
+    ]);
+    expect(client.sendMessage).toHaveBeenCalledTimes(2);
+    expect(client.sendMessage).toHaveBeenNthCalledWith(1, expect.anything(), {
+      message: `<b>${firstPart}</b>`,
+      parseMode: 'html',
+      replyTo: 42,
+      linkPreview: false,
+    });
+    expect(client.sendMessage).toHaveBeenNthCalledWith(2, expect.anything(), {
+      message: `<b>${secondPart}</b>`,
+      parseMode: 'html',
+      replyTo: undefined,
+      linkPreview: false,
+    });
+  });
+
+  it('validates and caches availableReactions (some/none/all), normalizes variation selectors, and handles ReactionInvalidError', async () => {
+    const b = bot();
+    const makeChannelFull = (availableReactions: Api.TypeChatReactions) => ({
+      fullChat: new Api.ChannelFull({
+        id: bigInt(1),
+        about: '',
+        readInboxMaxId: 0,
+        readOutboxMaxId: 0,
+        unreadCount: 0,
+        chatPhoto: new Api.PhotoEmpty({ id: bigInt(0) }),
+        notifySettings: new Api.PeerNotifySettings({}),
+        botInfo: [],
+        pts: 1,
+        availableReactions,
+      }),
+      chats: [],
+      users: [],
+    });
+
+    client.invoke.mockImplementation(async (req?: unknown) => {
+      if (req instanceof Api.channels.GetFullChannel) {
+        return makeChannelFull(new Api.ChatReactionsSome({
+          reactions: [
+            new Api.ReactionEmoji({ emoticon: '👍' }),
+            new Api.ReactionEmoji({ emoticon: '❤' }),
+          ],
+        }));
+      }
+      return channelResponse();
+    });
+
+    // Passing ❤️ (with FE0F) matches ❤ and sends Telegram's canonical emoticon.
+    await b.setMessageReaction('-1001', 10, '❤️');
+    expect(client.sendReaction).toHaveBeenLastCalledWith(
+      expect.anything(),
+      10,
+      [expect.objectContaining({ emoticon: '❤' })],
+    );
+
+    await expect(b.setMessageReaction('-1001', 10, '🔥')).rejects.toSatisfy((err: unknown) =>
+      err instanceof DisallowedReactionError
+      && err.message.includes('👍')
+      && err.message.includes('❤')
+      && err.allowedEmojis?.length === 2);
+    expect(client.sendReaction).toHaveBeenCalledTimes(1);
+    expect(client.invoke.mock.calls.filter(([r]) => r instanceof Api.channels.GetFullChannel)).toHaveLength(1);
+
+    await b.setMessageReaction('-1001', 10, undefined);
+    expect(client.sendReaction).toHaveBeenLastCalledWith(expect.anything(), 10, []);
+
+    const bNone = bot();
+    client.invoke.mockImplementation(async (req?: unknown) => {
+      if (req instanceof Api.channels.GetFullChannel)
+        return makeChannelFull(new Api.ChatReactionsNone());
+      return channelResponse();
+    });
+    await expect(bNone.setMessageReaction('-1001', 10, '👍')).rejects.toSatisfy((err: unknown) =>
+      err instanceof DisallowedReactionError && err.allowedEmojis?.length === 0);
+
+    const bAll = bot();
+    client.invoke.mockImplementation(async (req?: unknown) => {
+      if (req instanceof Api.channels.GetFullChannel)
+        return makeChannelFull(new Api.ChatReactionsAll({}));
+      return channelResponse();
+    });
+    const invalidErr = new ReactionInvalidError({
+      request: new Api.messages.SendReaction({
+        peer: new Api.InputPeerChannel({ channelId: bigInt(1), accessHash: bigInt(123) }),
+        msgId: 10,
+      }),
+    });
+    client.sendReaction.mockRejectedValueOnce(invalidErr);
+    await expect(bAll.setMessageReaction('-1001', 10, '🥞')).rejects.toSatisfy((err: unknown) =>
+      err instanceof DisallowedReactionError && err.cause === invalidErr);
   });
 });

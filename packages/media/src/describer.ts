@@ -4,10 +4,11 @@ import {
   emojiCacheKey,
   imageCacheKey,
   isNonRetriableEnrichmentError,
+  mergeCustomEmoji,
   NonRetriableEnrichmentError,
 } from '@cahciua/contracts';
 import type {
-  CustomEmojiItem,
+  ChatCustomEmoji,
   CustomEmojiMedia,
   InboundAttachmentEnrichment,
   MediaDescriber,
@@ -258,15 +259,21 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
 
   const enrichCustomEmojis = async (
     chatId: string,
-    items: readonly CustomEmojiItem[],
+    items: readonly ChatCustomEmoji[],
     cfg: NonNullable<CompiledPolicy['animation']>,
     signal?: AbortSignal,
   ): Promise<void> => {
     signal?.throwIfAborted();
-    const uncached = items.filter(it => !deps.lookupDescription(emojiCacheKey(it.customEmojiId)));
+    const uncachedById = new Map<string, ChatCustomEmoji>();
+    for (const item of items) {
+      if (deps.lookupDescription(emojiCacheKey(item.id))) continue;
+      const existing = uncachedById.get(item.id);
+      uncachedById.set(item.id, existing ? mergeCustomEmoji(existing, item) : item);
+    }
+    const uncached = [...uncachedById.values()];
     if (uncached.length === 0) return;
 
-    const ids = [...new Set(uncached.map(it => it.customEmojiId))];
+    const ids = uncached.map(it => it.id);
     log.withFields({ count: ids.length }).log('Resolving custom emoji stickers');
     const infoList = await runDegradable(
       signal,
@@ -282,14 +289,14 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
       signal?.throwIfAborted();
       await runDegradable(
         signal,
-        { chatId, customEmojiId: item.customEmojiId },
+        { chatId, customEmojiId: item.id },
         'Skipping custom emoji enrichment after non-retriable failure',
         async () => {
-          const info = infoMap.get(item.customEmojiId);
+          const info = infoMap.get(item.id);
           if (!info)
-            throw new NonRetriableEnrichmentError(`Sticker not found for custom emoji ${item.customEmojiId}`);
+            throw new NonRetriableEnrichmentError(`Sticker not found for custom emoji ${item.id}`);
           await describeWithCache(
-            emojiCacheKey(item.customEmojiId),
+            emojiCacheKey(item.id),
             cfg.limit,
             cfg.model,
             'animation-to-text',
@@ -320,14 +327,14 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
               }
               const system = await renderAnimationToTextSystemPrompt({
                 kind: 'custom_emoji',
-                fallbackEmoji: item.fallbackEmoji,
-                stickerSetName: item.stickerSetName,
+                fallbackEmoji: item.fallback,
+                stickerSetName: item.pack,
                 isAnimated,
                 frameCount,
                 frameTimestamps,
               });
               taskSignal.throwIfAborted();
-              return { system, images, stickerSetName: item.stickerSetName };
+              return { system, images, stickerSetName: item.pack };
             },
             signal,
           );

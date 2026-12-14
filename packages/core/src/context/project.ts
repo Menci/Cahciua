@@ -1,6 +1,9 @@
-import { imageCacheKey, mergeLinkPreviews } from '@cahciua/contracts';
+import { imageCacheKey, mergeCustomEmoji, mergeLinkPreviews, reactionKeyId } from '@cahciua/contracts';
 import type {
   ChatLinkPreview,
+  ChatReactionChange,
+  ChatReactionKey,
+  ChatUser,
   ContextPass,
   ContextPassSegment,
   ContextSegment,
@@ -17,6 +20,7 @@ import {
   renderEditDeltaSegment,
   renderLinkPreviewAddedDeltaSegment,
   renderMessageSegment,
+  renderReactionDeltaXml,
   renderServiceXml,
   renderTaskCompletedXml,
   renderToolCallXml,
@@ -29,6 +33,7 @@ import type {
   IndexedLinkPreview,
   LinkPreviewAddedDeltaRenderInput,
   MessageRenderInput,
+  ReactionGroup,
 } from './format';
 import { createChatProfilePass } from './passes/chat-profile';
 import { createUserProfilePass } from './passes/user-profile';
@@ -54,11 +59,12 @@ interface ContextImageBudget {
 export interface ContextBuildOptions {
   /**
    * Ascending event-ID checkpoints already observed by the model.
-   * Within a checkpoint bucket, `edit`, `delete`, `message_enrich`, and
-   * consecutive same-origin `chat_profile` runs fold in place; across
+   * Within a checkpoint bucket, `edit`, `delete`, `reaction`, `message_enrich`,
+   * and consecutive same-origin `chat_profile` runs fold in place
+   * (`message_enrich` and `reaction` without stamping `edited`); across
    * checkpoints, prior entries stay byte-immutable for KV prompt caching and
-   * target mutations append `<message-edited>`, `<message-deleted>`, or
-   * `<link-preview-added>` deltas. Defaults to `[]`.
+   * target mutations append `<message-edited>`, `<message-deleted>`,
+   * `<link-preview-added>`, or `<reaction-updated>` deltas. Defaults to `[]`.
    */
   frozenCheckpoints?: readonly number[];
   /**
@@ -99,9 +105,16 @@ export const computeImageDowngradeCount = (
   return batches * stride;
 };
 
-interface WorkingMessage extends MessageRenderInput {
+interface WorkingReactionBucket {
+  reaction: ChatReactionKey;
+  actors: Map<string, ChatUser>;
+  anonymousCount: number;
+}
+
+interface WorkingMessage extends Omit<MessageRenderInput, 'reactions'> {
   readonly kind: 'message';
   readonly bucket: number;
+  reactionBuckets?: Map<string, WorkingReactionBucket>;
 }
 
 interface WorkingEditedDelta extends EditDeltaRenderInput {
@@ -116,6 +129,18 @@ interface WorkingLinkPreviewAddedDelta extends LinkPreviewAddedDeltaRenderInput 
   linkPreviews: IndexedLinkPreview[];
 }
 
+interface WorkingReactionDelta {
+  readonly kind: 'reaction_updated';
+  readonly bucket: number;
+  messageId: string;
+  receivedAtMs: number;
+  timestampSec: number;
+  utcOffsetMin: number;
+  addedActors: Map<string, { reaction: ChatReactionKey; actor: ChatUser }>;
+  removedActors: Map<string, { reaction: ChatReactionKey; actor: ChatUser }>;
+  countDeltas: Map<string, { reaction: ChatReactionKey; delta: number }>;
+}
+
 interface WorkingSegmentEntry {
   readonly kind: 'segment';
   readonly bucket: number;
@@ -126,6 +151,7 @@ type WorkingEntry =
   | WorkingMessage
   | WorkingEditedDelta
   | WorkingLinkPreviewAddedDelta
+  | WorkingReactionDelta
   | WorkingSegmentEntry;
 
 type ProjectedDelta =
@@ -136,10 +162,125 @@ type ProjectedDelta =
     readonly mergedPreviews: ChatLinkPreview[];
   }
   | {
+    readonly kind: 'reaction_updated';
+    readonly messageId: string;
+    readonly receivedAtMs: number;
+    readonly timestampSec: number;
+    readonly utcOffsetMin: number;
+    readonly added: readonly ChatReactionChange[];
+    readonly removed: readonly ChatReactionChange[];
+  }
+  | {
     readonly kind: 'message_deleted';
     readonly messageId: string;
     readonly segment: ContextPassSegment;
   };
+
+const mergeReactionKey = (existing: ChatReactionKey, incoming: ChatReactionKey): ChatReactionKey => {
+  if (existing.kind !== 'custom_emoji' || incoming.kind !== 'custom_emoji')
+    return incoming;
+  return {
+    kind: 'custom_emoji',
+    customEmoji: mergeCustomEmoji(existing.customEmoji, incoming.customEmoji),
+  };
+};
+
+const applyReactionChangesToBuckets = (
+  buckets: Map<string, WorkingReactionBucket>,
+  added: readonly ChatReactionChange[],
+  removed: readonly ChatReactionChange[],
+): void => {
+  for (const change of removed) {
+    const keyId = reactionKeyId(change.reaction);
+    const bucket = buckets.get(keyId);
+    if (!bucket) continue;
+    if (change.actor) {
+      bucket.actors.delete(change.actor.id);
+    } else {
+      bucket.anonymousCount = Math.max(0, bucket.anonymousCount - change.count);
+    }
+    if (bucket.actors.size === 0 && bucket.anonymousCount === 0)
+      buckets.delete(keyId);
+  }
+
+  for (const change of added) {
+    const keyId = reactionKeyId(change.reaction);
+    let bucket = buckets.get(keyId);
+    if (!bucket) {
+      bucket = { reaction: change.reaction, actors: new Map(), anonymousCount: 0 };
+      buckets.set(keyId, bucket);
+    } else {
+      bucket.reaction = mergeReactionKey(bucket.reaction, change.reaction);
+    }
+    if (change.actor) {
+      bucket.actors.set(change.actor.id, change.actor);
+    } else {
+      bucket.anonymousCount += change.count;
+    }
+  }
+};
+
+const applyReactionChangesToDelta = (
+  delta: WorkingReactionDelta,
+  added: readonly ChatReactionChange[],
+  removed: readonly ChatReactionChange[],
+): void => {
+  const applySide = (
+    changes: readonly ChatReactionChange[],
+    sign: 1 | -1,
+    targetActors: Map<string, { reaction: ChatReactionKey; actor: ChatUser }>,
+    oppositeActors: Map<string, { reaction: ChatReactionKey; actor: ChatUser }>,
+  ): void => {
+    for (const change of changes) {
+      const keyId = reactionKeyId(change.reaction);
+      if (change.actor) {
+        const actorKey = `${keyId}::${change.actor.id}`;
+        if (oppositeActors.has(actorKey))
+          oppositeActors.delete(actorKey);
+        else
+          targetActors.set(actorKey, { reaction: change.reaction, actor: change.actor });
+      } else {
+        const cur = delta.countDeltas.get(keyId);
+        const next = (cur?.delta ?? 0) + sign * change.count;
+        if (next === 0) delta.countDeltas.delete(keyId);
+        else delta.countDeltas.set(keyId, { reaction: cur ? mergeReactionKey(cur.reaction, change.reaction) : change.reaction, delta: next });
+      }
+    }
+  };
+
+  applySide(added, 1, delta.addedActors, delta.removedActors);
+  applySide(removed, -1, delta.removedActors, delta.addedActors);
+};
+
+const isReactionDeltaEmpty = (delta: WorkingReactionDelta): boolean =>
+  delta.addedActors.size === 0 && delta.removedActors.size === 0 && delta.countDeltas.size === 0;
+
+const toReactionGroups = (buckets?: Map<string, WorkingReactionBucket>): ReactionGroup[] | undefined => {
+  if (!buckets || buckets.size === 0) return undefined;
+  return [...buckets.values()].map(b => ({
+    reaction: b.reaction,
+    actors: [...b.actors.values()],
+    anonymousCount: b.anonymousCount,
+  }));
+};
+
+const toReactionDeltaLists = (
+  delta: WorkingReactionDelta,
+): { added: ChatReactionChange[]; removed: ChatReactionChange[] } => {
+  const added: ChatReactionChange[] = [...delta.addedActors.values()].map(v => ({
+    reaction: v.reaction,
+    actor: v.actor,
+  }));
+  const removed: ChatReactionChange[] = [...delta.removedActors.values()].map(v => ({
+    reaction: v.reaction,
+    actor: v.actor,
+  }));
+  for (const item of delta.countDeltas.values()) {
+    if (item.delta > 0) added.push({ reaction: item.reaction, count: item.delta });
+    else removed.push({ reaction: item.reaction, count: -item.delta });
+  }
+  return { added, removed };
+};
 
 const freezeBucket = (eventId: number, checkpoints: readonly number[]): number => {
   let bucket = 0;
@@ -171,6 +312,7 @@ interface BucketState {
   messages: Map<string, WorkingMessage>;
   edits: Map<string, WorkingEditedDelta>;
   linkPreviewDeltas: Map<string, WorkingLinkPreviewAddedDelta>;
+  reactionDeltas: Map<string, WorkingReactionDelta>;
   deletes: Set<string>;
 }
 
@@ -192,6 +334,7 @@ const createProjectionZones = () => {
         messages: new Map(),
         edits: new Map(),
         linkPreviewDeltas: new Map(),
+        reactionDeltas: new Map(),
         deletes: new Set(),
       };
       buckets.set(bucket, state);
@@ -277,6 +420,37 @@ const createProjectionZones = () => {
         state.linkPreviewDeltas.set(entry.messageId, withBucket);
         return;
       }
+      case 'reaction_updated': {
+        const existingReaction = state.reactionDeltas.get(delta.messageId);
+        if (existingReaction) {
+          existingReaction.receivedAtMs = delta.receivedAtMs;
+          existingReaction.timestampSec = delta.timestampSec;
+          existingReaction.utcOffsetMin = delta.utcOffsetMin;
+          applyReactionChangesToDelta(existingReaction, delta.added, delta.removed);
+          if (isReactionDeltaEmpty(existingReaction)) {
+            removeEntry(existingReaction);
+            state.reactionDeltas.delete(delta.messageId);
+          }
+          return;
+        }
+        const created: WorkingReactionDelta = {
+          kind: 'reaction_updated',
+          bucket,
+          messageId: delta.messageId,
+          receivedAtMs: delta.receivedAtMs,
+          timestampSec: delta.timestampSec,
+          utcOffsetMin: delta.utcOffsetMin,
+          addedActors: new Map(),
+          removedActors: new Map(),
+          countDeltas: new Map(),
+        };
+        applyReactionChangesToDelta(created, delta.added, delta.removed);
+        if (!isReactionDeltaEmpty(created)) {
+          entries.push(created);
+          state.reactionDeltas.set(delta.messageId, created);
+        }
+        return;
+      }
       case 'message_deleted': {
         const pendingEdit = state.edits.get(delta.messageId);
         if (pendingEdit) {
@@ -287,6 +461,11 @@ const createProjectionZones = () => {
         if (pendingLp) {
           removeEntry(pendingLp);
           state.linkPreviewDeltas.delete(delta.messageId);
+        }
+        const pendingReaction = state.reactionDeltas.get(delta.messageId);
+        if (pendingReaction) {
+          removeEntry(pendingReaction);
+          state.reactionDeltas.delete(delta.messageId);
         }
         if (!state.deletes.has(delta.messageId)) {
           state.deletes.add(delta.messageId);
@@ -300,7 +479,6 @@ const createProjectionZones = () => {
     finalize: (): WorkingEntry[] => entries,
   };
 };
-
 const projectWorkingEntries = (
   events: readonly StoredChatEvent[],
   params: ContextBuildParams = {},
@@ -323,6 +501,8 @@ const projectWorkingEntries = (
     passState: new Map(),
   };
   const zones = createProjectionZones();
+  const isVisibleReactionChange = (c: ChatReactionChange): boolean =>
+    !(c.actor?.id && params.blockedUserIds?.has(c.actor.id));
   const selfSentIds = new Set<string>();
   const deletedMessageIds = new Set<string>();
   const linkPreviewsByMessageId = new Map<string, readonly ChatLinkPreview[]>();
@@ -380,6 +560,8 @@ const projectWorkingEntries = (
       if (!emit) return false;
       if (excludeSelfActions && selfSentIds.has(p.messageId)) return false;
       if (sender?.id && params.blockedUserIds?.has(sender.id)) return false;
+      if (!selfSentIds.has(p.messageId) && isExternalActor(sender?.id, params.botUserId, params.blockedUserIds))
+        hasExternalEvents = true;
 
       const mutableTarget = zones.getActiveMessage(curBucket, p.messageId);
       if (mutableTarget) {
@@ -446,6 +628,31 @@ const projectWorkingEntries = (
           linkPreviews: addedOrUpdated,
         },
         mergedPreviews: merged.previews,
+      });
+      return true;
+    }
+
+    if (p.type === 'reaction') {
+      if (!emit) return false;
+      const added = p.added.filter(isVisibleReactionChange);
+      const removed = p.removed.filter(isVisibleReactionChange);
+      if (added.length === 0 && removed.length === 0) return false;
+
+      const mutableTarget = zones.getActiveMessage(curBucket, p.messageId);
+      if (mutableTarget) {
+        mutableTarget.reactionBuckets ??= new Map();
+        applyReactionChangesToBuckets(mutableTarget.reactionBuckets, added, removed);
+        return true;
+      }
+
+      zones.commitDelta(curBucket, {
+        kind: 'reaction_updated',
+        messageId: p.messageId,
+        receivedAtMs: event.receivedAtMs,
+        timestampSec: event.timestampSec,
+        utcOffsetMin: event.utcOffsetMin,
+        added,
+        removed,
       });
       return true;
     }
@@ -596,6 +803,14 @@ const projectWorkingEntries = (
         const replySnap = p.replyToMessageId
           ? (state.messageSnapshots.get(p.replyToMessageId) ?? params.lookupMessageSnapshot?.(p.replyToMessageId, id))
           : undefined;
+        let reactionBuckets: Map<string, WorkingReactionBucket> | undefined;
+        if (p.initialReactions) {
+          const visible = p.initialReactions.filter(isVisibleReactionChange);
+          if (visible.length > 0) {
+            reactionBuckets = new Map();
+            applyReactionChangesToBuckets(reactionBuckets, visible, []);
+          }
+        }
         zones.addActiveMessage(curBucket, {
           kind: 'message',
           receivedAtMs: event.receivedAtMs,
@@ -604,6 +819,7 @@ const projectWorkingEntries = (
           payload: p,
           ...(replySnap?.sender ? { replyToSender: replySnap.sender } : {}),
           ...(replySnap?.content.length ? { replyToContent: replySnap.content } : {}),
+          ...(reactionBuckets ? { reactionBuckets } : {}),
         });
 
         if (isExternal) hasExternalEvents = true;
@@ -664,6 +880,9 @@ const collectImageSlots = (
       continue;
     }
 
+    if (entry.kind === 'reaction_updated')
+      continue;
+
     if (entry.segment.imageBudget) {
       for (let slotIdx = 0; slotIdx < entry.segment.imageBudget.slots.length; slotIdx++) {
         const slot = entry.segment.imageBudget.slots[slotIdx]!;
@@ -696,12 +915,34 @@ const renderWorkingEntries = (
   entries.map((entry, entryIdx) => {
     const downgraded = downgradedByEntry?.get(entryIdx);
     const cacheGroup = entry.bucket;
-    if (entry.kind === 'message')
-      return { ...renderMessageSegment(entry, params, downgraded), cacheGroup };
+    if (entry.kind === 'message') {
+      const reactions = toReactionGroups(entry.reactionBuckets);
+      return {
+        ...renderMessageSegment(reactions ? { ...entry, reactions } : entry, params, downgraded),
+        cacheGroup,
+      };
+    }
     if (entry.kind === 'message_edited')
       return { ...renderEditDeltaSegment(entry, params, downgraded), cacheGroup };
     if (entry.kind === 'link_preview_added')
       return { ...renderLinkPreviewAddedDeltaSegment(entry, downgraded), cacheGroup };
+    if (entry.kind === 'reaction_updated') {
+      const lists = toReactionDeltaLists(entry);
+      return {
+        receivedAtMs: entry.receivedAtMs,
+        content: [{
+          type: 'text',
+          text: renderReactionDeltaXml({
+            messageId: entry.messageId,
+            timestampSec: entry.timestampSec,
+            utcOffsetMin: entry.utcOffsetMin,
+            added: lists.added,
+            removed: lists.removed,
+          }, params),
+        }],
+        cacheGroup,
+      };
+    }
     const { segment } = entry;
     const downgradedPieces = downgraded?.pieces;
     if (!downgradedPieces) {

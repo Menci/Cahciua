@@ -171,10 +171,16 @@ export const maybeCompactChat = async <TTool = unknown>(params: {
   if (!params.force && effectiveTokens <= params.compaction.maxContextEstTokens)
     return false;
 
-  const newCursorMs = findWorkingWindowCursor(estimationSegments, params.compaction.workingWindowEstTokens);
+  let newCursorMs = findWorkingWindowCursor(estimationSegments, params.compaction.workingWindowEstTokens);
   const inEvictedWindow = (ts: number): boolean => ts >= oldCursorMs && ts < newCursorMs;
-  const hasEvictedSegments = newCursorMs > oldCursorMs
+  let hasEvictedSegments = newCursorMs > oldCursorMs
     && estimationSegments.some(seg => inEvictedWindow(seg.receivedAtMs));
+
+  if (params.force && !hasEvictedSegments && events.length > 0 && estimationSegments.length > 0) {
+    newCursorMs = Math.max(...estimationSegments.map(seg => seg.receivedAtMs)) + 1;
+    hasEvictedSegments = newCursorMs > oldCursorMs
+      && estimationSegments.some(seg => inEvictedWindow(seg.receivedAtMs));
+  }
 
   let meta: Omit<CompactionMeta, 'createdAt' | 'fromSessionId' | 'toSessionId'>;
   let usedFallback = false;

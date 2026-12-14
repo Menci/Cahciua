@@ -42,14 +42,17 @@ export {
   appendRichTextNodes,
   chatPinnedMessagesEqual,
   mapRichText,
+  mergeCustomEmoji,
   mergeLinkPreviews,
   normalizeUrlKey,
+  reactionKeyId,
   walkRichText,
 } from './events';
 export type {
   AgentMessagePayload,
   ChatAttachment,
   ChatAttachmentType,
+  ChatCustomEmoji,
   ChatDeletePayload,
   ChatEditPayload,
   ChatEvent,
@@ -64,6 +67,9 @@ export type {
   ChatPinnedMessage,
   ChatProfile,
   ChatProfilePayload,
+  ChatReactionChange,
+  ChatReactionKey,
+  ChatReactionPayload,
   ChatServiceAction,
   ChatServicePayload,
   ChatUser,
@@ -78,7 +84,6 @@ export type {
 } from './events';
 export { emojiCacheKey, imageCacheKey } from './media';
 export type {
-  CustomEmojiItem,
   CustomEmojiMedia,
   ImageDescriber,
   InboundAttachmentEnrichment,

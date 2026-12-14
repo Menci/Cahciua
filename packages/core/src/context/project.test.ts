@@ -1072,4 +1072,157 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     expect(xml).toContain('<attachment type="sticker" mime="image/webp" pack="NoThumbPack" file-id="11:0"/>');
     expect(xml).toContain('<sticker type="sticker" mime="application/x-tgsticker" pack="DancePack" file-id="12:0">cat dancing</sticker>');
   });
+
+  it('folds unfrozen reactions into <message>, emits frozen <reaction-updated> deltas, shares custom-emoji rendering, and renders album attributes', () => {
+    const bob = { id: 'u2', displayName: 'Bob', username: 'bob', isBot: false };
+    const carol = { id: 'u3', displayName: 'Carol', isBot: false };
+    const dave = { id: 'u4', displayName: 'Dave', username: 'dave', isBot: false };
+    const blocked = { id: 'bad1', displayName: 'Troll', isBot: false };
+
+    const events: StoredChatEvent[] = [
+      {
+        id: 1,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 1_000,
+          timestampSec: 1,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'message',
+            messageId: '100',
+            sender: alice,
+            content: [{ type: 'text', text: 'Photo 1 ' }, { type: 'custom_emoji', id: 'ce-cat', pack: 'CatPack', fallback: '🐱' }],
+            plainText: 'Photo 1 🐱',
+            attachments: [],
+            mediaGroupId: 'grp-42',
+            initialReactions: [
+              { reaction: { kind: 'emoji', emoji: '👍' }, actor: bob },
+              { reaction: { kind: 'emoji', emoji: '👍' }, actor: blocked },
+            ],
+          },
+        },
+      },
+      {
+        id: 2,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 2_000,
+          timestampSec: 2,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'reaction',
+            messageId: '100',
+            added: [
+              { reaction: { kind: 'emoji', emoji: '👍' }, actor: carol },
+              { reaction: { kind: 'custom_emoji', customEmoji: { id: 'ce-cat', pack: 'CatPack', fallback: '🐱' } }, actor: dave },
+            ],
+            removed: [],
+          },
+        },
+      },
+      {
+        id: 3,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 3_000,
+          timestampSec: 3,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'reaction',
+            messageId: '100',
+            added: [
+              { reaction: { kind: 'custom_emoji', customEmoji: { id: 'ce-cat', pack: 'CatPack', fallback: '🐱' } }, actor: bob },
+              { reaction: { kind: 'emoji', emoji: '🔥' }, count: 2 },
+            ],
+            removed: [
+              { reaction: { kind: 'emoji', emoji: '👍' }, actor: bob },
+            ],
+          },
+        },
+      },
+    ];
+
+    const params = {
+      blockedUserIds: new Set(['bad1']),
+      lookupDescription: (key: string) => (key === 'emoji:ce-cat' ? { altText: 'cat waving', stickerSetName: 'CatPack' } : null),
+    };
+
+    const unfrozen = buildContext(events.slice(0, 2), params, { passes: [] });
+    const unfrozenXml = segmentsToXml(unfrozen.segments);
+    expect(unfrozenXml).toBe([
+      '<message id="100" sender="Alice (@alice)" t="1970-01-01T00:00:01+00:00" album="grp-42">',
+      'Photo 1 <custom-emoji pack="CatPack">cat waving</custom-emoji>',
+      '<reactions>',
+      '<reaction emoji="👍" from="Bob (@bob), Carol"/>',
+      '<reaction from="Dave (@dave)"><custom-emoji pack="CatPack">cat waving</custom-emoji></reaction>',
+      '</reactions>',
+      '</message>',
+    ].join('\n'));
+
+    const frozen = buildContext(events, params, { frozenCheckpoints: [2], passes: [] });
+    expect(frozen.segments[0]!.content).toEqual(unfrozen.segments[0]!.content);
+    expect(frozen.segments[0]!.cacheGroup).toBe(0);
+    expect(frozen.segments[1]!.cacheGroup).toBe(1);
+    expect(segmentsToXml([frozen.segments[1]!])).toBe([
+      '<reaction-updated message-id="100" t="1970-01-01T00:00:03+00:00">',
+      '<added from="Bob (@bob)"><custom-emoji pack="CatPack">cat waving</custom-emoji></added>',
+      '<added emoji="🔥" count="2"/>',
+      '<removed emoji="👍" from="Bob (@bob)"/>',
+      '</reaction-updated>',
+    ].join('\n'));
+
+    const reactionDelta = buildContext(events, params, { frozenCheckpoints: [2], emitAfterId: 2, passes: [] });
+    expect(reactionDelta.hasExternalEvents).toBe(false);
+
+    const cancelledEvents: StoredChatEvent[] = [
+      ...events,
+      {
+        id: 4,
+        event: {
+          chatId: '-1001',
+          receivedAtMs: 4_000,
+          timestampSec: 4,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'reaction',
+            messageId: '100',
+            added: [{ reaction: { kind: 'emoji', emoji: '👍' }, actor: bob }],
+            removed: [
+              { reaction: { kind: 'custom_emoji', customEmoji: { id: 'ce-cat', pack: 'CatPack', fallback: '🐱' } }, actor: bob },
+              { reaction: { kind: 'emoji', emoji: '🔥' }, count: 2 },
+            ],
+          },
+        },
+      },
+    ];
+    const cancelled = buildContext(cancelledEvents, params, { frozenCheckpoints: [2], passes: [] });
+    expect(cancelled.segments).toHaveLength(1);
+  });
+
+  it('marks hasExternalEvents for external edits but not self-sent or blocked edits', () => {
+    const bot = { id: 'bot-1', displayName: 'Bot', isBot: true };
+    const blocked = { id: 'bad1', displayName: 'Bad', isBot: false };
+    const params = { botUserId: 'bot-1', blockedUserIds: new Set(['bad1']) };
+    const makeEdit = (id: number, messageId: string, sender: typeof alice): StoredChatEvent => ({
+      id,
+      event: {
+        chatId: '-1001',
+        receivedAtMs: id * 1_000,
+        timestampSec: id,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'edit',
+          messageId,
+          sender,
+          content: [{ type: 'text', text: 'edited' }],
+          plainText: 'edited',
+          attachments: [],
+        },
+      },
+    });
+
+    expect(buildContext([makeEdit(1, '10', alice)], params, { passes: [] }).hasExternalEvents).toBe(true);
+    expect(buildContext([makeEdit(2, '11', bot)], params, { passes: [] }).hasExternalEvents).toBe(false);
+    expect(buildContext([makeEdit(3, '12', blocked)], params, { passes: [] }).hasExternalEvents).toBe(false);
+  });
 });

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import type { ChatAttachmentType } from './events';
+import type { ChatAttachmentType, ChatCustomEmoji } from './events';
 
 export interface MediaDescription {
   hash: string;
@@ -19,12 +19,6 @@ export interface CustomEmojiMedia {
   customEmojiId: string;
   format: 'static' | 'animated' | 'video';
   download: (signal?: AbortSignal) => Promise<Buffer>;
-}
-
-export interface CustomEmojiItem {
-  customEmojiId: string;
-  fallbackEmoji: string;
-  stickerSetName?: string;
 }
 
 export interface InboundMediaAttachment {
@@ -55,7 +49,7 @@ export interface MediaDescriber {
   enrichInboundMedia: (params: {
     chatId: string;
     attachments: readonly InboundMediaAttachment[];
-    customEmojis: readonly CustomEmojiItem[];
+    customEmojis: readonly ChatCustomEmoji[];
     caption: string;
     downloadMedia: (signal?: AbortSignal) => Promise<Buffer | undefined>;
     signal?: AbortSignal;

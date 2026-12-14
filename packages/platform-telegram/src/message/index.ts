@@ -10,6 +10,8 @@ export type {
   TelegramMessage,
   TelegramMessageDelete,
   TelegramMessageEdit,
+  TelegramReactionChange,
+  TelegramReactionUpdate,
   TelegramUser,
   TelegramWebPage,
   TelegramWebPageReady,

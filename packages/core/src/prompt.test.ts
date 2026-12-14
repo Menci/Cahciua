@@ -24,18 +24,18 @@ const expectCompiled = (rendered: string) => {
 
 const SYSTEM_PROPS = { modelName: 'test-model', chatId: '-1001234567890' };
 
-describe.each([true, false])('late-binding.vto.md primary mustSendMessage=%s', mustSendMessage => {
+describe.each([true, false])('late-binding.vto.md primary replySuggested=%s', replySuggested => {
   it('renders terse status envelope with probeReason', async () => {
     const rendered = await renderPrimaryLateBindingPrompt({
       timeNow: '2026-09-30T00:00:00Z',
-      mustSendMessage,
+      replySuggested,
       activeBackgroundTasks: [],
       activeSubagents: [],
       probeReason: 'check message 1',
     });
     expectCompiled(rendered);
     expect(rendered).toBe(
-      `[2026-09-30T00:00:00Z] ${mustSendMessage ? 'reply_required' : 'reply_optional'}\nHint: check message 1`,
+      `[2026-09-30T00:00:00Z] ${replySuggested ? 'reply_suggested' : 'reply_optional'}\nHint: check message 1`,
     );
   });
 });
@@ -68,7 +68,7 @@ describe('late-binding.vto.md active task and subagent summaries', () => {
     const primary = await renderPrimaryLateBindingPrompt({
       timeNow: '2026-09-30T12:00:00+08:00',
       nowMs: 112_000,
-      mustSendMessage: false,
+      replySuggested: false,
       interruptReason: 'new_messages',
       probeReason: 'task update',
       activeBackgroundTasks: tasks,
@@ -132,7 +132,7 @@ describe('late-binding.vto.md active task and subagent summaries', () => {
     const primary = await renderPrimaryLateBindingPrompt({
       timeNow: '2026-09-30T12:00:00+08:00',
       nowMs: 112_000,
-      mustSendMessage: false,
+      replySuggested: false,
       activeBackgroundTasks: [],
       activeSubagents: subagents,
     });
@@ -157,7 +157,7 @@ describe('late-binding.vto.md active task and subagent summaries', () => {
 
     const restarted = await renderPrimaryLateBindingPrompt({
       timeNow: '2026-09-30T12:00:00+08:00',
-      mustSendMessage: false,
+      replySuggested: false,
       interruptReason: 'restart',
       activeBackgroundTasks: [],
       activeSubagents: [],

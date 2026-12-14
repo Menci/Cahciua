@@ -1,5 +1,5 @@
-import type { ChatLinkPreview, RichTextNode } from './events';
-import type { CustomEmojiItem, InboundAttachmentEnrichment, InboundMediaAttachment } from './media';
+import type { ChatCustomEmoji, ChatLinkPreview, RichTextNode } from './events';
+import type { InboundAttachmentEnrichment, InboundMediaAttachment } from './media';
 
 /**
  * Signals a permanent enrichment failure (e.g. oversized/corrupt media,
@@ -41,7 +41,7 @@ export interface InboundRequiredEnrichTarget {
   readonly messageId: string;
   readonly plainText: string;
   readonly attachments: readonly InboundMediaAttachment[];
-  readonly customEmojis: readonly CustomEmojiItem[];
+  readonly customEmojis: readonly ChatCustomEmoji[];
   readonly downloadMedia: (signal?: AbortSignal) => Promise<Buffer | undefined>;
   attachmentEnrichments: InboundAttachmentEnrichment[];
 }

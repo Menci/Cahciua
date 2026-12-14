@@ -277,7 +277,7 @@ const AgentBackendTargetSchema = v.union([
 ]);
 
 const DebounceSchema = v.strictObject({
-  initialDelayMs: v.optional(nonNegativeInt, 1000),
+  initialDelayMs: v.optional(nonNegativeInt, 2500),
   typingExtendMs: v.optional(nonNegativeInt, 5000),
   maxDelayMs: v.optional(nonNegativeInt, 30000),
 });
@@ -357,7 +357,7 @@ const ChatSchema = v.strictObject({
   systemFiles: v.optional(v.array(nonEmptyString), () => []),
   sendTypingAction: v.optional(v.boolean(), true),
   blockedUserIds: v.optional(v.array(v.string()), () => []),
-  debounce: v.optional(DebounceSchema, () => ({ initialDelayMs: 1000, typingExtendMs: 5000, maxDelayMs: 30000 })),
+  debounce: v.optional(DebounceSchema, () => ({ initialDelayMs: 2500, typingExtendMs: 5000, maxDelayMs: 30000 })),
   compaction: v.optional(CompactionSchema, () => ({ maxContextEstTokens: 200000, workingWindowEstTokens: 8000 })),
   probe: v.optional(v.strictObject({ model: v.optional(nonEmptyString) }), () => ({})),
   imageToText: ImageMediaSchema,

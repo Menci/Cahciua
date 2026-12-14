@@ -245,8 +245,8 @@ describe('createMediaDescriber', () => {
         Object.freeze<InboundMediaAttachment>({ type: 'animation', mimeType: 'image/gif' }),
       ]),
       customEmojis: [
-        { customEmojiId: 'ce-1', fallbackEmoji: '😎', stickerSetName: 'CoolPack' },
-        { customEmojiId: 'ce-2', fallbackEmoji: '🔥', stickerSetName: 'FirePack' },
+        { id: 'ce-1', fallback: '😎', pack: 'CoolPack' },
+        { id: 'ce-2', fallback: '🔥', pack: 'FirePack' },
       ],
       caption: 'look',
       downloadMedia: async () => gif,
@@ -611,8 +611,8 @@ describe('createMediaDescriber', () => {
         { type: 'animation', mimeType: 'video/mp4' },
       ],
       customEmojis: [
-        { customEmojiId: 'ce-missing', fallbackEmoji: '❓' },
-        { customEmojiId: 'ce-valid', fallbackEmoji: '✅' },
+        { id: 'ce-missing', fallback: '❓' },
+        { id: 'ce-valid', fallback: '✅' },
       ],
       caption: 'mixed',
       downloadMedia: async () => Buffer.from('not-an-image'),

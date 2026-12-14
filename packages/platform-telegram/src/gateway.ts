@@ -5,6 +5,7 @@ import {
   walkRichText,
 } from '@cahciua/contracts';
 import type {
+  ChatCustomEmoji,
   ChatEvent,
   ChatLinkPreview,
   ChatPinnedMessage,
@@ -12,7 +13,6 @@ import type {
   ChatPlatformHandlers,
   ChatProfile,
   ChatProfilePayload,
-  CustomEmojiItem,
   InboundAvatarHint,
   InboundBestEffortEnrichTarget,
   InboundEnrichmentPipeline,
@@ -37,6 +37,7 @@ import {
   adaptMessageContent,
   adaptMessageEnrich,
   adaptPinnedMessage,
+  adaptReaction,
   adaptServiceEvent,
   adaptUser,
 } from './adaptation';
@@ -56,12 +57,14 @@ import type {
   IngressTelegramMessage,
   IngressTelegramMessageDelete,
   IngressTelegramMessageEdit,
+  IngressTelegramReactionUpdate,
 } from './ingress-meta';
 import { createMemberCache } from './member-cache';
 import type {
   Attachment,
   MessageEntity,
   TelegramMessage,
+  TelegramReactionChange,
   TelegramUser,
   TelegramWebPage,
   TelegramWebPageReady,
@@ -127,6 +130,7 @@ type InboundItem =
   | { kind: 'message'; chatId: string; message: IngressTelegramMessage; fromRecovery?: boolean }
   | { kind: 'edit'; chatId: string; edit: IngressTelegramMessageEdit }
   | { kind: 'delete'; chatId: string; del: IngressTelegramMessageDelete }
+  | { kind: 'reaction'; chatId: string; reaction: IngressTelegramReactionUpdate }
   | { kind: 'pinned_update'; chatId: string; update: IngressPinnedUpdate };
 
 type PreparedItem =
@@ -150,6 +154,10 @@ type PreparedItem =
     edit: IngressTelegramMessageEdit;
     linkPreviews: ChatLinkPreview[];
     pendingWebPageId?: string;
+  }
+  | {
+    kind: 'reaction';
+    reaction: IngressTelegramReactionUpdate;
   };
 
 type ResolvedTelegramWebPage = Exclude<TelegramWebPage, { kind: 'pending' }>;
@@ -213,20 +221,33 @@ const toArchiveMessage = (msg: TelegramMessage): PlatformArchiveMessage => ({
   raw: msg,
 });
 
+const collectReactionCustomEmojis = (
+  reactions: readonly TelegramReactionChange[] | undefined,
+): ChatCustomEmoji[] => {
+  if (!reactions) return [];
+  const out: ChatCustomEmoji[] = [];
+  for (const item of reactions) {
+    if (item.reaction.kind === 'custom_emoji')
+      out.push({ ...item.reaction.customEmoji });
+  }
+  return out;
+};
+
 const collectCustomEmojis = (
   text: string,
   entities?: MessageEntity[],
   richContent?: readonly RichTextNode[],
   extraSpans: Array<{ text: string; entities?: MessageEntity[] }> = [],
-): CustomEmojiItem[] => {
-  const richEmojis: CustomEmojiItem[] = [];
+  reactions?: readonly TelegramReactionChange[],
+): ChatCustomEmoji[] => {
+  const richEmojis: ChatCustomEmoji[] = [];
   if (richContent) {
     walkRichText(richContent, node => {
       if (node.type === 'custom_emoji') {
         richEmojis.push({
-          customEmojiId: node.id,
-          fallbackEmoji: node.fallback,
-          ...(node.pack ? { stickerSetName: node.pack } : {}),
+          id: node.id,
+          ...(node.pack ? { pack: node.pack } : {}),
+          ...(node.fallback ? { fallback: node.fallback } : {}),
         });
       }
     });
@@ -235,13 +256,15 @@ const collectCustomEmojis = (
     ...[{ text, entities }, ...extraSpans].flatMap(span => (span.entities ?? []).flatMap(ent => {
       if (ent.type !== 'custom_emoji') return [];
       if (!ent.customEmojiId) throw new Error('Custom emoji entity has no ID');
+      const fallback = span.text.substring(ent.offset, ent.offset + ent.length);
       return [{
-        customEmojiId: ent.customEmojiId,
-        fallbackEmoji: span.text.substring(ent.offset, ent.offset + ent.length),
-        ...(ent.customEmojiSetName ? { stickerSetName: ent.customEmojiSetName } : {}),
+        id: ent.customEmojiId,
+        ...(ent.customEmojiSetName ? { pack: ent.customEmojiSetName } : {}),
+        ...(fallback ? { fallback } : {}),
       }];
     })),
     ...richEmojis,
+    ...collectReactionCustomEmojis(reactions),
   ];
 };
 
@@ -599,6 +622,16 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     return nextSender !== item.sender ? { ...item, sender: nextSender } : item;
   };
 
+  const applyReactionRoles = (
+    chatId: string,
+    changes: readonly TelegramReactionChange[],
+  ): TelegramReactionChange[] =>
+    changes.map(change => {
+      if (!change.actor) return change;
+      const nextActor = memberCache.applyToUser(chatId, change.actor);
+      return nextActor !== change.actor ? { ...change, actor: nextActor } : change;
+    });
+
   const resolveSenderAvatar = (
     msg: IngressTelegramMessage,
     avatarReady: boolean | undefined,
@@ -783,6 +816,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
             resolved.entities,
             resolved.richContent,
             options.getExtraSpans?.(resolved),
+            'initialReactions' in resolved ? resolved.initialReactions : undefined,
           ),
           downloadMedia: async () => {
             try {
@@ -822,10 +856,61 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     };
   };
 
-  const prepareMessageOrEdit = async (
-    item: Extract<InboundItem, { kind: 'message' | 'edit' }>,
+  const prepareReaction = async (
+    rawReaction: IngressTelegramReactionUpdate,
+  ): Promise<Extract<PreparedItem, { kind: 'reaction' }>> => {
+    const isConfigured = deps.configuredChatIds.has(rawReaction.chatId);
+    const memberRefreshPromise = isConfigured
+      ? memberCache.ensureFresh(rawReaction.chatId)
+      : Promise.resolve();
+
+    const hasCustomEmojis = rawReaction.added.some(item => item.reaction.kind === 'custom_emoji')
+      || rawReaction.removed.some(item => item.reaction.kind === 'custom_emoji');
+
+    const resolveAndEnrich = async (): Promise<IngressTelegramReactionUpdate> => {
+      if (!hasCustomEmojis) return rawReaction;
+      let lastResolved = rawReaction;
+      return await runRetryableOrDegrade({
+        chatId: rawReaction.chatId,
+        messageId: String(rawReaction.messageId),
+        signal: stopController.signal,
+        degradeMessage: 'Reaction custom emoji enrichment degraded after non-retriable failure',
+        run: async () => {
+          const resolved = await metadataResolver.resolveReactionMetadata(rawReaction, stopController.signal);
+          lastResolved = resolved;
+          stopController.signal.throwIfAborted();
+          if (isConfigured && deps.enricher) {
+            const mediaTarget: InboundRequiredEnrichTarget = {
+              chatId: resolved.chatId,
+              messageId: String(resolved.messageId),
+              plainText: '',
+              attachments: [],
+              customEmojis: [
+                ...collectReactionCustomEmojis(resolved.added),
+                ...collectReactionCustomEmojis(resolved.removed),
+              ],
+              downloadMedia: async () => undefined,
+              attachmentEnrichments: [],
+            };
+            await deps.enricher.enrichRequired(mediaTarget, stopController.signal);
+          }
+          return resolved;
+        },
+        degrade: () => lastResolved,
+      });
+    };
+
+    const [resolvedReaction] = await Promise.all([resolveAndEnrich(), memberRefreshPromise]);
+    return { kind: 'reaction', reaction: resolvedReaction };
+  };
+
+  const prepareInboundItem = async (
+    item: Extract<InboundItem, { kind: 'message' | 'edit' | 'reaction' }>,
   ): Promise<PreparedItem | undefined> => {
     if (stopController.signal.aborted) return undefined;
+
+    if (item.kind === 'reaction')
+      return await prepareReaction(item.reaction);
 
     if (item.kind === 'message') {
       const msg = item.message;
@@ -931,13 +1016,32 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       return;
     }
 
+    if (prepared.kind === 'reaction') {
+      const enriched: IngressTelegramReactionUpdate = {
+        ...prepared.reaction,
+        added: applyReactionRoles(prepared.reaction.chatId, prepared.reaction.added),
+        removed: applyReactionRoles(prepared.reaction.chatId, prepared.reaction.removed),
+      };
+      const event = adaptReaction(enriched);
+      const persisted = deps.store.persistEvent(event);
+      if (!deps.configuredChatIds.has(enriched.chatId)) return;
+      activeHandlers.onEvent(enriched.chatId, persisted.id, event);
+      return;
+    }
+
     if (prepared.kind === 'message') {
       const rawMsg = prepared.message;
       if (isRecoveredDuplicate(rawMsg.chatId, rawMsg.messageId, prepared.fromRecovery))
         return;
 
       const isConfigured = deps.configuredChatIds.has(rawMsg.chatId);
-      const withRole = applyMemberRole(rawMsg);
+      const withRoleBase = applyMemberRole(rawMsg);
+      const withRole: IngressTelegramMessage = withRoleBase.initialReactions
+        ? {
+            ...withRoleBase,
+            initialReactions: applyReactionRoles(withRoleBase.chatId, withRoleBase.initialReactions),
+          }
+        : withRoleBase;
       const serviceEvent = adaptServiceEvent(withRole);
       const trackAvatar = isConfigured
         && serviceEvent === null
@@ -1091,7 +1195,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     // strict per-chat commit order via `commitQueue`.
     const preparedPromise = prepareLimit(async () => {
       try {
-        return await prepareMessageOrEdit(item);
+        return await prepareInboundItem(item);
       } catch (error) {
         if (stopController.signal.aborted) return undefined;
         throw error;
@@ -1241,9 +1345,11 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   const sendMessage: ChatPlatform['sendMessage'] = async (chatId, text, replyToMessageId, attachments) => {
     const replyToNum = replyToMessageId !== undefined ? parseTelegramMessageId(replyToMessageId) : undefined;
     if (!attachments || attachments.length === 0) {
-      const sent = await bot.sendMessage(chatId, text, { replyToMessageId: replyToNum });
-      recordSelfSent(chatId, sent, replyToNum);
-      return { messageId: String(sent.messageId), date: sent.date };
+      const sentList = await bot.sendMessage(chatId, text, { replyToMessageId: replyToNum });
+      for (let i = 0; i < sentList.length; i++)
+        recordSelfSent(chatId, sentList[i]!, i === 0 ? replyToNum : undefined);
+      const first = sentList[0]!;
+      return { messageId: String(first.messageId), date: first.date };
     }
 
     const buffers = await Promise.all(attachments.map(att => deps.readFile(att.path)));
@@ -1302,12 +1408,6 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     logger: deps.logger,
   });
 
-  const setTypingPolling = (chatId: string, active: boolean): void => {
-    if (!active) return;
-    void userbot.openChat(chatId).catch(error =>
-      log.withError(error).withFields({ chatId }).warn('openChat failed'));
-  };
-
   const start = async (activeHandlers: ChatPlatformHandlers): Promise<void> => {
     heldInbound = [];
 
@@ -1331,8 +1431,18 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
         del: captureIngressMetadata(del),
       }, activeHandlers);
     });
+    userbot.onReactionUpdate(reaction => {
+      if (!knownChats.has(reaction.chatId)) return;
+      dispatchOrHold({
+        kind: 'reaction',
+        chatId: reaction.chatId,
+        reaction: captureIngressMetadata(reaction),
+      }, activeHandlers);
+    });
     userbot.onTyping((event: TypingEvent) => {
-      if (deps.configuredChatIds.has(event.chatId)) activeHandlers.onTyping(event.chatId);
+      if (!deps.configuredChatIds.has(event.chatId)) return;
+      const isBot = event.isBot ?? (event.userId === botUserId ? true : undefined);
+      activeHandlers.onTyping(event.chatId, event.userId, isBot);
     });
     userbot.onWebPageUpdate(webPage => handleWebPageUpdate(webPage, activeHandlers));
     userbot.onParticipantUpdate(memberCache.applyUpdate);
@@ -1380,6 +1490,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   return {
     channelName: 'telegram',
     botUserId,
+    get botUsername() { return bot.botInfo()?.username; },
     start,
     stop,
     sendMessage,
@@ -1387,7 +1498,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     setMessageReaction: (chatId, messageId, emoji) =>
       bot.setMessageReaction(chatId, parseTelegramMessageId(messageId), emoji),
     sendTypingAction: chatId => bot.sendTypingAction(chatId),
-    setTypingPolling,
+    setTypingPolling: userbot.setTypingPolling,
     downloadMessageMedia,
     downloadWebPagePhoto,
     downloadUserAvatar,

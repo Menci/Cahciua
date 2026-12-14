@@ -10,14 +10,21 @@ import {
   ChatAdminRequiredError,
   FileReferenceExpiredError,
   ParticipantIdInvalidError,
+  ReactionInvalidError,
   StickersetInvalidError,
   UserIdInvalidError,
   UserNotParticipantError,
 } from 'teleproto/errors';
 import { StoreSession, StringSession } from 'teleproto/sessions';
 
-import { prepareTelegramCaptionHtml, prepareTelegramHtml } from './html';
+import {
+  prepareTelegramCaptionHtml,
+  prepareTelegramHtml,
+  splitTelegramPlainHtml,
+  TELEGRAM_MAX_MESSAGE_LENGTH,
+} from './html';
 import { decideLinkPreviewOptions } from './link-preview';
+import { getLru, setLru } from './lru';
 import type { MessageEntity } from './message';
 import { parseRichMessage } from './message/rich-message';
 import { convertEntities } from './message/teleproto';
@@ -76,10 +83,30 @@ export interface BotSticker {
   downloadMedia: () => Promise<Buffer | undefined>;
 }
 
+export class DisallowedReactionError extends Error {
+  readonly chatId: string;
+  readonly emoji: string;
+  readonly allowedEmojis?: readonly string[];
+
+  constructor(
+    chatId: string,
+    emoji: string,
+    message: string,
+    allowedEmojis?: readonly string[],
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = 'DisallowedReactionError';
+    this.chatId = chatId;
+    this.emoji = emoji;
+    if (allowedEmojis) this.allowedEmojis = allowedEmojis;
+  }
+}
+
 export interface BotClient {
   start(): Promise<void>;
   stop(): Promise<void>;
-  sendMessage(chatId: string, text: string, options?: SendOptions): Promise<SentMessage>;
+  sendMessage(chatId: string, text: string, options?: SendOptions): Promise<SentMessage[]>;
   sendAttachment(chatId: string, attachment: BotAttachment, options?: MediaSendOptions): Promise<SentMessage>;
   sendSticker(chatId: string, sticker: BotSticker, options?: StickerSendOptions): Promise<SentMessage>;
   sendMediaGroup(chatId: string, media: MediaGroupItem[], options?: SendOptions): Promise<SentMessage[]>;
@@ -94,23 +121,86 @@ export interface BotClient {
 const IMAGE_EXTENSIONS = /\.(png|jpe?g)$/i;
 const MAX_CACHED_STICKER_SETS = 128;
 const MAX_CACHED_BOT_DOCUMENTS = 512;
+const MAX_CACHED_CHAT_REACTIONS = 256;
+const AVAILABLE_REACTIONS_TTL_MS = 30 * 60 * 1000;
+const ALLOWED_REACTION_SAMPLE_LIMIT = 15;
+const COMMON_STANDARD_REACTIONS = ['👍', '👎', '❤️', '🔥', '🥰', '👏', '😁', '🤔', '🤯', '😱', '🤬', '😢', '🎉', '🤩', '🤮', '💩', '🙏', '👌', '🕊', '🤡'] as const;
 
-const getLru = <V>(cache: Map<string, V>, key: string): V | undefined => {
-  const value = cache.get(key);
-  if (value === undefined) return undefined;
-  cache.delete(key);
-  cache.set(key, value);
-  return value;
-};
+type ChatReactionsPolicy =
+  | { kind: 'all' }
+  | { kind: 'none' }
+  | { kind: 'some'; emojis: string[]; canonicalByNormalized: Map<string, string> }
+  | { kind: 'unknown' };
 
-const setLru = <V>(cache: Map<string, V>, key: string, value: V, maxSize: number): void => {
-  cache.delete(key);
-  if (cache.size >= maxSize) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
+const normalizeReactionEmoji = (emoji: string): string => emoji.replace(/\uFE0F/g, '');
+
+const extractChatReactionsPolicy = (result: Pick<Api.messages.ChatFull, 'fullChat'>): ChatReactionsPolicy => {
+  const { fullChat } = result;
+  if (!(fullChat instanceof Api.ChannelFull) && !(fullChat instanceof Api.ChatFull))
+    return { kind: 'unknown' };
+  const available = fullChat.availableReactions;
+  if (available instanceof Api.ChatReactionsNone) return { kind: 'none' };
+  if (available instanceof Api.ChatReactionsAll) return { kind: 'all' };
+  if (available instanceof Api.ChatReactionsSome) {
+    const emojis: string[] = [];
+    const canonicalByNormalized = new Map<string, string>();
+    for (const reaction of available.reactions) {
+      if (reaction instanceof Api.ReactionEmoji && reaction.emoticon !== '') {
+        emojis.push(reaction.emoticon);
+        const normalized = normalizeReactionEmoji(reaction.emoticon);
+        if (!canonicalByNormalized.has(normalized))
+          canonicalByNormalized.set(normalized, reaction.emoticon);
+      }
+    }
+    return { kind: 'some', emojis, canonicalByNormalized };
   }
-  cache.set(key, value);
+  return { kind: 'unknown' };
 };
+
+const buildDisallowedReactionError = (
+  chatId: string,
+  emoji: string,
+  policy: ChatReactionsPolicy,
+  options?: ErrorOptions,
+): DisallowedReactionError => {
+  if (policy.kind === 'none')
+    return new DisallowedReactionError(chatId, emoji, 'Reactions are disabled in this chat.', [], options);
+  if (policy.kind === 'some') {
+    if (policy.emojis.length === 0) {
+      return new DisallowedReactionError(
+        chatId,
+        emoji,
+        'No standard emoji reactions are enabled in this chat.',
+        [],
+        options,
+      );
+    }
+    const sample = policy.emojis.slice(0, ALLOWED_REACTION_SAMPLE_LIMIT);
+    const remaining = policy.emojis.length - sample.length;
+    const suffix = remaining > 0 ? ` (and ${remaining} more)` : '';
+    return new DisallowedReactionError(
+      chatId,
+      emoji,
+      `Reaction "${emoji}" is not allowed in this chat. Allowed reactions: ${sample.join(' ')}${suffix}.`,
+      policy.emojis,
+      options,
+    );
+  }
+  return new DisallowedReactionError(
+    chatId,
+    emoji,
+    `Reaction "${emoji}" is not supported as a Telegram reaction in this chat. Try a standard reaction such as ${COMMON_STANDARD_REACTIONS.join(' ')}.`,
+    undefined,
+    options,
+  );
+};
+
+const previewOptionsFor = (plainText: string, linkUrls: readonly string[], chatId: string) =>
+  decideLinkPreviewOptions(
+    plainText,
+    linkUrls.map(url => new Api.MessageEntityTextUrl({ offset: 0, length: 0, url })),
+    chatId,
+  );
 
 /**
  * teleproto decides photo-vs-document purely from the file name extension and
@@ -264,6 +354,7 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
   const resolveChatPeer = createChatPeerResolver(client);
   const stickerSetCache = new Map<string, Map<string, Api.InputDocument>>();
   const botDocumentCache = new Map<string, Api.InputDocument>();
+  const availableReactionsCache = new Map<string, { policy: ChatReactionsPolicy; expiresAt: number }>();
   const userId = options.token.split(':')[0]!;
   let info: BotInfo | undefined;
   const warmedMentions = new Set<string>();
@@ -331,27 +422,34 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     log.log('Bot stopped');
   };
 
-  const sendMessage = async (chatId: string, text: string, opts?: SendOptions): Promise<SentMessage> => {
+  const sendMessage = async (chatId: string, text: string, opts?: SendOptions): Promise<SentMessage[]> => {
     const prepared = prepareTelegramHtml(text);
     const peer = await resolveChatPeer(chatId);
     await warmMentionEntities(chatId, peer, prepared.mentionUserIds);
-    const linkEntities = prepared.linkUrls.map(url => new Api.MessageEntityTextUrl({ offset: 0, length: 0, url }));
-    const previewOptions = decideLinkPreviewOptions(prepared.plainText, linkEntities, chatId);
     if (prepared.mode === 'rich') {
       const sent = await client.sendMessage(peer, {
         richMessage: Rich.html(prepared.html),
         replyTo: opts?.replyToMessageId,
-        ...previewOptions,
+        ...previewOptionsFor(prepared.plainText, prepared.linkUrls, chatId),
       });
-      return toSent(sent);
+      return [toSent(sent)];
     }
-    const sent = await client.sendMessage(peer, {
-      message: prepared.html,
-      parseMode: 'html',
-      replyTo: opts?.replyToMessageId,
-      ...previewOptions,
-    });
-    return toSent(sent);
+    const chunks = prepared.plainText.length <= TELEGRAM_MAX_MESSAGE_LENGTH
+      ? [prepared.html]
+      : splitTelegramPlainHtml(prepared.html);
+    const sentMessages: SentMessage[] = [];
+    for (let i = 0; i < chunks.length; i++) {
+      const chunkHtml = chunks[i]!;
+      const chunkMeta = chunks.length === 1 ? prepared : prepareTelegramHtml(chunkHtml);
+      const sent = await client.sendMessage(peer, {
+        message: chunkHtml,
+        parseMode: 'html',
+        replyTo: i === 0 ? opts?.replyToMessageId : undefined,
+        ...previewOptionsFor(chunkMeta.plainText, chunkMeta.linkUrls, chatId),
+      });
+      sentMessages.push(toSent(sent));
+    }
+    return sentMessages;
   };
 
   const sendAttachment = async (
@@ -526,12 +624,77 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     await client.setTyping(await resolveChatPeer(chatId));
   };
 
+  const getCachedChatReactionsPolicy = (chatId: string): ChatReactionsPolicy | undefined => {
+    const cached = getLru(availableReactionsCache, chatId);
+    return cached && cached.expiresAt > Date.now() ? cached.policy : undefined;
+  };
+
+  const fetchChatReactionsPolicy = async (
+    chatId: string,
+    peer: Api.TypeInputPeer,
+  ): Promise<ChatReactionsPolicy> => {
+    const request = peer instanceof Api.InputPeerChannel
+      ? new Api.channels.GetFullChannel({ channel: peer })
+      : peer instanceof Api.InputPeerChat
+        ? new Api.messages.GetFullChat({ chatId: peer.chatId })
+        : undefined;
+    if (!request) return { kind: 'all' };
+
+    let policy: ChatReactionsPolicy;
+    try {
+      policy = extractChatReactionsPolicy(await client.invoke(request));
+    } catch (error) {
+      if (
+        error instanceof ChatAdminRequiredError
+        || (peer instanceof Api.InputPeerChannel && (error instanceof ChannelPrivateError || error instanceof ChannelInvalidError))
+      ) {
+        log.withError(error).withFields({ chatId }).debug('Available reactions lookup skipped');
+        return { kind: 'unknown' };
+      }
+      throw error;
+    }
+
+    if (policy.kind !== 'unknown')
+      setLru(availableReactionsCache, chatId, { policy, expiresAt: Date.now() + AVAILABLE_REACTIONS_TTL_MS }, MAX_CACHED_CHAT_REACTIONS);
+    return policy;
+  };
+
   const setMessageReaction = async (chatId: string, messageId: number, emoji: string | undefined) => {
-    await client.sendReaction(
-      await resolveChatPeer(chatId),
-      messageId,
-      emoji ? [new Api.ReactionEmoji({ emoticon: emoji })] : [],
-    );
+    const peer = await resolveChatPeer(chatId);
+    if (!emoji) {
+      await client.sendReaction(peer, messageId, []);
+      return;
+    }
+
+    const cachedPolicy = getCachedChatReactionsPolicy(chatId);
+    const policy = cachedPolicy ?? await fetchChatReactionsPolicy(chatId, peer);
+    if (policy.kind === 'none')
+      throw buildDisallowedReactionError(chatId, emoji, policy);
+
+    let emoticon = emoji;
+    if (policy.kind === 'some') {
+      const canonical = policy.canonicalByNormalized.get(normalizeReactionEmoji(emoji));
+      if (!canonical)
+        throw buildDisallowedReactionError(chatId, emoji, policy);
+      emoticon = canonical;
+    }
+
+    try {
+      await client.sendReaction(peer, messageId, [new Api.ReactionEmoji({ emoticon })]);
+    } catch (error) {
+      if (!(error instanceof ReactionInvalidError)) throw error;
+      availableReactionsCache.delete(chatId);
+      let fresh: ChatReactionsPolicy = policy;
+      if (cachedPolicy) {
+        try {
+          fresh = await fetchChatReactionsPolicy(chatId, peer);
+        } catch (refreshError) {
+          log.withError(refreshError).withFields({ chatId }).warn('Failed to refresh available reactions after ReactionInvalidError');
+          fresh = { kind: 'unknown' };
+        }
+      }
+      throw buildDisallowedReactionError(chatId, emoji, fresh, { cause: error });
+    }
   };
 
   const getCustomEmojiInfo = async (customEmojiIds: string[]): Promise<CustomEmojiMedia[]> => {

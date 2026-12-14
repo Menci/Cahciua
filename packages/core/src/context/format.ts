@@ -2,10 +2,13 @@ import { emojiCacheKey } from '@cahciua/contracts';
 import type {
   AgentMessagePayload,
   ChatAttachment,
+  ChatCustomEmoji,
   ChatForwardInfo,
   ChatLinkPreview,
   ChatMessagePayload,
   ChatProfile,
+  ChatReactionChange,
+  ChatReactionKey,
   ChatServicePayload,
   ChatUser,
   ContextPassSegment,
@@ -137,6 +140,20 @@ export interface ContextBuildParams {
   lookupMessageSnapshot?: (messageId: string, beforeEventId?: number) => MessageSnapshot | undefined;
 }
 
+export interface ReactionGroup {
+  reaction: ChatReactionKey;
+  actors: readonly ChatUser[];
+  anonymousCount: number;
+}
+
+export interface ReactionDeltaRenderInput {
+  messageId: string;
+  timestampSec: number;
+  utcOffsetMin: number;
+  added: readonly ChatReactionChange[];
+  removed: readonly ChatReactionChange[];
+}
+
 export interface MessageRenderInput {
   receivedAtMs: number;
   timestampSec: number;
@@ -144,6 +161,7 @@ export interface MessageRenderInput {
   payload: ChatMessagePayload;
   replyToSender?: ChatUser;
   replyToContent?: readonly RichTextNode[];
+  reactions?: readonly ReactionGroup[];
   edited?: { atSec: number; utcOffsetMin: number };
   deleted?: boolean;
 }
@@ -253,6 +271,18 @@ const SIMPLE_TAGS = {
   aside: 'aside',
 } as const;
 
+const renderCustomEmojiNode = (
+  emoji: ChatCustomEmoji,
+  lookup?: DescriptionLookup,
+): XmlChild => {
+  const cached = emoji.id && lookup ? lookup(emojiCacheKey(emoji.id)) : null;
+  if (cached?.altText) {
+    const pack = nonEmpty(emoji.pack) ?? nonEmpty(cached.stickerSetName);
+    return el('custom-emoji', { pack }, cached.altText);
+  }
+  return nonEmpty(emoji.fallback) ?? `[custom-emoji:${emoji.id}]`;
+};
+
 const richTextNodeToXml = (node: RichTextNode, lookup?: DescriptionLookup): XmlChild => {
   switch (node.type) {
   case 'text':
@@ -321,12 +351,8 @@ const richTextNodeToXml = (node: RichTextNode, lookup?: DescriptionLookup): XmlC
     );
   case 'hr':
     return voidEl('hr');
-  case 'custom_emoji': {
-    const cached = node.id && lookup ? lookup(emojiCacheKey(node.id)) : null;
-    if (!cached?.altText) return node.fallback;
-    const pack = nonEmpty(node.pack) ?? nonEmpty(cached.stickerSetName);
-    return el('custom-emoji', { pack }, cached.altText);
-  }
+  case 'custom_emoji':
+    return renderCustomEmojiNode(node, lookup);
   case 'contact':
     return el('contact', { name: node.name, phone: node.phone, uid: nonEmpty(node.uid) }, nonEmpty(node.vcard));
   }
@@ -646,6 +672,29 @@ const renderLinkPreviews = (
       )
     : { xmlNodes: [], imagePieces: [] };
 
+const renderReactionElement = (
+  tag: 'reaction' | 'added' | 'removed',
+  reaction: ChatReactionKey,
+  attrs: { from?: string; count?: number },
+  lookup?: DescriptionLookup,
+): XmlNode => {
+  if (reaction.kind === 'emoji')
+    return el(tag, { emoji: reaction.emoji, ...attrs });
+  return el(tag, attrs, renderCustomEmojiNode(reaction.customEmoji, lookup));
+};
+
+const renderReactionsBlock = (
+  reactions: readonly ReactionGroup[],
+  params: ContextBuildParams,
+): XmlNode =>
+  block('reactions', null, reactions.map(group => {
+    const from = group.actors.length > 0
+      ? group.actors.map(actor => formatSender(actor, params.contactNames)).join(', ')
+      : undefined;
+    const count = group.anonymousCount > 0 ? group.actors.length + group.anonymousCount : undefined;
+    return renderReactionElement('reaction', group.reaction, { from, count }, params.lookupDescription);
+  }));
+
 const renderBodySegment = (
   tag: 'message' | 'message-edited',
   attrs: XmlAttrs,
@@ -653,6 +702,7 @@ const renderBodySegment = (
   content: readonly RichTextNode[],
   attachments: readonly ChatAttachment[],
   linkPreviews: readonly ChatLinkPreview[] | undefined,
+  suffixNodes: readonly XmlChild[],
   messageId: string,
   receivedAtMs: number,
   lookup?: DescriptionLookup,
@@ -670,6 +720,7 @@ const renderBodySegment = (
           frag(richTextToXml(content, lookup)),
           ...attRendered.xmlNodes,
           ...lpRendered.xmlNodes,
+          ...suffixNodes,
         ])),
       },
       ...attRendered.imagePieces,
@@ -694,6 +745,7 @@ export const renderMessageSegment = (
     t: formatTimestamp(msg.timestampSec, msg.utcOffsetMin),
     edited: msg.edited ? formatTimestamp(msg.edited.atSec, msg.edited.utcOffsetMin) : undefined,
     forwarded_from: p.forwardInfo ? formatForwardOrigin(p.forwardInfo, params.contactNames) : undefined,
+    album: nonEmpty(p.mediaGroupId),
   };
 
   if (isBlocked || msg.deleted) {
@@ -734,6 +786,7 @@ export const renderMessageSegment = (
     p.content,
     p.attachments,
     p.linkPreviews,
+    msg.reactions ? [renderReactionsBlock(msg.reactions, params)] : [],
     p.messageId,
     msg.receivedAtMs,
     params.lookupDescription,
@@ -757,11 +810,29 @@ export const renderEditDeltaSegment = (
     entry.content,
     entry.attachments,
     entry.linkPreviews,
+    [],
     entry.messageId,
     entry.receivedAtMs,
     params.lookupDescription,
     downgradedAlts,
   );
+
+export const renderReactionDeltaXml = (
+  delta: ReactionDeltaRenderInput,
+  params: ContextBuildParams,
+): string => {
+  const renderChange = (tag: 'added' | 'removed', change: ChatReactionChange): XmlNode => {
+    const from = change.actor ? formatSender(change.actor, params.contactNames) : undefined;
+    return renderReactionElement(tag, change.reaction, { from, count: change.count }, params.lookupDescription);
+  };
+  return renderXml(block('reaction-updated', {
+    'message-id': delta.messageId,
+    t: formatTimestamp(delta.timestampSec, delta.utcOffsetMin),
+  }, [
+    ...delta.added.map(c => renderChange('added', c)),
+    ...delta.removed.map(c => renderChange('removed', c)),
+  ]));
+};
 
 export const renderDeleteDeltaXml = (messageId: string, timestampSec: number, utcOffsetMin: number): string =>
   renderXml(el('message-deleted', { id: messageId, t: formatTimestamp(timestampSec, utcOffsetMin) }));

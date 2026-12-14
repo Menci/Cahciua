@@ -46,7 +46,7 @@ export interface ToolCallEventRecord {
 
 export interface AgentTurnHooks {
   onToolStart?: (toolName: string) => void;
-  onSendMessageCompleted?: (stillWorking: boolean) => void;
+  onToolCompleted?: (stillWorking: boolean) => void;
   checkInterrupt?: () => boolean;
   onToolCall?: (record: ToolCallEventRecord) => void;
   onProcessedEventId: (eventId: number) => void;

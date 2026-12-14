@@ -2,6 +2,7 @@ import { createAcpClientPool, createLoopbackMcpServer } from '@cahciua/acp';
 import type { ChatEvent, ImageDescriber, TaskCompletedPayload } from '@cahciua/contracts';
 import {
   createAgentSessionStore,
+  createChatSettingsStore,
   createCompactionStore,
   createDatabase,
   createEventStore,
@@ -225,6 +226,7 @@ export const startApp = async (): Promise<void> => {
       const probeStore = createProbeStore(db, chatId);
       const compactionStore = createCompactionStore(db, chatId);
       const toolOutputStore = createToolOutputStore(db, chatId);
+      const chatSettingsStore = createChatSettingsStore(db, chatId);
       const blockedUserIds = new Set(chatConfig.blockedUserIds);
       const lookupDescription: DescriptionLookup | undefined = chatConfig.animationToText
         ? key => loadMediaDescription(db, key)
@@ -347,6 +349,11 @@ export const startApp = async (): Promise<void> => {
         sessionStore,
         probeStore,
         compactionStore,
+        chatSettingsStore,
+        getBotUsername: () => platform.botUsername,
+        sendOperatorReply: async (text, replyToMessageId) => {
+          await platform.sendMessage(chatId, text, replyToMessageId);
+        },
         getActiveBackgroundTasks: () => backgroundTasks.getActiveTasks(chatId),
         ...(subagentManager ? { getActiveSubagents: subagentManager.getActiveSubagents } : {}),
         sendTypingAction: () => platform.sendTypingAction(chatId),
@@ -362,8 +369,8 @@ export const startApp = async (): Promise<void> => {
       onEvent: (chatId, eventId, event) => {
         sessions.get(chatId)?.onEvent(eventId, event);
       },
-      onTyping: chatId => {
-        sessions.get(chatId)?.onTyping();
+      onTyping: (chatId, userId, isBot) => {
+        sessions.get(chatId)?.onTyping(userId, isBot);
       },
     });
     if (disposal.disposed) return;

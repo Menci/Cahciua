@@ -60,7 +60,7 @@ export const renderProbeSystemPrompt = async (params: SystemPromptParams): Promi
 export const renderPrimaryLateBindingPrompt = async (params: {
   timeNow: string;
   nowMs?: number;
-  mustSendMessage: boolean;
+  replySuggested: boolean;
   interruptReason?: 'new_messages' | 'restart';
   activeBackgroundTasks: ActiveTaskInfo[];
   activeSubagents: ActiveSubagentInfo[];
