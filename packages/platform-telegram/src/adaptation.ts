@@ -1,3 +1,4 @@
+import { appendRichTextNodes } from '@cahciua/contracts';
 import type {
   ChatAttachment,
   ChatDeletePayload,
@@ -77,16 +78,6 @@ const adaptForwardInfo = (info?: ForwardInfo): ChatForwardInfo | undefined => {
   };
 };
 
-const appendNodes = (target: RichTextNode[], nodes: RichTextNode[]): void => {
-  for (const node of nodes) {
-    const prev = target.at(-1);
-    if (node.type === 'text' && prev?.type === 'text')
-      prev.text += node.text;
-    else
-      target.push(node);
-  }
-};
-
 const wrapEntityNodes = (
   entity: MessageEntity,
   rawText: string,
@@ -109,18 +100,25 @@ const wrapEntityNodes = (
   case 'italic':
   case 'underline':
   case 'spoiler':
-  case 'blockquote':
     return [{ type: entity.type, children }];
+  case 'blockquote':
+    return [{
+      type: 'blockquote',
+      ...(entity.collapsed ? { expandable: true } : {}),
+      children,
+    }];
   case 'strikethrough':
     return [{ type: 'strike', children }];
-  case 'text_link':
-    return [{ type: 'link', href: requireField(entity.url, 'url'), children }];
-  case 'url':
-    return [{ type: 'link', href: rawText, children }];
-  case 'mention':
-    return [{ type: 'mention', children }];
+  case 'text_link': {
+    const href = requireField(entity.url, 'url');
+    return href === rawText ? children : [{ type: 'link', href, children }];
+  }
   case 'text_mention':
-    return [{ type: 'mention', uid: requireField(entity.userId, 'userId'), children }];
+    return [{
+      type: 'link',
+      href: `tg://user?id=${requireField(entity.userId, 'userId')}`,
+      children,
+    }];
   case 'custom_emoji':
     return [{
       type: 'custom_emoji',
@@ -151,7 +149,7 @@ const buildRichTextSpan = (
       i++;
       continue;
     }
-    if (eStart > pos) appendNodes(out, [{ type: 'text', text: text.slice(pos, eStart) }]);
+    if (eStart > pos) appendRichTextNodes(out, [{ type: 'text', text: text.slice(pos, eStart) }]);
 
     const childEntities: MessageEntity[] = [];
     let j = i + 1;
@@ -165,12 +163,12 @@ const buildRichTextSpan = (
     const children: RichTextNode[] = childEntities.length > 0
       ? buildRichTextSpan(text, childEntities, eStart, eEnd)
       : (rawText.length > 0 ? [{ type: 'text', text: rawText }] : []);
-    appendNodes(out, wrapEntityNodes(entity, rawText, children));
+    appendRichTextNodes(out, wrapEntityNodes(entity, rawText, children));
     pos = eEnd;
     i = j;
   }
 
-  if (pos < end) appendNodes(out, [{ type: 'text', text: text.slice(pos, end) }]);
+  if (pos < end) appendRichTextNodes(out, [{ type: 'text', text: text.slice(pos, end) }]);
   return out;
 };
 
@@ -202,10 +200,14 @@ const contactToRichText = (contact: SharedContact): { content: RichTextNode[]; p
 
 export const adaptMessageContent = (msg: {
   contact?: SharedContact;
+  richContent?: RichTextNode[];
   text: string;
   entities?: MessageEntity[];
-}): { content: RichTextNode[]; plainText: string } =>
-  msg.contact ? contactToRichText(msg.contact) : entitiesToRichText(msg.text, msg.entities);
+}): { content: RichTextNode[]; plainText: string } => {
+  if (msg.contact) return contactToRichText(msg.contact);
+  if (msg.richContent) return { content: msg.richContent, plainText: msg.text };
+  return entitiesToRichText(msg.text, msg.entities);
+};
 
 const adaptExternalReply = (reply?: ExternalReplyInfo): ChatExternalReply | undefined => {
   if (!reply) return undefined;

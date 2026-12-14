@@ -15,6 +15,7 @@ import type {
   DownloadUserProfilePhotoOptions,
   ParticipantUpdateEvent,
   PinnedUpdateEvent,
+  RichMessageContent,
   TelegramChatProfile,
   UserbotClient,
 } from './userbot';
@@ -138,6 +139,7 @@ const createFakeClients = (opts: {
   chatProfiles?: Map<string, TelegramChatProfile | null>;
   fetchChatProfile?: (chatId: string) => Promise<TelegramChatProfile | null>;
   fetchMessage?: (chatId: string, messageId: number) => Promise<TelegramMessage | undefined>;
+  fetchRichMessageContent?: (chatId: string, messageId: number) => Promise<RichMessageContent | undefined>;
   channelAdmins?: Map<string, ChannelAdminEntry[] | null>;
   downloadUserProfilePhoto?: (userId: string, options: DownloadUserProfilePhotoOptions) => Promise<Buffer | undefined>;
   downloadChatProfilePhoto?: (chatId: string, options: DownloadChatProfilePhotoOptions) => Promise<Buffer | undefined>;
@@ -187,6 +189,7 @@ const createFakeClients = (opts: {
     fetchChannelAdmins: async (chatId: string) => opts.channelAdmins?.get(chatId) ?? null,
     fetchChatProfile: opts.fetchChatProfile ?? (async (chatId: string) => opts.chatProfiles?.get(chatId) ?? null),
     fetchMessage: opts.fetchMessage ?? (async () => undefined),
+    fetchRichMessageContent: opts.fetchRichMessageContent ?? (async () => undefined),
     fetchLatestPinnedMessage: async (chatId: string) => opts.latestPinnedByChat?.get(chatId),
     fetchMessageRange: async (chatId: string, afterId: number, throughId: number) => {
       if (fetchGate) await fetchGate.promise;
@@ -1425,11 +1428,11 @@ describe('createTelegramGateway', () => {
     const sentAnim = await gateway.sendSticker(chatId, {
       sourceMessageId: '124',
       attachment: animationAttachment,
-    }, '55', '**look!**');
+    }, '55', '<b>look!</b>');
 
     expect(sentAnim).toEqual({ messageId: '601', date: 1_700_006_001 });
     expect(capturedCalls[1]?.sticker.attachment).toEqual(animationAttachment);
-    expect(capturedCalls[1]?.options).toEqual({ replyToMessageId: 55, caption: '**look!**' });
+    expect(capturedCalls[1]?.options).toEqual({ replyToMessageId: 55, caption: '<b>look!</b>' });
     expect(downloadMessageMedia).toHaveBeenLastCalledWith(chatId, 124);
     expect(mem.events).toHaveLength(2);
     expect(mem.events[1]!.event.payload).toMatchObject({
@@ -1441,5 +1444,135 @@ describe('createTelegramGateway', () => {
       content: [{ type: 'text', text: 'look!' }],
       attachments: [animationAttachment],
     });
+  });
+
+  it('forwards custom emojis embedded in richContent to inbound enrichment', async () => {
+    const chatId = '-1001031';
+    const mem = createMemoryPlatformStore();
+    const fake = createFakeClients({});
+    const seenCustomEmojis: Array<{ customEmojiId: string; fallbackEmoji: string; stickerSetName?: string }> = [];
+    const enricher: InboundEnrichmentPipeline = {
+      enrichRequired: async target => {
+        seenCustomEmojis.push(...target.customEmojis);
+      },
+      enrichBestEffort: async () => {},
+      enrichAvatar: async () => true,
+      enrichLateWebPage: async () => null,
+    };
+
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      enricher,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+
+    const delivered: ChatEvent[] = [];
+    await gateway.start({
+      onEvent: (_id, _eid, event) => delivered.push(event),
+      onTyping: () => {},
+    });
+
+    fake.emitLiveMessage({
+      ...msg(chatId, 80, '😎'),
+      richContent: [
+        { type: 'heading', level: 1, children: [{ type: 'custom_emoji', id: '9001', pack: 'CoolPack', fallback: '😎' }] },
+      ],
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    expect(seenCustomEmojis).toEqual([
+      { customEmojiId: '9001', fallbackEmoji: '😎', stickerSetName: 'CoolPack' },
+    ]);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.payload).toMatchObject({
+      type: 'message',
+      content: [
+        { type: 'heading', level: 1, children: [{ type: 'custom_emoji', id: '9001', pack: 'CoolPack', fallback: '😎' }] },
+      ],
+    });
+
+    await gateway.stop();
+  });
+
+  it('retries truncated live rich message fetches in strict per-chat FIFO order and aborts cleanly on stop()', async () => {
+    vi.useFakeTimers();
+    const chatId = '-1001032';
+    const mem = createMemoryPlatformStore();
+    let attempts = 0;
+    const fake = createFakeClients({
+      fetchRichMessageContent: async (_chatId, messageId) => {
+        if (messageId === 1) {
+          attempts++;
+          if (attempts === 1) throw new Error('transient network error');
+          return {
+            text: 'Full body 😎',
+            richContent: [
+              { type: 'text', text: 'Full body ' },
+              { type: 'custom_emoji', id: '9002', pack: 'FullPack', fallback: '😎' },
+            ],
+          };
+        }
+        return await new Promise<RichMessageContent | undefined>(() => {});
+      },
+    });
+    const seenCustomEmojis: Array<{ customEmojiId: string; fallbackEmoji: string; stickerSetName?: string }> = [];
+    const enricher: InboundEnrichmentPipeline = {
+      enrichRequired: async target => {
+        seenCustomEmojis.push(...target.customEmojis);
+      },
+      enrichBestEffort: async () => {},
+      enrichAvatar: async () => true,
+      enrichLateWebPage: async () => null,
+    };
+
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      enricher,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+
+    const delivered: ChatEvent[] = [];
+    await gateway.start({
+      onEvent: (_id, _eid, event) => delivered.push(event),
+      onTyping: () => {},
+    });
+
+    fake.emitLiveMessage({
+      ...msg(chatId, 1, 'Partial'),
+      richContent: [{ type: 'text', text: 'Partial' }],
+      richContentTruncated: true,
+    });
+    fake.emitLiveMessage(msg(chatId, 2, 'After'));
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(attempts).toBe(1);
+    expect(delivered).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(attempts).toBe(2);
+    expect(delivered.map(e => (e.payload.type === 'message' ? [e.payload.messageId, e.payload.plainText] : []))).toEqual([
+      ['1', 'Full body 😎'],
+      ['2', 'After'],
+    ]);
+    expect(seenCustomEmojis).toEqual([
+      { customEmojiId: '9002', fallbackEmoji: '😎', stickerSetName: 'FullPack' },
+    ]);
+
+    fake.emitLiveMessage({
+      ...msg(chatId, 3, 'Hanging'),
+      richContent: [{ type: 'text', text: 'Hanging' }],
+      richContentTruncated: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await gateway.stop();
+    expect(delivered).toHaveLength(2);
   });
 });

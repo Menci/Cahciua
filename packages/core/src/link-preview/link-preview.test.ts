@@ -116,8 +116,19 @@ describe('URL and HTML metadata parsing', () => {
   it('extracts deduplicated URLs skipping code/pre, preserves SPA hash routes, and cleans tracking params', () => {
     const urls = extractMessageUrls([
       { type: 'code', text: 'https://ignored.example/code' },
+      { type: 'math', text: 'https://ignored.example/math' },
+      { type: 'math_block', text: 'https://ignored.example/math-block' },
+      { type: 'hr' },
       { type: 'link', href: 'https://example.com/a', children: [{ type: 'text', text: 'a' }] },
-      { type: 'text', text: ' and https://example.com/a/ and https://example.com/b and https://example.com/c and https://example.com/d' },
+      {
+        type: 'table',
+        rows: [{ cells: [{ children: [{ type: 'text', text: 'https://example.com/a/ and https://example.com/b' }] }] }],
+      },
+      {
+        type: 'details',
+        summary: [{ type: 'text', text: 'https://example.com/c' }],
+        children: [{ type: 'list', ordered: false, items: [{ children: [{ type: 'text', text: 'https://example.com/d' }] }] }],
+      },
     ], 3);
     expect(urls).toEqual(['https://example.com/a', 'https://example.com/b', 'https://example.com/c']);
 

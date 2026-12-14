@@ -1,5 +1,7 @@
+import type { RichTextNode } from '@cahciua/contracts';
 import { Api } from 'teleproto';
 
+import { parseRichMessage } from './rich-message';
 import type {
   Attachment,
   ExternalReplyInfo,
@@ -121,6 +123,7 @@ export const convertEntities = (entities: Api.TypeMessageEntity[] | undefined): 
     };
     if (entity instanceof Api.MessageEntityTextUrl) result.url = entity.url;
     if (entity instanceof Api.MessageEntityPre && entity.language) result.language = entity.language;
+    if (entity instanceof Api.MessageEntityBlockquote && entity.collapsed) result.collapsed = true;
     if (entity instanceof Api.MessageEntityMentionName) result.userId = String(entity.userId);
     if (entity instanceof Api.MessageEntityCustomEmoji) result.customEmojiId = String(entity.documentId);
     return result;
@@ -223,6 +226,8 @@ const documentToAttachment = (media: Api.MessageMediaDocument): Attachment => {
 interface ContentResult {
   text: string;
   entities?: MessageEntity[];
+  richContent?: RichTextNode[];
+  richContentTruncated?: boolean;
   attachments?: Attachment[];
 }
 
@@ -299,10 +304,21 @@ const extractMessageWebPage = (media: Api.TypeMessageMedia | undefined): Telegra
   media instanceof Api.MessageMediaWebPage ? convertWebPage(media.webpage) : undefined;
 
 const convertContent = (message: Api.Message): ContentResult => {
-  const rawText = message.message !== '' ? message.message : (message.richText ?? '');
-  const base = { text: rawText, entities: convertEntities(message.entities) };
   const media = convertMedia(message.media);
-  return media ? { ...base, attachments: media.attachments } : base;
+  if (message.richMessage instanceof Api.RichMessage && (message.richMessage.blocks.length > 0 || message.richMessage.part === true)) {
+    const rich = parseRichMessage(message.richMessage);
+    return {
+      text: rich.plainText,
+      richContent: rich.content,
+      ...(message.richMessage.part === true ? { richContentTruncated: true } : {}),
+      ...(media ? { attachments: media.attachments } : {}),
+    };
+  }
+  return {
+    text: message.message,
+    entities: convertEntities(message.entities),
+    ...(media ? { attachments: media.attachments } : {}),
+  };
 };
 
 const populateOriginFromPeer = (
@@ -470,6 +486,8 @@ export const fromTeleprotoMessage = (
     editDate: message.editDate,
     text: content.text,
     entities: content.entities,
+    ...(content.richContent ? { richContent: content.richContent } : {}),
+    ...(content.richContentTruncated ? { richContentTruncated: true } : {}),
     attachments: content.attachments,
     ...reply,
     forwardInfo: convertForwardInfo(message, entities),
@@ -499,6 +517,8 @@ export const fromTeleprotoEdit = (
     editDate: message.editDate,
     text: content.text,
     entities: content.entities,
+    ...(content.richContent ? { richContent: content.richContent } : {}),
+    ...(content.richContentTruncated ? { richContentTruncated: true } : {}),
     attachments: content.attachments,
     ...(webPage ? { webPage } : {}),
     ...message.media instanceof Api.MessageMediaContact

@@ -326,4 +326,30 @@ describe('ingress metadata resolution', () => {
     expect(sharedRpc.getCustomEmojiDocuments).toHaveBeenCalledTimes(1);
     expect(sharedRpc.getStickerSet).toHaveBeenCalledTimes(1);
   });
+
+  it('resolves custom_emoji pack names inside richContent immutably', async () => {
+    const rpc = makeClient({
+      getCustomEmojiDocuments: async () => [customEmojiDocument('9001', 42, 1)],
+      getStickerSet: async () => reachable('RichPack'),
+    });
+    const resolver = createMetadataResolver(rpc as never);
+    const input: TelegramMessage = {
+      messageId: 10,
+      chatId: '-1001',
+      date: 0,
+      text: '😎',
+      source: 'userbot',
+      richContent: [
+        { type: 'bold', children: [{ type: 'custom_emoji', id: '9001', fallback: '😎' }] },
+      ],
+    };
+
+    const resolved = await resolver.resolveMessageMetadata(input);
+    expect(resolved.richContent).toEqual([
+      { type: 'bold', children: [{ type: 'custom_emoji', id: '9001', pack: 'RichPack', fallback: '😎' }] },
+    ]);
+    expect(input.richContent).toEqual([
+      { type: 'bold', children: [{ type: 'custom_emoji', id: '9001', fallback: '😎' }] },
+    ]);
+  });
 });

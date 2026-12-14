@@ -29,7 +29,14 @@ export type {
   NativeWebPageData,
   NativeWebPageHint,
 } from './enrich';
-export { chatPinnedMessagesEqual, mergeLinkPreviews, normalizeUrlKey } from './events';
+export {
+  appendRichTextNodes,
+  chatPinnedMessagesEqual,
+  mapRichText,
+  mergeLinkPreviews,
+  normalizeUrlKey,
+  walkRichText,
+} from './events';
 export type {
   AgentMessagePayload,
   ChatAttachment,
@@ -52,7 +59,10 @@ export type {
   ChatServicePayload,
   ChatUser,
   ChatUserRole,
+  RichTextListItem,
   RichTextNode,
+  RichTextTableCell,
+  RichTextTableRow,
   StoredChatEvent,
   TaskCompletedPayload,
   ToolCallPayload,

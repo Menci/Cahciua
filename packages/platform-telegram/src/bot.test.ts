@@ -1,6 +1,6 @@
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
-import { FileReferenceExpiredError, StickersetInvalidError } from 'teleproto/errors';
+import { FileReferenceExpiredError, StickersetInvalidError, UserNotParticipantError } from 'teleproto/errors';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createBotClient } from './bot';
@@ -10,7 +10,7 @@ const client = vi.hoisted(() => ({
   destroy: vi.fn(async () => {}),
   getMe: vi.fn(async () => ({ id: 123, firstName: 'Cahciua', username: 'cahciua_bot' })),
   addEventHandler: vi.fn(),
-  invoke: vi.fn(async () => ({ chats: [new Api.Channel({ id: bigInt(1), accessHash: bigInt(123), title: 'chat', photo: new Api.ChatPhotoEmpty(), date: 0 })] })),
+  invoke: vi.fn<(req?: unknown) => Promise<unknown>>(async () => ({ chats: [new Api.Channel({ id: bigInt(1), accessHash: bigInt(123), title: 'chat', photo: new Api.ChatPhotoEmpty(), date: 0 })] })),
   sendMessage: vi.fn(),
   sendFile: vi.fn(),
   uploadFile: vi.fn(),
@@ -39,10 +39,17 @@ vi.mock('teleproto', async importOriginal => ({
 const logger = {
   withContext: vi.fn(),
   withFields: vi.fn(),
+  withError: vi.fn(),
   log: vi.fn(),
+  debug: vi.fn(),
 };
 logger.withContext.mockReturnValue(logger);
 logger.withFields.mockReturnValue(logger);
+logger.withError.mockReturnValue(logger);
+
+const channelResponse = () => ({
+  chats: [new Api.Channel({ id: bigInt(1), accessHash: bigInt(123), title: 'chat', photo: new Api.ChatPhotoEmpty(), date: 0 })],
+});
 
 const bot = () => createBotClient({ apiId: 1, apiHash: 'hash', token: '123:token', sessionPath: '' }, logger as never);
 
@@ -84,14 +91,89 @@ describe('teleproto bot client', () => {
     vi.clearAllMocks();
     logger.withContext.mockReturnValue(logger);
     logger.withFields.mockReturnValue(logger);
+    logger.withError.mockReturnValue(logger);
+    client.invoke.mockImplementation(async (req?: unknown) => {
+      if (req instanceof Api.channels.GetParticipant) return { participant: {}, chats: [], users: [] };
+      return channelResponse();
+    });
   });
-  it('sends plain text with HTML entities and no link preview', async () => {
+
+  it('sends plain HTML with entities and no link preview, and routes rich HTML via Rich.html', async () => {
     const sent = new Api.Message({ id: 5, date: 10, peerId: new Api.PeerChannel({ channelId: bigInt(1) }), message: 'hi' });
     client.sendMessage.mockResolvedValueOnce(sent);
-    await expect(bot().sendMessage('-1001', '**hi**')).resolves.toEqual({ messageId: 5, date: 10, text: 'hi' });
+    await expect(bot().sendMessage('-1001', '<b>hi</b>')).resolves.toEqual({ messageId: 5, date: 10, text: 'hi' });
     expect(client.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ className: 'InputPeerChannel' }), {
       message: '<b>hi</b>', parseMode: 'html', replyTo: undefined, linkPreview: false,
     });
+
+    const richSent = new Api.Message({
+      id: 6,
+      date: 11,
+      peerId: new Api.PeerChannel({ channelId: bigInt(1) }),
+      message: '',
+    });
+    richSent.richMessage = new Api.RichMessage({
+      blocks: [new Api.PageBlockMath({ source: 'x^2' })],
+      photos: [],
+      documents: [],
+    });
+    client.sendMessage.mockResolvedValueOnce(richSent);
+    await expect(bot().sendMessage('-1001', 'Check <math>x^2</math>')).resolves.toEqual({
+      messageId: 6,
+      date: 11,
+      text: 'x^2',
+    });
+    expect(client.sendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ className: 'InputPeerChannel' }),
+      expect.objectContaining({
+        richMessage: expect.any(Api.InputRichMessageHTML),
+        linkPreview: false,
+      }),
+    );
+
+    client.sendMessage.mockResolvedValueOnce(richSent);
+    await bot().sendMessage(
+      '-1001',
+      '<h1>Note</h1><a href="tg://user?id=77">Bob</a> see <a href="https://t.me/c/1/42">msg</a>',
+    );
+    expect(client.invoke).toHaveBeenCalledWith(expect.any(Api.channels.GetParticipant));
+    expect(client.sendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ className: 'InputPeerChannel' }),
+      expect.objectContaining({
+        richMessage: expect.any(Api.InputRichMessageHTML),
+        linkPreview: true,
+      }),
+    );
+  });
+
+  it('warms bot entity cache via channels.GetParticipant once per (chatId, userId) and handles expected misses vs unexpected errors', async () => {
+    const instance = bot();
+    const sent = new Api.Message({ id: 9, date: 20, peerId: new Api.PeerChannel({ channelId: bigInt(1) }), message: 'Hi Alice' });
+    client.sendMessage.mockResolvedValue(sent);
+
+    await instance.sendMessage('-1001', 'Hi <a href="tg://user?id=42">Alice</a>');
+    await instance.sendMessage('-1001', 'Again <a href="tg://user?id=42">Alice</a>');
+
+    const getParticipantCalls = client.invoke.mock.calls.filter(([req]) => req instanceof Api.channels.GetParticipant);
+    expect(getParticipantCalls).toHaveLength(1);
+
+    client.invoke.mockImplementationOnce(async () => {
+      throw new UserNotParticipantError({
+        request: new Api.channels.GetParticipant({
+          channel: new Api.InputPeerChannel({ channelId: bigInt(1), accessHash: bigInt(123) }),
+          participant: new Api.InputPeerUser({ userId: bigInt(99), accessHash: bigInt(0) }),
+        }),
+      });
+    });
+    await expect(instance.sendMessage('-1001', 'Hi <a href="tg://user?id=99">Ghost</a>')).resolves.toEqual({
+      messageId: 9,
+      date: 20,
+      text: 'Hi Alice',
+    });
+
+    const networkError = new Error('network down');
+    client.invoke.mockRejectedValueOnce(networkError);
+    await expect(instance.sendMessage('-1001', 'Hi <a href="tg://user?id=100">Oops</a>')).rejects.toBe(networkError);
   });
 
   it.each([
@@ -128,12 +210,12 @@ describe('teleproto bot client', () => {
     );
 
     client.sendFile.mockResolvedValueOnce(sent);
-    await bot().sendAttachment('-1001', { type: 'animation', buffer: Buffer.from('gif') }, { caption: '**hi**' });
+    await bot().sendAttachment('-1001', { type: 'animation', buffer: Buffer.from('gif') }, { caption: '<h1>hi</h1><math>x</math>' });
     expect(client.sendFile).toHaveBeenLastCalledWith(
       expect.objectContaining({ className: 'InputPeerChannel' }),
       expect.objectContaining({
         file: expect.objectContaining({ name: 'animation.mp4' }),
-        caption: '<b>hi</b>',
+        caption: '<b>hi</b>\n<code>x</code>',
         parseMode: 'html',
         attributes: [expect.any(Api.DocumentAttributeAnimated)],
       }),
@@ -407,7 +489,7 @@ describe('teleproto bot client', () => {
     };
     await expect(b.sendSticker('-1001', { attachment: mismatchedMp4, downloadMedia }, {
       replyToMessageId: 5,
-      caption: '**cool**',
+      caption: '<h1>cool</h1><a href="tg://user?id=55">Eve</a>',
     })).resolves.toEqual({ messageId: 70, date: 170, text: 'cool' });
     const [, mp4Params] = client.sendFile.mock.calls[0]! as [unknown, {
       file: Buffer & { name: string };
@@ -416,13 +498,14 @@ describe('teleproto bot client', () => {
       replyTo?: number;
     }];
     expect(mp4Params.file.name).toBe('animation.mp4');
-    expect(mp4Params.caption).toBe('<b>cool</b>');
+    expect(mp4Params.caption).toBe('<b>cool</b>\n<a href="tg://user?id=55">Eve</a>');
     expect(mp4Params.parseMode).toBe('html');
     expect(mp4Params.replyTo).toBe(5);
+    expect(client.invoke).toHaveBeenCalledWith(expect.any(Api.channels.GetParticipant));
 
     // Reusing the cached bot document must also forward the rendered caption.
     await expect(b.sendSticker('-1001', { attachment: mismatchedMp4, downloadMedia }, {
-      caption: '*again*',
+      caption: '<i>again</i>',
     })).resolves.toEqual({ messageId: 71, date: 171, text: 'again' });
     expect(downloadMedia).toHaveBeenCalledTimes(1);
     const [, cachedParams] = client.sendFile.mock.calls[1]! as [unknown, {
@@ -449,9 +532,10 @@ describe('teleproto bot client', () => {
     await b.sendSticker('-1001', {
       attachment: { type: 'sticker', mimeType: 'image/webp' },
       downloadMedia,
-    }, { caption: 'ignored' });
+    }, { caption: '<a href="tg://user?id=56">ignored</a>' });
     const [, stickerParams] = client.sendFile.mock.calls[4]! as [unknown, Record<string, unknown>];
     expect(stickerParams).not.toHaveProperty('caption');
     expect(stickerParams).not.toHaveProperty('parseMode');
+    expect(client.invoke.mock.calls.filter(([req]) => req instanceof Api.channels.GetParticipant)).toHaveLength(1);
   });
 });

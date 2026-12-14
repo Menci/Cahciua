@@ -24,11 +24,24 @@ const richPlainText = (nodes: readonly RichTextNode[]): string =>
     case 'text':
     case 'code':
     case 'pre':
+    case 'math':
+    case 'math_block':
       return n.text;
     case 'custom_emoji':
       return n.fallback;
     case 'contact':
       return [n.name, n.phone, n.vcard].filter(Boolean).join(' ');
+    case 'hr':
+      return '———';
+    case 'list':
+      return n.items.map(item => richPlainText(item.children)).join('\n');
+    case 'table':
+      return [
+        ...(n.caption ? [richPlainText(n.caption)] : []),
+        ...n.rows.map(r => r.cells.map(c => richPlainText(c.children)).join(' | ')),
+      ].join('\n');
+    case 'details':
+      return [richPlainText(n.summary), richPlainText(n.children)].filter(Boolean).join('\n');
     default:
       return richPlainText(n.children);
     }
@@ -367,10 +380,10 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     );
   });
 
-  it('renders all RichTextNode variants including hydrated custom emojis, contact cards, pre lang, and uncached fallbacks', () => {
+  it('renders all RichTextNode variants including rich-message blocks, expandable quotes, hydrated custom emojis, contact cards, and pre lang', () => {
     const body: RichTextNode[] = [
       { type: 'text', text: 'Hi ' },
-      { type: 'mention', uid: 'u42', children: [{ type: 'text', text: '<Alice>' }] },
+      { type: 'link', href: 'tg://user?id=42', children: [{ type: 'text', text: '<Alice>' }] },
       { type: 'text', text: ' & ' },
       { type: 'contact', name: 'Carol', phone: '+1234' },
       { type: 'text', text: ' ' },
@@ -387,7 +400,40 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       { type: 'pre', lang: 'ts', text: 'const ok = a && b;' },
       { type: 'text', text: ' ' },
       { type: 'underline', children: [{ type: 'strike', children: [{ type: 'spoiler', children: [{ type: 'text', text: 'secret' }] }] }] },
-      { type: 'blockquote', children: [{ type: 'text', text: 'quote' }] },
+      { type: 'blockquote', expandable: true, children: [{ type: 'text', text: 'quote' }] },
+      { type: 'text', text: ' ' },
+      { type: 'math', text: 'a < b' },
+      { type: 'math_block', text: 'E = mc^2' },
+      { type: 'mark', children: [{ type: 'text', text: 'hi' }] },
+      { type: 'sub', children: [{ type: 'text', text: '2' }] },
+      { type: 'sup', children: [{ type: 'text', text: 'n' }] },
+      { type: 'heading', level: 2, children: [{ type: 'text', text: 'Section' }] },
+      {
+        type: 'list',
+        ordered: true,
+        start: 3,
+        items: [
+          { checked: true, children: [{ type: 'text', text: 'done' }] },
+          { checked: false, children: [{ type: 'text', text: 'todo' }] },
+        ],
+      },
+      {
+        type: 'table',
+        caption: [{ type: 'text', text: 'Scores' }],
+        rows: [
+          { cells: [{ header: true, colspan: 2, align: 'center', children: [{ type: 'text', text: 'H' }] }] },
+          { cells: [{ children: [{ type: 'text', text: '1' }] }, { children: [] }] },
+        ],
+      },
+      {
+        type: 'details',
+        open: true,
+        summary: [{ type: 'text', text: 'More' }],
+        children: [{ type: 'text', text: 'Body' }],
+      },
+      { type: 'hr' },
+      { type: 'footer', children: [{ type: 'text', text: 'Foot' }] },
+      { type: 'aside', children: [{ type: 'text', text: 'Note' }] },
     ];
 
     const res = buildContext([msg(1, '40', body)], {
@@ -402,16 +448,21 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
 
     expect(xml).toContain(
       [
-        'Hi <mention uid="u42">&lt;Alice&gt;</mention> &amp; <contact name="Carol" phone="+1234"/>',
+        'Hi <a href="tg://user?id=42">&lt;Alice&gt;</a> &amp; <contact name="Carol" phone="+1234"/>',
         '<contact name="Dan" phone="+5678" uid="u9">BEGIN:VCARD</contact>',
         '<custom-emoji pack="Cats &amp; Dogs">sunglasses &amp; grin</custom-emoji>',
         '<custom-emoji pack="Kittens &amp; Co">cat &lt;happy&gt;</custom-emoji>',
         '🔥 &amp; &lt;fallback&gt;',
         '<code>x &lt; y</code>',
         '<pre lang="ts">const ok = a &amp;&amp; b;</pre>',
-        '<u><s><spoiler>secret</spoiler></s></u><blockquote>quote</blockquote>',
+        '<u><s><spoiler>secret</spoiler></s></u><blockquote expandable>quote</blockquote>',
+        '<math>a &lt; b</math><math-block>E = mc^2</math-block><mark>hi</mark><sub>2</sub><sup>n</sup><h2>Section</h2>',
       ].join(' '),
     );
+    expect(xml).toContain('<ol start="3">\n<li>[x] done</li>\n<li>[ ] todo</li>\n</ol>');
+    expect(xml).toContain('<table>\n<caption>Scores</caption>\n<tr><th colspan="2" align="center">H</th></tr>\n<tr><td>1</td><td></td></tr>\n</table>');
+    expect(xml).toContain('<details open>\n<summary>More</summary>\nBody\n</details>');
+    expect(xml).toContain('<hr><footer>Foot</footer><aside>Note</aside>');
   });
 
   it('renders tool_call CDATA escaping, runtime-event task_completed, and service events cleanly', () => {

@@ -19,7 +19,7 @@ import type {
   ToolCallPayload,
 } from '@cahciua/contracts';
 
-import { block, cdata, el, frag, renderXml } from './xml';
+import { block, cdata, el, frag, htmlBlock, htmlEl, renderXml, voidEl } from './xml';
 import type { XmlAttrs, XmlChild, XmlNode } from './xml';
 
 // ~2 chars per token for mixed CJK/English/XML.
@@ -164,7 +164,11 @@ const SIMPLE_TAGS = {
   underline: 'u',
   strike: 's',
   spoiler: 'spoiler',
-  blockquote: 'blockquote',
+  mark: 'mark',
+  sub: 'sub',
+  sup: 'sup',
+  footer: 'footer',
+  aside: 'aside',
 } as const;
 
 const richTextNodeToXml = (node: RichTextNode, lookup?: DescriptionLookup): XmlChild => {
@@ -172,20 +176,69 @@ const richTextNodeToXml = (node: RichTextNode, lookup?: DescriptionLookup): XmlC
   case 'text':
     return node.text;
   case 'code':
-    return el('code', null, node.text);
+    return htmlEl('code', null, node.text);
   case 'pre':
-    return el('pre', { lang: nonEmpty(node.lang) }, node.text);
+    return htmlEl('pre', { lang: nonEmpty(node.lang) }, node.text);
+  case 'math':
+    return htmlEl('math', null, node.text);
+  case 'math_block':
+    return htmlEl('math-block', null, node.text);
   case 'bold':
   case 'italic':
   case 'underline':
   case 'strike':
   case 'spoiler':
+  case 'mark':
+  case 'sub':
+  case 'sup':
+  case 'footer':
+  case 'aside':
+    return htmlEl(SIMPLE_TAGS[node.type], null, richTextToXml(node.children, lookup));
   case 'blockquote':
-    return el(SIMPLE_TAGS[node.type], null, richTextToXml(node.children, lookup));
+    return htmlEl(
+      'blockquote',
+      { expandable: node.expandable },
+      richTextToXml(node.children, lookup),
+    );
   case 'link':
-    return el('a', { href: node.href }, richTextToXml(node.children, lookup));
-  case 'mention':
-    return el('mention', { uid: nonEmpty(node.uid) }, richTextToXml(node.children, lookup));
+    return htmlEl('a', { href: node.href }, richTextToXml(node.children, lookup));
+  case 'heading':
+    return htmlEl(`h${node.level}`, null, richTextToXml(node.children, lookup));
+  case 'list':
+    return htmlBlock(
+      node.ordered ? 'ol' : 'ul',
+      node.ordered && node.start != null ? { start: node.start } : null,
+      node.items.map(item => htmlEl('li', null, [
+        ...(item.checked !== undefined ? [item.checked ? '[x] ' : '[ ] '] : []),
+        ...richTextToXml(item.children, lookup),
+      ])),
+    );
+  case 'table':
+    return htmlBlock('table', null, [
+      ...(node.caption && node.caption.length > 0
+        ? [htmlEl('caption', null, richTextToXml(node.caption, lookup))]
+        : []),
+      ...node.rows.map(row => htmlEl('tr', null, row.cells.map(cell => htmlEl(
+        cell.header ? 'th' : 'td',
+        {
+          colspan: cell.colspan,
+          rowspan: cell.rowspan,
+          align: cell.align,
+        },
+        richTextToXml(cell.children, lookup),
+      )))),
+    ]);
+  case 'details':
+    return htmlBlock(
+      'details',
+      { open: node.open },
+      [
+        htmlEl('summary', null, richTextToXml(node.summary, lookup)),
+        frag(richTextToXml(node.children, lookup)),
+      ],
+    );
+  case 'hr':
+    return voidEl('hr');
   case 'custom_emoji': {
     const cached = node.id && lookup ? lookup(emojiCacheKey(node.id)) : null;
     if (!cached?.altText) return node.fallback;

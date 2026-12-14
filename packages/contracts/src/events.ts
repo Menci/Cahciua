@@ -44,15 +44,142 @@ export interface ChatForwardInfo {
   fromUserId?: string;
 }
 
+export interface RichTextListItem {
+  checked?: boolean;
+  children: RichTextNode[];
+}
+
+export interface RichTextTableCell {
+  header?: boolean;
+  colspan?: number;
+  rowspan?: number;
+  align?: 'left' | 'center' | 'right';
+  children: RichTextNode[];
+}
+
+export interface RichTextTableRow {
+  cells: RichTextTableCell[];
+}
+
 export type RichTextNode =
   | { type: 'text'; text: string }
   | { type: 'code'; text: string }
   | { type: 'pre'; text: string; lang?: string }
-  | { type: 'bold' | 'italic' | 'underline' | 'strike' | 'spoiler' | 'blockquote'; children: RichTextNode[] }
+  | { type: 'math' | 'math_block'; text: string }
+  | {
+    type: 'bold' | 'italic' | 'underline' | 'strike' | 'spoiler' | 'mark' | 'sub' | 'sup' | 'footer' | 'aside';
+    children: RichTextNode[];
+  }
+  | { type: 'blockquote'; expandable?: boolean; children: RichTextNode[] }
   | { type: 'link'; href: string; children: RichTextNode[] }
-  | { type: 'mention'; uid?: string; children: RichTextNode[] }
+  | { type: 'heading'; level: 1 | 2 | 3 | 4 | 5 | 6; children: RichTextNode[] }
+  | { type: 'list'; ordered: boolean; start?: number; items: RichTextListItem[] }
+  | { type: 'table'; caption?: RichTextNode[]; rows: RichTextTableRow[] }
+  | { type: 'details'; open?: boolean; summary: RichTextNode[]; children: RichTextNode[] }
+  | { type: 'hr' }
   | { type: 'custom_emoji'; id: string; pack?: string; fallback: string }
   | { type: 'contact'; name: string; phone: string; uid?: string; vcard?: string };
+
+export const appendRichTextNodes = (target: RichTextNode[], nodes: readonly RichTextNode[]): void => {
+  for (const node of nodes) {
+    const prev = target.at(-1);
+    if (node.type === 'text' && prev?.type === 'text')
+      prev.text += node.text;
+    else
+      target.push(node);
+  }
+};
+
+export const walkRichText = (
+  nodes: readonly RichTextNode[],
+  visit: (node: RichTextNode) => 'skip' | 'stop' | void,
+): boolean => {
+  for (const node of nodes) {
+    const action = visit(node);
+    if (action === 'stop') return false;
+    if (action === 'skip') continue;
+    switch (node.type) {
+    case 'text':
+    case 'code':
+    case 'pre':
+    case 'math':
+    case 'math_block':
+    case 'custom_emoji':
+    case 'contact':
+    case 'hr':
+      break;
+    case 'list':
+      for (const item of node.items) {
+        if (!walkRichText(item.children, visit)) return false;
+      }
+      break;
+    case 'table':
+      if (node.caption && !walkRichText(node.caption, visit)) return false;
+      for (const row of node.rows) {
+        for (const cell of row.cells) {
+          if (!walkRichText(cell.children, visit)) return false;
+        }
+      }
+      break;
+    case 'details':
+      if (!walkRichText(node.summary, visit)) return false;
+      if (!walkRichText(node.children, visit)) return false;
+      break;
+    default:
+      if (!walkRichText(node.children, visit)) return false;
+      break;
+    }
+  }
+  return true;
+};
+
+export const mapRichText = (
+  nodes: readonly RichTextNode[],
+  transform: (node: RichTextNode) => RichTextNode,
+): RichTextNode[] =>
+  nodes.map((node): RichTextNode => {
+    switch (node.type) {
+    case 'text':
+    case 'code':
+    case 'pre':
+    case 'math':
+    case 'math_block':
+    case 'custom_emoji':
+    case 'contact':
+    case 'hr':
+      return transform(node);
+    case 'list':
+      return transform({
+        ...node,
+        items: node.items.map(item => ({
+          ...item,
+          children: mapRichText(item.children, transform),
+        })),
+      });
+    case 'table':
+      return transform({
+        ...node,
+        ...(node.caption ? { caption: mapRichText(node.caption, transform) } : {}),
+        rows: node.rows.map(row => ({
+          cells: row.cells.map(cell => ({
+            ...cell,
+            children: mapRichText(cell.children, transform),
+          })),
+        })),
+      });
+    case 'details':
+      return transform({
+        ...node,
+        summary: mapRichText(node.summary, transform),
+        children: mapRichText(node.children, transform),
+      });
+    default:
+      return transform({
+        ...node,
+        children: mapRichText(node.children, transform),
+      });
+    }
+  });
 
 export interface ChatExternalReply {
   origin: ChatForwardInfo;

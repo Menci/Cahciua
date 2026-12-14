@@ -39,7 +39,7 @@ Enforceable repository rules and workspace index for contributors and agents.
 | Package | `packages/db` | `@cahciua/db` (`contracts`): 11-table Drizzle/SQLite schema, SQL migrations, synchronous persistence queries, and lossless v2 -> v3 migration. |
 | Package | `packages/llm` | `@cahciua/llm` (leaf): Native non-streaming LLM protocol drivers (Anthropic Messages, OpenAI Responses, OpenAI Chat Completions) with `AbortSignal` support and request dumps. |
 | Package | `packages/media` | `@cahciua/media` (`contracts`, `llm`): Cross-chat `MediaDescriber`, content-addressed cache deduplication, thumbnails, and animation/TGS/video frame extraction. |
-| Package | `packages/platform-telegram` | `@cahciua/platform-telegram` (`contracts`): Dual-channel `teleproto` adapter (`userbot` ingress, gap recovery, `bot` outbound, Markdown-to-HTML, spam moderation). |
+| Package | `packages/platform-telegram` | `@cahciua/platform-telegram` (`contracts`): Dual-channel `teleproto` adapter (`userbot` ingress, gap recovery, `bot` outbound, unified HTML formatting, spam moderation). |
 | Script | `scripts/import-contacts.ts` | CLI entry importing `contacts.json` entries into the Telegram userbot account. |
 | Script | `scripts/login.ts` | CLI entry running interactive Telegram userbot login to store the MTProto session. |
 | Script | `scripts/migrate-v3.ts` | CLI entry migrating a legacy v2 SQLite database into a new v3 database file. |

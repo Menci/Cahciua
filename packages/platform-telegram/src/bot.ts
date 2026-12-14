@@ -3,12 +3,20 @@ import type { Logger } from '@guiiai/logg';
 import bigInt from 'big-integer';
 import { Api, Rich, TelegramClient } from 'teleproto';
 import { CustomFile } from 'teleproto/client/uploads';
-import { FileReferenceExpiredError, StickersetInvalidError } from 'teleproto/errors';
-import { HTMLParser } from 'teleproto/extensions/html';
+import {
+  ChannelInvalidError,
+  ChannelPrivateError,
+  ChatAdminRequiredError,
+  FileReferenceExpiredError,
+  ParticipantIdInvalidError,
+  StickersetInvalidError,
+  UserIdInvalidError,
+  UserNotParticipantError,
+} from 'teleproto/errors';
 import { StoreSession, StringSession } from 'teleproto/sessions';
 
+import { prepareTelegramCaptionHtml, prepareTelegramHtml } from './html';
 import { decideLinkPreviewOptions } from './link-preview';
-import { hasRichOnlyMarkup, renderMarkdownToTelegramHTML } from './markdown';
 import { createChatPeerResolver } from './peer';
 import { createTeleprotoLogger } from './teleproto-logger';
 
@@ -171,19 +179,21 @@ const namedBuffer = (buffer: Buffer, fileName: string): Buffer => {
   return buffer;
 };
 
-const renderOptionalCaption = (caption: string | undefined): string | undefined =>
-  caption ? renderMarkdownToTelegramHTML(caption) : undefined;
-
 const toSent = (message: Api.Message): SentMessage => ({
   messageId: message.id,
   date: message.date,
-  text: message.message,
+  text: message.message !== '' ? message.message : (message.richText ?? ''),
 });
 
-const richMessageFor = (html: string): RichContentInput | undefined =>
-  hasRichOnlyMarkup(html) ? Rich.html(html) : undefined;
+const isExpectedMentionLookupError = (error: unknown): boolean =>
+  error instanceof UserNotParticipantError
+  || error instanceof ParticipantIdInvalidError
+  || error instanceof UserIdInvalidError
+  || error instanceof ChatAdminRequiredError
+  || error instanceof ChannelInvalidError
+  || error instanceof ChannelPrivateError;
 
-type RichContentInput = Api.TypeInputRichMessage;
+const MAX_WARMED_MENTIONS = 4096;
 
 interface AttachmentSendSpec {
   resolveFileName: (fileName: string | undefined) => string;
@@ -241,6 +251,48 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
   const botDocumentCache = new Map<string, Api.InputDocument>();
   const userId = options.token.split(':')[0]!;
   let info: BotInfo | undefined;
+  const warmedMentions = new Set<string>();
+
+  const rememberWarmedMention = (key: string): void => {
+    warmedMentions.delete(key);
+    if (warmedMentions.size >= MAX_WARMED_MENTIONS) {
+      const oldest = warmedMentions.values().next().value;
+      if (oldest !== undefined) warmedMentions.delete(oldest);
+    }
+    warmedMentions.add(key);
+  };
+
+  /**
+   * With `catchUp: false`, the bot may lack cached access hashes for channel
+   * members. Without them, teleproto's `_replaceWithMention` cannot convert
+   * `MessageEntityMentionName` (`tg://user?id=...`) to
+   * `InputMessageEntityMentionName`; invoking `channels.GetParticipant`
+   * populates the session entity cache as a side effect.
+   */
+  const warmMentionEntities = async (
+    chatId: string,
+    peer: Api.TypeInputPeer,
+    userIds: readonly string[],
+  ): Promise<void> => {
+    if (userIds.length === 0 || !(peer instanceof Api.InputPeerChannel)) return;
+    const pending = [...new Set(userIds)].filter(id => !warmedMentions.has(`${chatId}:${id}`));
+    if (pending.length === 0) return;
+    await Promise.all(pending.map(async targetUserId => {
+      try {
+        await client.invoke(new Api.channels.GetParticipant({
+          channel: peer,
+          participant: new Api.InputPeerUser({ userId: bigInt(targetUserId), accessHash: bigInt(0) }),
+        }));
+        rememberWarmedMention(`${chatId}:${targetUserId}`);
+      } catch (error) {
+        if (isExpectedMentionLookupError(error)) {
+          log.withError(error).withFields({ chatId, userId: targetUserId }).debug('Mention entity lookup skipped');
+          return;
+        }
+        throw error;
+      }
+    }));
+  };
 
   const start = async () => {
     log.log('Starting bot...');
@@ -265,16 +317,24 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
   };
 
   const sendMessage = async (chatId: string, text: string, opts?: SendOptions): Promise<SentMessage> => {
-    const html = renderMarkdownToTelegramHTML(text);
-    const richMessage = richMessageFor(html);
-    const prepared = richMessage
-      ? { richMessage }
-      : { message: html, parseMode: 'html' as const };
-    const [plainText, entities] = richMessage ? [html, []] : HTMLParser.parse(html);
-    const sent = await client.sendMessage(await resolveChatPeer(chatId), {
-      ...prepared,
+    const prepared = prepareTelegramHtml(text);
+    const peer = await resolveChatPeer(chatId);
+    await warmMentionEntities(chatId, peer, prepared.mentionUserIds);
+    const linkEntities = prepared.linkUrls.map(url => new Api.MessageEntityTextUrl({ offset: 0, length: 0, url }));
+    const previewOptions = decideLinkPreviewOptions(prepared.plainText, linkEntities, chatId);
+    if (prepared.mode === 'rich') {
+      const sent = await client.sendMessage(peer, {
+        richMessage: Rich.html(prepared.html),
+        replyTo: opts?.replyToMessageId,
+        ...previewOptions,
+      });
+      return toSent(sent);
+    }
+    const sent = await client.sendMessage(peer, {
+      message: prepared.html,
+      parseMode: 'html',
       replyTo: opts?.replyToMessageId,
-      ...decideLinkPreviewOptions(plainText, entities, chatId),
+      ...previewOptions,
     });
     return toSent(sent);
   };
@@ -285,10 +345,15 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     opts?: MediaSendOptions,
   ): Promise<SentMessage> => {
     const spec = ATTACHMENT_SPECS[attachment.type];
-    const sent = await client.sendFile(await resolveChatPeer(chatId), {
+    const peer = await resolveChatPeer(chatId);
+    const caption = spec.supportsCaption && opts?.caption
+      ? prepareTelegramCaptionHtml(opts.caption)
+      : undefined;
+    if (caption) await warmMentionEntities(chatId, peer, caption.mentionUserIds);
+    const sent = await client.sendFile(peer, {
       file: namedBuffer(attachment.buffer, spec.resolveFileName(opts?.fileName)),
       ...(spec.supportsCaption
-        ? { caption: renderOptionalCaption(opts?.caption), parseMode: 'html' as const }
+        ? { caption: caption?.html, parseMode: 'html' as const }
         : {}),
       replyTo: opts?.replyToMessageId,
       ...spec.extraParams(),
@@ -335,8 +400,12 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
   ): Promise<SentMessage> => {
     const { attachment } = sticker;
     const peer = await resolveChatPeer(chatId);
-    const captionParams = attachment.type === 'animation' && opts?.caption
-      ? { caption: renderOptionalCaption(opts.caption), parseMode: 'html' as const }
+    const caption = attachment.type === 'animation' && opts?.caption
+      ? prepareTelegramCaptionHtml(opts.caption)
+      : undefined;
+    if (caption) await warmMentionEntities(chatId, peer, caption.mentionUserIds);
+    const captionParams = caption
+      ? { caption: caption.html, parseMode: 'html' as const }
       : {};
     const sendInputDocument = (id: Api.InputDocument) => client.sendFile(peer, {
       file: new Api.InputMediaDocument({ id }),
@@ -420,14 +489,17 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
   };
 
   const sendMediaGroup = async (chatId: string, media: MediaGroupItem[], opts?: SendOptions): Promise<SentMessage[]> => {
-    const sent = await client.sendFile(await resolveChatPeer(chatId), {
+    const peer = await resolveChatPeer(chatId);
+    const preparedCaptions = media.map(item => (item.caption ? prepareTelegramCaptionHtml(item.caption) : undefined));
+    await warmMentionEntities(chatId, peer, preparedCaptions.flatMap(c => c?.mentionUserIds ?? []));
+    const sent = await client.sendFile(peer, {
       file: media.map((item, index) => namedBuffer(
         item.buffer,
         item.type === 'photo'
           ? photoFileName(item.fileName)
           : item.fileName ?? `${item.type}-${index}.bin`,
       )),
-      caption: media.map(item => renderOptionalCaption(item.caption) ?? ''),
+      caption: preparedCaptions.map(c => c?.html ?? ''),
       parseMode: 'html',
       replyTo: opts?.replyToMessageId,
     });

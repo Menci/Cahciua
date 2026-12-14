@@ -67,7 +67,7 @@ export const createBanSpammerTool = (
       };
     }
 
-    const accountLink = `[spam 账号](tg://user?id=${result.userId})`;
+    const accountLink = `<a href="tg://user?id=${result.userId}">spam 账号</a>`;
     return {
       content: JSON.stringify({
         ...result,

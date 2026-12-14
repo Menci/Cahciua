@@ -1,8 +1,9 @@
 import bigInt from 'big-integer';
-import { Api } from 'teleproto';
-import { describe, expect, it } from 'vitest';
+import { Api, Rich } from 'teleproto';
+import { describe, expect, it, vi } from 'vitest';
 
 import { fromTeleprotoEdit, fromTeleprotoMessage } from './teleproto';
+import { ensureFullRichMessageForTesting } from '../userbot';
 
 const entityMap = new Map<string, unknown>([
   ['1', new Api.User({ id: bigInt(1), accessHash: bigInt('987654321'), firstName: 'Alice', username: 'alice' })],
@@ -367,5 +368,207 @@ describe('teleproto message adaptation', () => {
       fileName: 'cat.mp4',
       mimeType: 'video/mp4',
     }]);
+  });
+
+  it('captures collapsed blockquote entities and parses Api.RichMessage trees with plainText and custom emojis', () => {
+    const collapsedMsg = new Api.Message({
+      id: 40,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      date: 400,
+      message: 'long quote',
+      entities: [new Api.MessageEntityBlockquote({ offset: 0, length: 10, collapsed: true })],
+    });
+    expect(fromTeleprotoMessage(collapsedMsg, 'userbot')?.entities).toEqual([
+      { type: 'blockquote', offset: 0, length: 10, collapsed: true },
+    ]);
+
+    const richMessage = new Api.RichMessage({
+      blocks: [
+        new Api.PageBlockHeading1({ text: new Api.TextPlain({ text: 'Title' }) }),
+        new Api.PageBlockParagraph({
+          text: new Api.TextConcat({
+            texts: [
+              new Api.TextBold({ text: new Api.TextPlain({ text: 'Bold' }) }),
+              new Api.TextPlain({ text: ' ' }),
+              new Api.TextSpoiler({ text: new Api.TextPlain({ text: 'secret' }) }),
+              new Api.TextPlain({ text: ' ' }),
+              new Api.TextMath({ source: 'a < b' }),
+              new Api.TextPlain({ text: ' ' }),
+              new Api.TextUrl({
+                text: new Api.TextPlain({ text: 'https://bare.example' }),
+                url: 'https://bare.example',
+                webpageId: bigInt(0),
+              }),
+              new Api.TextPlain({ text: ' ' }),
+              new Api.TextUrl({
+                text: new Api.TextPlain({ text: 'Docs' }),
+                url: 'https://docs.example',
+                webpageId: bigInt(0),
+              }),
+              new Api.TextPlain({ text: ' ' }),
+              new Api.TextMentionName({ text: new Api.TextPlain({ text: 'Alice' }), userId: bigInt(42) }),
+              new Api.TextPlain({ text: ' ' }),
+              new Api.TextCustomEmoji({ documentId: bigInt(9001), alt: '😎' }),
+            ],
+          }),
+        }),
+        new Api.PageBlockPreformatted({ text: new Api.TextPlain({ text: 'const x = 1;' }), language: 'ts' }),
+        new Api.PageBlockBlockquote({
+          collapsed: true,
+          text: new Api.TextPlain({ text: 'Quoted' }),
+          caption: new Api.TextPlain({ text: 'Author' }),
+        }),
+        new Api.PageBlockMath({ source: 'E = mc^2' }),
+        new Api.PageBlockTable({
+          title: new Api.TextPlain({ text: 'Metrics' }),
+          rows: [
+            new Api.PageTableRow({
+              cells: [
+                new Api.PageTableCell({ header: true, alignCenter: true, colspan: 2, text: new Api.TextPlain({ text: 'H' }) }),
+              ],
+            }),
+            new Api.PageTableRow({
+              cells: [
+                new Api.PageTableCell({ text: new Api.TextPlain({ text: '1' }) }),
+                new Api.PageTableCell({ alignRight: true, text: new Api.TextPlain({ text: '2' }) }),
+              ],
+            }),
+          ],
+        }),
+        new Api.PageBlockOrderedList({
+          start: 3,
+          items: [
+            new Api.PageListOrderedItemText({ checkbox: true, checked: true, text: new Api.TextPlain({ text: 'done' }) }),
+            new Api.PageListOrderedItemText({ checkbox: true, checked: false, text: new Api.TextPlain({ text: 'todo' }) }),
+          ],
+        }),
+        new Api.PageBlockDetails({
+          open: true,
+          title: new Api.TextPlain({ text: 'More' }),
+          blocks: [new Api.PageBlockParagraph({ text: new Api.TextPlain({ text: 'Hidden' }) })],
+        }),
+        new Api.PageBlockDivider(),
+        new Api.PageBlockPhoto({
+          photoId: bigInt(1),
+          caption: new Api.PageCaption({ text: new Api.TextPlain({ text: 'Cat' }), credit: new Api.TextEmpty() }),
+        }),
+        new Api.PageBlockFooter({ text: new Api.TextPlain({ text: 'Fin' }) }),
+        new Api.PageBlockChannel({
+          channel: new Api.ChannelForbidden({ id: bigInt(7), accessHash: bigInt(8), title: 'Locked' }),
+        }),
+        new Api.PageBlockChannel({ channel: new Api.ChatEmpty({ id: bigInt(9) }) }),
+        new Api.PageBlockRelatedArticles({
+          title: new Api.TextPlain({ text: 'Related' }),
+          articles: [
+            new Api.PageRelatedArticle({ url: 'https://example.com/a', webpageId: bigInt(1), title: '' }),
+            new Api.PageRelatedArticle({ url: 'https://example.com/b', webpageId: bigInt(2), title: 'Named' }),
+          ],
+        }),
+      ],
+      photos: [],
+      documents: [],
+    });
+
+    const msg = new Api.Message({
+      id: 41,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      date: 401,
+      message: '',
+    });
+    msg.richMessage = richMessage;
+    const adapted = fromTeleprotoMessage(msg, 'userbot');
+    expect(adapted?.richContentTruncated).toBeUndefined();
+    expect(adapted?.text).toBe(Rich.toPlainText(richMessage));
+    expect(adapted?.richContent).toEqual([
+      { type: 'heading', level: 1, children: [{ type: 'text', text: 'Title' }] },
+      { type: 'text', text: '\n\n' },
+      { type: 'bold', children: [{ type: 'text', text: 'Bold' }] },
+      { type: 'text', text: ' ' },
+      { type: 'spoiler', children: [{ type: 'text', text: 'secret' }] },
+      { type: 'text', text: ' ' },
+      { type: 'math', text: 'a < b' },
+      { type: 'text', text: ' https://bare.example ' },
+      { type: 'link', href: 'https://docs.example', children: [{ type: 'text', text: 'Docs' }] },
+      { type: 'text', text: ' ' },
+      { type: 'link', href: 'tg://user?id=42', children: [{ type: 'text', text: 'Alice' }] },
+      { type: 'text', text: ' ' },
+      { type: 'custom_emoji', id: '9001', fallback: '😎' },
+      { type: 'text', text: '\n\n' },
+      { type: 'pre', text: 'const x = 1;', lang: 'ts' },
+      { type: 'text', text: '\n\n' },
+      {
+        type: 'blockquote',
+        expandable: true,
+        children: [
+          { type: 'text', text: 'Quoted\n' },
+          { type: 'footer', children: [{ type: 'text', text: 'Author' }] },
+        ],
+      },
+      { type: 'text', text: '\n\n' },
+      { type: 'math_block', text: 'E = mc^2' },
+      { type: 'text', text: '\n\n' },
+      {
+        type: 'table',
+        caption: [{ type: 'text', text: 'Metrics' }],
+        rows: [
+          { cells: [{ header: true, align: 'center', colspan: 2, children: [{ type: 'text', text: 'H' }] }] },
+          { cells: [{ children: [{ type: 'text', text: '1' }] }, { align: 'right', children: [{ type: 'text', text: '2' }] }] },
+        ],
+      },
+      { type: 'text', text: '\n\n' },
+      {
+        type: 'list',
+        ordered: true,
+        start: 3,
+        items: [
+          { checked: true, children: [{ type: 'text', text: 'done' }] },
+          { checked: false, children: [{ type: 'text', text: 'todo' }] },
+        ],
+      },
+      { type: 'text', text: '\n\n' },
+      {
+        type: 'details',
+        open: true,
+        summary: [{ type: 'text', text: 'More' }],
+        children: [{ type: 'text', text: 'Hidden' }],
+      },
+      { type: 'text', text: '\n\n' },
+      { type: 'hr' },
+      { type: 'text', text: '\n\n[photo: Cat]\n\n' },
+      { type: 'footer', children: [{ type: 'text', text: 'Fin' }] },
+      { type: 'text', text: '\n\n[channel: Locked]\n\n[channel]\n\nRelated\nhttps://example.com/a\n' },
+      { type: 'link', href: 'https://example.com/b', children: [{ type: 'text', text: 'Named' }] },
+    ]);
+  });
+
+  it('marks truncated rich messages for gateway resolution and fetches via fetchRichMessage() only when part is true', async () => {
+    const truncated = new Api.Message({
+      id: 42,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      date: 402,
+      editDate: 405,
+      message: '',
+    });
+    truncated.richMessage = new Api.RichMessage({ part: true, blocks: [], photos: [], documents: [] });
+    expect(fromTeleprotoMessage(truncated, 'userbot')?.richContentTruncated).toBe(true);
+    expect(fromTeleprotoEdit(truncated)?.richContentTruncated).toBe(true);
+
+    const fetchSpy = vi.fn(async () => truncated);
+    truncated.fetchRichMessage = fetchSpy;
+
+    await ensureFullRichMessageForTesting(truncated);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const complete = new Api.Message({
+      id: 43,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      date: 403,
+      message: '',
+    });
+    complete.richMessage = new Api.RichMessage({ part: false, blocks: [], photos: [], documents: [] });
+    const skipSpy = vi.fn(async () => complete);
+    complete.fetchRichMessage = skipSpy;
+    await ensureFullRichMessageForTesting(complete);
+    expect(skipSpy).not.toHaveBeenCalled();
   });
 });

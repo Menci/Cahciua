@@ -1,3 +1,4 @@
+import type { RichTextNode } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import bigInt from 'big-integer';
 import { Api, TelegramClient } from 'teleproto';
@@ -6,6 +7,8 @@ import {
   ChannelMonoforumUnsupportedError,
   ChannelPrivateError,
   ChatAdminRequiredError,
+  MessageIdInvalidError,
+  MsgIdInvalidError,
   PeerIdInvalidError,
 } from 'teleproto/errors';
 import { DeletedMessage, EditedMessage, NewMessage, Raw } from 'teleproto/events';
@@ -19,6 +22,7 @@ import type {
   TelegramMessageEdit,
   TelegramWebPage,
 } from './message';
+import { parseRichMessage } from './message/rich-message';
 import {
   convertWebPage,
   fromTeleprotoDelete,
@@ -192,7 +196,18 @@ const extractChatProfile = (
   };
 };
 
+const isTruncatedRichMessage = (message: Api.Message | Api.MessageService): message is Api.Message =>
+  message instanceof Api.Message
+  && message.richMessage instanceof Api.RichMessage
+  && message.richMessage.part === true;
+
+const ensureFullRichMessage = async (message: Api.Message | Api.MessageService): Promise<void> => {
+  if (isTruncatedRichMessage(message))
+    await message.fetchRichMessage();
+};
+
 export {
+  ensureFullRichMessage as ensureFullRichMessageForTesting,
   extractChannelAdmins as extractChannelAdminsForTesting,
   extractChatProfile as extractChatProfileForTesting,
   fromTeleprotoParticipantUpdate as fromTeleprotoParticipantUpdateForTesting,
@@ -220,6 +235,11 @@ export interface DownloadChatProfilePhotoOptions {
 export interface DownloadUserProfilePhotoOptions extends DownloadChatProfilePhotoOptions {
   accessHash?: string;
 }
+export interface RichMessageContent {
+  text: string;
+  richContent: RichTextNode[];
+}
+
 export interface UserbotClient {
   start(): Promise<void>;
   stop(): Promise<void>;
@@ -233,6 +253,7 @@ export interface UserbotClient {
   /** Messages with `afterId < id <= throughId`, oldest first, without metadata resolution. */
   fetchMessageRange(chatId: string, afterId: number, throughId: number): Promise<TelegramMessage[]>;
   fetchMessage: (chatId: string, messageId: number) => Promise<TelegramMessage | undefined>;
+  fetchRichMessageContent: (chatId: string, messageId: number) => Promise<RichMessageContent | undefined>;
   fetchLatestPinnedMessage: (chatId: string) => Promise<TelegramMessage | undefined>;
   fetchChatProfile: (chatId: string) => Promise<TelegramChatProfile | null>;
   /** Latest message id per dialog, as listed when the client started. */
@@ -348,16 +369,18 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
 
   const registerHandlers = () => {
     client.addEventHandler(event => {
-      if (!event.message) return;
-      const message = adaptCachedMessage(event.message, event._entities);
+      const raw = event.message;
+      if (!raw) return;
+      const message = adaptCachedMessage(raw, event._entities);
       if (message) messageBus.emit(message);
     }, new NewMessage({}));
 
     client.addEventHandler(event => {
-      if (!event.message) return;
-      cacheMessageWebPagePhoto(event.message);
-      cacheMessageUsers(event.message, event._entities);
-      const edit = fromTeleprotoEdit(event.message, event._entities);
+      const raw = event.message;
+      if (!raw) return;
+      cacheMessageWebPagePhoto(raw);
+      cacheMessageUsers(raw, event._entities);
+      const edit = fromTeleprotoEdit(raw, event._entities);
       if (edit) editBus.emit(edit);
     }, new EditedMessage({}));
 
@@ -423,11 +446,17 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     log.log('Disconnected');
   };
 
-  const toMessages = (messages: Api.Message[]): TelegramMessage[] =>
-    messages.flatMap(message => {
-      const converted = adaptCachedMessage(message);
-      return converted ? [converted] : [];
-    });
+  const adaptCachedMessageAsync = async (
+    message: Api.Message | Api.MessageService,
+  ): Promise<TelegramMessage | null> => {
+    await ensureFullRichMessage(message);
+    return adaptCachedMessage(message);
+  };
+
+  const toMessages = async (messages: Api.Message[]): Promise<TelegramMessage[]> => {
+    const converted = await Promise.all(messages.map(message => adaptCachedMessageAsync(message)));
+    return converted.filter((msg): msg is TelegramMessage => msg !== null);
+  };
 
   const fetchMessageRange = async (chatId: string, afterId: number, throughId: number): Promise<TelegramMessage[]> => {
     const messages = await client.getMessages(chatId, {
@@ -436,13 +465,36 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
       maxId: throughId + 1,
       reverse: true,
     });
-    return toMessages([...messages]);
+    return await toMessages([...messages]);
   };
 
   const fetchMessage = async (chatId: string, messageId: number): Promise<TelegramMessage | undefined> => {
     const messages = await client.getMessages(chatId, { ids: [messageId] });
     const message = messages[0];
-    return message ? (adaptCachedMessage(message) ?? undefined) : undefined;
+    return message ? ((await adaptCachedMessageAsync(message)) ?? undefined) : undefined;
+  };
+
+  const fetchRichMessageContent = async (
+    chatId: string,
+    messageId: number,
+  ): Promise<RichMessageContent | undefined> => {
+    try {
+      const full = await client.getRichMessage(chatId, messageId);
+      if (!(full?.richMessage instanceof Api.RichMessage) || full.richMessage.blocks.length === 0)
+        return undefined;
+      const rich = parseRichMessage(full.richMessage);
+      return { text: rich.plainText, richContent: rich.content };
+    } catch (error) {
+      if (
+        isInaccessibleChatError(error)
+        || error instanceof MessageIdInvalidError
+        || error instanceof MsgIdInvalidError
+      ) {
+        log.withError(error).withFields({ chatId, messageId }).debug('Skipping rich message fetch for unavailable message');
+        return undefined;
+      }
+      throw error;
+    }
   };
 
   const fetchLatestPinnedMessage = async (chatId: string): Promise<TelegramMessage | undefined> => {
@@ -452,7 +504,7 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
         limit: 1,
       });
       const message = messages[0];
-      return message ? (adaptCachedMessage(message) ?? undefined) : undefined;
+      return message ? ((await adaptCachedMessageAsync(message)) ?? undefined) : undefined;
     } catch (error) {
       if (isInaccessibleChatError(error)) {
         log.withError(error).withFields({ chatId }).debug('Skipping pinned message search for inaccessible chat');
@@ -660,6 +712,7 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     onPinnedUpdate: pinnedBus.on,
     fetchMessageRange,
     fetchMessage,
+    fetchRichMessageContent,
     fetchLatestPinnedMessage,
     fetchChatProfile,
     dialogTopMessageIds: () => topMessageIds,

@@ -1,3 +1,5 @@
+import { mapRichText, walkRichText } from '@cahciua/contracts';
+import type { RichTextNode } from '@cahciua/contracts';
 import bigInt from 'big-integer';
 import { Api, type TelegramClient } from 'teleproto';
 import { StickersetInvalidError } from 'teleproto/errors';
@@ -51,6 +53,15 @@ const collectPendingCustomEmojiIds = (entities: MessageEntity[] | undefined): st
   (entities ?? [])
     .filter(e => e.type === 'custom_emoji' && e.customEmojiId && !e.customEmojiSetName)
     .map(e => e.customEmojiId!);
+
+const collectPendingRichContentEmojiIds = (nodes: readonly RichTextNode[] | undefined): string[] => {
+  if (!nodes) return [];
+  const ids: string[] = [];
+  walkRichText(nodes, node => {
+    if (node.type === 'custom_emoji' && !node.pack) ids.push(node.id);
+  });
+  return ids;
+};
 
 export const createMetadataResolver = (client: TelegramClient): MetadataResolver => {
   const stickerSetCache = new Map<string, Promise<ResolvedStickerSet>>();
@@ -242,6 +253,24 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
     };
   };
 
+  const resolveRichContentCustomEmojis = async (
+    nodes: readonly RichTextNode[] | undefined,
+    signal?: AbortSignal,
+  ): Promise<RichTextNode[] | undefined> => {
+    if (!nodes) return undefined;
+    const pendingIds = [...new Set(collectPendingRichContentEmojiIds(nodes))];
+    const packs = pendingIds.length > 0
+      ? new Map<string, string>(await Promise.all(
+        pendingIds.map(async id => [id, await resolveCustomEmojiSetTitle(id, signal)] as const),
+      ))
+      : undefined;
+    return mapRichText(nodes, node => {
+      if (node.type !== 'custom_emoji' || node.pack) return node;
+      const pack = packs?.get(node.id);
+      return pack ? { ...node, pack } : node;
+    });
+  };
+
   const resolveMessageMetadata = async <T extends TelegramMessage | TelegramMessageEdit>(
     msg: T,
     signal?: AbortSignal,
@@ -252,13 +281,15 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
 
     primeCustomEmojiCache([
       ...collectPendingCustomEmojiIds(msg.entities),
+      ...collectPendingRichContentEmojiIds(msg.richContent),
       ...collectPendingCustomEmojiIds(replyQuote?.entities),
       ...collectPendingCustomEmojiIds(externalReply?.quote?.entities),
     ]);
 
-    const [attachments, entities, resolvedReplyQuote, resolvedExternalQuote] = await Promise.all([
+    const [attachments, entities, richContent, resolvedReplyQuote, resolvedExternalQuote] = await Promise.all([
       resolveAttachments(msg.attachments, signal),
       resolveCustomEmojiEntities(msg.entities, signal),
+      resolveRichContentCustomEmojis(msg.richContent, signal),
       resolveQuote(replyQuote, signal),
       resolveQuote(externalReply?.quote, signal),
     ]);
@@ -275,6 +306,7 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
       ...msg,
       ...(attachments !== undefined ? { attachments } : {}),
       ...(entities !== undefined ? { entities } : {}),
+      ...(richContent !== undefined ? { richContent } : {}),
       ...(resolvedReplyQuote !== undefined ? { replyQuote: resolvedReplyQuote } : {}),
       ...(resolvedExternalReply !== undefined ? { externalReply: resolvedExternalReply } : {}),
     };

@@ -1,4 +1,4 @@
-import { normalizeUrlKey } from '@cahciua/contracts';
+import { normalizeUrlKey, walkRichText } from '@cahciua/contracts';
 import type { RichTextNode } from '@cahciua/contracts';
 
 const TRACKING_QUERY_PARAMS = new Set([
@@ -82,26 +82,18 @@ export const extractMessageUrls = (
     urls.push(trimmed);
   };
 
-  const walk = (list: readonly RichTextNode[]): void => {
-    for (const node of list) {
-      if (urls.length >= maxUrls) return;
-      if (node.type === 'code' || node.type === 'pre' || node.type === 'custom_emoji' || node.type === 'contact')
-        continue;
-      if (node.type === 'link') {
-        push(node.href);
-        continue;
-      }
-      if (node.type === 'text') {
-        for (const match of node.text.matchAll(BARE_URL_RE)) {
-          if (urls.length >= maxUrls) return;
-          push(match[0]);
-        }
-        continue;
-      }
-      walk(node.children);
+  walkRichText(nodes, node => {
+    if (urls.length >= maxUrls) return 'stop';
+    if (node.type === 'link') {
+      push(node.href);
+      return 'skip';
     }
-  };
-
-  walk(nodes);
+    if (node.type === 'text') {
+      for (const match of node.text.matchAll(BARE_URL_RE)) {
+        if (urls.length >= maxUrls) return 'stop';
+        push(match[0]);
+      }
+    }
+  });
   return urls;
 };

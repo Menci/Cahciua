@@ -195,12 +195,12 @@ const legacyNodesToRichText = (nodes: LegacyContentNode[]): RichTextNode[] =>
         href: n.url ?? '',
         children: legacyNodesToRichText(n.children ?? []),
       }];
-    case 'mention':
-      return [{
-        type: 'mention',
-        ...(n.userId ? { uid: n.userId } : {}),
-        children: legacyNodesToRichText(n.children ?? []),
-      }];
+    case 'mention': {
+      const children = legacyNodesToRichText(n.children ?? []);
+      return n.userId
+        ? [{ type: 'link', href: `tg://user?id=${n.userId}`, children }]
+        : children;
+    }
     case 'contact':
       return [{
         type: 'contact',

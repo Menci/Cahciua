@@ -32,7 +32,7 @@ describe('Telegram event adaptation', () => {
     expect(msg.payload.plainText).toBe(text);
     expect(msg.payload.content).toEqual([
       { type: 'text', text: 'Hi ' },
-      { type: 'mention', uid: 'u42', children: [{ type: 'text', text: '<Alice>' }] },
+      { type: 'link', href: 'tg://user?id=u42', children: [{ type: 'text', text: '<Alice>' }] },
       { type: 'text', text: ' & ' },
       {
         type: 'bold',
@@ -48,8 +48,8 @@ describe('Telegram event adaptation', () => {
     ]);
   });
 
-  it('converts all supported entity types, unwraps unknown entities into merged text, and handles empty text', () => {
-    const text = 'c1 preTS preRaw u1 s1 sp1 bq1 docs https://a.test @bob #plain 🎉';
+  it('converts all supported entity types, keeps bare URLs and @mentions as plain text, supports expandable blockquotes, and passes through richContent', () => {
+    const text = 'c1 preTS preRaw u1 s1 sp1 bq1 bq2 docs https://same.test https://a.test @bob #plain 🎉';
     const msg = adaptMessage(captureIngressMetadata({
       source: 'userbot',
       chatId: '-1001',
@@ -64,7 +64,9 @@ describe('Telegram event adaptation', () => {
         { type: 'strikethrough', ...span(text, 's1') },
         { type: 'spoiler', ...span(text, 'sp1') },
         { type: 'blockquote', ...span(text, 'bq1') },
+        { type: 'blockquote', ...span(text, 'bq2'), collapsed: true },
         { type: 'text_link', ...span(text, 'docs'), url: 'https://docs.example/?a=1&b=2' },
+        { type: 'text_link', ...span(text, 'https://same.test'), url: 'https://same.test' },
         { type: 'url', ...span(text, 'https://a.test') },
         { type: 'mention', ...span(text, '@bob') },
         { type: 'hashtag', ...span(text, '#plain') },
@@ -88,14 +90,32 @@ describe('Telegram event adaptation', () => {
       { type: 'text', text: ' ' },
       { type: 'blockquote', children: [{ type: 'text', text: 'bq1' }] },
       { type: 'text', text: ' ' },
+      { type: 'blockquote', expandable: true, children: [{ type: 'text', text: 'bq2' }] },
+      { type: 'text', text: ' ' },
       { type: 'link', href: 'https://docs.example/?a=1&b=2', children: [{ type: 'text', text: 'docs' }] },
-      { type: 'text', text: ' ' },
-      { type: 'link', href: 'https://a.test', children: [{ type: 'text', text: 'https://a.test' }] },
-      { type: 'text', text: ' ' },
-      { type: 'mention', children: [{ type: 'text', text: '@bob' }] },
-      { type: 'text', text: ' #plain ' },
+      { type: 'text', text: ' https://same.test https://a.test @bob #plain ' },
       { type: 'custom_emoji', id: '777', fallback: '🎉' },
     ]);
+
+    const richMsg = adaptMessage(captureIngressMetadata({
+      source: 'userbot',
+      chatId: '-1001',
+      messageId: 4,
+      date: 1700000004,
+      text: 'Title\n\nx^2',
+      richContent: [
+        { type: 'heading', level: 1, children: [{ type: 'text', text: 'Title' }] },
+        { type: 'text', text: '\n\n' },
+        { type: 'math_block', text: 'x^2' },
+      ],
+      attachments: [],
+    }, 1000));
+    expect(richMsg.payload.content).toEqual([
+      { type: 'heading', level: 1, children: [{ type: 'text', text: 'Title' }] },
+      { type: 'text', text: '\n\n' },
+      { type: 'math_block', text: 'x^2' },
+    ]);
+    expect(richMsg.payload.plainText).toBe('Title\n\nx^2');
 
     const empty = adaptMessage(captureIngressMetadata({
       source: 'userbot',

@@ -269,6 +269,7 @@ describe('custom XML prompt tags are preserved (regression #62)', () => {
   it('keeps tags in the primary system prompt', async () => {
     const rendered = await renderTemplate('system.velin.md', { mode: 'primary', ...SYSTEM_PROPS });
     expectMarkers(rendered, [...PRIMARY_MARKERS, ...SHARED_MARKERS]);
+    expect(rendered).toContain('<a href="https://t.me/c/1234567890/<messageId>">Clickable Text</a>');
   });
 
   it('keeps shared tags in the probe system prompt', async () => {

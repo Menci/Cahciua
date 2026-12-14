@@ -1,5 +1,5 @@
 import type { BanSpammerResult } from '@cahciua/contracts';
-import { decideLinkPreviewOptions, renderMarkdownToTelegramHTML } from '@cahciua/platform-telegram';
+import { decideLinkPreviewOptions } from '@cahciua/platform-telegram';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createBanSpammerTool } from './ban-spammer';
@@ -124,11 +124,10 @@ describe('ban_spammer tool', () => {
     const payload = JSON.parse(result.content as string);
     expect(result.requiresFollowUp).toBe(true);
     expect(result.content).not.toContain('Private spam content');
-    expect(payload.account_link).toBe('[spam 账号](tg://user?id=456)');
+    expect(payload.account_link).toBe('<a href="tg://user?id=456">spam 账号</a>');
     expect(payload.confidentiality).toContain('Do not repeat the spam message text');
     expect(payload.confidentiality).toContain('sender display name or username');
     expect(payload.next_action).toContain('send_message');
-    expect(renderMarkdownToTelegramHTML(payload.account_link)).toContain('<a href="tg://user?id=456">spam 账号</a>');
     expect(decideLinkPreviewOptions('spam 账号', [])).toEqual({ linkPreview: false });
   });
 

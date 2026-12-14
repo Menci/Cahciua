@@ -1,3 +1,5 @@
+import type { RichTextNode } from '@cahciua/contracts';
+
 // --- Platform types (shared by telegram layer and db schema for JSON columns) ---
 
 export type TelegramEntityType =
@@ -28,6 +30,7 @@ export interface MessageEntity {
   length: number;
   url?: string;
   language?: string;
+  collapsed?: boolean;
   customEmojiId?: string;
   userId?: string;
 
@@ -152,6 +155,12 @@ export interface TelegramMessage {
   editDate?: number;
   text: string;
   entities?: MessageEntity[];
+  richContent?: RichTextNode[];
+  /**
+   * True when Telegram truncated a live `RichMessage` (`richMessage.part`).
+   * Resolved before enrichment/persistence and cleared on the final record.
+   */
+  richContentTruncated?: boolean;
   replyToMessageId?: number;
   replyToTopId?: number;
   replyQuote?: ReplyQuote;
@@ -188,6 +197,8 @@ export interface TelegramMessageEdit {
   editDate: number;
   text: string;
   entities?: MessageEntity[];
+  richContent?: RichTextNode[];
+  richContentTruncated?: boolean;
   replyToMessageId?: number;
   attachments?: Attachment[];
   webPage?: TelegramWebPage;

@@ -1,4 +1,4 @@
-import { mergeLinkPreviews } from '@cahciua/contracts';
+import { mergeLinkPreviews, walkRichText } from '@cahciua/contracts';
 import type {
   ChatEvent,
   ChatLinkPreview,
@@ -17,6 +17,7 @@ import type {
   PlatformArchiveMessage,
   PlatformArchiveUser,
   PlatformStore,
+  RichTextNode,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import pLimit from 'p-limit';
@@ -192,17 +193,34 @@ const toArchiveMessage = (msg: TelegramMessage): PlatformArchiveMessage => ({
 const collectCustomEmojis = (
   text: string,
   entities?: MessageEntity[],
+  richContent?: readonly RichTextNode[],
   extraSpans: Array<{ text: string; entities?: MessageEntity[] }> = [],
-): CustomEmojiItem[] =>
-  [{ text, entities }, ...extraSpans].flatMap(span => (span.entities ?? []).flatMap(ent => {
-    if (ent.type !== 'custom_emoji') return [];
-    if (!ent.customEmojiId) throw new Error('Custom emoji entity has no ID');
-    return [{
-      customEmojiId: ent.customEmojiId,
-      fallbackEmoji: span.text.substring(ent.offset, ent.offset + ent.length),
-      ...(ent.customEmojiSetName ? { stickerSetName: ent.customEmojiSetName } : {}),
-    }];
-  }));
+): CustomEmojiItem[] => {
+  const richEmojis: CustomEmojiItem[] = [];
+  if (richContent) {
+    walkRichText(richContent, node => {
+      if (node.type === 'custom_emoji') {
+        richEmojis.push({
+          customEmojiId: node.id,
+          fallbackEmoji: node.fallback,
+          ...(node.pack ? { stickerSetName: node.pack } : {}),
+        });
+      }
+    });
+  }
+  return [
+    ...[{ text, entities }, ...extraSpans].flatMap(span => (span.entities ?? []).flatMap(ent => {
+      if (ent.type !== 'custom_emoji') return [];
+      if (!ent.customEmojiId) throw new Error('Custom emoji entity has no ID');
+      return [{
+        customEmojiId: ent.customEmojiId,
+        fallbackEmoji: span.text.substring(ent.offset, ent.offset + ent.length),
+        ...(ent.customEmojiSetName ? { stickerSetName: ent.customEmojiSetName } : {}),
+      }];
+    })),
+    ...richEmojis,
+  ];
+};
 
 const mergeAttachmentEnrichments = (
   attachments: Attachment[] | undefined,
@@ -217,6 +235,29 @@ const mergeAttachmentEnrichments = (
       ...(enrichment.thumbnailWebp !== undefined ? { thumbnailWebp: enrichment.thumbnailWebp } : {}),
       ...(enrichment.animationHash !== undefined ? { animationHash: enrichment.animationHash } : {}),
     };
+  });
+};
+
+const raceWithAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> => {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
   });
 };
 
@@ -548,17 +589,34 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     activeHandlers.onEvent(params.chatId, persisted.id, event);
   };
 
-  const prepareEnrichedRecord = async <T extends IngressTelegramMessage | IngressTelegramMessageEdit>(
+  const resolveTruncatedRichContent = async <T extends IngressTelegramMessage | IngressTelegramMessageEdit>(
     record: T,
+    signal: AbortSignal,
+  ): Promise<T> => {
+    if (!record.richContentTruncated) return record;
+    const full = await runRetryable(record.chatId, signal, () =>
+      raceWithAbort(userbot.fetchRichMessageContent(record.chatId, record.messageId), signal));
+    const resolved: T = { ...record };
+    delete resolved.richContentTruncated;
+    if (full) {
+      resolved.text = full.text;
+      resolved.richContent = full.richContent;
+    }
+    return resolved;
+  };
+
+  const prepareEnrichedRecord = async <T extends IngressTelegramMessage | IngressTelegramMessageEdit>(
+    rawRecord: T,
     options: {
       avatar?: InboundAvatarHint;
       getExtraSpans?: (resolved: T) => Array<{ text: string; entities?: MessageEntity[] }>;
     } = {},
   ): Promise<{ record: T; linkPreviews: ChatLinkPreview[]; avatarReady?: boolean; pendingWebPageId?: string }> => {
-    const isConfigured = deps.configuredChatIds.has(record.chatId);
+    const isConfigured = deps.configuredChatIds.has(rawRecord.chatId);
     const memberRefreshPromise = isConfigured
-      ? memberCache.ensureFresh(record.chatId)
+      ? memberCache.ensureFresh(rawRecord.chatId)
       : Promise.resolve();
+    const record = await resolveTruncatedRichContent(rawRecord, stopController.signal);
     const enricher = isConfigured ? deps.enricher : undefined;
     if (!enricher) {
       const [resolved] = await Promise.all([
@@ -593,7 +651,12 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
         messageId: messageIdStr,
         plainText: resolved.text,
         attachments: resolved.attachments ?? [],
-        customEmojis: collectCustomEmojis(resolved.text, resolved.entities, options.getExtraSpans?.(resolved)),
+        customEmojis: collectCustomEmojis(
+          resolved.text,
+          resolved.entities,
+          resolved.richContent,
+          options.getExtraSpans?.(resolved),
+        ),
         downloadMedia: () => userbot.downloadMessageMedia(resolved.chatId, resolved.messageId),
         attachmentEnrichments: [],
       };
@@ -767,7 +830,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     const edit = applyMemberRole(prepared.edit);
     const event = adaptEdit(edit, prepared.linkPreviews);
     const latest = deps.store.loadLatestEventContent(edit.chatId, String(edit.messageId));
-    // Telegram fires edit updates for reactions and link previews with unchanged body/entities.
+    // Telegram fires edit updates for reactions and link previews with unchanged content and attachments.
     if (
       latest
       && JSON.stringify(latest.content) === JSON.stringify(event.payload.content)

@@ -26,17 +26,3 @@ export type {
   ContextBuildOptions,
   ContextBuildResult,
 } from './project';
-export {
-  block,
-  cdata,
-  el,
-  escapeXml,
-  frag,
-  renderXml,
-} from './xml';
-export type {
-  XmlAttrs,
-  XmlAttrValue,
-  XmlChild,
-  XmlNode,
-} from './xml';

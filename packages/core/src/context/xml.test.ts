@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { block, cdata, el, escapeXml, frag, renderXml } from './xml';
+import { block, cdata, el, escapeXml, frag, htmlBlock, htmlEl, renderXml, voidEl } from './xml';
 
 describe('xml serializer', () => {
   it('escapes XML special characters and renders typed attributes cleanly', () => {
@@ -12,6 +12,9 @@ describe('xml serializer', () => {
       disabled: false,
       missing: undefined,
     }))).toBe('<tag id="1&amp;2" count="42" active="true"/>');
+    expect(renderXml(htmlEl('td'))).toBe('<td></td>');
+    expect(renderXml(htmlBlock('details', { open: true }))).toBe('<details open></details>');
+    expect(renderXml(voidEl('hr'))).toBe('<hr>');
   });
 
   it('renders inline elements, fragments, block elements, and CDATA sections', () => {
