@@ -1,6 +1,7 @@
 import type { ChatEvent, StoredChatEvent } from '@cahciua/contracts';
 
 import type { DebounceConfig } from '../config/config';
+import { isExternalActor } from '../context';
 
 export type ChatPhase =
   | { kind: 'idle' }
@@ -39,17 +40,18 @@ export const classifyTrigger = (
   botUserId: string,
   blocked: ReadonlySet<string>,
 ): TriggerClassification => {
+  const classifyActor = (actorId?: string): TriggerClassification =>
+    isExternalActor(actorId, botUserId, blocked)
+      ? { triggers: true, ...(actorId ? { senderId: actorId } : {}) }
+      : { triggers: false };
+
   const p = event.payload;
-  if (p.type === 'message') {
-    if (p.isSelfSent) return { triggers: false };
-    if (p.sender?.id === botUserId) return { triggers: false };
-    if (p.sender?.id && blocked.has(p.sender.id)) return { triggers: false };
-    return { triggers: true, ...(p.sender?.id ? { senderId: p.sender.id } : {}) };
-  }
-  if (p.type === 'service') {
-    if (p.actor?.id === botUserId) return { triggers: false };
-    return { triggers: true, ...(p.actor?.id ? { senderId: p.actor.id } : {}) };
-  }
+  if (p.type === 'message')
+    return p.isSelfSent ? { triggers: false } : classifyActor(p.sender?.id);
+  if (p.type === 'service')
+    return classifyActor(p.actor?.id);
+  if (p.type === 'chat_profile')
+    return p.origin === 'sync' ? { triggers: false } : classifyActor(p.actor?.id);
   if (p.type === 'task_completed') return { triggers: true };
   return { triggers: false };
 };

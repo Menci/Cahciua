@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 
+import { imageCacheKey } from '@cahciua/contracts';
 import type { InboundMediaAttachment, MediaDescription } from '@cahciua/contracts';
 import type { LlmEndpoint } from '@cahciua/llm';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
@@ -566,5 +567,32 @@ describe('createMediaDescriber', () => {
     await first;
     expect(mockedCallLlm).toHaveBeenCalledTimes(1);
     expect(cache.size).toBe(1);
+  });
+
+  it('populates image-to-text cache for an existing thumbnail via ensureImageDescription when a chat enables imageToText', async () => {
+    const cache = new Map<string, MediaDescription>();
+    mockedCallLlm.mockResolvedValue('smiling avatar');
+
+    const describer = createMediaDescriber({
+      policies: new Map([
+        ['c-vision', {}],
+        ['c-text', { image: { model, maxConcurrency: 1 } }],
+      ]),
+      logger,
+      lookupDescription: hash => cache.get(hash) ?? null,
+      persistDescription: record => { cache.set(record.hash, record); },
+      getCustomEmojiInfo: async () => [],
+    });
+
+    const png = await makePng(80, 120, 200);
+    const enriched = await describer.enrichImageBuffer({ chatId: 'c-vision', buffer: png });
+    expect(mockedCallLlm).not.toHaveBeenCalled();
+
+    await describer.ensureImageDescription({ chatId: 'c-text', thumbnailWebp: enriched.thumbnailWebp, caption: 'User profile avatar' });
+    expect(mockedCallLlm).toHaveBeenCalledTimes(1);
+    expect(cache.get(imageCacheKey(enriched.thumbnailWebp))).toEqual({
+      hash: imageCacheKey(enriched.thumbnailWebp),
+      altText: 'smiling avatar',
+    });
   });
 });

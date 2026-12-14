@@ -1,13 +1,205 @@
 import type { Logger } from '@guiiai/logg';
+import bigInt from 'big-integer';
 import { Api, TelegramClient } from 'teleproto';
+import {
+  ChannelInvalidError,
+  ChannelMonoforumUnsupportedError,
+  ChannelPrivateError,
+  ChatAdminRequiredError,
+  PeerIdInvalidError,
+} from 'teleproto/errors';
 import { DeletedMessage, EditedMessage, NewMessage, Raw } from 'teleproto/events';
 import type { DeletedMessageEvent } from 'teleproto/events';
 import type { StringSession } from 'teleproto/sessions';
 
-import type { TelegramMessage, TelegramMessageDelete, TelegramMessageEdit, TelegramWebPage } from './message';
-import { convertWebPage, fromTeleprotoDelete, fromTeleprotoEdit, fromTeleprotoMessage } from './message/teleproto';
+import type {
+  TelegramMemberRole,
+  TelegramMessage,
+  TelegramMessageDelete,
+  TelegramMessageEdit,
+  TelegramWebPage,
+} from './message';
+import {
+  convertWebPage,
+  fromTeleprotoDelete,
+  fromTeleprotoEdit,
+  fromTeleprotoMessage,
+  peerIdString,
+} from './message/teleproto';
 import { createTeleprotoLogger } from './teleproto-logger';
 import { isTypingLikeAction } from './typing-action';
+
+export interface ChannelAdminEntry {
+  userId: string;
+  role: TelegramMemberRole;
+  rank?: string;
+}
+
+export type ParticipantUpdateEvent =
+  | {
+    kind: 'participant';
+    chatId: string;
+    userId: string;
+    role?: TelegramMemberRole;
+    rank?: string;
+    removed: boolean;
+  }
+  | {
+    kind: 'rank';
+    chatId: string;
+    userId: string;
+    rank?: string;
+  };
+
+const extractChannelAdmins = (
+  participants: readonly Api.TypeChannelParticipant[],
+): ChannelAdminEntry[] => {
+  const admins: ChannelAdminEntry[] = [];
+  for (const participant of participants) {
+    if (participant instanceof Api.ChannelParticipantCreator) {
+      admins.push({
+        userId: String(participant.userId),
+        role: 'creator',
+        ...(participant.rank ? { rank: participant.rank } : {}),
+      });
+    } else if (participant instanceof Api.ChannelParticipantAdmin) {
+      admins.push({
+        userId: String(participant.userId),
+        role: 'admin',
+        ...(participant.rank ? { rank: participant.rank } : {}),
+      });
+    }
+  }
+  return admins;
+};
+
+const classifyParticipant = (
+  chatId: string,
+  userId: string,
+  next: Api.TypeChannelParticipant | Api.TypeChatParticipant | undefined,
+): ParticipantUpdateEvent => {
+  if (!next || next instanceof Api.ChannelParticipantLeft || next instanceof Api.ChannelParticipantBanned)
+    return { kind: 'participant', chatId, userId, removed: true };
+  const role: TelegramMemberRole | undefined =
+    next instanceof Api.ChannelParticipantCreator || next instanceof Api.ChatParticipantCreator
+      ? 'creator'
+      : next instanceof Api.ChannelParticipantAdmin || next instanceof Api.ChatParticipantAdmin
+        ? 'admin'
+        : undefined;
+  return {
+    kind: 'participant',
+    chatId,
+    userId,
+    ...(role ? { role } : {}),
+    ...(next.rank ? { rank: next.rank } : {}),
+    removed: false,
+  };
+};
+
+const fromTeleprotoParticipantUpdate = (
+  update: Api.TypeUpdate,
+): ParticipantUpdateEvent | null => {
+  if (update instanceof Api.UpdateChannelParticipant)
+    return classifyParticipant(`-100${update.channelId}`, String(update.userId), update.newParticipant);
+  if (update instanceof Api.UpdateChatParticipant)
+    return classifyParticipant(`-${update.chatId}`, String(update.userId), update.newParticipant);
+  if (update instanceof Api.UpdateChatParticipantRank) {
+    return {
+      kind: 'rank',
+      chatId: `-${update.chatId}`,
+      userId: String(update.userId),
+      ...(update.rank ? { rank: update.rank } : {}),
+    };
+  }
+  return null;
+};
+
+export interface PinnedUpdateEvent {
+  chatId: string;
+  pinned: boolean;
+  messageIds: number[];
+}
+
+export interface TelegramChatProfile {
+  title?: string;
+  avatarPhotoId?: string;
+  pinnedMessageId?: number;
+  pinnedMessage?: TelegramMessage;
+}
+
+export const isInaccessibleChatError = (error: unknown): boolean =>
+  error instanceof ChatAdminRequiredError
+  || error instanceof ChannelPrivateError
+  || error instanceof ChannelInvalidError
+  || error instanceof PeerIdInvalidError
+  || error instanceof ChannelMonoforumUnsupportedError;
+
+const shouldCacheUserEntity = (entity: unknown): entity is Api.User =>
+  entity instanceof Api.User && !entity.min && (entity.self === true || entity.accessHash != null);
+
+const toInputUser = (entity: Api.User): Api.TypeInputUser | undefined => {
+  if (entity.self === true) return new Api.InputUserSelf();
+  if (entity.accessHash != null)
+    return new Api.InputUser({ userId: entity.id, accessHash: entity.accessHash });
+  return undefined;
+};
+
+const fromTeleprotoPinnedUpdate = (
+  update: Api.TypeUpdate,
+): PinnedUpdateEvent | null => {
+  if (update instanceof Api.UpdatePinnedChannelMessages) {
+    return {
+      chatId: `-100${update.channelId}`,
+      pinned: update.pinned === true,
+      messageIds: [...update.messages],
+    };
+  }
+  if (update instanceof Api.UpdatePinnedMessages) {
+    const chatId = peerIdString(update.peer);
+    if (!chatId) return null;
+    return {
+      chatId,
+      pinned: update.pinned === true,
+      messageIds: [...update.messages],
+    };
+  }
+  return null;
+};
+
+const extractChatProfile = (
+  result: Api.messages.ChatFull,
+): { title?: string; avatarPhotoId?: string; pinnedMessageId?: number } | null => {
+  const fullChat = result.fullChat;
+  if (!(fullChat instanceof Api.ChannelFull) && !(fullChat instanceof Api.ChatFull))
+    return null;
+
+  const chatEntity = result.chats.find(
+    (chat): chat is Api.Channel | Api.Chat =>
+      (chat instanceof Api.Channel || chat instanceof Api.Chat) && chat.id.eq(fullChat.id),
+  );
+  const title = chatEntity && chatEntity.title !== '' ? chatEntity.title : undefined;
+  const avatarPhotoId = fullChat.chatPhoto instanceof Api.Photo
+    ? String(fullChat.chatPhoto.id)
+    : (chatEntity?.photo instanceof Api.ChatPhoto ? String(chatEntity.photo.photoId) : undefined);
+  const pinnedMessageId = fullChat.pinnedMsgId != null && fullChat.pinnedMsgId > 0
+    ? fullChat.pinnedMsgId
+    : undefined;
+
+  return {
+    ...(title !== undefined ? { title } : {}),
+    ...(avatarPhotoId !== undefined ? { avatarPhotoId } : {}),
+    ...(pinnedMessageId !== undefined ? { pinnedMessageId } : {}),
+  };
+};
+
+export {
+  extractChannelAdmins as extractChannelAdminsForTesting,
+  extractChatProfile as extractChatProfileForTesting,
+  fromTeleprotoParticipantUpdate as fromTeleprotoParticipantUpdateForTesting,
+  fromTeleprotoPinnedUpdate as fromTeleprotoPinnedUpdateForTesting,
+  shouldCacheUserEntity as shouldCacheUserEntityForTesting,
+  toInputUser as toInputUserForTesting,
+};
 
 export interface UserbotOptions {
   apiId: number;
@@ -20,6 +212,14 @@ export interface TypingEvent {
   userId: string;
 }
 
+export interface DownloadChatProfilePhotoOptions {
+  photoId: string;
+  signal?: AbortSignal;
+}
+
+export interface DownloadUserProfilePhotoOptions extends DownloadChatProfilePhotoOptions {
+  accessHash?: string;
+}
 export interface UserbotClient {
   start(): Promise<void>;
   stop(): Promise<void>;
@@ -28,12 +228,20 @@ export interface UserbotClient {
   onMessageDelete: (handler: (del: TelegramMessageDelete) => void) => void;
   onTyping: (handler: (event: TypingEvent) => void) => void;
   onWebPageUpdate: (handler: (webPage: TelegramWebPage) => void) => void;
+  onParticipantUpdate: (handler: (event: ParticipantUpdateEvent) => void) => void;
+  onPinnedUpdate: (handler: (event: PinnedUpdateEvent) => void) => void;
   /** Messages with `afterId < id <= throughId`, oldest first, without metadata resolution. */
   fetchMessageRange(chatId: string, afterId: number, throughId: number): Promise<TelegramMessage[]>;
+  fetchMessage: (chatId: string, messageId: number) => Promise<TelegramMessage | undefined>;
+  fetchLatestPinnedMessage: (chatId: string) => Promise<TelegramMessage | undefined>;
+  fetchChatProfile: (chatId: string) => Promise<TelegramChatProfile | null>;
   /** Latest message id per dialog, as listed when the client started. */
   dialogTopMessageIds(): ReadonlyMap<string, number>;
+  fetchChannelAdmins: (chatId: string) => Promise<ChannelAdminEntry[] | null>;
   downloadMessageMedia(chatId: string, messageId: number): Promise<Buffer | undefined>;
   downloadWebPagePhoto(chatId: string, messageId: number, webPageId?: string): Promise<Buffer | undefined>;
+  downloadUserProfilePhoto: (userId: string, options: DownloadUserProfilePhotoOptions) => Promise<Buffer | undefined>;
+  downloadChatProfilePhoto: (chatId: string, options: DownloadChatProfilePhotoOptions) => Promise<Buffer | undefined>;
   openChat(chatId: string): Promise<void>;
   raw(): TelegramClient;
 }
@@ -61,9 +269,57 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
   const deleteBus = createChannel<TelegramMessageDelete>('userbot:delete');
   const typingBus = createChannel<TypingEvent>('userbot:typing');
   const webPageBus = createChannel<TelegramWebPage>('userbot:webpage');
+  const participantBus = createChannel<ParticipantUpdateEvent>('userbot:participant');
+  const pinnedBus = createChannel<PinnedUpdateEvent>('userbot:pinned');
 
   const WEB_PAGE_PHOTO_TTL_MS = 120_000;
   const webPagePhotos = new Map<string, { photo: Api.Photo; expiresAt: number }>();
+
+  const MAX_CACHED_USERS = 2048;
+  const recentUsers = new Map<string, Api.User>();
+  const MAX_CACHED_CHAT_PHOTOS = 512;
+  const recentChatPhotos = new Map<string, Api.Photo>();
+
+  const setBounded = <V>(cache: Map<string, V>, key: string, value: V, maxSize: number): void => {
+    cache.delete(key);
+    if (cache.size >= maxSize) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, value);
+  };
+
+  const cacheUserEntity = (entity: unknown): void => {
+    if (!shouldCacheUserEntity(entity)) return;
+    setBounded(recentUsers, String(entity.id), entity, MAX_CACHED_USERS);
+  };
+
+  const cacheChatPhoto = (photo: Api.Photo): void => {
+    setBounded(recentChatPhotos, String(photo.id), photo, MAX_CACHED_CHAT_PHOTOS);
+  };
+
+  const cacheMessageChatPhoto = (message: Api.Message | Api.MessageService): void => {
+    if (
+      message instanceof Api.MessageService
+      && message.action instanceof Api.MessageActionChatEditPhoto
+      && message.action.photo instanceof Api.Photo
+    ) {
+      cacheChatPhoto(message.action.photo);
+    }
+  };
+
+  const cacheMessageUsers = (
+    message: Api.Message | Api.MessageService,
+    entities?: ReadonlyMap<string, unknown>,
+  ): void => {
+    cacheUserEntity(message.sender);
+    if (entities) {
+      for (const entity of entities.values()) cacheUserEntity(entity);
+    }
+    if (message._entities) {
+      for (const entity of message._entities.values()) cacheUserEntity(entity);
+    }
+  };
 
   const cacheWebPagePhoto = (webpage: Api.TypeWebPage): void => {
     if (!(webpage instanceof Api.WebPage) || !(webpage.photo instanceof Api.Photo))
@@ -80,17 +336,27 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
       cacheWebPagePhoto(message.media.webpage);
   };
 
+  const adaptCachedMessage = (
+    message: Api.Message | Api.MessageService,
+    entities?: ReadonlyMap<string, unknown>,
+  ): TelegramMessage | null => {
+    cacheMessageWebPagePhoto(message);
+    cacheMessageChatPhoto(message);
+    cacheMessageUsers(message, entities);
+    return fromTeleprotoMessage(message, 'userbot', entities);
+  };
+
   const registerHandlers = () => {
     client.addEventHandler(event => {
       if (!event.message) return;
-      cacheMessageWebPagePhoto(event.message);
-      const message = fromTeleprotoMessage(event.message, 'userbot', event._entities);
+      const message = adaptCachedMessage(event.message, event._entities);
       if (message) messageBus.emit(message);
     }, new NewMessage({}));
 
     client.addEventHandler(event => {
       if (!event.message) return;
       cacheMessageWebPagePhoto(event.message);
+      cacheMessageUsers(event.message, event._entities);
       const edit = fromTeleprotoEdit(event.message, event._entities);
       if (edit) editBus.emit(edit);
     }, new EditedMessage({}));
@@ -120,6 +386,16 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
       const webPage = convertWebPage(update.webpage);
       if (webPage) webPageBus.emit(webPage);
     }, new Raw({ types: [Api.UpdateChannelWebPage, Api.UpdateWebPage] }));
+
+    client.addEventHandler((update: Api.TypeUpdate) => {
+      const converted = fromTeleprotoParticipantUpdate(update);
+      if (converted) participantBus.emit(converted);
+    }, new Raw({ types: [Api.UpdateChannelParticipant, Api.UpdateChatParticipant, Api.UpdateChatParticipantRank] }));
+
+    client.addEventHandler((update: Api.TypeUpdate) => {
+      const converted = fromTeleprotoPinnedUpdate(update);
+      if (converted) pinnedBus.emit(converted);
+    }, new Raw({ types: [Api.UpdatePinnedChannelMessages, Api.UpdatePinnedMessages] }));
   };
 
   const topMessageIds = new Map<string, number>();
@@ -149,8 +425,7 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
 
   const toMessages = (messages: Api.Message[]): TelegramMessage[] =>
     messages.flatMap(message => {
-      cacheMessageWebPagePhoto(message);
-      const converted = fromTeleprotoMessage(message, 'userbot');
+      const converted = adaptCachedMessage(message);
       return converted ? [converted] : [];
     });
 
@@ -162,6 +437,68 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
       reverse: true,
     });
     return toMessages([...messages]);
+  };
+
+  const fetchMessage = async (chatId: string, messageId: number): Promise<TelegramMessage | undefined> => {
+    const messages = await client.getMessages(chatId, { ids: [messageId] });
+    const message = messages[0];
+    return message ? (adaptCachedMessage(message) ?? undefined) : undefined;
+  };
+
+  const fetchLatestPinnedMessage = async (chatId: string): Promise<TelegramMessage | undefined> => {
+    try {
+      const messages = await client.getMessages(chatId, {
+        filter: new Api.InputMessagesFilterPinned(),
+        limit: 1,
+      });
+      const message = messages[0];
+      return message ? (adaptCachedMessage(message) ?? undefined) : undefined;
+    } catch (error) {
+      if (isInaccessibleChatError(error)) {
+        log.withError(error).withFields({ chatId }).debug('Skipping pinned message search for inaccessible chat');
+        return undefined;
+      }
+      throw error;
+    }
+  };
+
+  const invokeFullChat = async (chatId: string): Promise<Api.messages.ChatFull | null> => {
+    const inputPeer = await client.getInputEntity(chatId);
+    if (inputPeer instanceof Api.InputPeerChannel)
+      return await client.invoke(new Api.channels.GetFullChannel({ channel: inputPeer }));
+    if (inputPeer instanceof Api.InputPeerChat)
+      return await client.invoke(new Api.messages.GetFullChat({ chatId: inputPeer.chatId }));
+    return null;
+  };
+
+  const fetchChatProfile = async (chatId: string): Promise<TelegramChatProfile | null> => {
+    try {
+      const result = await invokeFullChat(chatId);
+      if (!result) return null;
+      for (const user of result.users) cacheUserEntity(user);
+      const fullChat = result.fullChat;
+      if (
+        (fullChat instanceof Api.ChannelFull || fullChat instanceof Api.ChatFull)
+        && fullChat.chatPhoto instanceof Api.Photo
+      ) {
+        cacheChatPhoto(fullChat.chatPhoto);
+      }
+      const extracted = extractChatProfile(result);
+      if (!extracted) return null;
+      const pinnedMessage = extracted.pinnedMessageId != null
+        ? await fetchMessage(chatId, extracted.pinnedMessageId)
+        : undefined;
+      return {
+        ...extracted,
+        ...(pinnedMessage ? { pinnedMessage } : {}),
+      };
+    } catch (error) {
+      if (isInaccessibleChatError(error)) {
+        log.withError(error).withFields({ chatId }).debug('Skipping chat profile fetch for inaccessible chat');
+        return null;
+      }
+      throw error;
+    }
   };
 
   const downloadMessageMedia = async (chatId: string, messageId: number): Promise<Buffer | undefined> => {
@@ -198,6 +535,115 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     return await downloadPhoto(webpage.photo);
   };
 
+  const fetchChannelAdmins = async (chatId: string): Promise<ChannelAdminEntry[] | null> => {
+    try {
+      const channel = await client.getInputEntity(chatId);
+      if (!(channel instanceof Api.InputPeerChannel)) return null;
+      const result = await client.invoke(new Api.channels.GetParticipants({
+        channel,
+        filter: new Api.ChannelParticipantsAdmins(),
+        offset: 0,
+        limit: 200,
+        hash: bigInt(0),
+      }));
+      if (!(result instanceof Api.channels.ChannelParticipants)) return null;
+      return extractChannelAdmins(result.participants);
+    } catch (error) {
+      if (isInaccessibleChatError(error)) {
+        log.withError(error).withFields({ chatId }).debug('Skipping admin fetch for inaccessible chat');
+        return null;
+      }
+      throw error;
+    }
+  };
+
+  const nonEmptyBuffer = (result: unknown): Buffer | undefined =>
+    Buffer.isBuffer(result) && result.length > 0 ? result : undefined;
+
+  const downloadPhotoMedia = async (photo: Api.Photo, signal?: AbortSignal): Promise<Buffer | undefined> =>
+    nonEmptyBuffer(await client.downloadMedia(
+      new Api.MessageMediaPhoto({ photo }),
+      signal ? { signal } : {},
+    ));
+
+  const downloadEntityPhoto = async (
+    entity: Api.User | Api.Channel | Api.Chat,
+    signal?: AbortSignal,
+  ): Promise<Buffer | undefined> =>
+    nonEmptyBuffer(await client.downloadProfilePhoto(entity, {
+      isBig: true,
+      ...(signal ? { signal } : {}),
+    }));
+
+  const downloadUserProfilePhoto = async (
+    userId: string,
+    opts: DownloadUserProfilePhotoOptions,
+  ): Promise<Buffer | undefined> => {
+    if (!/^\d+$/.test(userId))
+      throw new Error(`Invalid Telegram user ID: ${userId}`);
+    const { photoId: targetPhotoId, accessHash, signal } = opts;
+
+    const downloadFromUser = async (user: Api.User): Promise<Buffer | undefined> => {
+      if (user.photo instanceof Api.UserProfilePhoto && String(user.photo.photoId) === targetPhotoId)
+        return await downloadEntityPhoto(user, signal);
+      return undefined;
+    };
+
+    const cached = recentUsers.get(userId);
+    if (cached) {
+      const hit = await downloadFromUser(cached);
+      if (hit) return hit;
+    }
+
+    const entityLike = accessHash
+      ? new Api.InputPeerUser({ userId: bigInt(userId), accessHash: bigInt(accessHash) })
+      : bigInt(userId);
+    const entity = await client.getEntity(entityLike);
+    if (!(entity instanceof Api.User)) return undefined;
+    cacheUserEntity(entity);
+
+    const current = await downloadFromUser(entity);
+    if (current) return current;
+
+    const inputUser = toInputUser(entity);
+    if (!inputUser) return undefined;
+
+    const history = await client.invoke(new Api.photos.GetUserPhotos({
+      userId: inputUser,
+      offset: 0,
+      maxId: bigInt(0),
+      limit: 20,
+    }));
+    const matched = history.photos.find(
+      (photo): photo is Api.Photo => photo instanceof Api.Photo && String(photo.id) === targetPhotoId,
+    );
+    return matched ? await downloadPhotoMedia(matched, signal) : undefined;
+  };
+
+  const downloadChatProfilePhoto = async (
+    chatId: string,
+    opts: DownloadChatProfilePhotoOptions,
+  ): Promise<Buffer | undefined> => {
+    const { photoId: targetPhotoId, signal } = opts;
+
+    const cachedPhoto = recentChatPhotos.get(targetPhotoId);
+    if (cachedPhoto) {
+      const hit = await downloadPhotoMedia(cachedPhoto, signal);
+      if (hit) return hit;
+    }
+
+    const entity = await client.getEntity(chatId);
+    if (
+      (entity instanceof Api.Channel || entity instanceof Api.Chat)
+      && entity.photo instanceof Api.ChatPhoto
+      && String(entity.photo.photoId) === targetPhotoId
+    ) {
+      return await downloadEntityPhoto(entity, signal);
+    }
+
+    return undefined;
+  };
+
   const openChat = async (chatId: string) => {
     await client.getInputEntity(chatId);
   };
@@ -210,10 +656,18 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     onMessageDelete: deleteBus.on,
     onTyping: typingBus.on,
     onWebPageUpdate: webPageBus.on,
+    onParticipantUpdate: participantBus.on,
+    onPinnedUpdate: pinnedBus.on,
     fetchMessageRange,
+    fetchMessage,
+    fetchLatestPinnedMessage,
+    fetchChatProfile,
     dialogTopMessageIds: () => topMessageIds,
+    fetchChannelAdmins,
     downloadMessageMedia,
     downloadWebPagePhoto,
+    downloadUserProfilePhoto,
+    downloadChatProfilePhoto,
     openChat,
     raw: () => client,
   };

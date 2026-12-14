@@ -46,7 +46,6 @@ interface SystemPromptParams {
   modelName: string;
   currentChannel?: string;
   chatId: string;
-  chatTitle?: string;
   systemFiles?: { filename: string; content: string }[];
 }
 

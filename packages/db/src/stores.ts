@@ -3,6 +3,7 @@ import type {
   ChatAttachment,
   ChatEvent,
   ChatLinkPreview,
+  ChatProfile,
   CompactionMeta,
   MessageSnapshot,
   ProbeLogRecord,
@@ -25,9 +26,9 @@ import type { DB } from './client';
 import { insertCompaction, loadLatestCompaction } from './compactions';
 import type { CompactionRecord } from './compactions';
 import {
+  loadChatProfileBefore,
   loadEvents,
   loadEventsByMessageIds,
-  loadLatestChatTitle,
   loadLatestEventContent,
   loadMessageLinkPreviews,
   loadMessageSnapshot,
@@ -49,7 +50,7 @@ export interface EventStore {
   loadMessageAttachments: (messageId: string) => ChatAttachment[] | undefined;
   loadMessageLinkPreviews: (messageId: string) => ChatLinkPreview[] | undefined;
   messageExists: (messageId: string) => boolean;
-  loadLatestChatTitle: () => string | undefined;
+  loadChatProfileBefore: (beforeMs: number) => ChatProfile | undefined;
 }
 
 export const createEventStore = (db: DB, chatId: string): EventStore => ({
@@ -64,7 +65,7 @@ export const createEventStore = (db: DB, chatId: string): EventStore => ({
   loadMessageAttachments: messageId => loadLatestEventContent(db, chatId, messageId)?.attachments,
   loadMessageLinkPreviews: messageId => loadMessageLinkPreviews(db, chatId, messageId),
   messageExists: messageId => messageExists(db, chatId, messageId),
-  loadLatestChatTitle: () => loadLatestChatTitle(db, chatId),
+  loadChatProfileBefore: beforeMs => loadChatProfileBefore(db, chatId, beforeMs),
 });
 
 export interface AgentSessionStore {

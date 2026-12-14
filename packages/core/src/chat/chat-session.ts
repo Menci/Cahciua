@@ -232,7 +232,6 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
     backgroundTasks: ActiveTaskInfo[];
     timeNow: string;
     nowMs: number;
-    chatTitle?: string;
     activationAction: 'send_message' | 'any';
     probeReason?: string;
     interrupted: boolean;
@@ -245,7 +244,6 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         currentChannel: channelName,
         modelName: agentSession.modelDisplayName,
         chatId,
-        chatTitle: turn.chatTitle,
         systemFiles: chatConfig.systemFiles,
       });
       if (isDisposed()) return;
@@ -366,7 +364,6 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
         const backgroundTasks = getActiveBackgroundTasks();
         const nowMs = Date.now();
         const timeNow = formatTimestamp(Math.floor(nowMs / 1000), -new Date(nowMs).getTimezoneOffset());
-        const chatTitle = eventStore.loadLatestChatTitle();
 
         let activationAction: 'send_message' | 'any';
         let probeReason: string | undefined;
@@ -378,7 +375,6 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
           const outcome = await runProbe({
             chatId,
             channelName,
-            chatTitle,
             chatConfig,
             events,
             frozenCheckpoints,
@@ -417,7 +413,6 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
           backgroundTasks,
           timeNow,
           nowMs,
-          chatTitle,
           activationAction,
           probeReason,
           interrupted,

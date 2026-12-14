@@ -2,7 +2,7 @@ import bigInt from 'big-integer';
 import { Api } from 'teleproto';
 import { describe, expect, it } from 'vitest';
 
-import { fromTeleprotoMessage } from './teleproto';
+import { fromTeleprotoEdit, fromTeleprotoMessage } from './teleproto';
 
 const entityMap = new Map<string, unknown>([
   ['1', new Api.User({ id: bigInt(1), accessHash: bigInt('987654321'), firstName: 'Alice', username: 'alice' })],
@@ -146,5 +146,112 @@ describe('teleproto message adaptation', () => {
     expect(adapted?.entities).toEqual([{ type: 'unknown', offset: 0, length: 1 }]);
     expect(adapted?.attachments).toEqual([{ type: 'voice', duration: 3, fileName: undefined, mimeType: 'audio/ogg' }]);
     expect(adapted?.externalReply?.mediaType).toBe('voice');
+  });
+
+  it('extracts runtime fromRank on messages/edits and avatarPhotoId only from non-empty UserProfilePhoto', () => {
+    const userWithPhoto = new Api.User({
+      id: bigInt(42),
+      accessHash: bigInt('555'),
+      firstName: 'Alice',
+      lastName: 'Chen',
+      username: 'alice',
+      photo: new Api.UserProfilePhoto({
+        photoId: bigInt('9876543210123456789'),
+        dcId: 5,
+      }),
+    });
+    const userWithoutPhoto = new Api.User({
+      id: bigInt(43),
+      firstName: 'Bob',
+      photo: new Api.UserProfilePhotoEmpty(),
+    });
+    const entities = new Map<string, unknown>([
+      ['42', userWithPhoto],
+      ['43', userWithoutPhoto],
+    ]);
+
+    const message = new Api.Message({
+      id: 20,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      fromId: new Api.PeerUser({ userId: bigInt(42) }),
+      date: 200,
+      message: 'hello',
+    });
+    Object.assign(message, { fromRank: '群宠' });
+
+    const adapted = fromTeleprotoMessage(message, 'userbot', entities);
+    expect(adapted?.sender).toMatchObject({
+      id: '42',
+      firstName: 'Alice',
+      lastName: 'Chen',
+      username: 'alice',
+      rank: '群宠',
+      avatarPhotoId: '9876543210123456789',
+    });
+
+    const editMsg = new Api.Message({
+      id: 20,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      fromId: new Api.PeerUser({ userId: bigInt(42) }),
+      date: 200,
+      editDate: 210,
+      message: 'edited',
+    });
+    Object.assign(editMsg, { fromRank: '核心成员' });
+    const adaptedEdit = fromTeleprotoEdit(editMsg, entities);
+    expect(adaptedEdit?.sender).toMatchObject({
+      id: '42',
+      rank: '核心成员',
+      avatarPhotoId: '9876543210123456789',
+    });
+
+    const noPhotoMsg = new Api.Message({
+      id: 21,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      fromId: new Api.PeerUser({ userId: bigInt(43) }),
+      date: 201,
+      message: 'hi',
+    });
+    Object.assign(noPhotoMsg, { fromRank: '' });
+    const adaptedNoPhoto = fromTeleprotoMessage(noPhotoMsg, 'userbot', entities);
+    expect(adaptedNoPhoto?.sender?.avatarPhotoId).toBeUndefined();
+    expect(adaptedNoPhoto?.sender?.rank).toBeUndefined();
+  });
+
+  it('extracts newChatPhotoId on MessageActionChatEditPhoto when photo is Api.Photo', () => {
+    const withPhoto = new Api.MessageService({
+      id: 30,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      fromId: new Api.PeerUser({ userId: bigInt(42) }),
+      date: 300,
+      action: new Api.MessageActionChatEditPhoto({
+        photo: new Api.Photo({
+          id: bigInt('555123456'),
+          accessHash: bigInt(1),
+          fileReference: Buffer.alloc(0),
+          date: 300,
+          sizes: [],
+          dcId: 2,
+        }),
+      }),
+    });
+    const adapted = fromTeleprotoMessage(withPhoto, 'userbot');
+    expect(adapted).toMatchObject({
+      chatId: '-100123',
+      newChatPhoto: true,
+      newChatPhotoId: '555123456',
+    });
+
+    const emptyPhoto = new Api.MessageService({
+      id: 31,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      date: 301,
+      action: new Api.MessageActionChatEditPhoto({
+        photo: new Api.PhotoEmpty({ id: bigInt(0) }),
+      }),
+    });
+    const adaptedEmpty = fromTeleprotoMessage(emptyPhoto, 'userbot');
+    expect(adaptedEmpty?.newChatPhoto).toBe(true);
+    expect(adaptedEmpty?.newChatPhotoId).toBeUndefined();
   });
 });

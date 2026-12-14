@@ -4,12 +4,13 @@ import type {
   ChatForwardInfo,
   ChatLinkPreview,
   ChatMessagePayload,
+  ChatProfile,
   ChatServicePayload,
   ChatUser,
   ContextPiece,
   ContextSegment,
-  ContextWindowState,
   MessageSnapshot,
+  ProfileAvatar,
   RichTextNode,
   TaskCompletedPayload,
   ToolCallPayload,
@@ -46,12 +47,23 @@ export interface MediaDescriptionLookup {
 
 export type DescriptionLookup = (key: string, kind: MediaDescriptionKind) => MediaDescriptionLookup | null;
 
+export type AvatarLookup = (photoId: string) => ProfileAvatar | null;
+
+export interface InitialChatProfile {
+  chatId: string;
+  profile: ChatProfile;
+  cursorMs: number;
+  utcOffsetMin: number;
+}
+
 export interface ContextBuildParams {
   compactCursorMs?: number;
+  initialChatProfile?: InitialChatProfile;
   botUserId?: string;
   contactNames?: Map<string, string>;
   blockedUserIds?: ReadonlySet<string>;
   lookupDescription?: DescriptionLookup;
+  lookupAvatar?: AvatarLookup;
   lookupMessageSnapshot?: (messageId: string) => MessageSnapshot | undefined;
 }
 
@@ -130,7 +142,7 @@ export const formatTimestamp = (epochSec: number, utcOffsetMin: number): string 
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
 };
 
-const nonEmpty = (value?: string): string | undefined =>
+export const nonEmpty = (value?: string): string | undefined =>
   value !== undefined && value !== '' ? value : undefined;
 
 const lookupAttachmentDescription = (
@@ -243,7 +255,7 @@ export const truncateXmlNodes = (
   return result;
 };
 
-const truncatePlain = (text: string, max = REPLY_PREVIEW_MAX_CHARS): string =>
+const truncatePlain = (text: string, max: number): string =>
   text.length <= max ? text : `${safePrefix(text, max)}…`;
 
 const renderAttachments = (
@@ -278,6 +290,77 @@ const renderAttachments = (
   return { xmlNodes, imagePieces };
 };
 
+const renderPhotoThumbnail = (
+  photo: { fileId: string; width?: number; height?: number; thumbnailWebp?: string },
+  lookup?: DescriptionLookup,
+): { xmlNode: XmlNode; imagePiece?: ContextPiece } => {
+  const desc = photo.thumbnailWebp && lookup
+    ? lookup(imageCacheKey(photo.thumbnailWebp), 'image')
+    : null;
+  const attrs: XmlAttrs = {
+    type: 'photo',
+    size: photo.width != null && photo.height != null ? `${photo.width}x${photo.height}` : undefined,
+    'file-id': photo.fileId,
+  };
+  if (desc?.altText) return { xmlNode: el('image', attrs, desc.altText) };
+  return {
+    xmlNode: el('attachment', attrs),
+    ...(photo.thumbnailWebp
+      ? { imagePiece: { type: 'image', data: Buffer.from(photo.thumbnailWebp, 'base64'), mimeType: 'image/webp' } }
+      : {}),
+  };
+};
+
+export const renderProfileAvatar = (params: {
+  fileId: string;
+  photoId: string;
+  lookupAvatar?: AvatarLookup;
+  lookupDescription?: DescriptionLookup;
+}): { xmlNode: XmlNode; imagePiece?: ContextPiece } | null => {
+  const avatar = params.lookupAvatar?.(params.photoId);
+  if (!avatar) return null;
+  return renderPhotoThumbnail({
+    fileId: params.fileId,
+    width: avatar.width,
+    height: avatar.height,
+    thumbnailWebp: avatar.thumbnailWebp,
+  }, params.lookupDescription);
+};
+
+export const diffProfileAvatar = (params: {
+  fileIdPrefix: string;
+  prevPhotoId?: string;
+  nextPhotoId?: string;
+  lookupAvatar?: AvatarLookup;
+  lookupDescription?: DescriptionLookup;
+}): { renderedAvatar: { xmlNode: XmlNode; imagePiece?: ContextPiece } | null; avatarRemoved: boolean } => {
+  const avatarChanged = params.prevPhotoId !== params.nextPhotoId;
+  const renderedAvatar = avatarChanged && params.nextPhotoId
+    ? renderProfileAvatar({
+        fileId: `${params.fileIdPrefix}:${params.nextPhotoId}`,
+        photoId: params.nextPhotoId,
+        lookupAvatar: params.lookupAvatar,
+        lookupDescription: params.lookupDescription,
+      })
+    : null;
+  const avatarRemoved = params.prevPhotoId !== undefined && params.nextPhotoId === undefined;
+  return { renderedAvatar, avatarRemoved };
+};
+
+export const diffScalarFields = (
+  fields: readonly { key: string; prev?: string; next?: string }[],
+): { attrs: XmlAttrs; changed: boolean } => {
+  const attrs: XmlAttrs = {};
+  let changed = false;
+  for (const { key, prev, next } of fields) {
+    if (prev === next) continue;
+    changed = true;
+    if (prev !== undefined) attrs[`from_${key}`] = prev;
+    if (next !== undefined) attrs[`to_${key}`] = next;
+  }
+  return { attrs, changed };
+};
+
 const renderLinkPreviews = (
   linkPreviews: readonly ChatLinkPreview[] | undefined,
   messageId: string,
@@ -298,21 +381,14 @@ const renderLinkPreviews = (
 
     let imageNode: XmlNode | undefined;
     if (lp.image) {
-      const descLookup = lp.image.thumbnailWebp && lookup
-        ? lookup(imageCacheKey(lp.image.thumbnailWebp), 'image')
-        : null;
-      const imageAttrs: XmlAttrs = {
-        type: 'photo',
-        size: lp.image.width != null && lp.image.height != null ? `${lp.image.width}x${lp.image.height}` : undefined,
-        'file-id': `${messageId}:lp:${i}`,
-      };
-      if (descLookup?.altText) {
-        imageNode = el('image', imageAttrs, descLookup.altText);
-      } else {
-        imageNode = el('attachment', imageAttrs);
-        if (lp.image.thumbnailWebp)
-          imagePieces.push({ type: 'image', data: Buffer.from(lp.image.thumbnailWebp, 'base64'), mimeType: 'image/webp' });
-      }
+      const rendered = renderPhotoThumbnail({
+        fileId: `${messageId}:lp:${i}`,
+        width: lp.image.width,
+        height: lp.image.height,
+        thumbnailWebp: lp.image.thumbnailWebp,
+      }, lookup);
+      imageNode = rendered.xmlNode;
+      if (rendered.imagePiece) imagePieces.push(rendered.imagePiece);
     }
 
     const attrs: XmlAttrs = {
@@ -444,25 +520,10 @@ export const renderEditDeltaSegment = (entry: EditDeltaRenderInput, params: Cont
 export const renderDeleteDeltaXml = (messageId: string, timestampSec: number, utcOffsetMin: number): string =>
   renderXml(el('message-deleted', { id: messageId, t: formatTimestamp(timestampSec, utcOffsetMin) }));
 
-export const renderNameChangeXml = (
-  prev: ChatUser,
-  current: ChatUser,
-  timestampSec: number,
-  utcOffsetMin: number,
-  contactNames?: Map<string, string>,
-): string =>
-  renderXml(el('event', {
-    type: 'name_change',
-    t: formatTimestamp(timestampSec, utcOffsetMin),
-    from_name: formatSender(prev, contactNames),
-    to_name: formatSender(current, contactNames),
-  }));
-
 export const renderServiceXml = (
   payload: ChatServicePayload,
   timestampSec: number,
   utcOffsetMin: number,
-  state: ContextWindowState,
   params: ContextBuildParams,
 ): string => {
   const baseAttrs: XmlAttrs = {
@@ -476,16 +537,6 @@ export const renderServiceXml = (
     return renderXml(el('event', { ...baseAttrs, members: a.members.map(m => formatSender(m, params.contactNames)).join(', ') }));
   case 'member_left':
     return renderXml(el('event', { ...baseAttrs, member: formatSender(a.member, params.contactNames) }));
-  case 'chat_renamed':
-    return renderXml(el('event', { ...baseAttrs, from: state.chatTitle, to: a.newTitle }));
-  case 'chat_photo_changed':
-  case 'chat_photo_deleted':
-    return renderXml(el('event', baseAttrs));
-  case 'message_pinned': {
-    const snap = state.messageSnapshots.get(a.messageId) ?? params.lookupMessageSnapshot?.(a.messageId);
-    const preview = snap ? truncatePlain(snap.plainText) : '';
-    return renderXml(el('event', { ...baseAttrs, message_id: a.messageId }, nonEmpty(preview)));
-  }
   }
 };
 

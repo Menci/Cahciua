@@ -9,13 +9,14 @@ export {
 export type {
   ContextBuildParams,
   DescriptionLookup,
+  InitialChatProfile,
   MediaDescriptionKind,
   MediaDescriptionLookup,
 } from './format';
 export { buildFlattenedParts, pieceToInputPart } from './llm-parts';
 export {
   buildContext,
-  createUserRenamePass,
+  isExternalActor,
   renderOldMessagesXml,
 } from './project';
 export type {

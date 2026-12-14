@@ -9,17 +9,17 @@ import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import sharp from 'sharp';
 import { describe, expect, it, vi } from 'vitest';
 
-import { DEFAULT_LINK_PREVIEW_CONFIG } from '../config/config';
-import {
-  createInboundEnrichmentPipeline,
-  createLinkPreviewEnrichStage,
-  createMediaEnrichStage,
-} from '../enrichment-pipeline';
 import { isShellOrBlockPage, parseHtmlMetadata } from './html-meta';
 import { createLinkPreviewer } from './index';
 import { guardedFetch, isBlockedHostname, isBlockedIp } from './ssrf';
 import type { DnsLookupFn } from './ssrf';
 import { cleanResolvedUrl, extractMessageUrls, shouldEmitResolvedUrl } from './url';
+import { DEFAULT_LINK_PREVIEW_CONFIG } from '../config/config';
+import {
+  createInboundEnrichmentPipeline,
+  createLinkPreviewEnrichStage,
+  createMediaEnrichStage,
+} from '../inbound/enrichment-pipeline';
 
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('link-preview-test');
@@ -370,6 +370,7 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
     const failingMedia: MediaDescriber = {
       enrichInboundMedia: async () => { throw new Error('media down'); },
       enrichImageBuffer: async () => { throw new Error('media down'); },
+      ensureImageDescription: async () => { throw new Error('media down'); },
     };
     const throwingPreviewer = {
       enrichTarget: async () => { throw new Error('preview boom'); },
@@ -381,6 +382,7 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
       requiredStages: [createMediaEnrichStage(failingMedia)],
       bestEffortStages: [createLinkPreviewEnrichStage(throwingPreviewer)],
       logger,
+      enrichAvatar: async () => true,
       enrichLateWebPage: async () => null,
     });
 
@@ -412,11 +414,13 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
         return [];
       },
       enrichImageBuffer: async () => { throw new Error('unused'); },
+      ensureImageDescription: async () => { throw new Error('unused'); },
     };
     const signalPipeline = createInboundEnrichmentPipeline({
       requiredStages: [createMediaEnrichStage(signalSpyMedia)],
       bestEffortStages: [],
       logger,
+      enrichAvatar: async () => true,
       enrichLateWebPage: async () => null,
     });
     const liveAc = new AbortController();

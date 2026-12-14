@@ -8,6 +8,13 @@ export interface MediaDescription {
   stickerSetName?: string;
 }
 
+export interface ProfileAvatar {
+  photoId: string;
+  thumbnailWebp: string;
+  width: number;
+  height: number;
+}
+
 export interface CustomEmojiMedia {
   customEmojiId: string;
   format: 'static' | 'animated' | 'video';
@@ -49,9 +56,15 @@ export interface MediaDescriber {
   enrichImageBuffer: (params: {
     chatId: string;
     buffer: Buffer;
-    caption: string;
+    caption?: string;
     signal?: AbortSignal;
   }) => Promise<{ thumbnailWebp: string; width: number; height: number }>;
+  ensureImageDescription: (params: {
+    chatId: string;
+    thumbnailWebp: string;
+    caption?: string;
+    signal?: AbortSignal;
+  }) => Promise<void>;
 }
 
 export const emojiCacheKey = (customEmojiId: string): string => `emoji:${customEmojiId}`;

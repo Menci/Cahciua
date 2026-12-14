@@ -2,9 +2,9 @@ import type { ChatExternalReply, ChatUser, ContextPass, ContextSegment, RichText
 import { describe, expect, it } from 'vitest';
 
 import { estimateSegmentsTokens } from './format';
+import { createUserProfilePass } from './passes/user-profile';
 import {
   buildContext,
-  createUserRenamePass,
   renderOldMessagesXml,
 } from './project';
 
@@ -116,7 +116,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
 
     const probe2 = buildContext(events, {}, { frozenCheckpoints: [1] });
     const xml2 = segmentsToXml(probe2.segments);
-    expect(probe2.segments[0]!.content[0]!.type === 'text' && probe2.segments[0]!.content[0]!.text).toContain('seen original');
+    expect(probe2.segments[1]!.content[0]!.type === 'text' && probe2.segments[1]!.content[0]!.text).toContain('seen original');
     expect(xml2).toContain('<message-edited id="10"');
     expect(xml2).toContain('seen updated');
     expect(xml2).toContain('id="20"');
@@ -182,7 +182,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     const xml = segmentsToXml(res.segments);
     expect(xml).toContain('cool <custom-emoji pack="Cats &amp; Dogs">sunglasses grin</custom-emoji>');
     expect(xml).toContain('<animation type="animation" file-id="30:0">dancing cat</animation>');
-    expect(res.segments[1]!.content.find(p => p.type === 'image')).toEqual({
+    expect(res.segments[2]!.content.find(p => p.type === 'image')).toEqual({
       type: 'image',
       data: rawWebp,
       mimeType: 'image/webp',
@@ -193,22 +193,21 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     ])).toBe(104);
   });
 
-  it('renders inline tool_call events, supports ContextPass first-appearance user metadata across compaction cursors, and renders old messages', () => {
-    const avatars = new Map([['u1', 'cat-avatar'], ['u2', 'dog-avatar']]);
-    const userAvatarPass: ContextPass = {
-      beforeEvent(stored, state, emit) {
-        if (!emit || stored.event.payload.type !== 'message' || !stored.event.payload.sender) return [];
-        const user = stored.event.payload.sender;
-        if (state.seenUsers.has(user.id)) return [];
-        const avatar = avatars.get(user.id);
-        if (!avatar) return [];
+  it('renders inline tool_call events, composes pluggable ContextPass hooks with isolated passState across compaction cursors, and renders old messages', () => {
+    const markerPass: ContextPass = {
+      name: 'test-marker',
+      afterEvent(stored, state, emit) {
+        if (stored.event.payload.type !== 'message') return [];
+        const count = ((state.passState.get('msgCount') as number | undefined) ?? 0) + 1;
+        state.passState.set('msgCount', count);
+        if (!emit) return [];
         return [{
           receivedAtMs: stored.event.receivedAtMs,
-          content: [{ type: 'text', text: `<user-profile id="${user.id}" avatar="${avatar}"/>` }],
+          content: [{ type: 'text', text: `<marker count="${count}"/>` }],
         }];
       },
     };
-    const passes = [createUserRenamePass(), userAvatarPass];
+    const passes = [createUserProfilePass({}), markerPass];
 
     const toolEvent: StoredChatEvent = {
       id: 4,
@@ -229,8 +228,9 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     ];
 
     const fullXml = segmentsToXml(buildContext(events, {}, { passes }).segments);
-    expect(fullXml.match(/<user-profile id="u1"/g)).toHaveLength(1);
-    expect(fullXml.match(/<user-profile id="u2"/g)).toHaveLength(1);
+    expect(fullXml).toContain('<user-profile uid="u1"');
+    expect(fullXml).toContain('<marker count="1"/>');
+    expect(fullXml).toContain('<marker count="3"/>');
     expect(fullXml).toContain('<tool-call name="bash"');
 
     const deltaXml = segmentsToXml(buildContext(events, {}, {
@@ -239,13 +239,15 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       excludeSelfActions: true,
       passes,
     }).segments);
-    expect(deltaXml).not.toContain('<user-profile id="u1"');
-    expect(deltaXml).toContain('<user-profile id="u2" avatar="dog-avatar"/>');
+    expect(deltaXml).not.toContain('<marker count="1"/>');
+    expect(deltaXml).toContain('<marker count="2"/>');
+    expect(deltaXml).toContain('<marker count="3"/>');
     expect(deltaXml).not.toContain('<tool-call');
 
     const oldXml = renderOldMessagesXml([events[0]!, edit(5, '1', 'revised'), del(6, ['1', '999'])]);
     expect(oldXml).toContain('deleted="true"');
     expect(oldXml).not.toContain('999');
+    expect(oldXml).not.toContain('<user-profile');
   });
 
   it('truncates tool output and reply previews on grapheme boundaries without splitting ZWJ clusters or combining marks', () => {
@@ -462,37 +464,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
           receivedAtMs: 6000,
           timestampSec: 6,
           utcOffsetMin: 0,
-          payload: { type: 'service', actor: alice, action: { action: 'chat_renamed', newTitle: 'First <Title>' } },
-        },
-      },
-      {
-        id: 7,
-        event: {
-          chatId: '-1001',
-          receivedAtMs: 7000,
-          timestampSec: 7,
-          utcOffsetMin: 0,
-          payload: { type: 'service', actor: bob, action: { action: 'chat_renamed', newTitle: 'Second & Final' } },
-        },
-      },
-      {
-        id: 8,
-        event: {
-          chatId: '-1001',
-          receivedAtMs: 8000,
-          timestampSec: 8,
-          utcOffsetMin: 0,
-          payload: { type: 'service', actor: alice, action: { action: 'message_pinned', messageId: '50' } },
-        },
-      },
-      {
-        id: 9,
-        event: {
-          chatId: '-1001',
-          receivedAtMs: 9000,
-          timestampSec: 9,
-          utcOffsetMin: 0,
-          payload: { type: 'service', action: { action: 'message_pinned', messageId: '999' } },
+          payload: { type: 'service', actor: alice, action: { action: 'member_left', member: bob } },
         },
       },
     ];
@@ -515,16 +487,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       '<event type="members_joined" t="1970-01-01T00:00:05+00:00" actor="Alice (@alice)" members="Bob (@bob)"/>',
     );
     expect(xml).toContain(
-      '<event type="chat_renamed" t="1970-01-01T00:00:06+00:00" actor="Alice (@alice)" to="First &lt;Title&gt;"/>',
-    );
-    expect(xml).toContain(
-      '<event type="chat_renamed" t="1970-01-01T00:00:07+00:00" actor="Bob (@bob)" from="First &lt;Title&gt;" to="Second &amp; Final"/>',
-    );
-    expect(xml).toContain(
-      '<event type="message_pinned" t="1970-01-01T00:00:08+00:00" actor="Alice (@alice)" message_id="50">pin me &amp; &lt;check&gt;</event>',
-    );
-    expect(xml).toContain(
-      '<event type="message_pinned" t="1970-01-01T00:00:09+00:00" message_id="999"/>',
+      '<event type="member_left" t="1970-01-01T00:00:06+00:00" actor="Alice (@alice)" member="Bob (@bob)"/>',
     );
   });
 
@@ -575,8 +538,8 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     ];
 
     const primaryRes = buildContext(events, {}, { frozenCheckpoints: [5], emitAfterId: 5 });
-    expect(primaryRes.segments).toHaveLength(1);
-    const primaryText = primaryRes.segments[0]!.content[0];
+    expect(primaryRes.segments).toHaveLength(2);
+    const primaryText = primaryRes.segments[1]!.content[0];
     expect(primaryText?.type === 'text' ? primaryText.text : '').toBe([
       '<message id="200" sender="Alice (@alice)" t="1970-01-01T00:00:10+00:00">',
       'check <a href="https://b23.tv/abc">https://b23.tv/abc</a>',
@@ -586,7 +549,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       '</link-preview>',
       '</message>',
     ].join('\n'));
-    expect(primaryRes.segments[0]!.content[1]).toEqual({
+    expect(primaryRes.segments[1]!.content[1]).toEqual({
       type: 'image',
       data: Buffer.from('preview-thumb'),
       mimeType: 'image/webp',
@@ -597,13 +560,37 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       { lookupDescription: () => ({ altText: 'Cover illustration' }) },
       { frozenCheckpoints: [] },
     );
-    expect(textModeRes.segments[0]!.content).toHaveLength(1);
+    expect(textModeRes.segments[1]!.content).toHaveLength(1);
     expect(segmentsToXml(textModeRes.segments)).toContain(
       '<image type="photo" size="640x400" file-id="200:lp:0">Cover illustration</image>',
     );
 
     const probeRes = buildContext(events, {}, { frozenCheckpoints: [10] });
-    expect(probeRes.segments).toHaveLength(1);
+    expect(probeRes.segments).toHaveLength(2);
     expect(segmentsToXml(probeRes.segments)).not.toContain('<link-preview');
+  });
+
+  it('does not mark hasExternalEvents for service events authored by blocked users or the bot', () => {
+    const blocked: ChatUser = { id: 'bad1', displayName: 'Spammer', isBot: false };
+    const makeService = (id: number, actor?: ChatUser): StoredChatEvent => ({
+      id,
+      event: {
+        chatId: '-1001',
+        receivedAtMs: id * 1_000,
+        timestampSec: id,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'service',
+          ...(actor ? { actor } : {}),
+          action: { action: 'members_joined', members: [bob] },
+        },
+      },
+    });
+    const params = { botUserId: 'bot1', blockedUserIds: new Set(['bad1']) };
+
+    expect(buildContext([makeService(1, blocked)], params).hasExternalEvents).toBe(false);
+    expect(buildContext([makeService(2, bot)], params).hasExternalEvents).toBe(false);
+    expect(buildContext([makeService(3, alice)], params).hasExternalEvents).toBe(true);
+    expect(buildContext([makeService(4)], params).hasExternalEvents).toBe(true);
   });
 });

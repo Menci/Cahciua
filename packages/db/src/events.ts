@@ -6,11 +6,13 @@ import type {
   ChatEventPayload,
   ChatLinkPreview,
   ChatMessagePayload,
+  ChatPinnedMessage,
+  ChatProfile,
   MessageSnapshot,
   RichTextNode,
   StoredChatEvent,
 } from '@cahciua/contracts';
-import { and, desc, eq, gte, inArray, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lt, or, sql } from 'drizzle-orm';
 
 import type { DB } from './client';
 import { events } from './schema';
@@ -35,12 +37,12 @@ const expectPayloadType = <T extends ChatEventPayload['type']>(
   throw new Error(`Expected event payload type ${expected.join(' | ')}, got ${payload.type}`);
 };
 
-const loadLatestMessageOrEditPayload = (
+const loadLatestMessageOrEditRow = (
   db: DB,
   chatId: string,
   messageId: string,
-): ChatMessagePayload | ChatEditPayload | undefined => {
-  const row = db.select({ payload: events.payload })
+): { payload: ChatMessagePayload | ChatEditPayload; timestampSec: number } | undefined => {
+  const row = db.select({ payload: events.payload, timestampSec: events.timestampSec })
     .from(events)
     .where(and(
       eq(events.chatId, chatId),
@@ -51,7 +53,32 @@ const loadLatestMessageOrEditPayload = (
     .limit(1)
     .get();
   if (!row) return undefined;
-  return expectPayloadType(row.payload, ['message', 'edit'] as const);
+  return {
+    payload: expectPayloadType(row.payload, ['message', 'edit'] as const),
+    timestampSec: row.timestampSec,
+  };
+};
+
+const loadOriginalMessageRow = (
+  db: DB,
+  chatId: string,
+  messageId: string,
+): { payload: ChatMessagePayload; timestampSec: number } | undefined => {
+  const row = db.select({ payload: events.payload, timestampSec: events.timestampSec })
+    .from(events)
+    .where(and(
+      eq(events.chatId, chatId),
+      eq(events.messageId, messageId),
+      eq(events.type, 'message'),
+    ))
+    .orderBy(events.id)
+    .limit(1)
+    .get();
+  if (!row) return undefined;
+  return {
+    payload: expectPayloadType(row.payload, ['message'] as const),
+    timestampSec: row.timestampSec,
+  };
 };
 
 const extractIndexedFields = (
@@ -66,6 +93,7 @@ const extractIndexedFields = (
   case 'message_enrich':
     return { messageId: p.messageId, senderId: null, isSelfSent: false };
   case 'service':
+  case 'chat_profile':
     return { messageId: null, senderId: p.actor?.id ?? null, isSelfSent: false };
   case 'delete':
   case 'task_completed':
@@ -85,9 +113,9 @@ export const loadLatestEventContent = (
   chatId: string,
   messageId: string,
 ): { content: RichTextNode[]; attachments: ChatAttachment[] } | undefined => {
-  const payload = loadLatestMessageOrEditPayload(db, chatId, messageId);
-  if (!payload) return undefined;
-  return { content: payload.content, attachments: payload.attachments };
+  const row = loadLatestMessageOrEditRow(db, chatId, messageId);
+  if (!row) return undefined;
+  return { content: row.payload.content, attachments: row.payload.attachments };
 };
 
 export const loadMessageLinkPreviews = (
@@ -228,22 +256,10 @@ export const loadEventsByMessageIds = (db: DB, chatId: string, messageIds: strin
 };
 
 export const loadMessageSnapshot = (db: DB, chatId: string, messageId: string): MessageSnapshot | undefined => {
-  const payload = loadLatestMessageOrEditPayload(db, chatId, messageId);
-  if (!payload) return undefined;
-  let sender = payload.sender;
-  if (!sender && payload.type === 'edit') {
-    const orig = db.select({ payload: events.payload })
-      .from(events)
-      .where(and(
-        eq(events.chatId, chatId),
-        eq(events.messageId, messageId),
-        eq(events.type, 'message'),
-      ))
-      .orderBy(events.id)
-      .limit(1)
-      .get();
-    if (orig) sender = expectPayloadType(orig.payload, ['message'] as const).sender;
-  }
+  const row = loadLatestMessageOrEditRow(db, chatId, messageId);
+  if (!row) return undefined;
+  const { payload } = row;
+  const sender = payload.sender ?? (payload.type === 'edit' ? loadOriginalMessageRow(db, chatId, messageId)?.payload.sender : undefined);
   return {
     ...(sender ? { sender } : {}),
     content: payload.content,
@@ -251,20 +267,63 @@ export const loadMessageSnapshot = (db: DB, chatId: string, messageId: string): 
   };
 };
 
-export const loadLatestChatTitle = (db: DB, chatId: string): string | undefined => {
+export const loadPinnedMessage = (
+  db: DB,
+  chatId: string,
+  messageId: string,
+): ChatPinnedMessage | undefined => {
+  const row = loadLatestMessageOrEditRow(db, chatId, messageId);
+  if (!row) return undefined;
+  const { payload } = row;
+  let sender = payload.sender;
+  let timestampSec = row.timestampSec;
+  if (payload.type === 'edit') {
+    const orig = loadOriginalMessageRow(db, chatId, messageId);
+    if (orig) {
+      timestampSec = orig.timestampSec;
+      sender ??= orig.payload.sender;
+    }
+  }
+  return {
+    messageId,
+    ...(sender ? { sender } : {}),
+    plainText: payload.plainText,
+    timestampSec,
+  };
+};
+
+export const loadChatProfileBefore = (
+  db: DB,
+  chatId: string,
+  beforeMs: number,
+): ChatProfile | undefined => {
   const row = db.select({ payload: events.payload })
     .from(events)
     .where(and(
       eq(events.chatId, chatId),
-      eq(events.type, 'service'),
-      sql`json_extract(${events.payload}, '$.action.action') = 'chat_renamed'`,
+      eq(events.type, 'chat_profile'),
+      lt(events.receivedAtMs, beforeMs),
     ))
-    .orderBy(desc(events.id))
+    .orderBy(desc(events.receivedAtMs), desc(events.id))
     .limit(1)
     .get();
   if (!row) return undefined;
-  const payload = expectPayloadType(row.payload, ['service'] as const);
-  if (payload.action.action !== 'chat_renamed')
-    throw new Error(`Expected chat_renamed service action, got ${payload.action.action}`);
-  return payload.action.newTitle;
+  return expectPayloadType(row.payload, ['chat_profile'] as const).profile;
+};
+
+export const loadLatestChatProfile = (
+  db: DB,
+  chatId: string,
+): ChatProfile | undefined => {
+  const row = db.select({ payload: events.payload })
+    .from(events)
+    .where(and(
+      eq(events.chatId, chatId),
+      eq(events.type, 'chat_profile'),
+    ))
+    .orderBy(desc(events.receivedAtMs), desc(events.id))
+    .limit(1)
+    .get();
+  if (!row) return undefined;
+  return expectPayloadType(row.payload, ['chat_profile'] as const).profile;
 };

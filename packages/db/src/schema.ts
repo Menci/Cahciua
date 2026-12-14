@@ -119,3 +119,12 @@ export const mediaDescriptions = sqliteTable('media_descriptions', {
   stickerSetName: text('sticker_set_name'),
   createdAt: integer('created_at').notNull(),
 });
+
+/** Immutable cross-chat avatar cache keyed by platform `photoId` (shared by users and chats). */
+export const avatars = sqliteTable('avatars', {
+  photoId: text('photo_id').primaryKey(),
+  thumbnailWebp: text('thumbnail_webp').notNull(),
+  width: integer('width').notNull(),
+  height: integer('height').notNull(),
+  createdAt: integer('created_at').notNull(),
+});

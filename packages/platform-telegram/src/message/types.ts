@@ -92,12 +92,17 @@ export interface Attachment {
 
 // --- Telegram message types ---
 
+export type TelegramMemberRole = 'creator' | 'admin';
+
 export interface TelegramUser {
   id: string;
   firstName: string;
   lastName?: string;
   username?: string;
   isBot: boolean;
+  rank?: string;
+  role?: TelegramMemberRole;
+  avatarPhotoId?: string;
   /**
    * Account-scoped MTProto access hash for the identity that observed this
    * user. It is only valid for that identity, so it must stay tied to the
@@ -164,6 +169,7 @@ export interface TelegramMessage {
   leftChatMember?: TelegramUser;
   newChatTitle?: string;
   newChatPhoto?: boolean;
+  newChatPhotoId?: string;
   deleteChatPhoto?: boolean;
   pinnedMessage?: { messageId: number };
 }

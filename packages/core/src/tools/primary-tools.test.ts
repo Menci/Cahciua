@@ -321,4 +321,65 @@ describe('createPrimaryTools', () => {
     });
     expect(deps.downloadPreviewImage).toHaveBeenCalledExactlyOnceWith('https://cdn.example/cover.png', 'https://example.com/a');
   });
+
+  it('resolves user-avatar:<uid>:<photoId> and chat-avatar:<chatId>:<photoId> for read_image and download_file, guards cross-chat access, and rejects invalid or missing avatars', async () => {
+    const { deps } = createFixture();
+    const image = await createTinyPng();
+    deps.downloadUserAvatar = vi.fn(async (_userId, photoId) => (photoId === '987654321' ? image : undefined));
+    deps.downloadChatAvatar = vi.fn(async photoId => (photoId === '555001' ? image : undefined));
+
+    const tools = createPrimaryTools(deps);
+    const nativeReadImage = findTool(tools, 'read_image');
+    const downloadFile = findTool(tools, 'download_file');
+
+    const nativeResult = await nativeReadImage.execute({ file_id: 'user-avatar:123:987654321', detail: 'high' });
+    expect(deps.downloadUserAvatar).toHaveBeenCalledExactlyOnceWith('123', '987654321');
+    expect(nativeResult.requiresFollowUp).toBe(true);
+    expect(Array.isArray(nativeResult.content) && nativeResult.content[0]).toMatchObject({
+      kind: 'image',
+      mimeType: 'image/webp',
+      detail: 'high',
+    });
+
+    const chatAvatarResult = await nativeReadImage.execute({ file_id: 'chat-avatar:chat-1:555001', detail: 'low' });
+    expect(chatAvatarResult.requiresFollowUp).toBe(true);
+    expect(deps.downloadChatAvatar).toHaveBeenCalledExactlyOnceWith('555001');
+
+    await expect(downloadFile.execute({ file_id: 'user-avatar:123:987654321', path: 'user-avatar.png' })).resolves.toEqual({
+      content: JSON.stringify({ ok: true, path: 'user-avatar.png', size: image.length }),
+      requiresFollowUp: true,
+    });
+    await expect(downloadFile.execute({ file_id: 'chat-avatar:chat-1:555001', path: 'chat-avatar.png' })).resolves.toEqual({
+      content: JSON.stringify({ ok: true, path: 'chat-avatar.png', size: image.length }),
+      requiresFollowUp: true,
+    });
+    expect(deps.downloadUserAvatar).toHaveBeenCalledTimes(2);
+    expect(deps.downloadChatAvatar).toHaveBeenCalledTimes(2);
+
+    await expect(nativeReadImage.execute({ file_id: 'chat-avatar:-1009:555001' })).rejects.toThrow();
+    await expect(downloadFile.execute({ file_id: 'chat-avatar:-1009:555001', path: 'other.png' })).rejects.toThrow();
+    expect(deps.downloadChatAvatar).toHaveBeenCalledTimes(2);
+
+    for (const invalidFileId of [
+      'avatar:123:987654321',
+      'avatar:123:0',
+      'user-avatar:123',
+      'user-avatar:123:',
+      'user-avatar::987654321',
+      'user-avatar:123:987654321:extra',
+      'chat-avatar:chat-1',
+      'chat-avatar:chat-1:',
+      'chat-avatar::555001',
+      'chat-avatar:chat-1:555001:extra',
+    ]) {
+      await expect(nativeReadImage.execute({ file_id: invalidFileId })).rejects.toThrow(/Invalid .*file_id/);
+      await expect(downloadFile.execute({ file_id: invalidFileId, path: 'invalid.png' })).rejects.toThrow(/Invalid .*file_id/);
+    }
+    expect(deps.loadMessageAttachments).not.toHaveBeenCalled();
+    expect(deps.downloadUserAvatar).toHaveBeenCalledTimes(2);
+    expect(deps.downloadChatAvatar).toHaveBeenCalledTimes(2);
+
+    await expect(nativeReadImage.execute({ file_id: 'chat-avatar:chat-1:missing' })).rejects.toThrow();
+    await expect(nativeReadImage.execute({ file_id: 'user-avatar:123:missing' })).rejects.toThrow();
+  });
 });

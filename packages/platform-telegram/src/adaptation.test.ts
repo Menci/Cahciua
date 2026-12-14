@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { adaptDelete, adaptEdit, adaptMessage, adaptServiceEvent } from './adaptation';
+import { adaptDelete, adaptEdit, adaptMessage, adaptPinnedMessage, adaptServiceEvent } from './adaptation';
 import { captureIngressMetadata } from './ingress-meta';
 
 const span = (text: string, needle: string): { offset: number; length: number } => {
@@ -222,11 +222,69 @@ describe('Telegram event adaptation', () => {
       text: '',
       entities: [],
       attachments: [],
-      newChatTitle: 'Renamed Group',
+      newChatMembers: [{ id: 'u2', firstName: 'Bob', isBot: false }],
     }, 4000));
     expect(svc?.payload).toEqual({
       type: 'service',
-      action: { action: 'chat_renamed', newTitle: 'Renamed Group' },
+      action: { action: 'members_joined', members: [{ id: 'u2', displayName: 'Bob', isBot: false }] },
+    });
+
+    // Gateway handles title/photo/pin actions as chat_profile events.
+    expect(adaptServiceEvent(captureIngressMetadata({
+      source: 'userbot',
+      chatId: '-1001',
+      messageId: 13,
+      date: 1700000031,
+      text: '',
+      entities: [],
+      attachments: [],
+      newChatTitle: 'Renamed Group',
+    }, 4001))).toBeNull();
+
+    expect(adaptPinnedMessage({
+      source: 'userbot',
+      chatId: '-1001',
+      messageId: 42,
+      sender: { id: 'u1', firstName: 'Alice', username: 'alice', isBot: false },
+      date: 1700000050,
+      text: 'Pinned notice',
+    })).toEqual({
+      messageId: '42',
+      sender: { id: 'u1', displayName: 'Alice', username: 'alice', isBot: false },
+      plainText: 'Pinned notice',
+      timestampSec: 1700000050,
+    });
+  });
+
+  it('preserves monitored sender metadata (rank, role, avatarPhotoId) in adapted message and edit events', () => {
+    const msg = adaptMessage(captureIngressMetadata({
+      source: 'userbot',
+      chatId: '-1001',
+      messageId: 20,
+      sender: {
+        id: '123',
+        firstName: 'Alice',
+        lastName: 'Lin',
+        username: 'alice',
+        isBot: false,
+        rank: '群宠',
+        role: 'admin',
+        avatarPhotoId: '987654321',
+      },
+      date: 1700000100,
+      text: 'hi',
+      entities: [],
+      attachments: [],
+    }, 5000));
+
+    expect(msg.payload.sender).toEqual({
+      id: '123',
+      displayName: 'Alice Lin',
+      username: 'alice',
+      isBot: false,
+      rank: '群宠',
+      role: 'admin',
+      avatarPhotoId: '987654321',
     });
   });
 });

@@ -10,6 +10,7 @@ export type {
   CreateAgentSessionInput,
   UpdateAgentSessionPatch,
 } from './agent-sessions';
+export { loadAvatar, persistAvatar } from './avatars';
 export { createDatabase, inTransaction, runMigrations } from './client';
 export type { DB } from './client';
 export { loadLatestCompaction, persistCompaction } from './compactions';
@@ -17,7 +18,6 @@ export type { CompactionRecord } from './compactions';
 export {
   loadEvents,
   loadEventsByMessageIds,
-  loadLatestChatTitle,
   loadMessageLinkPreviews,
   loadMessageSnapshot,
   persistEvent,

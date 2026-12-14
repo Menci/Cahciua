@@ -13,7 +13,7 @@ import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createChatSession } from './chat-session';
-import { computeDebounceDelayMs } from './phase';
+import { classifyTrigger, computeDebounceDelayMs } from './phase';
 import { createLlmAgentSession } from '../agent';
 import type { ResolvedChatConfig } from '../config/config';
 import { renderOldMessagesXml } from '../context';
@@ -197,6 +197,37 @@ describe('computeDebounceDelayMs', () => {
       triggerLatestMs: 1_000,
       lastTypingMs: 1_200,
     }, 1_300, debounce)).toBe(0);
+  });
+});
+
+describe('classifyTrigger', () => {
+  it('triggers on external live chat_profile events and ignores sync, bot, and blocked chat_profile events', () => {
+    const blocked = new Set(['bad1']);
+    const makeProfileEvent = (
+      origin: 'live' | 'sync',
+      actor?: { id: string; displayName: string; isBot: boolean },
+    ): ChatEvent => ({
+      chatId: '-1004',
+      receivedAtMs: 10_000,
+      timestampSec: 10,
+      utcOffsetMin: 480,
+      payload: {
+        type: 'chat_profile',
+        profile: { title: 'Updated Room' },
+        ...(actor ? { actor } : {}),
+        origin,
+      },
+    });
+
+    expect(classifyTrigger(makeProfileEvent('sync'), 'bot-1', blocked)).toEqual({ triggers: false });
+    expect(classifyTrigger(makeProfileEvent('live', { id: 'bot-1', displayName: 'Bot', isBot: true }), 'bot-1', blocked))
+      .toEqual({ triggers: false });
+    expect(classifyTrigger(makeProfileEvent('live', { id: 'bad1', displayName: 'Spam', isBot: false }), 'bot-1', blocked))
+      .toEqual({ triggers: false });
+    expect(classifyTrigger(makeProfileEvent('live', { id: 'u1', displayName: 'Alice', isBot: false }), 'bot-1', blocked))
+      .toEqual({ triggers: true, senderId: 'u1' });
+    expect(classifyTrigger(makeProfileEvent('live'), 'bot-1', blocked))
+      .toEqual({ triggers: true });
   });
 });
 

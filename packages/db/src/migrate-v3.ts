@@ -5,6 +5,7 @@ import type {
   ChatEventPayload,
   ChatExternalReply,
   ChatForwardInfo,
+  ChatProfile,
   ChatServiceAction,
   ChatUser,
   RichTextNode,
@@ -33,6 +34,13 @@ const VALID_ATTACHMENT_TYPES = new Set<ChatAttachmentType>([
   'voice',
   'document',
 ]);
+
+type LegacyServiceAction =
+  | ChatServiceAction
+  | { action: 'chat_renamed'; newTitle: string }
+  | { action: 'chat_photo_changed' }
+  | { action: 'chat_photo_deleted' }
+  | { action: 'message_pinned'; messageId: string | number };
 
 interface LegacyContentNode {
   type: string;
@@ -401,12 +409,15 @@ export const migrateV2ToV3 = (
 
     const combinedEvents: PendingEventRow[] = [];
     const inlineDescriptions = new Map<string, LegacyInlineDescription>();
+    const chatProfileByChat = new Map<string, ChatProfile>();
+    const messageInfoByKey = new Map<string, { sender?: ChatUser; plainText: string; timestampSec: number }>();
 
     if (tableExists(src, 'events')) {
       const rows = src.prepare('SELECT * FROM events ORDER BY received_at ASC, id ASC').all() as Array<Record<string, unknown>>;
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i]!;
         const oldId = requireNumber(r.id, 'events.id');
+        const chatId = String(r.chat_id);
         const receivedAtMs = requireNumber(r.received_at, 'events.received_at');
         const timestampSec = requireNumber(r.timestamp, 'events.timestamp');
         const utcOffsetMin = requireNumber(r.utc_offset_min, 'events.utc_offset_min');
@@ -415,6 +426,12 @@ export const migrateV2ToV3 = (
 
         if (type === 'message') {
           const { content, plainText, sender, attachments } = decodeLegacyEventContent(r, receivedAtMs, inlineDescriptions);
+          const messageId = String(r.message_id);
+          messageInfoByKey.set(`${chatId}:${messageId}`, {
+            ...(sender ? { sender } : {}),
+            plainText,
+            timestampSec,
+          });
           const forwardInfo = parseJson<ChatForwardInfo>(r.forward_info as string | null);
           const quoteNodes = parseJson<LegacyContentNode[]>(r.reply_quote_content as string | null);
           const replyQuote = quoteNodes && quoteNodes.length > 0
@@ -435,7 +452,7 @@ export const migrateV2ToV3 = (
             : undefined;
           payload = {
             type: 'message',
-            messageId: String(r.message_id),
+            messageId,
             ...(sender ? { sender } : {}),
             content,
             plainText,
@@ -448,9 +465,17 @@ export const migrateV2ToV3 = (
           };
         } else if (type === 'edit') {
           const { content, plainText, sender, attachments } = decodeLegacyEventContent(r, receivedAtMs, inlineDescriptions);
+          const messageId = String(r.message_id);
+          const prevInfo = messageInfoByKey.get(`${chatId}:${messageId}`);
+          const resolvedSender = sender ?? prevInfo?.sender;
+          messageInfoByKey.set(`${chatId}:${messageId}`, {
+            ...(resolvedSender ? { sender: resolvedSender } : {}),
+            plainText,
+            timestampSec: prevInfo?.timestampSec ?? timestampSec,
+          });
           payload = {
             type: 'edit',
-            messageId: String(r.message_id),
+            messageId,
             ...(sender ? { sender } : {}),
             content,
             plainText,
@@ -465,13 +490,46 @@ export const migrateV2ToV3 = (
           };
         } else if (type === 'service') {
           const actor = parseJson<ChatUser>(r.sender as string | null);
-          const action = parseJson<ChatServiceAction>(r.service_action as string | null);
-          if (!action) throw new Error(`Legacy service event ${oldId} has no service_action`);
-          payload = {
-            type: 'service',
-            ...(actor ? { actor } : {}),
-            action,
-          };
+          const action = parseJson<LegacyServiceAction>(r.service_action as string | null);
+          if (!action || typeof action !== 'object')
+            throw new Error(`Legacy service event ${oldId} has invalid service_action`);
+          if (action.action === 'members_joined' || action.action === 'member_left') {
+            payload = {
+              type: 'service',
+              ...(actor ? { actor } : {}),
+              action,
+            };
+          } else {
+            const prev = chatProfileByChat.get(chatId) ?? {};
+            let next: ChatProfile;
+            if (action.action === 'chat_renamed') {
+              next = { ...prev, title: action.newTitle };
+            } else if (action.action === 'message_pinned') {
+              const pinnedId = String(action.messageId);
+              const info = messageInfoByKey.get(`${chatId}:${pinnedId}`);
+              next = {
+                ...prev,
+                pinnedMessage: {
+                  messageId: pinnedId,
+                  ...(info?.sender ? { sender: info.sender } : {}),
+                  plainText: info?.plainText ?? '',
+                  ...(info?.timestampSec != null ? { timestampSec: info.timestampSec } : {}),
+                },
+              };
+            } else if (action.action === 'chat_photo_changed' || action.action === 'chat_photo_deleted') {
+              next = { ...prev };
+            } else {
+              const actionName = (action as { action?: unknown }).action;
+              throw new Error(`Unknown legacy service_action "${String(actionName)}" on event ${oldId}`);
+            }
+            chatProfileByChat.set(chatId, next);
+            payload = {
+              type: 'chat_profile',
+              profile: next,
+              ...(actor ? { actor } : {}),
+              origin: 'live',
+            };
+          }
         } else if (type === 'task_completed' || type === 'runtime') {
           const rt = parseJson<{
             kind?: string;
@@ -500,7 +558,7 @@ export const migrateV2ToV3 = (
           oldEventId: oldId,
           sourceKind: 0,
           sourceOrder: i,
-          chatId: String(r.chat_id),
+          chatId,
           type: payload.type,
           receivedAtMs,
           timestampSec,

@@ -11,10 +11,8 @@ const props = defineProps({
   // --- Core files (IDENTITY.md, SOUL.md, etc.) ---
   systemFiles: { type: Array, default: () => [] },
 
-  // --- Semi-static section (changes rarely) ---
   currentChannel: { type: String, default: 'telegram' },
   chatId: { type: String, required: true },
-  chatTitle: { type: String, default: '' },
 })
 
 // The URL prefix of a Telegram message deep link.
@@ -219,10 +217,21 @@ Carol's comment on that external post
 </message>
 ```
 
-System events:
+Chat profile, user profiles, and system events:
 ```xml
-<event type="name_change" t="..." from_name="Old Name" to_name="New Name"/>
+<chat-profile title="Engineering Lounge" t="...">
+<attachment type="photo" size="320x320" file-id="chat-avatar:-100123:555666"/>
+<pinned-message id="42" sender="Alice (@alice)" t="...">Read the rules before posting.</pinned-message>
+</chat-profile>
+<event type="chat_updated" actor="Alice (@alice)" t="..." from_title="Engineering Lounge" to_title="Backend Lounge">
+<pinned-message id="99"/>
+</event>
+<user-profile uid="123" name="Alice" contact-name="Alicia" username="alice" rank="VIP" role="admin" t="...">
+<attachment type="photo" size="320x320" file-id="user-avatar:123:987654321"/>
+</user-profile>
+<event type="user_updated" uid="123" t="..." from_name="Alice" to_name="Alicia" from_rank="VIP" to_rank="MVP"/>
 ```
+When a newly pinned message is already in the current chatlog window, `<pinned-message id="..."/>` omits its body text; otherwise its text is restated inline.
 
 Custom emoji with alt text:
 ```xml
@@ -320,7 +329,6 @@ When a background task completes, the chatbot is highly likely to send a message
 ## Chatroom information
 
 current-channel: {{ currentChannel }}
-chat-title: {{ chatTitle }}
 chat-id: {{ chatId }}
 
 ## Chatlog

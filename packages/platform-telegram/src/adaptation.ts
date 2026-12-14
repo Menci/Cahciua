@@ -8,6 +8,7 @@ import type {
   ChatLinkPreview,
   ChatMessageEnrichPayload,
   ChatMessagePayload,
+  ChatPinnedMessage,
   ChatServiceAction,
   ChatServicePayload,
   ChatUser,
@@ -20,15 +21,18 @@ import type {
   IngressTelegramMessageDelete,
   IngressTelegramMessageEdit,
 } from './ingress-meta';
-import type { Attachment, ExternalReplyInfo, ForwardInfo, MessageEntity, SharedContact, TelegramUser } from './message';
+import type { Attachment, ExternalReplyInfo, ForwardInfo, MessageEntity, SharedContact, TelegramMessage, TelegramUser } from './message';
 
-const adaptUser = (user: TelegramUser): ChatUser => {
+export const adaptUser = (user: TelegramUser): ChatUser => {
   const name = [user.firstName, user.lastName].filter(Boolean).join(' ');
   return {
     id: user.id,
     displayName: name !== '' ? name : (user.username ?? user.id),
     ...(user.username ? { username: user.username } : {}),
     isBot: user.isBot,
+    ...(user.rank ? { rank: user.rank } : {}),
+    ...(user.role ? { role: user.role } : {}),
+    ...(user.avatarPhotoId ? { avatarPhotoId: user.avatarPhotoId } : {}),
   };
 };
 
@@ -286,20 +290,22 @@ export const adaptMessageEnrich = (
   },
 });
 
+export const adaptPinnedMessage = (msg: TelegramMessage): ChatPinnedMessage => {
+  const rendered = adaptMessageContent(msg);
+  return {
+    messageId: String(msg.messageId),
+    ...(msg.sender ? { sender: adaptUser(msg.sender) } : {}),
+    plainText: rendered.plainText,
+    timestampSec: msg.date,
+  };
+};
+
 export const adaptServiceEvent = (msg: IngressTelegramMessage): ChatEvent<ChatServicePayload> | null => {
   let action: ChatServiceAction | null = null;
   if (msg.newChatMembers && msg.newChatMembers.length > 0)
     action = { action: 'members_joined', members: msg.newChatMembers.map(adaptUser) };
   else if (msg.leftChatMember)
     action = { action: 'member_left', member: adaptUser(msg.leftChatMember) };
-  else if (msg.newChatTitle != null)
-    action = { action: 'chat_renamed', newTitle: msg.newChatTitle };
-  else if (msg.newChatPhoto)
-    action = { action: 'chat_photo_changed' };
-  else if (msg.deleteChatPhoto)
-    action = { action: 'chat_photo_deleted' };
-  else if (msg.pinnedMessage)
-    action = { action: 'message_pinned', messageId: String(msg.pinnedMessage.messageId) };
 
   if (!action) return null;
 

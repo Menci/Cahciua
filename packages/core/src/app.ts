@@ -7,7 +7,9 @@ import {
   createEventStore,
   createPlatformStore,
   createProbeStore,
+  loadAvatar,
   loadMediaDescription,
+  persistAvatar,
   persistEvent,
   persistMediaDescription,
   runMigrations,
@@ -31,11 +33,12 @@ import { useLogger } from './config/logger';
 import { loadContacts } from './contacts';
 import { createDescriptionLookup, renderOldMessagesXml } from './context';
 import type { ContextBuildParams } from './context';
+import { createAvatarEnricher } from './inbound/avatar-stage';
 import {
   createInboundEnrichmentPipeline,
   createLinkPreviewEnrichStage,
   createMediaEnrichStage,
-} from './enrichment-pipeline';
+} from './inbound/enrichment-pipeline';
 import { createLinkPreviewer } from './link-preview';
 import { createWorkspaceFileReader } from './runtime-file';
 import { createPrimaryTools } from './tools';
@@ -136,10 +139,17 @@ export const startApp = async (): Promise<void> => {
       media,
       logger,
     });
+    const avatarEnricher = createAvatarEnricher({
+      loadAvatar: photoId => loadAvatar(db, photoId),
+      persistAvatar: record => persistAvatar(db, record),
+      media,
+      logger,
+    });
     const enricher = createInboundEnrichmentPipeline({
       requiredStages: [createMediaEnrichStage(media)],
-      bestEffortStages: [createLinkPreviewEnrichStage(linkPreviewer)],
+      bestEffortStages: [createLinkPreviewEnrichStage(linkPreviewer), avatarEnricher.stage],
       logger,
+      enrichAvatar: avatarEnricher.enrichAvatar,
       enrichLateWebPage: linkPreviewer.buildPreviewFromNativePage,
     });
 
@@ -191,15 +201,31 @@ export const startApp = async (): Promise<void> => {
       const compactionStore = createCompactionStore(db, chatId);
       const blockedUserIds = new Set(chatConfig.blockedUserIds);
       const lookupDescription = createDescriptionLookup(db, chatConfig);
+      const lookupAvatar = (photoId: string) => loadAvatar(db, photoId);
       const chatLog = logger.withContext(`chat:${chatId}`);
-      const buildContextParams = (cursorMs?: number): ContextBuildParams => ({
-        ...(cursorMs != null && cursorMs > 0 ? { compactCursorMs: cursorMs } : {}),
-        botUserId: platform.botUserId,
-        contactNames,
-        blockedUserIds,
-        lookupDescription,
-        lookupMessageSnapshot: eventStore.loadMessageSnapshot,
-      });
+      const buildContextParams = (cursorMs?: number): ContextBuildParams => {
+        const hasCursor = cursorMs != null && cursorMs > 0;
+        const priorProfile = hasCursor ? eventStore.loadChatProfileBefore(cursorMs) : undefined;
+        return {
+          ...(hasCursor ? { compactCursorMs: cursorMs } : {}),
+          ...(hasCursor && priorProfile
+            ? {
+                initialChatProfile: {
+                  chatId,
+                  profile: priorProfile,
+                  cursorMs,
+                  utcOffsetMin: -new Date(cursorMs).getTimezoneOffset(),
+                },
+              }
+            : {}),
+          botUserId: platform.botUserId,
+          contactNames,
+          blockedUserIds,
+          lookupDescription,
+          lookupAvatar,
+          lookupMessageSnapshot: eventStore.loadMessageSnapshot,
+        };
+      };
 
       const tools = createPrimaryTools({
         chatId,
@@ -214,6 +240,10 @@ export const startApp = async (): Promise<void> => {
         downloadMessageMedia: messageId => platform.downloadMessageMedia(chatId, messageId),
         downloadWebPagePhoto: messageId => platform.downloadWebPagePhoto?.(chatId, messageId) ?? Promise.resolve(undefined),
         downloadPreviewImage: linkPreviewer.downloadPreviewImage,
+        ...(platform.downloadUserAvatar ? { downloadUserAvatar: platform.downloadUserAvatar } : {}),
+        ...(platform.downloadChatAvatar
+          ? { downloadChatAvatar: photoId => platform.downloadChatAvatar!(chatId, photoId) }
+          : {}),
         readOldMessages: messageIds =>
           renderOldMessagesXml(eventStore.loadEventsByMessageIds(messageIds), buildContextParams()),
         backgroundTask: {

@@ -3,6 +3,8 @@ import { Api, type TelegramClient } from 'teleproto';
 
 export type ChatPeerResolver = (chatId: string | number) => Promise<Api.TypeInputPeer>;
 
+export const isSupergroupChatId = (chatId: string): boolean => /^-100\d+$/.test(chatId);
+
 /**
  * teleproto resolves entities from its session cache. A bot that never owns
  * ingress has no dialog updates, so configured supergroups must be resolved by
@@ -18,7 +20,7 @@ export const createChatPeerResolver = (client: TelegramClient): ChatPeerResolver
     if (cached) return cached;
 
     let peer: Api.TypeInputPeer;
-    if (/^-100\d+$/.test(chatId)) {
+    if (isSupergroupChatId(chatId)) {
       const channelId = bigInt(chatId.slice(4));
       const result = await client.invoke(new Api.channels.GetChannels({
         id: [new Api.InputChannel({ channelId, accessHash: bigInt(0) })],

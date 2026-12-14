@@ -17,13 +17,14 @@ export type {
   MessageSnapshot,
 } from './context';
 export type {
+  InboundAvatarHint,
   InboundBestEffortEnrichTarget,
   InboundEnrichmentPipeline,
   InboundRequiredEnrichTarget,
   NativeWebPageData,
   NativeWebPageHint,
 } from './enrich';
-export { mergeLinkPreviews, normalizeUrlKey } from './events';
+export { chatPinnedMessagesEqual, mergeLinkPreviews, normalizeUrlKey } from './events';
 export type {
   ChatAttachment,
   ChatAttachmentType,
@@ -38,9 +39,13 @@ export type {
   ChatLinkPreviewImage,
   ChatMessageEnrichPayload,
   ChatMessagePayload,
+  ChatPinnedMessage,
+  ChatProfile,
+  ChatProfilePayload,
   ChatServiceAction,
   ChatServicePayload,
   ChatUser,
+  ChatUserRole,
   RichTextNode,
   StoredChatEvent,
   TaskCompletedPayload,
@@ -54,6 +59,7 @@ export type {
   InboundMediaAttachment,
   MediaDescriber,
   MediaDescription,
+  ProfileAvatar,
 } from './media';
 export type {
   BanOutcome,

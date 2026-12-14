@@ -17,22 +17,27 @@ import type {
 
 export type TeleprotoEntityMap = ReadonlyMap<string, unknown>;
 
-const peerIdString = (peer: Api.TypePeer | undefined): string | undefined => {
+export const peerIdString = (peer: Api.TypePeer | undefined): string | undefined => {
   if (!peer) return undefined;
   if (peer instanceof Api.PeerUser) return String(peer.userId);
   if (peer instanceof Api.PeerChat) return `-${peer.chatId}`;
-  return `-100${peer.channelId}`;
+  if (peer instanceof Api.PeerChannel) return `-100${peer.channelId}`;
+  return undefined;
 };
 
 const userToTelegramUser = (user: Api.User | Api.UserEmpty | undefined): TelegramUser | undefined => {
   if (!user) return undefined;
   const name = user instanceof Api.User ? user.username : undefined;
+  const avatarPhotoId = user instanceof Api.User && user.photo instanceof Api.UserProfilePhoto
+    ? String(user.photo.photoId)
+    : undefined;
   return {
     id: String(user.id),
     firstName: user instanceof Api.User ? user.firstName ?? '' : '',
     lastName: user instanceof Api.User ? (user.lastName ?? undefined) : undefined,
     username: name,
     isBot: user instanceof Api.User && user.bot === true,
+    ...(avatarPhotoId ? { avatarPhotoId } : {}),
     accessHash: user instanceof Api.User && user.accessHash != null ? String(user.accessHash) : undefined,
   };
 };
@@ -62,14 +67,21 @@ export const resolveSender = (
   entities?: TeleprotoEntityMap,
 ): TelegramUser | undefined => {
   const sender = message.sender;
-  if (sender instanceof Api.User || sender instanceof Api.UserEmpty) return userToTelegramUser(sender);
-  if (sender instanceof Api.Chat || sender instanceof Api.Channel) {
+  let resolved: TelegramUser | undefined;
+  if (sender instanceof Api.User || sender instanceof Api.UserEmpty) {
+    resolved = userToTelegramUser(sender);
+  } else if (sender instanceof Api.Chat || sender instanceof Api.Channel) {
     const id = peerIdString(message.fromId) ?? String(sender.id);
-    return entityToTelegramSender(sender, id);
+    resolved = entityToTelegramSender(sender, id);
+  } else {
+    const fromKey = peerIdString(message.fromId);
+    if (fromKey && entities) resolved = entityToTelegramSender(entities.get(fromKey), fromKey);
   }
-  const fromKey = peerIdString(message.fromId);
-  if (fromKey && entities) return entityToTelegramSender(entities.get(fromKey), fromKey);
-  return undefined;
+  if (!resolved || !(message instanceof Api.Message)) return resolved;
+  // `teleproto` deserializes `Message.fromRank` at runtime (`tl/generated/schema.js`),
+  // while `CustomMessage` in `tl/custom/message.d.ts` omits it from `Api.Message`'s types.
+  const fromRank = (message as { fromRank?: unknown }).fromRank;
+  return typeof fromRank === 'string' && fromRank !== '' ? { ...resolved, rank: fromRank } : resolved;
 };
 
 const resolvePeerUser = (peer: Api.TypePeer | undefined): TelegramUser | undefined => {
@@ -398,7 +410,14 @@ const serviceMessage = (
     return { ...base, leftChatMember: entityToTelegramSender(entities?.get(String(action.userId)), String(action.userId)) ?? { id: String(action.userId), firstName: '', isBot: false } };
   }
   if (action instanceof Api.MessageActionChatEditTitle) return { ...base, newChatTitle: action.title };
-  if (action instanceof Api.MessageActionChatEditPhoto) return { ...base, newChatPhoto: true };
+  if (action instanceof Api.MessageActionChatEditPhoto) {
+    const newChatPhotoId = action.photo instanceof Api.Photo ? String(action.photo.id) : undefined;
+    return {
+      ...base,
+      newChatPhoto: true,
+      ...(newChatPhotoId ? { newChatPhotoId } : {}),
+    };
+  }
   if (action instanceof Api.MessageActionChatDeletePhoto) return { ...base, deleteChatPhoto: true };
   if (action instanceof Api.MessageActionPinMessage) {
     const pinnedId = message.replyTo instanceof Api.MessageReplyHeader ? (message.replyTo.replyToMsgId ?? 0) : 0;

@@ -2,9 +2,13 @@ import { mergeLinkPreviews } from '@cahciua/contracts';
 import type {
   ChatEvent,
   ChatLinkPreview,
+  ChatPinnedMessage,
   ChatPlatform,
   ChatPlatformHandlers,
+  ChatProfile,
+  ChatProfilePayload,
   CustomEmojiItem,
+  InboundAvatarHint,
   InboundBestEffortEnrichTarget,
   InboundEnrichmentPipeline,
   InboundRequiredEnrichTarget,
@@ -21,11 +25,34 @@ import PQueue from 'p-queue';
 import pRetry from 'p-retry';
 import type { StringSession } from 'teleproto/sessions';
 
-import { adaptDelete, adaptEdit, adaptMessage, adaptMessageContent, adaptMessageEnrich, adaptServiceEvent } from './adaptation';
+import {
+  adaptDelete,
+  adaptEdit,
+  adaptMessage,
+  adaptMessageContent,
+  adaptMessageEnrich,
+  adaptPinnedMessage,
+  adaptServiceEvent,
+  adaptUser,
+} from './adaptation';
 import { createBotClient } from './bot';
 import type { BotClient, SentMessage } from './bot';
+import {
+  chatProfilesEqual,
+  createChatProfileCache,
+  isChatProfileEmpty,
+  withChatAvatar,
+  withChatPinnedMessage,
+  withChatTitle,
+} from './chat-profile-cache';
 import { captureIngressMetadata } from './ingress-meta';
-import type { IngressTelegramMessage, IngressTelegramMessageDelete, IngressTelegramMessageEdit } from './ingress-meta';
+import type {
+  IngressMetadata,
+  IngressTelegramMessage,
+  IngressTelegramMessageDelete,
+  IngressTelegramMessageEdit,
+} from './ingress-meta';
+import { createMemberCache } from './member-cache';
 import type {
   Attachment,
   MessageEntity,
@@ -37,8 +64,13 @@ import type {
 import { createMetadataResolver } from './message/resolve-metadata';
 import { createModerationService } from './moderation';
 import { createModerationApi } from './moderation-api';
-import { createUserbotClient } from './userbot';
-import type { TypingEvent, UserbotClient } from './userbot';
+import { createUserbotClient, isInaccessibleChatError } from './userbot';
+import type {
+  PinnedUpdateEvent,
+  TelegramChatProfile,
+  TypingEvent,
+  UserbotClient,
+} from './userbot';
 
 export interface TelegramClientOptions {
   apiId: number;
@@ -70,16 +102,41 @@ export const createTelegramClients = (
   }, logger),
 });
 
+type IngressPinnedUpdate = PinnedUpdateEvent & IngressMetadata;
+
+type ChatProfileServiceAction =
+  | { kind: 'title'; title: string }
+  | { kind: 'photo_edit'; photoId?: string }
+  | { kind: 'photo_delete' }
+  | { kind: 'pin'; messageId: number };
+
+const classifyChatProfileAction = (msg: TelegramMessage): ChatProfileServiceAction | null => {
+  if (msg.newChatTitle != null) return { kind: 'title', title: msg.newChatTitle };
+  if (msg.newChatPhoto) return { kind: 'photo_edit', ...(msg.newChatPhotoId ? { photoId: msg.newChatPhotoId } : {}) };
+  if (msg.deleteChatPhoto) return { kind: 'photo_delete' };
+  if (msg.pinnedMessage) return { kind: 'pin', messageId: msg.pinnedMessage.messageId };
+  return null;
+};
+
 type InboundItem =
   | { kind: 'message'; chatId: string; message: IngressTelegramMessage; fromRecovery?: boolean }
   | { kind: 'edit'; chatId: string; edit: IngressTelegramMessageEdit }
-  | { kind: 'delete'; chatId: string; del: IngressTelegramMessageDelete };
+  | { kind: 'delete'; chatId: string; del: IngressTelegramMessageDelete }
+  | { kind: 'pinned_update'; chatId: string; update: IngressPinnedUpdate };
 
 type PreparedItem =
+  | {
+    kind: 'chat_profile';
+    message: IngressTelegramMessage;
+    action: ChatProfileServiceAction;
+    avatarReady?: boolean;
+    fromRecovery?: boolean;
+  }
   | {
     kind: 'message';
     message: IngressTelegramMessage;
     linkPreviews: ChatLinkPreview[];
+    avatarReady?: boolean;
     fromRecovery?: boolean;
     pendingWebPageId?: string;
   }
@@ -169,6 +226,12 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   const log = deps.logger.withContext('telegram');
   const botUserId = bot.botUserId();
   const metadataResolver = createMetadataResolver(userbot.raw());
+  const memberCache = createMemberCache({
+    fetchChannelAdmins: userbot.fetchChannelAdmins,
+    logger: deps.logger,
+  });
+  const chatProfileCache = createChatProfileCache();
+  const lastReadyUserAvatar = new Map<string, string>();
   const knownChats = new Set<string>([...deps.configuredChatIds, ...deps.store.loadKnownChatIds()]);
   const recoveredTopByChat = new Map<string, number>();
 
@@ -391,17 +454,122 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       },
     });
 
+  const userAvatarKey = (chatId: string, userId: string): string => `${chatId}:${userId}`;
+
+  const applyMemberRole = <T extends { chatId: string; sender?: TelegramUser }>(item: T): T => {
+    if (!item.sender) return item;
+    const nextSender = memberCache.applyToUser(item.chatId, item.sender);
+    return nextSender !== item.sender ? { ...item, sender: nextSender } : item;
+  };
+
+  const resolveSenderAvatar = (
+    msg: IngressTelegramMessage,
+    avatarReady: boolean | undefined,
+  ): IngressTelegramMessage => {
+    if (!msg.sender || avatarReady !== false || msg.sender.avatarPhotoId === undefined)
+      return msg;
+    // Keep the last ready avatar for this chat when available; dropping it directly
+    // would trigger a false `avatar="removed"` diff.
+    const prior = lastReadyUserAvatar.get(userAvatarKey(msg.chatId, msg.sender.id));
+    if (prior !== undefined)
+      return { ...msg, sender: { ...msg.sender, avatarPhotoId: prior } };
+    const rest = { ...msg.sender };
+    delete rest.avatarPhotoId;
+    return { ...msg, sender: rest };
+  };
+
+  const enrichChatAvatar = async (
+    chatId: string,
+    photoId: string,
+  ): Promise<boolean> => {
+    if (!deps.enricher || !deps.configuredChatIds.has(chatId)) return true;
+    return await deps.enricher.enrichAvatar({
+      chatId,
+      avatar: {
+        photoId,
+        kind: 'chat',
+        download: (signal: AbortSignal) => userbot.downloadChatProfilePhoto(chatId, { photoId, signal }),
+      },
+      signal: stopController.signal,
+    });
+  };
+
+  const adaptRemotePinnedMessage = (chatId: string, msg: TelegramMessage): ChatPinnedMessage => {
+    const sender = msg.sender ? memberCache.applyToUser(chatId, msg.sender) : undefined;
+    return adaptPinnedMessage(sender ? { ...msg, sender } : msg);
+  };
+
+  const resolvePinnedMessage = async (chatId: string, messageId: number): Promise<ChatPinnedMessage> => {
+    const local = deps.store.loadPinnedMessage(chatId, String(messageId));
+    if (local) return local;
+    try {
+      const remote = await userbot.fetchMessage(chatId, messageId);
+      if (remote) return adaptRemotePinnedMessage(chatId, remote);
+      return { messageId: String(messageId), plainText: '' };
+    } catch (error) {
+      if (isInaccessibleChatError(error)) {
+        log.withError(error).withFields({ chatId, messageId }).debug('Pinned message inaccessible; using empty snapshot');
+        return { messageId: String(messageId), plainText: '' };
+      }
+      throw error;
+    }
+  };
+
+  const getOrSeedChatProfile = (chatId: string): ChatProfile | undefined =>
+    chatProfileCache.get(chatId)
+    ?? chatProfileCache.seedIfAbsent(chatId, deps.store.loadLatestChatProfile(chatId));
+
+  const publishChatProfileEvent = (
+    params: {
+      chatId: string;
+      profile: ChatProfile;
+      origin: 'live' | 'sync';
+      receivedAtMs: number;
+      timestampSec: number;
+      utcOffsetMin: number;
+      actor?: TelegramUser;
+    },
+    activeHandlers: ChatPlatformHandlers,
+  ): void => {
+    const event: ChatEvent<ChatProfilePayload> = {
+      chatId: params.chatId,
+      receivedAtMs: params.receivedAtMs,
+      timestampSec: params.timestampSec,
+      utcOffsetMin: params.utcOffsetMin,
+      payload: {
+        type: 'chat_profile',
+        profile: params.profile,
+        ...(params.actor ? { actor: adaptUser(params.actor) } : {}),
+        origin: params.origin,
+      },
+    };
+    const persisted = deps.store.persistEvent(event);
+    chatProfileCache.set(params.chatId, params.profile);
+    if (!deps.configuredChatIds.has(params.chatId)) return;
+    activeHandlers.onEvent(params.chatId, persisted.id, event);
+  };
+
   const prepareEnrichedRecord = async <T extends IngressTelegramMessage | IngressTelegramMessageEdit>(
     record: T,
-    getExtraSpans?: (resolved: T) => Array<{ text: string; entities?: MessageEntity[] }>,
-  ): Promise<{ record: T; linkPreviews: ChatLinkPreview[]; pendingWebPageId?: string }> => {
-    const enricher = deps.configuredChatIds.has(record.chatId) ? deps.enricher : undefined;
+    options: {
+      avatar?: InboundAvatarHint;
+      getExtraSpans?: (resolved: T) => Array<{ text: string; entities?: MessageEntity[] }>;
+    } = {},
+  ): Promise<{ record: T; linkPreviews: ChatLinkPreview[]; avatarReady?: boolean; pendingWebPageId?: string }> => {
+    const isConfigured = deps.configuredChatIds.has(record.chatId);
+    const memberRefreshPromise = isConfigured
+      ? memberCache.ensureFresh(record.chatId)
+      : Promise.resolve();
+    const enricher = isConfigured ? deps.enricher : undefined;
     if (!enricher) {
-      const resolved = await runRetryable(
-        record.chatId,
-        stopController.signal,
-        () => metadataResolver.resolveMessageMetadata(record, stopController.signal),
-      );
+      const [resolved] = await Promise.all([
+        runRetryable(
+          record.chatId,
+          stopController.signal,
+          () => metadataResolver.resolveMessageMetadata(record, stopController.signal),
+        ),
+        memberRefreshPromise,
+      ]);
       return { record: resolved, linkPreviews: [] };
     }
 
@@ -411,6 +579,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       chatId: record.chatId,
       messageId: messageIdStr,
       content: adaptMessageContent(record).content,
+      ...(options.avatar ? { avatar: options.avatar } : {}),
       ...(hint ? { nativeWebPage: hint } : {}),
       linkPreviews: [],
     };
@@ -425,7 +594,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
         messageId: messageIdStr,
         plainText: resolved.text,
         attachments: resolved.attachments ?? [],
-        customEmojis: collectCustomEmojis(resolved.text, resolved.entities, getExtraSpans?.(resolved)),
+        customEmojis: collectCustomEmojis(resolved.text, resolved.entities, options.getExtraSpans?.(resolved)),
         downloadMedia: () => userbot.downloadMessageMedia(resolved.chatId, resolved.messageId),
         attachmentEnrichments: [],
       };
@@ -438,7 +607,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
     let enrichedRecord: T;
     try {
-      [enrichedRecord] = await Promise.all([requiredPromise, bestEffortPromise]);
+      [enrichedRecord] = await Promise.all([requiredPromise, bestEffortPromise, memberRefreshPromise]);
     } catch (error) {
       recordAbort.abort(error);
       void requiredPromise.catch(() => undefined);
@@ -449,6 +618,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     return {
       record: enrichedRecord,
       linkPreviews: bestEffortTarget.linkPreviews,
+      ...(bestEffortTarget.avatarReady !== undefined ? { avatarReady: bestEffortTarget.avatarReady } : {}),
       ...(pendingTracker && !pendingTracker.wasConsumed() ? { pendingWebPageId: pendingTracker.webPageId } : {}),
     };
   };
@@ -459,17 +629,55 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     if (stopController.signal.aborted) return undefined;
 
     if (item.kind === 'message') {
-      if (isRecoveredDuplicate(item.message.chatId, item.message.messageId, item.fromRecovery))
+      const msg = item.message;
+      if (isRecoveredDuplicate(msg.chatId, msg.messageId, item.fromRecovery))
         return undefined;
 
-      const prepared = await prepareEnrichedRecord(item.message, resolved => [
-        ...(resolved.replyQuote ? [resolved.replyQuote] : []),
-        ...(resolved.externalReply?.quote ? [resolved.externalReply.quote] : []),
-      ]);
+      const chatProfileAction = classifyChatProfileAction(msg);
+      if (chatProfileAction) {
+        const avatarPromise = chatProfileAction.kind === 'photo_edit' && chatProfileAction.photoId
+          ? enrichChatAvatar(msg.chatId, chatProfileAction.photoId)
+          : Promise.resolve(undefined);
+        const memberRefreshPromise = deps.configuredChatIds.has(msg.chatId)
+          ? memberCache.ensureFresh(msg.chatId)
+          : Promise.resolve();
+        const [avatarReady] = await Promise.all([avatarPromise, memberRefreshPromise]);
+        return {
+          kind: 'chat_profile',
+          message: msg,
+          action: chatProfileAction,
+          ...(avatarReady !== undefined ? { avatarReady } : {}),
+          ...(item.fromRecovery ? { fromRecovery: true } : {}),
+        };
+      }
+
+      const isServiceMsg = adaptServiceEvent(msg) !== null;
+      const avatarSender = !isServiceMsg && msg.sender && msg.sender.id !== botUserId ? msg.sender : undefined;
+      const avatarPhotoId = avatarSender?.avatarPhotoId;
+      const avatar: InboundAvatarHint | undefined = avatarSender && avatarPhotoId
+        ? {
+            photoId: avatarPhotoId,
+            kind: 'user',
+            download: signal => userbot.downloadUserProfilePhoto(avatarSender.id, {
+              photoId: avatarPhotoId,
+              ...(avatarSender.accessHash ? { accessHash: avatarSender.accessHash } : {}),
+              signal,
+            }),
+          }
+        : undefined;
+
+      const prepared = await prepareEnrichedRecord(msg, {
+        ...(avatar ? { avatar } : {}),
+        getExtraSpans: resolved => [
+          ...(resolved.replyQuote ? [resolved.replyQuote] : []),
+          ...(resolved.externalReply?.quote ? [resolved.externalReply.quote] : []),
+        ],
+      });
       return {
         kind: 'message',
         message: prepared.record,
         linkPreviews: prepared.linkPreviews,
+        ...(prepared.avatarReady !== undefined ? { avatarReady: prepared.avatarReady } : {}),
         ...(item.fromRecovery ? { fromRecovery: true } : {}),
         ...(prepared.pendingWebPageId ? { pendingWebPageId: prepared.pendingWebPageId } : {}),
       };
@@ -484,25 +692,80 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     };
   };
 
-  const commitPrepared = (prepared: PreparedItem, activeHandlers: ChatPlatformHandlers): void => {
-    if (prepared.kind === 'message') {
-      const msg = prepared.message;
+  const commitPrepared = async (prepared: PreparedItem, activeHandlers: ChatPlatformHandlers): Promise<void> => {
+    if (prepared.kind === 'chat_profile') {
+      const msg = applyMemberRole(prepared.message);
       if (isRecoveredDuplicate(msg.chatId, msg.messageId, prepared.fromRecovery))
         return;
 
-      const event = adaptServiceEvent(msg) ?? adaptMessage(msg, prepared.linkPreviews);
+      deps.store.persistMessage(toArchiveMessage(msg));
+      const prev = getOrSeedChatProfile(msg.chatId);
+      const { action } = prepared;
+      let next: ChatProfile | undefined;
+
+      if (action.kind === 'title') {
+        next = withChatTitle(prev, action.title);
+      } else if (action.kind === 'photo_edit') {
+        if (action.photoId && prepared.avatarReady !== false)
+          next = withChatAvatar(prev, action.photoId);
+      } else if (action.kind === 'photo_delete') {
+        next = withChatAvatar(prev, undefined);
+      } else if (action.kind === 'pin') {
+        if (action.messageId > 0 && prev?.pinnedMessage?.messageId !== String(action.messageId)) {
+          const pinnedMessage = await resolvePinnedMessage(msg.chatId, action.messageId);
+          if (stopController.signal.aborted) return;
+          next = withChatPinnedMessage(prev, pinnedMessage);
+        }
+      }
+
+      if (!next || chatProfilesEqual(prev, next)) return;
+      publishChatProfileEvent({
+        chatId: msg.chatId,
+        profile: next,
+        origin: 'live',
+        receivedAtMs: msg.receivedAtMs,
+        timestampSec: msg.date,
+        utcOffsetMin: msg.utcOffsetMin,
+        ...(msg.sender ? { actor: msg.sender } : {}),
+      }, activeHandlers);
+      return;
+    }
+
+    if (prepared.kind === 'message') {
+      const rawMsg = prepared.message;
+      if (isRecoveredDuplicate(rawMsg.chatId, rawMsg.messageId, prepared.fromRecovery))
+        return;
+
+      const isConfigured = deps.configuredChatIds.has(rawMsg.chatId);
+      const withRole = applyMemberRole(rawMsg);
+      const serviceEvent = adaptServiceEvent(withRole);
+      const trackAvatar = isConfigured
+        && serviceEvent === null
+        && withRole.sender != null
+        && withRole.sender.id !== botUserId;
+      const msg = trackAvatar
+        ? resolveSenderAvatar(withRole, prepared.avatarReady)
+        : withRole;
+      const event = serviceEvent ?? adaptMessage(msg, prepared.linkPreviews);
       const persisted = deps.store.inTransaction(() => {
         deps.store.persistMessage(toArchiveMessage(msg));
         return deps.store.persistEvent(event);
       });
-      if (persisted.deduplicatedEcho || !deps.configuredChatIds.has(msg.chatId)) return;
+      if (persisted.deduplicatedEcho || !isConfigured) return;
+      if (trackAvatar && withRole.sender) {
+        const key = userAvatarKey(withRole.chatId, withRole.sender.id);
+        if (withRole.sender.avatarPhotoId === undefined)
+          lastReadyUserAvatar.delete(key);
+        else if (prepared.avatarReady === true)
+          lastReadyUserAvatar.set(key, withRole.sender.avatarPhotoId);
+      }
       if (prepared.pendingWebPageId)
         registerLateWebPageIfNeeded(msg.chatId, msg.messageId, prepared.pendingWebPageId, activeHandlers);
       activeHandlers.onEvent(msg.chatId, persisted.id, event);
       return;
     }
 
-    const edit = prepared.edit;
+    const edit = applyMemberRole(prepared.edit);
     const event = adaptEdit(edit, prepared.linkPreviews);
     const latest = deps.store.loadLatestEventContent(edit.chatId, String(edit.messageId));
     // Telegram fires edit updates for reactions and link previews with unchanged body/entities.
@@ -546,6 +809,41 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     return { id: persisted.id, event };
   };
 
+  const commitPinnedUpdate = async (
+    update: IngressPinnedUpdate,
+    activeHandlers: ChatPlatformHandlers,
+  ): Promise<void> => {
+    if (stopController.signal.aborted || update.messageIds.length === 0) return;
+    const { chatId } = update;
+    const prev = getOrSeedChatProfile(chatId);
+    let next: ChatProfile;
+
+    if (update.pinned) {
+      const latestPinId = Math.max(...update.messageIds);
+      if (prev?.pinnedMessage?.messageId === String(latestPinId)) return;
+      const pinnedMessage = await resolvePinnedMessage(chatId, latestPinId);
+      if (stopController.signal.aborted) return;
+      next = withChatPinnedMessage(prev, pinnedMessage);
+    } else {
+      if (!prev?.pinnedMessage) return;
+      if (!update.messageIds.some(id => String(id) === prev.pinnedMessage!.messageId)) return;
+      const nextPinnedRaw = await userbot.fetchLatestPinnedMessage(chatId);
+      if (stopController.signal.aborted) return;
+      const nextPinned = nextPinnedRaw ? adaptRemotePinnedMessage(chatId, nextPinnedRaw) : undefined;
+      next = withChatPinnedMessage(prev, nextPinned);
+    }
+
+    if (chatProfilesEqual(prev, next)) return;
+    publishChatProfileEvent({
+      chatId,
+      profile: next,
+      origin: 'live',
+      receivedAtMs: update.receivedAtMs,
+      timestampSec: Math.floor(update.receivedAtMs / 1000),
+      utcOffsetMin: update.utcOffsetMin,
+    }, activeHandlers);
+  };
+
   const enqueueChat = (chatId: string, item: InboundItem, activeHandlers: ChatPlatformHandlers): void => {
     if (stopController.signal.aborted) return;
     const commitQueue = getCommitQueue(chatId);
@@ -562,6 +860,18 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       return;
     }
 
+    if (item.kind === 'pinned_update') {
+      void commitQueue.add(async () => {
+        await commitPinnedUpdate(item.update, activeHandlers);
+      }).catch(error => {
+        if (!stopController.signal.aborted)
+          log.withError(error).withFields({ chatId }).error('Inbound pinned update failed');
+      });
+      return;
+    }
+
+    // Start enrichment immediately in the bounded parallel pool while preserving
+    // strict per-chat commit order via `commitQueue`.
     const preparedPromise = prepareLimit(async () => {
       try {
         return await prepareMessageOrEdit(item);
@@ -575,7 +885,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     void commitQueue.add(async () => {
       const prepared = await preparedPromise;
       if (!prepared || stopController.signal.aborted) return;
-      commitPrepared(prepared, activeHandlers);
+      await commitPrepared(prepared, activeHandlers);
     }).catch(error => {
       if (!stopController.signal.aborted)
         log.withError(error).withFields({ chatId }).error('Inbound processing failed with non-retriable error');
@@ -587,6 +897,68 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
   const downloadWebPagePhoto = async (chatId: string, messageId: string): Promise<Buffer | undefined> =>
     await userbot.downloadWebPagePhoto(chatId, parseTelegramMessageId(messageId));
+
+  const downloadUserAvatar = async (userId: string, photoId: string): Promise<Buffer | undefined> =>
+    await userbot.downloadUserProfilePhoto(userId, { photoId });
+
+  const downloadChatAvatar = async (chatId: string, photoId: string): Promise<Buffer | undefined> =>
+    await userbot.downloadChatProfilePhoto(chatId, { photoId });
+
+  const syncChatProfiles = async (
+    observedAtMs: number,
+    activeHandlers: ChatPlatformHandlers,
+  ): Promise<void> => {
+    const utcOffsetMin = -new Date(observedAtMs).getTimezoneOffset();
+    await Promise.all([...deps.configuredChatIds].map(async chatId => {
+      const persisted = deps.store.loadLatestChatProfile(chatId);
+      chatProfileCache.seedIfAbsent(chatId, persisted);
+
+      let remote: TelegramChatProfile | null;
+      try {
+        remote = await userbot.fetchChatProfile(chatId);
+      } catch (error) {
+        if (!stopController.signal.aborted)
+          log.withError(error).withFields({ chatId }).warn('Failed to sync chat profile on startup');
+        return;
+      }
+      if (!remote || stopController.signal.aborted) return;
+
+      let avatarPhotoId: string | undefined;
+      if (remote.avatarPhotoId) {
+        const ready = await enrichChatAvatar(chatId, remote.avatarPhotoId);
+        if (stopController.signal.aborted) return;
+        avatarPhotoId = ready ? remote.avatarPhotoId : persisted?.avatarPhotoId;
+      }
+
+      let pinnedMessage: ChatPinnedMessage | undefined;
+      if (remote.pinnedMessage) {
+        pinnedMessage = adaptRemotePinnedMessage(chatId, remote.pinnedMessage);
+      } else if (remote.pinnedMessageId != null) {
+        pinnedMessage = deps.store.loadPinnedMessage(chatId, String(remote.pinnedMessageId))
+          ?? { messageId: String(remote.pinnedMessageId), plainText: '' };
+      }
+
+      const nextProfile: ChatProfile = {
+        ...(remote.title ? { title: remote.title } : {}),
+        ...(avatarPhotoId ? { avatarPhotoId } : {}),
+        ...(pinnedMessage ? { pinnedMessage } : {}),
+      };
+
+      if (chatProfilesEqual(persisted, nextProfile) || (persisted === undefined && isChatProfileEmpty(nextProfile))) {
+        chatProfileCache.set(chatId, nextProfile);
+        return;
+      }
+
+      publishChatProfileEvent({
+        chatId,
+        profile: nextProfile,
+        origin: 'sync',
+        receivedAtMs: observedAtMs,
+        timestampSec: Math.floor(observedAtMs / 1000),
+        utcOffsetMin,
+      }, activeHandlers);
+    }));
+  };
 
   const dispatchOrHold = (item: InboundItem, activeHandlers: ChatPlatformHandlers): void => {
     if (heldInbound) heldInbound.push(item);
@@ -731,17 +1103,27 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       if (deps.configuredChatIds.has(event.chatId)) activeHandlers.onTyping(event.chatId);
     });
     userbot.onWebPageUpdate(webPage => handleWebPageUpdate(webPage, activeHandlers));
+    userbot.onParticipantUpdate(memberCache.applyUpdate);
+    userbot.onPinnedUpdate(update => {
+      if (!knownChats.has(update.chatId)) return;
+      dispatchOrHold({
+        kind: 'pinned_update',
+        chatId: update.chatId,
+        update: captureIngressMetadata(update),
+      }, activeHandlers);
+    });
 
-    // Capture reconnect time before userbot.start() so recovered messages always
-    // sort at or before live messages held while getDialogs() warms the cache.
+    // Capture reconnect time before userbot.start() so recovered messages and startup
+    // profile sync always sort at or before live messages held during startup.
     const reconnectedAtMs = Date.now();
     await userbot.start();
-    const recovered = await recoverMissedMessages(reconnectedAtMs);
-    // Start the bot client before enriching recovered messages so bot-backed
-    // lookups (e.g. custom emoji metadata) are ready, and drain recovered
-    // commits before releasing held live updates so ChatSessions never probe
-    // partial/stale pre-recovery tails.
+    await memberCache.warmAll(deps.configuredChatIds);
+    // Start the bot client before syncing/enriching recovered messages so bot-backed
+    // lookups (e.g. custom emoji metadata) are ready, and drain recovered commits
+    // before releasing held live updates so ChatSessions never probe partial/stale tails.
     await bot.start();
+    await syncChatProfiles(reconnectedAtMs, activeHandlers);
+    const recovered = await recoverMissedMessages(reconnectedAtMs);
 
     for (const item of recovered) enqueueChat(item.chatId, item, activeHandlers);
     await Promise.all([...commitQueues.values()].map(queue => queue.onIdle()));
@@ -775,6 +1157,8 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     setTypingPolling,
     downloadMessageMedia,
     downloadWebPagePhoto,
+    downloadUserAvatar,
+    downloadChatAvatar,
     banSpammer: (chatId, messageId) => moderation.banSpammer(chatId, messageId),
   };
 };

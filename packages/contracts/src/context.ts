@@ -1,4 +1,4 @@
-import type { ChatUser, RichTextNode, StoredChatEvent } from './events';
+import type { ChatProfile, ChatUser, RichTextNode, StoredChatEvent } from './events';
 
 export type ContextPiece =
   | { type: 'text'; text: string }
@@ -18,12 +18,29 @@ export interface MessageSnapshot {
 export interface ContextWindowState {
   readonly seenUsers: Map<string, ChatUser>;
   readonly messageSnapshots: Map<string, MessageSnapshot>;
-  chatTitle?: string;
+  readonly passState: Map<string, unknown>;
+  chatProfile?: ChatProfile;
 }
 
-/** Pure per-window extension hook for derived context events. */
+/**
+ * Per-window extension hook for derived context segments.
+ *
+ * Passes must be deterministic over the event stream, per-window `state`, and
+ * immutable lookups so repeated projections keep already-observed prefixes
+ * byte-identical and incremental replays rebuild matching state.
+ */
 export interface ContextPass {
-  beforeEvent: (
+  readonly name: string;
+  onWindowStart?: (
+    state: ContextWindowState,
+    emit: boolean,
+  ) => ContextSegment[];
+  beforeEvent?: (
+    stored: StoredChatEvent,
+    state: ContextWindowState,
+    emit: boolean,
+  ) => ContextSegment[];
+  afterEvent?: (
     stored: StoredChatEvent,
     state: ContextWindowState,
     emit: boolean,

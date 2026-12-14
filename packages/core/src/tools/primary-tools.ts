@@ -42,6 +42,8 @@ export interface PrimaryToolsDependencies {
   downloadMessageMedia: (messageId: string) => Promise<Buffer | undefined>;
   downloadWebPagePhoto: (messageId: string) => Promise<Buffer | undefined>;
   downloadPreviewImage: (imageUrl: string, referer?: string) => Promise<Buffer>;
+  downloadUserAvatar?: (userId: string, photoId: string) => Promise<Buffer | undefined>;
+  downloadChatAvatar?: (photoId: string) => Promise<Buffer | undefined>;
   readOldMessages: (messageIds: string[]) => Promise<string> | string;
   backgroundTask: Pick<BashToolDeps, 'runCommand'> & ManageTaskToolDeps;
   log: Logger;
@@ -68,11 +70,14 @@ export const createPrimaryTools = (deps: PrimaryToolsDependencies): CahciuaTool[
   }, deps.messageExists);
 
   const downloadAttachment = createAttachmentDownloader({
+    chatId: deps.chatId,
     loadMessageAttachments: deps.loadMessageAttachments,
     downloadMessageMedia: deps.downloadMessageMedia,
     loadMessageLinkPreviews: deps.loadMessageLinkPreviews,
     downloadWebPagePhoto: deps.downloadWebPagePhoto,
     downloadPreviewImage: deps.downloadPreviewImage,
+    ...(deps.downloadUserAvatar ? { downloadUserAvatar: deps.downloadUserAvatar } : {}),
+    ...(deps.downloadChatAvatar ? { downloadChatAvatar: deps.downloadChatAvatar } : {}),
   });
 
   const tools: CahciuaTool[] = [

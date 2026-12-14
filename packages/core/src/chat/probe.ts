@@ -24,7 +24,6 @@ export type ProbeOutcome =
 export const runProbe = async (params: {
   chatId: string;
   channelName: string;
-  chatTitle?: string;
   chatConfig: ResolvedChatConfig;
   events: readonly StoredChatEvent[];
   frozenCheckpoints: readonly number[];
@@ -56,7 +55,6 @@ export const runProbe = async (params: {
     currentChannel: params.channelName,
     modelName: params.chatConfig.probe.model.model,
     chatId: params.chatId,
-    chatTitle: params.chatTitle,
     systemFiles: params.chatConfig.systemFiles,
   });
 

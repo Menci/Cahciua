@@ -23,7 +23,7 @@ export const createReadImageTool = (deps: {
   schema: v.object({
     file_id: v.optional(v.pipe(
       v.string(),
-      v.description('The `file-id` from an `<attachment>`, `<image>`, or `<sticker>` element (including link preview images). Typical formats: `number:number` or `number:lp:number`.'),
+      v.description('The `file-id` from an `<attachment>`, `<image>`, or `<sticker>` element (including link preview images and avatars). Typical formats: `number:number`, `number:lp:number`, `user-avatar:uid:photoId`, or `chat-avatar:chatId:photoId`.'),
     )),
     path: v.optional(v.pipe(
       v.string(),

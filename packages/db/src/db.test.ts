@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
 import Database from 'better-sqlite3';
@@ -12,13 +12,21 @@ import {
   loadActiveAgentSession,
   loadAgentSessionEntries,
 } from './agent-sessions';
+import { loadAvatar, persistAvatar } from './avatars';
 import { createDatabase, runMigrations } from './client';
 import { loadLatestCompaction } from './compactions';
-import { loadEvents, loadEventsByMessageIds, loadLatestEventContent, persistEvent } from './events';
+import {
+  loadEvents,
+  loadEventsByMessageIds,
+  loadLatestChatProfile,
+  loadLatestEventContent,
+  persistEvent,
+} from './events';
 import { loadMediaDescription, persistMediaDescription } from './media';
 import { persistMessage } from './messages';
 import { migrateV2ToV3 } from './migrate-v3';
 import { findModerationAuthor, loadModerationMessageIds } from './moderation';
+import { createPlatformStore } from './platform-store';
 import { loadLatestActivatedProbeDecision, loadLatestProcessedEventId, loadProbeCheckpoints, persistProbeLog } from './probe-logs';
 import { messages, users } from './schema';
 import {
@@ -208,6 +216,16 @@ describe('@cahciua/db v3 schema & persistence', () => {
       persistMediaDescription(db, { hash: 'm1', altText: 'initial' });
       persistMediaDescription(db, { hash: 'm1', altText: 'updated', stickerSetName: 'pack' });
       expect(loadMediaDescription(db, 'm1')).toEqual({ hash: 'm1', altText: 'updated', stickerSetName: 'pack' });
+
+      expect(loadAvatar(db, '987654321')).toBeNull();
+      persistAvatar(db, { photoId: '987654321', thumbnailWebp: 'd2VicDE=', width: 640, height: 640 });
+      persistAvatar(db, { photoId: '987654321', thumbnailWebp: 'b3ZlcndyaXRl', width: 320, height: 320 });
+      expect(loadAvatar(db, '987654321')).toEqual({
+        photoId: '987654321',
+        thumbnailWebp: 'd2VicDE=',
+        width: 640,
+        height: 640,
+      });
     } finally {
       db.$client.close();
     }
@@ -468,8 +486,25 @@ describe('@cahciua/db v3 schema & persistence', () => {
         timestampSec: 3,
         utcOffsetMin: 480,
         payload: {
-          type: 'service',
-          action: { action: 'chat_renamed', newTitle: 'Lounge' },
+          type: 'chat_profile',
+          profile: { title: 'Lounge', avatarPhotoId: 'p1' },
+          origin: 'sync',
+        },
+      });
+      chatAEvents.persistEvent({
+        chatId: '-1001',
+        receivedAtMs: 3000,
+        timestampSec: 4,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'chat_profile',
+          actor: { id: 'u1', displayName: 'Alice', isBot: false },
+          profile: {
+            title: 'Dev Lounge',
+            avatarPhotoId: 'p1',
+            pinnedMessage: { messageId: '10', plainText: 'hello edited', timestampSec: 1 },
+          },
+          origin: 'live',
         },
       });
       chatBEvents.persistEvent({
@@ -478,19 +513,27 @@ describe('@cahciua/db v3 schema & persistence', () => {
         timestampSec: 1,
         utcOffsetMin: 480,
         payload: {
-          type: 'service',
-          action: { action: 'chat_renamed', newTitle: 'Other Chat' },
+          type: 'chat_profile',
+          profile: { title: 'Other Chat' },
+          origin: 'sync',
         },
       });
 
       expect(msg1.deduplicatedEcho).toBe(false);
-      expect(chatAEvents.loadEvents()).toHaveLength(3);
-      expect(chatAEvents.loadEvents(1500)).toHaveLength(2);
+      expect(chatAEvents.loadEvents()).toHaveLength(4);
+      expect(chatAEvents.loadEvents(1500)).toHaveLength(3);
       expect(chatAEvents.loadEventsByMessageIds(['10'])).toHaveLength(2);
       expect(chatAEvents.loadMessageSnapshot('10')).toEqual({
         sender: { id: 'u1', displayName: 'Alice', isBot: false },
         content: [{ type: 'text', text: 'hello edited' }],
         plainText: 'hello edited',
+      });
+      const platformStore = createPlatformStore(db);
+      expect(platformStore.loadPinnedMessage('-1001', '10')).toEqual({
+        messageId: '10',
+        sender: { id: 'u1', displayName: 'Alice', isBot: false },
+        plainText: 'hello edited',
+        timestampSec: 1,
       });
       expect(loadLatestEventContent(db, '-1001', '10')).toEqual({
         content: [{ type: 'text', text: 'hello edited' }],
@@ -498,8 +541,37 @@ describe('@cahciua/db v3 schema & persistence', () => {
       });
       expect(chatAEvents.loadMessageAttachments('10')).toEqual([{ type: 'document', fileName: 'doc.pdf' }]);
       expect(chatAEvents.loadMessageAttachments('999')).toBeUndefined();
-      expect(chatAEvents.loadLatestChatTitle()).toBe('Lounge');
-      expect(chatBEvents.loadLatestChatTitle()).toBe('Other Chat');
+      expect(chatAEvents.loadChatProfileBefore(0)).toBeUndefined();
+      expect(chatAEvents.loadChatProfileBefore(2000)).toBeUndefined();
+      expect(chatAEvents.loadChatProfileBefore(2500)).toEqual({ title: 'Lounge', avatarPhotoId: 'p1' });
+      expect(chatAEvents.loadChatProfileBefore(3500)).toEqual({
+        title: 'Dev Lounge',
+        avatarPhotoId: 'p1',
+        pinnedMessage: { messageId: '10', plainText: 'hello edited', timestampSec: 1 },
+      });
+      expect(platformStore.loadLatestChatProfile('-1001')).toEqual({
+        title: 'Dev Lounge',
+        avatarPhotoId: 'p1',
+        pinnedMessage: { messageId: '10', plainText: 'hello edited', timestampSec: 1 },
+      });
+      // Inserting an older receivedAtMs row later (higher id) must not override the chronologically latest profile.
+      chatAEvents.persistEvent({
+        chatId: '-1001',
+        receivedAtMs: 1800,
+        timestampSec: 2,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'chat_profile',
+          profile: { title: 'Backfilled Earlier' },
+          origin: 'sync',
+        },
+      });
+      expect(platformStore.loadLatestChatProfile('-1001')).toEqual({
+        title: 'Dev Lounge',
+        avatarPhotoId: 'p1',
+        pinnedMessage: { messageId: '10', plainText: 'hello edited', timestampSec: 1 },
+      });
+      expect(platformStore.loadLatestChatProfile('-1002')).toEqual({ title: 'Other Chat' });
 
       expect(chatAEvents.messageExists('10')).toBe(false);
       persistMessage(db, { chatId: '-1001', messageId: '10', date: 1, text: 'hello', raw: {} });
@@ -800,6 +872,214 @@ describe('@cahciua/db v3 schema & persistence', () => {
       });
     } finally {
       migrated.$client.close();
+    }
+  });
+
+  it('converts legacy v2 chat_renamed/message_pinned/chat_photo service rows into cumulative chat_profile events in migrateV2ToV3', () => {
+    const dir = makeTempDir();
+    const oldPath = join(dir, 'old-chat-profile.db');
+    const newPath = join(dir, 'new-chat-profile.db');
+
+    const oldDb = new Database(oldPath);
+    oldDb.exec(`
+      CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, type TEXT NOT NULL, received_at INTEGER NOT NULL, timestamp INTEGER NOT NULL, utc_offset_min INTEGER NOT NULL DEFAULT 480, message_id TEXT, sender_id TEXT, text TEXT, message_ids TEXT, sender TEXT, content TEXT, attachments TEXT, reply_to_message_id TEXT, reply_quote_content TEXT, external_reply TEXT, forward_info TEXT, is_self_sent INTEGER, service_action TEXT, runtime_data TEXT);
+    `);
+
+    const alice = { id: 'u1', displayName: 'Alice', username: 'alice', isBot: false };
+    oldDb.prepare(
+      'INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, message_id, sender_id, text, sender) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(1, '-1001', 'message', 1000, 1700000010, 480, '42', 'u1', 'Read the rules', JSON.stringify(alice));
+    oldDb.prepare(
+      'INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, sender_id, sender, service_action) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(2, '-1001', 'service', 2000, 1700000020, 480, 'u1', JSON.stringify(alice), JSON.stringify({ action: 'chat_renamed', newTitle: 'Lounge' }));
+    oldDb.prepare(
+      'INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, sender_id, sender, service_action) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(3, '-1001', 'service', 3000, 1700000030, 480, 'u1', JSON.stringify(alice), JSON.stringify({ action: 'message_pinned', messageId: '42' }));
+    oldDb.prepare(
+      'INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, sender_id, sender, service_action) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(4, '-1001', 'service', 4000, 1700000040, 480, 'u1', JSON.stringify(alice), JSON.stringify({ action: 'chat_photo_changed' }));
+    oldDb.prepare(
+      'INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, sender_id, sender, service_action) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(5, '-1001', 'service', 5000, 1700000050, 480, 'u1', JSON.stringify(alice), JSON.stringify({ action: 'members_joined', members: [alice] }));
+    oldDb.close();
+
+    migrateV2ToV3(oldPath, newPath, logger);
+
+    const migrated = createDatabase(newPath, logger);
+    try {
+      const evs = loadEvents(migrated, '-1001');
+      expect(evs).toHaveLength(5);
+      expect(evs[1]!.event.payload).toEqual({
+        type: 'chat_profile',
+        actor: alice,
+        profile: { title: 'Lounge' },
+        origin: 'live',
+      });
+      expect(evs[2]!.event.payload).toEqual({
+        type: 'chat_profile',
+        actor: alice,
+        profile: {
+          title: 'Lounge',
+          pinnedMessage: {
+            messageId: '42',
+            sender: alice,
+            plainText: 'Read the rules',
+            timestampSec: 1700000010,
+          },
+        },
+        origin: 'live',
+      });
+      expect(evs[3]!.event.payload).toEqual({
+        type: 'chat_profile',
+        actor: alice,
+        profile: {
+          title: 'Lounge',
+          pinnedMessage: {
+            messageId: '42',
+            sender: alice,
+            plainText: 'Read the rules',
+            timestampSec: 1700000010,
+          },
+        },
+        origin: 'live',
+      });
+      expect(evs[4]!.event.payload).toEqual({
+        type: 'service',
+        actor: alice,
+        action: { action: 'members_joined', members: [alice] },
+      });
+    } finally {
+      migrated.$client.close();
+    }
+
+    const corruptOldPath = join(dir, 'corrupt-service.db');
+    const corruptNewPath = join(dir, 'corrupt-service-v3.db');
+    const corruptDb = new Database(corruptOldPath);
+    corruptDb.exec(`
+      CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, type TEXT NOT NULL, received_at INTEGER NOT NULL, timestamp INTEGER NOT NULL, utc_offset_min INTEGER NOT NULL DEFAULT 480, message_id TEXT, sender_id TEXT, text TEXT, message_ids TEXT, sender TEXT, content TEXT, attachments TEXT, reply_to_message_id TEXT, reply_quote_content TEXT, external_reply TEXT, forward_info TEXT, is_self_sent INTEGER, service_action TEXT, runtime_data TEXT);
+    `);
+    corruptDb.prepare(
+      'INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, service_action) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(1, '-1001', 'service', 1000, 1700000010, 480, JSON.stringify({ action: 'bogus_action' }));
+    corruptDb.close();
+    expect(() => migrateV2ToV3(corruptOldPath, corruptNewPath, logger)).toThrow('Unknown legacy service_action "bogus_action"');
+  });
+
+  it('migrates existing v3 service chat_renamed/message_pinned rows to chat_profile in 0001_avatars migration', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'existing-v3.db');
+    const db = createDatabase(dbPath, logger);
+    try {
+      const initSql = readFileSync(resolve(__dirname, '../drizzle/0000_init.sql'), 'utf-8');
+      for (const stmt of initSql.split('--> statement-breakpoint')) {
+        if (stmt.trim()) db.$client.exec(stmt);
+      }
+      db.$client.exec(`
+        CREATE TABLE "__drizzle_migrations" (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at numeric);
+      `);
+      db.$client.prepare('INSERT INTO "__drizzle_migrations" (hash, created_at) VALUES (?, ?)').run(
+        '0000_init',
+        1797156880046,
+      );
+
+      const alice = { id: 'u1', displayName: 'Alice', username: 'alice', isBot: false };
+      const insertEvent = db.$client.prepare(
+        'INSERT INTO events (chat_id, type, received_at, timestamp, utc_offset_min, message_id, sender_id, is_self_sent, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      insertEvent.run(
+        '-1001', 'message', 1000, 1700000010, 480, '42', 'u1', 0,
+        JSON.stringify({ type: 'message', messageId: '42', sender: alice, content: [{ type: 'text', text: 'Rules' }], plainText: 'Rules', attachments: [] }),
+      );
+      // Out-of-order insertion: chat_renamed at received_at=2500 inserted before pin at received_at=2000.
+      insertEvent.run(
+        '-1001', 'service', 2500, 1700000025, 480, null, 'u1', 0,
+        JSON.stringify({ type: 'service', actor: alice, action: { action: 'chat_renamed', newTitle: 'Lounge' } }),
+      );
+      insertEvent.run(
+        '-1001', 'service', 2000, 1700000020, 480, null, null, 0,
+        JSON.stringify({ type: 'service', action: { action: 'message_pinned', messageId: '42' } }),
+      );
+      // Post-pin edit of message 42 must NOT retroactively alter earlier pin snapshots.
+      insertEvent.run(
+        '-1001', 'edit', 3000, 1700000030, 480, '42', 'u1', 0,
+        JSON.stringify({ type: 'edit', messageId: '42', sender: alice, content: [{ type: 'text', text: 'Rules v2' }], plainText: 'Rules v2', attachments: [] }),
+      );
+      // Edit-only pinned message (no original message row) must fall back to edit timestamp.
+      insertEvent.run(
+        '-1001', 'edit', 3500, 1700000035, 480, '99', 'u1', 0,
+        JSON.stringify({ type: 'edit', messageId: '99', sender: alice, content: [{ type: 'text', text: 'Edited only' }], plainText: 'Edited only', attachments: [] }),
+      );
+      insertEvent.run(
+        '-1001', 'service', 3600, 1700000036, 480, null, null, 0,
+        JSON.stringify({ type: 'service', action: { action: 'message_pinned', messageId: '99' } }),
+      );
+      insertEvent.run(
+        '-1001', 'service', 4000, 1700000040, 480, null, 'u1', 0,
+        JSON.stringify({ type: 'service', actor: alice, action: { action: 'members_joined', members: [alice] } }),
+      );
+
+      runMigrations(db, logger);
+
+      const evs = loadEvents(db, '-1001');
+      expect(evs).toHaveLength(7);
+      // received_at=2000 (pin 42) comes before received_at=2500 (rename to Lounge) -> no title yet, original 'Rules' text.
+      expect(evs[1]!.event.payload).toEqual({
+        type: 'chat_profile',
+        profile: {
+          pinnedMessage: {
+            messageId: '42',
+            sender: alice,
+            plainText: 'Rules',
+            timestampSec: 1700000010,
+          },
+        },
+        origin: 'live',
+      });
+      // received_at=2500 (rename to Lounge) carries forward pin 42 snapshotted at pin time (ignoring t=3000 edit).
+      expect(evs[2]!.event.payload).toEqual({
+        type: 'chat_profile',
+        actor: alice,
+        profile: {
+          title: 'Lounge',
+          pinnedMessage: {
+            messageId: '42',
+            sender: alice,
+            plainText: 'Rules',
+            timestampSec: 1700000010,
+          },
+        },
+        origin: 'live',
+      });
+      // received_at=3600 (pin 99, edit-only) falls back to edit timestampSec.
+      expect(evs[5]!.event.payload).toEqual({
+        type: 'chat_profile',
+        profile: {
+          title: 'Lounge',
+          pinnedMessage: {
+            messageId: '99',
+            sender: alice,
+            plainText: 'Edited only',
+            timestampSec: 1700000035,
+          },
+        },
+        origin: 'live',
+      });
+      expect(evs[6]!.event.payload).toEqual({
+        type: 'service',
+        actor: alice,
+        action: { action: 'members_joined', members: [alice] },
+      });
+      expect(loadLatestChatProfile(db, '-1001')).toEqual({
+        title: 'Lounge',
+        pinnedMessage: {
+          messageId: '99',
+          sender: alice,
+          plainText: 'Edited only',
+          timestampSec: 1700000035,
+        },
+      });
+    } finally {
+      db.$client.close();
     }
   });
 });

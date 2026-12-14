@@ -2,7 +2,14 @@ import type { PlatformStore } from '@cahciua/contracts';
 
 import { inTransaction } from './client';
 import type { DB } from './client';
-import { loadKnownChatIds, loadLatestEventContent, loadMessageLinkPreviews, persistEvent } from './events';
+import {
+  loadKnownChatIds,
+  loadLatestChatProfile,
+  loadLatestEventContent,
+  loadMessageLinkPreviews,
+  loadPinnedMessage,
+  persistEvent,
+} from './events';
 import {
   loadArchivedTopMessageId,
   messageExists,
@@ -23,6 +30,8 @@ export const createPlatformStore = (db: DB): PlatformStore => ({
   loadArchivedTopMessageId: chatId => loadArchivedTopMessageId(db, chatId),
   loadLatestEventContent: (chatId, messageId) => loadLatestEventContent(db, chatId, messageId),
   loadMessageLinkPreviews: (chatId, messageId) => loadMessageLinkPreviews(db, chatId, messageId),
+  loadLatestChatProfile: chatId => loadLatestChatProfile(db, chatId),
+  loadPinnedMessage: (chatId, messageId) => loadPinnedMessage(db, chatId, messageId),
   findModerationAuthor: (chatId, messageId) => findModerationAuthor(db, chatId, messageId),
   loadModerationMessageIds: (chatId, userId) => loadModerationMessageIds(db, chatId, userId),
 });

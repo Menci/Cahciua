@@ -1,8 +1,13 @@
+export type ChatUserRole = 'creator' | 'admin';
+
 export interface ChatUser {
   id: string;
   displayName: string;
   username?: string;
   isBot: boolean;
+  rank?: string;
+  role?: ChatUserRole;
+  avatarPhotoId?: string;
 }
 
 export type ChatAttachmentType =
@@ -52,11 +57,27 @@ export interface ChatExternalReply {
 
 export type ChatServiceAction =
   | { action: 'members_joined'; members: ChatUser[] }
-  | { action: 'member_left'; member: ChatUser }
-  | { action: 'chat_renamed'; newTitle: string }
-  | { action: 'chat_photo_changed' }
-  | { action: 'chat_photo_deleted' }
-  | { action: 'message_pinned'; messageId: string };
+  | { action: 'member_left'; member: ChatUser };
+
+export interface ChatPinnedMessage {
+  messageId: string;
+  sender?: ChatUser;
+  plainText: string;
+  timestampSec?: number;
+}
+
+export interface ChatProfile {
+  title?: string;
+  avatarPhotoId?: string;
+  pinnedMessage?: ChatPinnedMessage;
+}
+
+export interface ChatProfilePayload {
+  type: 'chat_profile';
+  profile: ChatProfile;
+  actor?: ChatUser;
+  origin: 'live' | 'sync';
+}
 
 export interface ChatLinkPreviewImage {
   width?: number;
@@ -143,6 +164,7 @@ export type ChatEventPayload =
   | ChatMessageEnrichPayload
   | ChatDeletePayload
   | ChatServicePayload
+  | ChatProfilePayload
   | TaskCompletedPayload
   | ToolCallPayload;
 
@@ -163,6 +185,20 @@ export interface StoredChatEvent {
   id: number;
   event: ChatEvent;
 }
+
+export const chatPinnedMessagesEqual = (
+  a: ChatPinnedMessage | undefined,
+  b: ChatPinnedMessage | undefined,
+): boolean => {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.messageId === b.messageId
+    && a.plainText === b.plainText
+    && a.timestampSec === b.timestampSec
+    && a.sender?.id === b.sender?.id
+    && a.sender?.displayName === b.sender?.displayName
+    && a.sender?.username === b.sender?.username;
+};
 
 export const normalizeUrlKey = (rawUrl: string): string => {
   try {

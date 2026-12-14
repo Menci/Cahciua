@@ -1,12 +1,23 @@
 import { mergeLinkPreviews } from '@cahciua/contracts';
 import type { ChatEvent, ChatLinkPreview, InboundEnrichmentPipeline, PlatformStore } from '@cahciua/contracts';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
+import bigInt from 'big-integer';
+import { Api } from 'teleproto';
+import { ChannelPrivateError } from 'teleproto/errors';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BotAttachment, BotClient, MediaSendOptions, SentMessage } from './bot';
 import { createTelegramGateway } from './gateway';
 import type { MessageEntity, TelegramMessage, TelegramMessageEdit, TelegramWebPage } from './message';
-import type { UserbotClient } from './userbot';
+import type {
+  ChannelAdminEntry,
+  DownloadChatProfilePhotoOptions,
+  DownloadUserProfilePhotoOptions,
+  ParticipantUpdateEvent,
+  PinnedUpdateEvent,
+  TelegramChatProfile,
+  UserbotClient,
+} from './userbot';
 
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('telegram-gateway-test');
@@ -94,6 +105,25 @@ const createMemoryPlatformStore = (): {
       }
       return previews;
     },
+    loadLatestChatProfile: chatId => {
+      const latest = events.findLast(row =>
+        row.event.chatId === chatId && row.event.payload.type === 'chat_profile');
+      return latest?.event.payload.type === 'chat_profile' ? latest.event.payload.profile : undefined;
+    },
+    loadPinnedMessage: (chatId, messageId) => {
+      const latest = events.findLast(row =>
+        row.event.chatId === chatId
+        && (row.event.payload.type === 'message' || row.event.payload.type === 'edit')
+        && row.event.payload.messageId === messageId);
+      if (!latest || (latest.event.payload.type !== 'message' && latest.event.payload.type !== 'edit'))
+        return undefined;
+      return {
+        messageId,
+        ...(latest.event.payload.sender ? { sender: latest.event.payload.sender } : {}),
+        plainText: latest.event.payload.plainText,
+        timestampSec: latest.event.timestampSec,
+      };
+    },
     findModerationAuthor: () => undefined,
     loadModerationMessageIds: () => [],
   };
@@ -104,6 +134,13 @@ const createMemoryPlatformStore = (): {
 const createFakeClients = (opts: {
   dialogTopIds?: Map<string, number>;
   fetchedByRange?: Map<string, TelegramMessage[]>;
+  latestPinnedByChat?: Map<string, TelegramMessage | undefined>;
+  chatProfiles?: Map<string, TelegramChatProfile | null>;
+  fetchChatProfile?: (chatId: string) => Promise<TelegramChatProfile | null>;
+  fetchMessage?: (chatId: string, messageId: number) => Promise<TelegramMessage | undefined>;
+  channelAdmins?: Map<string, ChannelAdminEntry[] | null>;
+  downloadUserProfilePhoto?: (userId: string, options: DownloadUserProfilePhotoOptions) => Promise<Buffer | undefined>;
+  downloadChatProfilePhoto?: (chatId: string, options: DownloadChatProfilePhotoOptions) => Promise<Buffer | undefined>;
   onSend?: (chatId: string, text: string) => SentMessage;
   onSendAttachment?: (chatId: string, attachment: BotAttachment, options?: MediaSendOptions) => SentMessage;
   userbotRaw?: Record<string, unknown>;
@@ -112,6 +149,8 @@ const createFakeClients = (opts: {
   let onUserbotMessage: ((m: TelegramMessage) => void) | undefined;
   let onUserbotEdit: ((e: TelegramMessageEdit) => void) | undefined;
   let onUserbotWebPage: ((w: TelegramWebPage) => void) | undefined;
+  let onUserbotParticipant: ((u: ParticipantUpdateEvent) => void) | undefined;
+  let onUserbotPinned: ((u: PinnedUpdateEvent) => void) | undefined;
   let fetchGate: { promise: Promise<void>; release: () => void } | undefined;
 
   const bot = {
@@ -137,13 +176,21 @@ const createFakeClients = (opts: {
     onMessageDelete: () => {},
     onTyping: () => {},
     onWebPageUpdate: (fn: (w: TelegramWebPage) => void) => { onUserbotWebPage = fn; },
+    onParticipantUpdate: (fn: (u: ParticipantUpdateEvent) => void) => { onUserbotParticipant = fn; },
+    onPinnedUpdate: (fn: (u: PinnedUpdateEvent) => void) => { onUserbotPinned = fn; },
     dialogTopMessageIds: () => opts.dialogTopIds ?? new Map(),
+    fetchChannelAdmins: async (chatId: string) => opts.channelAdmins?.get(chatId) ?? null,
+    fetchChatProfile: opts.fetchChatProfile ?? (async (chatId: string) => opts.chatProfiles?.get(chatId) ?? null),
+    fetchMessage: opts.fetchMessage ?? (async () => undefined),
+    fetchLatestPinnedMessage: async (chatId: string) => opts.latestPinnedByChat?.get(chatId),
     fetchMessageRange: async (chatId: string, afterId: number, throughId: number) => {
       if (fetchGate) await fetchGate.promise;
       return opts.fetchedByRange?.get(`${chatId}:${afterId}:${throughId}`) ?? [];
     },
     downloadMessageMedia: async () => undefined,
     downloadWebPagePhoto: async () => undefined,
+    downloadUserProfilePhoto: opts.downloadUserProfilePhoto ?? (async () => undefined),
+    downloadChatProfilePhoto: opts.downloadChatProfilePhoto ?? (async () => undefined),
     openChat: async () => {},
     raw: () => ((opts.userbotRaw ?? {}) as never),
   } as unknown as UserbotClient;
@@ -153,6 +200,8 @@ const createFakeClients = (opts: {
     emitLiveMessage: (m: TelegramMessage) => onUserbotMessage?.(m),
     emitLiveEdit: (e: TelegramMessageEdit) => onUserbotEdit?.(e),
     emitWebPageUpdate: (w: TelegramWebPage) => onUserbotWebPage?.(w),
+    emitParticipantUpdate: (u: ParticipantUpdateEvent) => onUserbotParticipant?.(u),
+    emitPinnedUpdate: (u: PinnedUpdateEvent) => onUserbotPinned?.(u),
     holdFetch: () => {
       let release!: () => void;
       const promise = new Promise<void>(resolve => { release = resolve; });
@@ -290,6 +339,7 @@ describe('createTelegramGateway', () => {
         }
       },
       enrichBestEffort: async () => {},
+      enrichAvatar: async () => true,
       enrichLateWebPage: async () => null,
     };
 
@@ -341,6 +391,7 @@ describe('createTelegramGateway', () => {
         throw new Error('persistent outage');
       },
       enrichBestEffort: async () => {},
+      enrichAvatar: async () => true,
       enrichLateWebPage: async () => null,
     };
 
@@ -457,6 +508,7 @@ describe('createTelegramGateway', () => {
           target.attachmentEnrichments = [{ thumbnailWebp: 'thumb-b64', animationHash: 'anim-hash' }];
       },
       enrichBestEffort: async () => {},
+      enrichAvatar: async () => true,
       enrichLateWebPage: async ({ page }) => ({
         url: page.url,
         ...(page.siteName ? { siteName: page.siteName } : {}),
@@ -551,6 +603,7 @@ describe('createTelegramGateway', () => {
           await target.nativeWebPage.waitForUpdate(new AbortController().signal);
         }
       },
+      enrichAvatar: async () => true,
       enrichLateWebPage: async ({ signal }) => {
         lateStarted();
         await new Promise<void>(resolve => {
@@ -707,6 +760,7 @@ describe('createTelegramGateway', () => {
           });
         },
         enrichBestEffort: async () => {},
+        enrichAvatar: async () => true,
         enrichLateWebPage: async () => null,
       },
       readFile,
@@ -728,5 +782,567 @@ describe('createTelegramGateway', () => {
     expect(delivered).toHaveLength(0);
     expect(spyLogger.error).not.toHaveBeenCalled();
     expect(spyLogger.warn).not.toHaveBeenCalled();
+  });
+
+  it('merges warmed admin roles and incremental participant updates into message senders, omits avatarPhotoId when best-effort avatar stage marks unavailable, and forwards downloadUserAvatar', async () => {
+    const chatId = '-1008';
+    const mem = createMemoryPlatformStore();
+    const avatarDownloads: Array<{ userId: string; photoId?: string }> = [];
+    const fake = createFakeClients({
+      channelAdmins: new Map([[chatId, [{ userId: 'u1', role: 'creator', rank: '群主' }]]]),
+      downloadUserProfilePhoto: async (userId, options) => {
+        avatarDownloads.push({ userId, photoId: options.photoId });
+        return Buffer.from('full-res-avatar');
+      },
+    });
+
+    let failAvatar = false;
+    const enricher: InboundEnrichmentPipeline = {
+      enrichRequired: async () => {},
+      enrichBestEffort: async target => {
+        if (target.avatar) {
+          target.avatarReady = !failAvatar;
+        }
+      },
+      enrichAvatar: async () => !failAvatar,
+      enrichLateWebPage: async () => null,
+    };
+
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      enricher,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+
+    const delivered: ChatEvent[] = [];
+    await gateway.start({
+      onEvent: (_id, _eid, event) => delivered.push(event),
+      onTyping: () => {},
+    });
+
+    fake.emitParticipantUpdate({
+      kind: 'participant',
+      chatId,
+      userId: 'u2',
+      role: 'admin',
+      rank: '风纪委员',
+      removed: false,
+    });
+
+    fake.emitLiveMessage({
+      ...msg(chatId, 1, 'hello', 'u1'),
+      sender: { id: 'u1', firstName: 'Alice', isBot: false, avatarPhotoId: 'p1' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered[0]?.payload).toMatchObject({
+      type: 'message',
+      sender: { id: 'u1', displayName: 'Alice', role: 'creator', rank: '群主', avatarPhotoId: 'p1' },
+    });
+
+    failAvatar = true;
+    fake.emitLiveMessage({
+      ...msg(chatId, 2, 'hi', 'u2'),
+      sender: { id: 'u2', firstName: 'Bob', isBot: false, avatarPhotoId: 'p2' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered[1]?.payload).toMatchObject({
+      type: 'message',
+      sender: { id: 'u2', displayName: 'Bob', role: 'admin', rank: '风纪委员' },
+    });
+    expect(delivered[1]?.payload.type === 'message' ? delivered[1].payload.sender?.avatarPhotoId : 'bad').toBeUndefined();
+
+    const avatarBuf = await gateway.downloadUserAvatar?.('u1', 'p1');
+    expect(avatarBuf).toEqual(Buffer.from('full-res-avatar'));
+    expect(avatarDownloads).toEqual([{ userId: 'u1', photoId: 'p1' }]);
+
+    fake.emitLiveMessage({
+      ...msg(chatId, 3, 'retry later', 'u1'),
+      sender: { id: 'u1', firstName: 'Alice', isBot: false, avatarPhotoId: 'p-new-flaky' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered[2]?.payload).toMatchObject({
+      type: 'message',
+      sender: { id: 'u1', avatarPhotoId: 'p1' },
+    });
+
+    await gateway.stop();
+  });
+
+  it('syncs chat profile on startup only when missing or drifted, preserves prior avatar on enrichment failure, and handles live title/photo/pin/unpin updates with deduplication', async () => {
+    const chatId = '-1009';
+    const mem = createMemoryPlatformStore();
+    const chatAvatarDownloads: Array<{ chatId: string; photoId: string }> = [];
+    const latestPinnedByChat = new Map<string, TelegramMessage | undefined>();
+
+    const fake = createFakeClients({
+      chatProfiles: new Map([
+        [chatId, {
+          title: 'Initial Lounge',
+          avatarPhotoId: 'cp1',
+          pinnedMessageId: 50,
+          pinnedMessage: msg(chatId, 50, 'Pre-join rules', 'u1'),
+        }],
+      ]),
+      latestPinnedByChat,
+      downloadChatProfilePhoto: async (targetChat, options) => {
+        chatAvatarDownloads.push({ chatId: targetChat, photoId: options.photoId });
+        return Buffer.from('chat-avatar-bytes');
+      },
+    });
+
+    let failAvatar = false;
+    const enrichBestEffort = vi.fn<InboundEnrichmentPipeline['enrichBestEffort']>(async () => {});
+    const enrichAvatar = vi.fn<InboundEnrichmentPipeline['enrichAvatar']>(async () => !failAvatar);
+    const enricher: InboundEnrichmentPipeline = {
+      enrichRequired: async () => {},
+      enrichBestEffort,
+      enrichAvatar,
+      enrichLateWebPage: async () => null,
+    };
+
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      enricher,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+
+    const delivered: ChatEvent[] = [];
+    await gateway.start({
+      onEvent: (_id, _eid, event) => delivered.push(event),
+      onTyping: () => {},
+    });
+
+    expect(delivered).toHaveLength(1);
+    expect(enrichAvatar).toHaveBeenCalledTimes(1);
+    expect(enrichBestEffort).not.toHaveBeenCalled();
+    expect(delivered[0]!.payload).toEqual({
+      type: 'chat_profile',
+      origin: 'sync',
+      profile: {
+        title: 'Initial Lounge',
+        avatarPhotoId: 'cp1',
+        pinnedMessage: {
+          messageId: '50',
+          sender: { id: 'u1', displayName: 'Alice', isBot: false },
+          plainText: 'Pre-join rules',
+          timestampSec: 1_700_000_050,
+        },
+      },
+    });
+
+    fake.emitLiveMessage({
+      source: 'userbot',
+      chatId,
+      messageId: 60,
+      sender: { id: 'u1', firstName: 'Alice', isBot: false },
+      date: 1_700_000_060,
+      text: '',
+      newChatTitle: 'Dev Lounge',
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered).toHaveLength(2);
+    expect(delivered[1]!.payload).toMatchObject({
+      type: 'chat_profile',
+      origin: 'live',
+      actor: { id: 'u1', displayName: 'Alice' },
+      profile: { title: 'Dev Lounge', avatarPhotoId: 'cp1' },
+    });
+
+    failAvatar = true;
+    fake.emitLiveMessage({
+      source: 'userbot',
+      chatId,
+      messageId: 61,
+      sender: { id: 'u1', firstName: 'Alice', isBot: false },
+      date: 1_700_000_061,
+      text: '',
+      newChatPhoto: true,
+      newChatPhotoId: 'cp-flaky',
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered).toHaveLength(2);
+
+    failAvatar = false;
+    fake.emitLiveMessage({
+      source: 'userbot',
+      chatId,
+      messageId: 62,
+      sender: { id: 'u1', firstName: 'Alice', isBot: false },
+      date: 1_700_000_062,
+      text: '',
+      newChatPhoto: true,
+      newChatPhotoId: 'cp2',
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered).toHaveLength(3);
+    expect(delivered[2]!.payload).toMatchObject({
+      type: 'chat_profile',
+      origin: 'live',
+      profile: { title: 'Dev Lounge', avatarPhotoId: 'cp2' },
+    });
+
+    fake.emitLiveMessage({
+      source: 'userbot',
+      chatId,
+      messageId: 63,
+      sender: { id: 'u1', firstName: 'Alice', isBot: false },
+      date: 1_700_000_063,
+      text: '',
+      deleteChatPhoto: true,
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered).toHaveLength(4);
+    expect(delivered[3]!.payload.type === 'chat_profile' ? delivered[3]!.payload.profile.avatarPhotoId : 'bad').toBeUndefined();
+
+    fake.emitLiveMessage(msg(chatId, 64, 'New announcement', 'u2'));
+    // Telegram emits both MessageActionPinMessage and UpdatePinnedChannelMessages for a single pin.
+    fake.emitLiveMessage({
+      source: 'userbot',
+      chatId,
+      messageId: 65,
+      sender: { id: 'u1', firstName: 'Alice', isBot: false },
+      date: 1_700_000_065,
+      text: '',
+      pinnedMessage: { messageId: 64 },
+    });
+    fake.emitPinnedUpdate({ chatId, pinned: true, messageIds: [64] });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(delivered).toHaveLength(6);
+    expect(delivered[5]!.payload).toEqual({
+      type: 'chat_profile',
+      origin: 'live',
+      actor: { id: 'u1', displayName: 'Alice', isBot: false },
+      profile: {
+        title: 'Dev Lounge',
+        pinnedMessage: {
+          messageId: '64',
+          sender: { id: 'u2', displayName: 'Alice', isBot: false },
+          plainText: 'New announcement',
+          timestampSec: 1_700_000_064,
+        },
+      },
+    });
+
+    fake.emitPinnedUpdate({ chatId, pinned: false, messageIds: [50] });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered).toHaveLength(6);
+
+    latestPinnedByChat.set(chatId, msg(chatId, 50, 'Pre-join rules', 'u1'));
+    fake.emitPinnedUpdate({ chatId, pinned: false, messageIds: [64] });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered).toHaveLength(7);
+    expect(delivered[6]!.payload).toMatchObject({
+      type: 'chat_profile',
+      origin: 'live',
+      profile: {
+        title: 'Dev Lounge',
+        pinnedMessage: { messageId: '50', plainText: 'Pre-join rules' },
+      },
+    });
+
+    latestPinnedByChat.set(chatId, undefined);
+    fake.emitPinnedUpdate({ chatId, pinned: false, messageIds: [50] });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered).toHaveLength(8);
+    expect(delivered[7]!.payload).toEqual({
+      type: 'chat_profile',
+      origin: 'live',
+      profile: { title: 'Dev Lounge' },
+    });
+
+    const chatBuf = await gateway.downloadChatAvatar?.(chatId, 'cp2');
+    expect(chatBuf).toEqual(Buffer.from('chat-avatar-bytes'));
+    expect(chatAvatarDownloads).toEqual([{ chatId, photoId: 'cp2' }]);
+
+    await gateway.stop();
+
+    const fakeRestart = createFakeClients({
+      chatProfiles: new Map([[chatId, { title: 'Dev Lounge' }]]),
+    });
+    const restarted = createTelegramGateway({
+      clients: fakeRestart.clients,
+      store: mem.store,
+      enricher,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+    const deliveredAfterRestart: ChatEvent[] = [];
+    await restarted.start({
+      onEvent: (_id, _eid, event) => deliveredAfterRestart.push(event),
+      onTyping: () => {},
+    });
+    expect(deliveredAfterRestart).toHaveLength(0);
+    await restarted.stop();
+  });
+
+  it('scopes lastReadyUserAvatar per chat and updates it strictly in commit order for configured chats only', async () => {
+    const chatA = '-1010';
+    const chatB = '-1011';
+    const unconfiguredChat = '-1012';
+    const mem = createMemoryPlatformStore();
+    const fake = createFakeClients({});
+
+    let releaseFirstInChatB!: () => void;
+    const firstInChatBGate = new Promise<void>(resolve => { releaseFirstInChatB = resolve; });
+
+    const enricher: InboundEnrichmentPipeline = {
+      enrichRequired: async () => {},
+      enrichBestEffort: async target => {
+        if (!target.avatar) return;
+        if (target.chatId === chatA) {
+          target.avatarReady = true;
+          return;
+        }
+        if (target.chatId === chatB && target.messageId === '1') {
+          target.avatarReady = false;
+          return;
+        }
+        if (target.chatId === chatB && target.messageId === '2') {
+          await firstInChatBGate;
+          target.avatarReady = true;
+          return;
+        }
+        if (target.chatId === chatB && target.messageId === '3') {
+          target.avatarReady = false;
+        }
+      },
+      enrichAvatar: async () => true,
+      enrichLateWebPage: async () => null,
+    };
+
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      enricher,
+      readFile,
+      configuredChatIds: new Set([chatA, chatB]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+
+    const delivered: ChatEvent[] = [];
+    await gateway.start({
+      onEvent: (_id, _eid, event) => delivered.push(event),
+      onTyping: () => {},
+    });
+
+    // User u1 succeeds with p1 in chatA (e.g. without imageToText) and also sends in unconfiguredChat.
+    fake.emitLiveMessage({
+      ...msg(chatA, 1, 'hello from A', 'u1'),
+      sender: { id: 'u1', firstName: 'Alice', isBot: false, avatarPhotoId: 'p1' },
+    });
+    fake.emitLiveMessage({
+      ...msg(unconfiguredChat, 1, 'hello from unconfigured', 'u1'),
+      sender: { id: 'u1', firstName: 'Alice', isBot: false },
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    // In chatB, u1's avatar p1 fails enrichment -> must NOT inherit chatA's p1.
+    fake.emitLiveMessage({
+      ...msg(chatB, 1, 'first in B', 'u1'),
+      sender: { id: 'u1', firstName: 'Alice', isBot: false, avatarPhotoId: 'p1' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    // Concurrent prepare in chatB: msg 3 (p2, fails immediately) finishes prepare BEFORE msg 2 (p1, succeeds later).
+    // Strict commit ordering must record p1 on msg 2 commit and preserve p1 on msg 3 commit.
+    fake.emitLiveMessage({
+      ...msg(chatB, 2, 'second in B', 'u1'),
+      sender: { id: 'u1', firstName: 'Alice', isBot: false, avatarPhotoId: 'p1' },
+    });
+    fake.emitLiveMessage({
+      ...msg(chatB, 3, 'third in B', 'u1'),
+      sender: { id: 'u1', firstName: 'Alice', isBot: false, avatarPhotoId: 'p2' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    releaseFirstInChatB();
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    const byKey = new Map(
+      delivered
+        .filter((e): e is ChatEvent<Extract<ChatEvent['payload'], { type: 'message' }>> => e.payload.type === 'message')
+        .map(e => [`${e.chatId}:${e.payload.messageId}`, e.payload.sender?.avatarPhotoId]),
+    );
+    expect(byKey.get(`${chatA}:1`)).toBe('p1');
+    expect(byKey.get(`${chatB}:1`)).toBeUndefined();
+    expect(byKey.get(`${chatB}:2`)).toBe('p1');
+    expect(byKey.get(`${chatB}:3`)).toBe('p1');
+
+    await gateway.stop();
+  });
+
+  it('syncChatProfiles catches only fetchChatProfile RPC errors, propagates store/handler errors, and commits before caching', async () => {
+    const chatRpcErr = '-1020';
+    const chatOk = '-1021';
+    const mem = createMemoryPlatformStore();
+    const fakeRpcFail = createFakeClients({
+      fetchChatProfile: async chatId => {
+        if (chatId === chatRpcErr) throw new Error('NETWORK_TIMEOUT');
+        return { title: 'Healthy Chat' };
+      },
+    });
+
+    const gwRpc = createTelegramGateway({
+      clients: fakeRpcFail.clients,
+      store: mem.store,
+      readFile,
+      configuredChatIds: new Set([chatRpcErr, chatOk]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+    const delivered: ChatEvent[] = [];
+    await gwRpc.start({
+      onEvent: (_id, _eid, event) => delivered.push(event),
+      onTyping: () => {},
+    });
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.chatId).toBe(chatOk);
+    await gwRpc.stop();
+
+    // Local SQLite / persistEvent error must propagate AND must not poison chatProfileCache.
+    const chatDbErr = '-1022';
+    const memDbErr = createMemoryPlatformStore();
+    let failPersist = true;
+    let remoteProfile: TelegramChatProfile | null = { title: 'Remote Title' };
+    const wrappedStore: PlatformStore = {
+      ...memDbErr.store,
+      persistEvent: event => {
+        if (failPersist && event.payload.type === 'chat_profile')
+          throw new Error('SQLITE_FULL');
+        return memDbErr.store.persistEvent(event);
+      },
+    };
+    const fakeDbErr = createFakeClients({
+      fetchChatProfile: async () => remoteProfile,
+    });
+    const gwDbErr = createTelegramGateway({
+      clients: fakeDbErr.clients,
+      store: wrappedStore,
+      readFile,
+      configuredChatIds: new Set([chatDbErr]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+    await expect(gwDbErr.start({ onEvent: () => {}, onTyping: () => {} })).rejects.toThrow('SQLITE_FULL');
+
+    // Verify chatProfileCache on the SAME gateway instance was NOT poisoned before persistEvent threw:
+    // skip startup sync (remoteProfile = null) and emit a live rename to 'Remote Title'; if cache had
+    // been written prior to persistEvent failure, deduplication would falsely drop this live update.
+    failPersist = false;
+    remoteProfile = null;
+    const liveDelivered: ChatEvent[] = [];
+    await gwDbErr.start({
+      onEvent: (_id, _eid, event) => liveDelivered.push(event),
+      onTyping: () => {},
+    });
+    fakeDbErr.emitLiveMessage({
+      source: 'userbot',
+      chatId: chatDbErr,
+      messageId: 1,
+      sender: { id: 'u1', firstName: 'Alice', isBot: false },
+      date: 1_700_000_001,
+      text: '',
+      newChatTitle: 'Remote Title',
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(liveDelivered).toHaveLength(1);
+    expect(liveDelivered[0]!.payload).toMatchObject({
+      type: 'chat_profile',
+      origin: 'live',
+      profile: { title: 'Remote Title' },
+    });
+    await gwDbErr.stop();
+
+    // Downstream onEvent handler errors during startup sync must also propagate (not be swallowed).
+    const chatHandlerErr = '-1023';
+    const fakeHandlerErr = createFakeClients({
+      chatProfiles: new Map([[chatHandlerErr, { title: 'Sync Title' }]]),
+    });
+    const gwHandlerErr = createTelegramGateway({
+      clients: fakeHandlerErr.clients,
+      store: createMemoryPlatformStore().store,
+      readFile,
+      configuredChatIds: new Set([chatHandlerErr]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+    await expect(gwHandlerErr.start({
+      onEvent: () => { throw new Error('SESSION_DISPATCH_BUG'); },
+      onTyping: () => {},
+    })).rejects.toThrow('SESSION_DISPATCH_BUG');
+    await gwHandlerErr.stop();
+  });
+
+  it('propagates transient fetchMessage errors in resolvePinnedMessage without persisting empty snapshots, while falling back on missing or inaccessible messages', async () => {
+    const chatId = '-1030';
+    const mem = createMemoryPlatformStore();
+    let fetchMode: 'transient' | 'missing' | 'inaccessible' = 'transient';
+    const fake = createFakeClients({
+      fetchMessage: async () => {
+        if (fetchMode === 'transient') throw new Error('FLOOD_WAIT_TEMP');
+        if (fetchMode === 'inaccessible') {
+          const req = new Api.channels.GetMessages({
+            channel: new Api.InputChannel({ channelId: bigInt(1030), accessHash: bigInt(0) }),
+            id: [new Api.InputMessageID({ id: 70 })],
+          });
+          throw new ChannelPrivateError({ request: req });
+        }
+        return undefined;
+      },
+    });
+
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+
+    const delivered: ChatEvent[] = [];
+    await gateway.start({
+      onEvent: (_id, _eid, event) => delivered.push(event),
+      onTyping: () => {},
+    });
+
+    // Transient RPC failure must NOT persist an empty pinned snapshot or poison cache.
+    fake.emitPinnedUpdate({ chatId, pinned: true, messageIds: [70] });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered).toHaveLength(0);
+
+    // Missing remote message (undefined) falls back cleanly to empty plainText snapshot.
+    fetchMode = 'missing';
+    fake.emitPinnedUpdate({ chatId, pinned: true, messageIds: [70] });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.payload).toEqual({
+      type: 'chat_profile',
+      origin: 'live',
+      profile: { pinnedMessage: { messageId: '70', plainText: '' } },
+    });
+
+    // Typed inaccessible-chat error also falls back to empty plainText snapshot.
+    fetchMode = 'inaccessible';
+    fake.emitPinnedUpdate({ chatId, pinned: true, messageIds: [71] });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(delivered).toHaveLength(2);
+    expect(delivered[1]!.payload).toEqual({
+      type: 'chat_profile',
+      origin: 'live',
+      profile: { pinnedMessage: { messageId: '71', plainText: '' } },
+    });
+
+    await gateway.stop();
   });
 });

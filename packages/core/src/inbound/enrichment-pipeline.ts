@@ -6,7 +6,7 @@ import type {
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
-import type { LinkPreviewer } from './link-preview';
+import type { LinkPreviewer } from '../link-preview';
 
 export interface RequiredEnrichStage {
   readonly name: string;
@@ -22,6 +22,7 @@ export const createInboundEnrichmentPipeline = (params: {
   requiredStages: readonly RequiredEnrichStage[];
   bestEffortStages: readonly BestEffortEnrichStage[];
   logger: Logger;
+  enrichAvatar: InboundEnrichmentPipeline['enrichAvatar'];
   enrichLateWebPage: InboundEnrichmentPipeline['enrichLateWebPage'];
 }): InboundEnrichmentPipeline => {
   const log = params.logger.withContext('inbound-enrich');
@@ -47,6 +48,7 @@ export const createInboundEnrichmentPipeline = (params: {
         }
       }));
     },
+    enrichAvatar: params.enrichAvatar,
     enrichLateWebPage: params.enrichLateWebPage,
   };
 };

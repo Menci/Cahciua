@@ -10,26 +10,31 @@ import {
   renderDeleteDeltaXml,
   renderEditDeltaSegment,
   renderMessageSegment,
-  renderNameChangeXml,
   renderServiceXml,
   renderTaskCompletedXml,
   renderToolCallXml,
   segmentsToXml,
 } from './format';
 import type { ContextBuildParams, EditDeltaRenderInput, MessageRenderInput } from './format';
+import { createChatProfilePass } from './passes/chat-profile';
+import { createUserProfilePass } from './passes/user-profile';
 
 export interface ContextBuildOptions {
   /**
    * Ascending event-ID checkpoints already observed by the model.
-   * Same-bucket `edit`, `delete`, and `message_enrich` events fold, coalesce,
-   * or supersede earlier entries in place (`message_enrich` without stamping
-   * `edited`); across buckets, `edit`/`delete` append `<message-edited>` /
-   * `<message-deleted>` deltas and `message_enrich` is ignored so prior
-   * prefixes stay byte-immutable for KV prompt caching. Defaults to `[]` (fold
-   * everything).
+   * Within the same checkpoint bucket, `edit`, `delete`, and `message_enrich`
+   * fold in place (`message_enrich` without stamping `edited`) and consecutive
+   * same-origin `chat_profile` events fold into their final snapshot; across
+   * buckets, `edit`/`delete` append `<message-edited>` / `<message-deleted>`
+   * deltas, `chat_profile` updates emit separately, and `message_enrich` is
+   * ignored so prior prefixes stay byte-immutable for KV prompt caching.
+   * Defaults to `[]`.
    */
   frozenCheckpoints?: readonly number[];
-  /** Only emit segments for events strictly after this event ID (incremental delta). */
+  /**
+   * Emit only segments strictly after this event ID (incremental delta); when
+   * `> 0`, `onWindowStart` and earlier events advance state without emitting.
+   */
   emitAfterId?: number;
   /** Omit self-sent messages/edits and `tool_call` events (defaults to false). */
   excludeSelfActions?: boolean;
@@ -57,23 +62,6 @@ type WorkingEntry =
   | WorkingEditedDelta
   | { kind: 'segment'; segment: ContextSegment };
 
-export const createUserRenamePass = (contactNames?: Map<string, string>): ContextPass => ({
-  beforeEvent(stored, state, emit) {
-    if (!emit || stored.event.payload.type !== 'message' || !stored.event.payload.sender) return [];
-    const sender = stored.event.payload.sender;
-    const prev = state.seenUsers.get(sender.id);
-    if (!prev || (prev.displayName === sender.displayName && prev.username === sender.username))
-      return [];
-    return [{
-      receivedAtMs: stored.event.receivedAtMs,
-      content: [{
-        type: 'text',
-        text: renderNameChangeXml(prev, sender, stored.event.timestampSec, stored.event.utcOffsetMin, contactNames),
-      }],
-    }];
-  },
-});
-
 const freezeBucket = (eventId: number, checkpoints: readonly number[]): number => {
   let bucket = 0;
   while (bucket < checkpoints.length && eventId > checkpoints[bucket]!) bucket++;
@@ -83,13 +71,23 @@ const freezeBucket = (eventId: number, checkpoints: readonly number[]): number =
 const isSameFreezeBucket = (aEventId: number, bEventId: number, checkpoints: readonly number[]): boolean =>
   freezeBucket(aEventId, checkpoints) === freezeBucket(bEventId, checkpoints);
 
+export const isExternalActor = (
+  actorId: string | undefined,
+  botUserId: string | undefined,
+  blockedUserIds?: ReadonlySet<string>,
+): boolean =>
+  !(botUserId && actorId === botUserId)
+  && !(actorId && blockedUserIds?.has(actorId));
+
 /**
  * Projects stored chat events into context segments.
  *
- * - Events with `id <= emitAfterId` advance window & pass state without emitting.
- * - Same-bucket `edit`, `delete`, and `message_enrich` events fold, coalesce,
- *   or supersede earlier entries in place; across `frozenCheckpoints` buckets,
- *   `edit`/`delete` append `<message-edited>` / `<message-deleted>` deltas and
+ * - `onWindowStart` (when `emitAfterId > 0`) and events with `id <= emitAfterId`
+ *   advance window and pass state without emitting.
+ * - Within the same `frozenCheckpoints` bucket, `edit`, `delete`,
+ *   `message_enrich`, and consecutive same-origin `chat_profile` runs fold in
+ *   place; across buckets, `edit`/`delete` append `<message-edited>` /
+ *   `<message-deleted>` deltas, `chat_profile` updates emit separately, and
  *   `message_enrich` is ignored so prior prefixes stay byte-immutable for KV
  *   prompt caching.
  */
@@ -101,9 +99,19 @@ export const buildContext = (
   const frozenCheckpoints = options.frozenCheckpoints ?? [];
   const emitAfterId = options.emitAfterId ?? 0;
   const excludeSelfActions = options.excludeSelfActions ?? false;
-  const passes = options.passes ?? [createUserRenamePass(params.contactNames)];
+  const windowEvents = params.compactCursorMs != null
+    ? events.filter(stored => stored.event.receivedAtMs >= params.compactCursorMs!)
+    : events;
+  const passes = options.passes ?? [
+    createChatProfilePass(params),
+    createUserProfilePass(params),
+  ];
 
-  const state: ContextWindowState = { seenUsers: new Map(), messageSnapshots: new Map() };
+  const state: ContextWindowState = {
+    seenUsers: new Map(),
+    messageSnapshots: new Map(),
+    passState: new Map(),
+  };
   const entries: WorkingEntry[] = [];
   const byMessageId = new Map<string, WorkingMessage>();
   const pendingEdits = new Map<string, WorkingEditedDelta>();
@@ -113,89 +121,35 @@ export const buildContext = (
   let lastFedEventId = 0;
   let hasExternalEvents = false;
 
-  const runPasses = (stored: StoredChatEvent, emit: boolean): void => {
+  const emitAtWindowStart = emitAfterId === 0;
+  for (const pass of passes) {
+    const injected = pass.onWindowStart?.(state, emitAtWindowStart);
+    if (emitAtWindowStart && injected) {
+      for (const seg of injected) entries.push({ kind: 'segment', segment: seg });
+    }
+  }
+
+  const runPasses = (hook: 'beforeEvent' | 'afterEvent', stored: StoredChatEvent, emit: boolean): void => {
     for (const pass of passes) {
-      const injected = pass.beforeEvent(stored, state, emit);
-      if (emit) {
+      const injected = pass[hook]?.(stored, state, emit);
+      if (emit && injected) {
         for (const seg of injected) entries.push({ kind: 'segment', segment: seg });
       }
     }
   };
 
-  for (const stored of events) {
+  const applyNonMessageEvent = (stored: StoredChatEvent, emit: boolean): boolean => {
     const { id, event } = stored;
     const p = event.payload;
-    if (params.compactCursorMs != null && event.receivedAtMs < params.compactCursorMs)
-      continue;
-
-    const emit = id > emitAfterId;
-    lastFedEventId = Math.max(lastFedEventId, id);
-
-    if (p.type === 'message') {
-      if (p.isSelfSent) selfSentIds.add(p.messageId);
-      const suppressed = excludeSelfActions && selfSentIds.has(p.messageId);
-      const existing = byMessageId.get(p.messageId);
-
-      if (suppressed) {
-        // Reverse-order echo race in the same delta: drop earlier non-self entry.
-        if (existing) {
-          const idx = entries.indexOf(existing);
-          if (idx !== -1) entries.splice(idx, 1);
-          byMessageId.delete(p.messageId);
-        }
-        state.messageSnapshots.set(p.messageId, { sender: p.sender, content: p.content, plainText: p.plainText });
-        continue;
-      }
-
-      if (existing) {
-        if (p.isSelfSent) existing.payload = { ...existing.payload, isSelfSent: true };
-        else if (existing.payload.isSelfSent) {
-          existing.timestampSec = event.timestampSec;
-          existing.utcOffsetMin = event.utcOffsetMin;
-          existing.payload = { ...p, isSelfSent: true };
-        }
-        state.messageSnapshots.set(p.messageId, { sender: p.sender, content: p.content, plainText: p.plainText });
-        continue;
-      }
-
-      if (!p.isSelfSent) runPasses(stored, emit);
-      if (p.sender && !p.isSelfSent) state.seenUsers.set(p.sender.id, p.sender);
-      state.messageSnapshots.set(p.messageId, { sender: p.sender, content: p.content, plainText: p.plainText });
-      if (!emit) continue;
-
-      const replySnap = p.replyToMessageId
-        ? (state.messageSnapshots.get(p.replyToMessageId) ?? params.lookupMessageSnapshot?.(p.replyToMessageId))
-        : undefined;
-      const working: WorkingMessage = {
-        kind: 'message',
-        eventId: id,
-        receivedAtMs: event.receivedAtMs,
-        timestampSec: event.timestampSec,
-        utcOffsetMin: event.utcOffsetMin,
-        payload: p,
-        ...(replySnap?.sender ? { replyToSender: replySnap.sender } : {}),
-        ...(replySnap?.content.length ? { replyToContent: replySnap.content } : {}),
-      };
-      entries.push(working);
-      byMessageId.set(p.messageId, working);
-
-      const isMyself = (p.isSelfSent ?? false) || Boolean(params.botUserId && p.sender?.id === params.botUserId);
-      const isBlocked = !!(p.sender?.id && params.blockedUserIds?.has(p.sender.id));
-      if (!isMyself && !isBlocked) hasExternalEvents = true;
-      continue;
-    }
-
-    runPasses(stored, emit);
 
     if (p.type === 'edit') {
       const sender = p.sender
         ?? state.messageSnapshots.get(p.messageId)?.sender
         ?? params.lookupMessageSnapshot?.(p.messageId)?.sender;
-      if (p.sender) state.seenUsers.set(p.sender.id, p.sender);
       state.messageSnapshots.set(p.messageId, { sender, content: p.content, plainText: p.plainText });
-      if (!emit) continue;
-      if (excludeSelfActions && selfSentIds.has(p.messageId)) continue;
-      if (sender?.id && params.blockedUserIds?.has(sender.id)) continue;
+      if (!emit) return false;
+      if (excludeSelfActions && selfSentIds.has(p.messageId)) return false;
+      if (sender?.id && params.blockedUserIds?.has(sender.id)) return false;
 
       const target = byMessageId.get(p.messageId);
       if (target && isSameFreezeBucket(target.eventId, id, frozenCheckpoints)) {
@@ -207,7 +161,7 @@ export const buildContext = (
           linkPreviews: p.linkPreviews,
         };
         target.edited = { atSec: event.timestampSec, utcOffsetMin: event.utcOffsetMin };
-        continue;
+        return true;
       }
 
       const existingEdit = pendingEdits.get(p.messageId);
@@ -236,17 +190,17 @@ export const buildContext = (
         entries.push(delta);
         pendingEdits.set(p.messageId, delta);
       }
-      continue;
+      return true;
     }
 
     if (p.type === 'message_enrich') {
-      if (!emit || !p.linkPreviews || p.linkPreviews.length === 0) continue;
+      if (!emit || !p.linkPreviews || p.linkPreviews.length === 0) return false;
       const target = byMessageId.get(p.messageId);
       if (target && isSameFreezeBucket(target.eventId, id, frozenCheckpoints)) {
         const merged = mergeLinkPreviews(target.payload.linkPreviews, p.linkPreviews);
         if (merged.changed)
           target.payload = { ...target.payload, linkPreviews: merged.previews };
-        continue;
+        return true;
       }
       const existingEdit = pendingEdits.get(p.messageId);
       if (existingEdit && isSameFreezeBucket(existingEdit.eventId, id, frozenCheckpoints)) {
@@ -254,11 +208,11 @@ export const buildContext = (
         if (merged.changed) existingEdit.linkPreviews = merged.previews;
       }
       // Cross-bucket enrichment is intentionally ignored so frozen prefixes remain byte-immutable.
-      continue;
+      return true;
     }
 
     if (p.type === 'delete') {
-      if (!emit) continue;
+      if (!emit) return false;
       const curBucket = freezeBucket(id, frozenCheckpoints);
       for (const messageId of p.messageIds) {
         const target = byMessageId.get(messageId);
@@ -283,7 +237,7 @@ export const buildContext = (
           });
         }
       }
-      continue;
+      return true;
     }
 
     if (p.type === 'service') {
@@ -292,17 +246,16 @@ export const buildContext = (
           kind: 'segment',
           segment: {
             receivedAtMs: event.receivedAtMs,
-            content: [{ type: 'text', text: renderServiceXml(p, event.timestampSec, event.utcOffsetMin, state, params) }],
+            content: [{ type: 'text', text: renderServiceXml(p, event.timestampSec, event.utcOffsetMin, params) }],
           },
         });
-        if (!(params.botUserId && p.actor?.id === params.botUserId)) hasExternalEvents = true;
+        if (isExternalActor(p.actor?.id, params.botUserId, params.blockedUserIds)) hasExternalEvents = true;
       }
-      if (p.action.action === 'chat_renamed') state.chatTitle = p.action.newTitle;
-      continue;
+      return emit;
     }
 
     if (p.type === 'task_completed') {
-      if (!emit) continue;
+      if (!emit) return false;
       entries.push({
         kind: 'segment',
         segment: {
@@ -311,11 +264,11 @@ export const buildContext = (
         },
       });
       hasExternalEvents = true;
-      continue;
+      return true;
     }
 
     // tool_call: visible in full-window views (Probe, Compaction, Seed); skipped in warm deltas.
-    if (!emit || excludeSelfActions) continue;
+    if (p.type !== 'tool_call' || !emit || excludeSelfActions) return false;
     entries.push({
       kind: 'segment',
       segment: {
@@ -323,6 +276,107 @@ export const buildContext = (
         content: [{ type: 'text', text: renderToolCallXml(p, event.receivedAtMs) }],
       },
     });
+    return true;
+  };
+
+  for (let idx = 0; idx < windowEvents.length; idx++) {
+    const stored = windowEvents[idx]!;
+    const { id, event } = stored;
+    const p = event.payload;
+
+    const emit = id > emitAfterId;
+    lastFedEventId = Math.max(lastFedEventId, id);
+
+    if (p.type === 'chat_profile') {
+      const curBucket = freezeBucket(id, frozenCheckpoints);
+      let endIdx = idx;
+      let hasLiveExternal = p.origin === 'live' && isExternalActor(p.actor?.id, params.botUserId, params.blockedUserIds);
+      // Collapse rapid same-origin churn (A -> B -> C or A -> B -> A) within one
+      // checkpoint bucket so already-observed prefixes stay byte-identical.
+      while (endIdx + 1 < windowEvents.length) {
+        const nextStored = windowEvents[endIdx + 1]!;
+        const nextP = nextStored.event.payload;
+        if (
+          nextP.type !== 'chat_profile'
+          || nextP.origin !== p.origin
+          || (nextStored.id > emitAfterId) !== emit
+          || freezeBucket(nextStored.id, frozenCheckpoints) !== curBucket
+        ) {
+          break;
+        }
+        endIdx++;
+        lastFedEventId = Math.max(lastFedEventId, nextStored.id);
+        if (nextP.origin === 'live' && isExternalActor(nextP.actor?.id, params.botUserId, params.blockedUserIds))
+          hasLiveExternal = true;
+      }
+      const finalStored = windowEvents[endIdx]!;
+      idx = endIdx;
+      const beforeCount = entries.length;
+      runPasses('beforeEvent', finalStored, emit);
+      const emitted = emit && entries.length > beforeCount;
+      if (emitted && hasLiveExternal) hasExternalEvents = true;
+      runPasses('afterEvent', finalStored, emitted);
+      continue;
+    }
+
+    if (p.type === 'message') {
+      if (p.isSelfSent) selfSentIds.add(p.messageId);
+      const suppressed = excludeSelfActions && selfSentIds.has(p.messageId);
+      const existing = byMessageId.get(p.messageId);
+
+      if (suppressed) {
+        // Reverse-order echo race in the same delta: drop earlier non-self entry.
+        if (existing) {
+          const idx = entries.indexOf(existing);
+          if (idx !== -1) entries.splice(idx, 1);
+          byMessageId.delete(p.messageId);
+        }
+        state.messageSnapshots.set(p.messageId, { sender: p.sender, content: p.content, plainText: p.plainText });
+        continue;
+      }
+
+      if (existing) {
+        if (p.isSelfSent) existing.payload = { ...existing.payload, isSelfSent: true };
+        else if (existing.payload.isSelfSent) {
+          existing.timestampSec = event.timestampSec;
+          existing.utcOffsetMin = event.utcOffsetMin;
+          existing.payload = { ...p, isSelfSent: true };
+        }
+        state.messageSnapshots.set(p.messageId, { sender: p.sender, content: p.content, plainText: p.plainText });
+        continue;
+      }
+
+      const isExternal = !p.isSelfSent && isExternalActor(p.sender?.id, params.botUserId, params.blockedUserIds);
+
+      if (!p.isSelfSent) runPasses('beforeEvent', stored, emit);
+      if (p.sender && isExternal) state.seenUsers.set(p.sender.id, p.sender);
+      state.messageSnapshots.set(p.messageId, { sender: p.sender, content: p.content, plainText: p.plainText });
+      if (emit) {
+        const replySnap = p.replyToMessageId
+          ? (state.messageSnapshots.get(p.replyToMessageId) ?? params.lookupMessageSnapshot?.(p.replyToMessageId))
+          : undefined;
+        const working: WorkingMessage = {
+          kind: 'message',
+          eventId: id,
+          receivedAtMs: event.receivedAtMs,
+          timestampSec: event.timestampSec,
+          utcOffsetMin: event.utcOffsetMin,
+          payload: p,
+          ...(replySnap?.sender ? { replyToSender: replySnap.sender } : {}),
+          ...(replySnap?.content.length ? { replyToContent: replySnap.content } : {}),
+        };
+        entries.push(working);
+        byMessageId.set(p.messageId, working);
+
+        if (isExternal) hasExternalEvents = true;
+      }
+      if (!p.isSelfSent) runPasses('afterEvent', stored, emit);
+      continue;
+    }
+
+    runPasses('beforeEvent', stored, emit);
+    const afterEmit = applyNonMessageEvent(stored, emit);
+    runPasses('afterEvent', stored, afterEmit);
   }
 
   const segments: ContextSegment[] = entries.map(entry => {
