@@ -45,6 +45,8 @@ export const createLlmConversation = (params: CreateLlmConversationParams): LlmC
   }
 };
 
+export { createLlmDriver } from './driver';
+export type { CreateLlmDriverParams } from './driver';
 export type {
   AnthropicMessagesEndpoint,
   AnthropicThinkingConfig,

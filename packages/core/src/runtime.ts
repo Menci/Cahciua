@@ -1,7 +1,6 @@
-import { createAcpRuntime } from '@cahciua/acp';
-import { createAcpDriver, createBackgroundTaskManager, createLlmDriver } from '@cahciua/agent';
-import type { AgentDriver } from '@cahciua/agent';
-import type { BackendRef } from '@cahciua/contracts';
+import { createAcpDriver, createAcpRuntime } from '@cahciua/acp';
+import { createBackgroundTaskManager } from '@cahciua/agent';
+import type { AgentDriver, BackendRef } from '@cahciua/contracts';
 import {
   createChatStores,
   createDatabase,
@@ -14,6 +13,9 @@ import {
   persistMediaDescription,
   runMigrations,
 } from '@cahciua/db';
+import { createLinkPreviewer } from '@cahciua/link-preview';
+import type { LinkPreviewConfig } from '@cahciua/link-preview';
+import { createLlmDriver } from '@cahciua/llm';
 import { createMediaDescriber } from '@cahciua/media';
 import type { ChatMediaPolicy } from '@cahciua/media';
 import {
@@ -28,7 +30,7 @@ import type { Logger } from '@guiiai/logg';
 import { createChatController } from './chat';
 import type { ChatController } from './chat';
 import { loadConfig } from './config/config';
-import type { AppConfig, LinkPreviewConfig } from './config/config';
+import type { AppConfig } from './config/config';
 import { createScopedFieldLogger, formatChatLabel, useLogger } from './config/logger';
 import { loadContacts } from './contacts';
 import type { ChatEnv, DriverScope, RuntimeServices } from './env';
@@ -38,7 +40,6 @@ import {
   createLinkPreviewEnrichStage,
   createMediaEnrichStage,
 } from './inbound/enrichment-pipeline';
-import { createLinkPreviewer } from './link-preview';
 
 /**
  * Top-level composition root wiring SQLite stores, media/link enrichment,

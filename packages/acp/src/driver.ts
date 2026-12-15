@@ -1,15 +1,17 @@
-import type { AcpConversation, AcpEndpoint, AcpRuntime } from '@cahciua/acp';
 import { plainPrompt } from '@cahciua/contracts';
-import type { ContentPart, TokenUsage, ToolSchema } from '@cahciua/contracts';
-
 import type {
   AcpTurnDriver,
+  ContentPart,
   DriverColdCompactionParams,
   DriverLiveCompactionParams,
   DriverLiveCompactionResult,
   RemoteToolCallRequest,
   RemoteTurnSession,
-} from './types';
+  TokenUsage,
+  ToolSchema,
+} from '@cahciua/contracts';
+
+import type { AcpConversation, AcpEndpoint, AcpRuntime } from './index';
 
 export interface CreateAcpDriverParams {
   readonly endpoint: AcpEndpoint;
@@ -26,7 +28,7 @@ const buildToolsKey = (tools: readonly ToolSchema[]): string =>
   tools.map(t => t.name).join('\0');
 
 /**
- * Thin remote-turn protocol driver wrapping `@cahciua/acp`. Reuses an attached
+ * Thin remote-turn `AgentDriver` wrapping `@cahciua/acp`. Reuses an attached
  * `AcpConversation` across warm turns without per-turn `session/resume` churn,
  * binds the active turn's `onToolCall` handler strictly within `runTurn`, and
  * avoids double-closing remote sessions during reset/teardown.

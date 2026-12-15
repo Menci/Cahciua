@@ -1,16 +1,17 @@
 import { plainPrompt } from '@cahciua/contracts';
-import type { AgentSessionRole, TokenUsage } from '@cahciua/contracts';
-import { callLlm, createLlmConversation, getLlmBackendKind } from '@cahciua/llm';
-import type { LlmEndpoint } from '@cahciua/llm';
-import type { Logger } from '@guiiai/logg';
-
 import type {
+  AgentSessionRole,
   DriverColdCompactionParams,
   DriverLiveCompactionParams,
   DriverLiveCompactionResult,
   HostStepSession,
   LlmStepDriver,
-} from './types';
+  TokenUsage,
+} from '@cahciua/contracts';
+import type { Logger } from '@guiiai/logg';
+
+import { callLlm, createLlmConversation, getLlmBackendKind } from './index';
+import type { LlmEndpoint } from './types';
 
 export interface CreateLlmDriverParams {
   readonly endpoint: LlmEndpoint;
@@ -19,7 +20,7 @@ export interface CreateLlmDriverParams {
   readonly logger: Logger;
 }
 
-/** Thin host-step protocol driver backed by native `@cahciua/llm` SDK conversations. */
+/** Thin host-step `AgentDriver` backed by native `@cahciua/llm` SDK conversations. */
 export const createLlmDriver = (params: CreateLlmDriverParams): LlmStepDriver => {
   const { endpoint, chatId, role, logger } = params;
   const kind = getLlmBackendKind(endpoint);

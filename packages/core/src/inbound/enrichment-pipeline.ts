@@ -4,9 +4,8 @@ import type {
   InboundRequiredEnrichTarget,
   MediaDescriber,
 } from '@cahciua/contracts';
+import type { LinkPreviewer } from '@cahciua/link-preview';
 import type { Logger } from '@guiiai/logg';
-
-import type { LinkPreviewer } from '../link-preview';
 
 export interface RequiredEnrichStage {
   readonly name: string;

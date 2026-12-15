@@ -1,5 +1,6 @@
-import type { AgentDriver, BackgroundTaskManager } from '@cahciua/agent';
+import type { BackgroundTaskManager } from '@cahciua/agent';
 import type {
+  AgentDriver,
   AgentSessionRole,
   BackendRef,
   ChatPlatform,

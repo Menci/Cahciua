@@ -2,9 +2,10 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { createBackgroundTaskManager, createLlmDriver } from '@cahciua/agent';
+import { createBackgroundTaskManager } from '@cahciua/agent';
 import type { ChatEvent, ChatPlatform, ChatUser, StoredChatEvent } from '@cahciua/contracts';
 import { createChatStores, createDatabase, runMigrations } from '@cahciua/db';
+import { createLlmDriver } from '@cahciua/llm';
 import type { OpenAiResponsesEndpoint } from '@cahciua/llm';
 import { createLogg } from '@guiiai/logg';
 import { afterEach, describe, expect, it, vi } from 'vitest';

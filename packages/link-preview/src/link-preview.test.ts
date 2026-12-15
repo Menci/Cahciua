@@ -1,8 +1,6 @@
 import { mergeLinkPreviews, normalizeUrlKey } from '@cahciua/contracts';
 import type {
   InboundBestEffortEnrichTarget,
-  InboundRequiredEnrichTarget,
-  MediaDescriber,
   NativeWebPageData,
 } from '@cahciua/contracts';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
@@ -10,16 +8,10 @@ import sharp from 'sharp';
 import { describe, expect, it, vi } from 'vitest';
 
 import { isShellOrBlockPage, parseHtmlMetadata } from './html-meta';
-import { createLinkPreviewer } from './index';
+import { createLinkPreviewer, DEFAULT_LINK_PREVIEW_CONFIG } from './index';
 import { guardedFetch, isBlockedHostname, isBlockedIp } from './ssrf';
 import type { DnsLookupFn } from './ssrf';
 import { cleanResolvedUrl, extractMessageUrls, shouldEmitResolvedUrl } from './url';
-import { DEFAULT_LINK_PREVIEW_CONFIG } from '../config/config';
-import {
-  createInboundEnrichmentPipeline,
-  createLinkPreviewEnrichStage,
-  createMediaEnrichStage,
-} from '../inbound/enrichment-pipeline';
 
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('link-preview-test');
@@ -203,7 +195,7 @@ describe('URL and HTML metadata parsing', () => {
   });
 });
 
-describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
+describe('createLinkPreviewer', () => {
   it('uses L0 ready preview with photo filtering and skips L1 fetch', async () => {
     const cover = await makePng(320, 240);
     const fetchFn = vi.fn<typeof fetch>();
@@ -355,66 +347,6 @@ describe('createLinkPreviewer and InboundEnrichmentPipeline', () => {
     expect(t2.linkPreviews[0]?.title).toBe('Title for https://example.com/page-2');
     expect(t4.linkPreviews[0]?.title).toBe('Title for https://example.com/page-2');
     expect(seenUas.some(ua => ua.includes('Chrome/'))).toBe(true);
-  });
-
-  it('propagates required stage failures while isolating best-effort stage errors in InboundEnrichmentPipeline', async () => {
-    const failingMedia: MediaDescriber = {
-      enrichInboundMedia: async () => { throw new Error('media down'); },
-      describeImage: async () => { throw new Error('media down'); },
-    };
-    const throwingPreviewer = {
-      enrichTarget: async () => { throw new Error('preview boom'); },
-      buildPreviewFromNativePage: async () => null,
-      downloadPreviewImage: async () => Buffer.alloc(0),
-    };
-
-    const pipeline = createInboundEnrichmentPipeline({
-      requiredStages: [createMediaEnrichStage(failingMedia)],
-      bestEffortStages: [createLinkPreviewEnrichStage(throwingPreviewer)],
-      logger,
-      enrichAvatar: async () => true,
-      enrichLateWebPage: async () => null,
-    });
-
-    const requiredTarget: InboundRequiredEnrichTarget = {
-      chatId: 'chat-1',
-      messageId: '20',
-      plainText: '',
-      attachments: [],
-      customEmojis: [],
-      downloadMedia: async () => undefined,
-      attachmentEnrichments: [],
-    };
-    const bestEffortTarget: InboundBestEffortEnrichTarget = {
-      chatId: 'chat-1',
-      messageId: '20',
-      content: [],
-      linkPreviews: [],
-    };
-
-    await expect(pipeline.enrichRequired(requiredTarget)).rejects.toThrow('media down');
-    await expect(pipeline.enrichBestEffort(bestEffortTarget)).resolves.toBeUndefined();
-
-    // Forward caller AbortSignal into MediaDescriber.enrichInboundMedia via createMediaEnrichStage.
-    let forwardedSignal: AbortSignal | undefined;
-    const signalSpyMedia: MediaDescriber = {
-      enrichInboundMedia: async ({ signal }) => {
-        forwardedSignal = signal;
-        signal?.throwIfAborted();
-        return [];
-      },
-      describeImage: async () => { throw new Error('unused'); },
-    };
-    const signalPipeline = createInboundEnrichmentPipeline({
-      requiredStages: [createMediaEnrichStage(signalSpyMedia)],
-      bestEffortStages: [],
-      logger,
-      enrichAvatar: async () => true,
-      enrichLateWebPage: async () => null,
-    });
-    const liveAc = new AbortController();
-    await signalPipeline.enrichRequired(requiredTarget, liveAc.signal);
-    expect(forwardedSignal).toBe(liveAc.signal);
   });
 
   it('re-throws aborts without poisoning the negative cache across UA retries', async () => {

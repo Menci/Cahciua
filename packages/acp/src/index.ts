@@ -386,3 +386,5 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
 export { evaluateAcpPermission } from './agy-provider';
 export type { PermissionDecision } from './agy-provider';
 export type { AcpAgentCapabilities, AcpSessionPermissionPolicy } from './client';
+export { createAcpDriver } from './driver';
+export type { CreateAcpDriverParams } from './driver';

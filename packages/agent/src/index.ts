@@ -1,5 +1,3 @@
-export { createAcpDriver } from './acp-driver';
-export type { CreateAcpDriverParams } from './acp-driver';
 export { createAgent } from './agent';
 export { createBackgroundTaskManager } from './background-task';
 export type {
@@ -24,8 +22,6 @@ export type {
   CompactionTrigger,
   RunWithOverflowRecoveryParams,
 } from './compaction';
-export { createLlmDriver } from './llm-driver';
-export type { CreateLlmDriverParams } from './llm-driver';
 export {
   DEFAULT_MAX_RETRIES,
   DEFAULT_RETRY_BASE_DELAY_MS,
@@ -76,7 +72,9 @@ export type {
   DriverLiveCompactionParams,
   DriverLiveCompactionResult,
   FallbackSliceOptions,
+  HostStepResult,
   HostStepSession,
+  HostToolResult,
   LlmStepDriver,
   RemoteToolCallRequest,
   RemoteTurnResult,

@@ -1,18 +1,58 @@
-import type { InboundBestEffortEnrichTarget, ProfileAvatar } from '@cahciua/contracts';
+import { crc32, deflateSync } from 'node:zlib';
+
+import type {
+  InboundBestEffortEnrichTarget,
+  InboundRequiredEnrichTarget,
+  MediaDescriber,
+  ProfileAvatar,
+} from '@cahciua/contracts';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
-import sharp from 'sharp';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createAvatarEnricher } from './avatar-stage';
-import { createInboundEnrichmentPipeline } from './enrichment-pipeline';
+import {
+  createInboundEnrichmentPipeline,
+  createLinkPreviewEnrichStage,
+  createMediaEnrichStage,
+} from './enrichment-pipeline';
 
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('inbound-enrich-test');
 
-const makePng = async (width = 32, height = 32): Promise<Buffer> =>
-  await sharp({
-    create: { width, height, channels: 3, background: { r: 80, g: 120, b: 200 } },
-  }).png().toBuffer();
+const pngChunk = (type: string, data: Buffer): Buffer => {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const tag = Buffer.from(type, 'ascii');
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([tag, data])) >>> 0, 0);
+  return Buffer.concat([len, tag, data, crc]);
+};
+
+const makePng = (width = 32, height = 32): Buffer => {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const rowBytes = 1 + width * 3;
+  const raw = Buffer.alloc(rowBytes * height);
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * rowBytes;
+    raw[rowStart] = 0;
+    for (let x = 0; x < width; x++) {
+      const off = rowStart + 1 + x * 3;
+      raw[off] = 80;
+      raw[off + 1] = 120;
+      raw[off + 2] = 200;
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+};
 
 const makeTarget = (opts: {
   chatId?: string;
@@ -51,7 +91,7 @@ describe('createAvatarEnricher', () => {
     const dbAvatars = new Map<string, ProfileAvatar>([
       ['p-cached', { photoId: 'p-cached', thumbnailWebp: 'Y2FjaGVk', width: 320, height: 320 }],
     ]);
-    const png = await makePng(64, 48);
+    const png = makePng(64, 48);
     const download = vi.fn(async () => png);
 
     const avatarEnricher = createAvatarEnricher({
@@ -95,7 +135,7 @@ describe('createAvatarEnricher', () => {
 
   it('deduplicates concurrent downloads for the same photoId and bounds concurrency via pLimit(3)', async () => {
     const dbAvatars = new Map<string, ProfileAvatar>();
-    const png = await makePng(40, 40);
+    const png = makePng(40, 40);
     const gate = createDeferred<Buffer>();
     const downloadSame = vi.fn(async () => await gate.promise);
     const persistAvatar = vi.fn((rec: ProfileAvatar) => { dbAvatars.set(rec.photoId, rec); });
@@ -157,7 +197,7 @@ describe('createAvatarEnricher', () => {
 
   it('isolates timeouts and errors without stalling sibling best-effort stages and allows retry on subsequent messages', async () => {
     const dbAvatars = new Map<string, ProfileAvatar>();
-    const png = await makePng(24, 24);
+    const png = makePng(24, 24);
     let siblingCompleted = false;
 
     const avatarEnricher = createAvatarEnricher({
@@ -222,7 +262,7 @@ describe('createAvatarEnricher', () => {
 
   it('enriches standalone avatars via pipeline.enrichAvatar without invoking sibling stages and shares inflight deduplication', async () => {
     const dbAvatars = new Map<string, ProfileAvatar>();
-    const png = await makePng(32, 32);
+    const png = makePng(32, 32);
     const gate = createDeferred<Buffer>();
     const download = vi.fn(async () => await gate.promise);
     const siblingEnrich = vi.fn(async () => {});
@@ -298,5 +338,65 @@ describe('createAvatarEnricher', () => {
       },
     });
     expect(timedOut).toBe(false);
+  });
+
+  it('propagates required stage failures while isolating best-effort stage errors in InboundEnrichmentPipeline', async () => {
+    const failingMedia: MediaDescriber = {
+      enrichInboundMedia: async () => { throw new Error('media down'); },
+      describeImage: async () => { throw new Error('media down'); },
+    };
+    const throwingPreviewer = {
+      enrichTarget: async () => { throw new Error('preview boom'); },
+      buildPreviewFromNativePage: async () => null,
+      downloadPreviewImage: async () => Buffer.alloc(0),
+    };
+
+    const pipeline = createInboundEnrichmentPipeline({
+      requiredStages: [createMediaEnrichStage(failingMedia)],
+      bestEffortStages: [createLinkPreviewEnrichStage(throwingPreviewer)],
+      logger,
+      enrichAvatar: async () => true,
+      enrichLateWebPage: async () => null,
+    });
+
+    const requiredTarget: InboundRequiredEnrichTarget = {
+      chatId: 'chat-1',
+      messageId: '20',
+      plainText: '',
+      attachments: [],
+      customEmojis: [],
+      downloadMedia: async () => undefined,
+      attachmentEnrichments: [],
+    };
+    const bestEffortTarget: InboundBestEffortEnrichTarget = {
+      chatId: 'chat-1',
+      messageId: '20',
+      content: [],
+      linkPreviews: [],
+    };
+
+    await expect(pipeline.enrichRequired(requiredTarget)).rejects.toThrow('media down');
+    await expect(pipeline.enrichBestEffort(bestEffortTarget)).resolves.toBeUndefined();
+
+    // Forward caller AbortSignal into MediaDescriber.enrichInboundMedia via createMediaEnrichStage.
+    let forwardedSignal: AbortSignal | undefined;
+    const signalSpyMedia: MediaDescriber = {
+      enrichInboundMedia: async ({ signal }) => {
+        forwardedSignal = signal;
+        signal?.throwIfAborted();
+        return [];
+      },
+      describeImage: async () => { throw new Error('unused'); },
+    };
+    const signalPipeline = createInboundEnrichmentPipeline({
+      requiredStages: [createMediaEnrichStage(signalSpyMedia)],
+      bestEffortStages: [],
+      logger,
+      enrichAvatar: async () => true,
+      enrichLateWebPage: async () => null,
+    });
+    const liveAc = new AbortController();
+    await signalPipeline.enrichRequired(requiredTarget, liveAc.signal);
+    expect(forwardedSignal).toBe(liveAc.signal);
   });
 });

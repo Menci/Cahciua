@@ -1,16 +1,26 @@
 import type {
+  AcpTurnDriver,
+  AgentDriver,
   AgentSessionRole,
   AgentSessionStore,
-  ContentPart,
+  DriverColdCompactionParams,
+  DriverLiveCompactionParams,
+  DriverLiveCompactionResult,
+  HostStepResult,
+  HostStepSession,
+  HostToolResult,
   ImageDescriber,
+  LlmStepDriver,
   PromptEnvelope,
+  RemoteToolCallRequest,
+  RemoteTurnResult,
+  RemoteTurnRunOptions,
+  RemoteTurnSession,
   SessionBackendKind,
   TokenUsage,
   ToolCallResultPart,
   ToolOutputStore,
-  ToolSchema,
 } from '@cahciua/contracts';
-import type { LlmStepResult, ToolResult } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
 import type { BackgroundTaskScope } from './background-task';
@@ -54,98 +64,21 @@ export type AgentTurnOutcome =
 /** Role-agnostic execution phase exposed for external observers (e.g. typing indicator, status views). */
 export type AgentPhase = 'idle' | 'compacting' | 'thinking' | 'running_tools' | 'yielding';
 
-export interface DriverLiveCompactionParams {
-  readonly systemPrompt: string;
-  readonly prompt: string;
-  readonly state: string | null;
-  readonly initialChunks: readonly string[];
-  readonly toolSchemas: readonly ToolSchema[];
-  readonly signal?: AbortSignal;
-}
-
-export type DriverLiveCompactionResult =
-  | { readonly ok: true; readonly summary: string; readonly usage: TokenUsage }
-  | { readonly ok: false; readonly reason: string };
-
-export interface DriverColdCompactionParams {
-  readonly systemPrompt: string;
-  readonly prompt: PromptEnvelope;
-  readonly signal?: AbortSignal;
-}
-
-export interface HostStepSession {
-  readonly step: (params: {
-    readonly userPrompt?: PromptEnvelope;
-    readonly tools: readonly ToolSchema[];
-    readonly signal?: AbortSignal;
-  }) => Promise<LlmStepResult>;
-  readonly recordToolResults: (results: readonly ToolResult[]) => void;
-  readonly getState: () => string | null;
-  readonly drainPendingChunks: () => string[];
-}
-
-export interface RemoteToolCallRequest {
-  readonly name: string;
-  readonly args: Record<string, unknown>;
-  readonly signal?: AbortSignal;
-}
-
-export interface RemoteTurnRunOptions {
-  readonly onToolCall: (req: RemoteToolCallRequest) => Promise<readonly ContentPart[]>;
-  /** Fires strictly right before the remote prompt enters transport (send fence). */
-  readonly onSendEntered?: () => void;
-  readonly signal?: AbortSignal;
-}
-
-export interface RemoteTurnResult {
-  readonly stopReason: string;
-  readonly text: string;
-  readonly usage: TokenUsage;
-}
-
-export interface RemoteTurnSession {
-  readonly runTurn: (prompt: PromptEnvelope, options: RemoteTurnRunOptions) => Promise<RemoteTurnResult>;
-  readonly steer: (prompt: PromptEnvelope) => Promise<boolean>;
-  readonly getState: () => string | null;
-  /** False once closed, quarantined on unfenced cancel/timeout, or disconnected. */
-  readonly isHealthy: () => boolean;
-}
-
-interface BaseAgentDriver {
-  readonly kind: SessionBackendKind;
-  readonly model: string;
-  readonly maxImagesAllowed?: number;
-  /** Optional protocol-specific check verifying persisted `backendState` can resume cleanly. */
-  readonly isContinuationValid?: (state: string | null) => boolean;
-  readonly compactLive: (params: DriverLiveCompactionParams) => Promise<DriverLiveCompactionResult>;
-  readonly compactCold: (params: DriverColdCompactionParams) => Promise<{ readonly text: string; readonly usage: TokenUsage }>;
-  /** Best-effort remote session teardown invoked when resetting/quarantining a continuation. */
-  readonly terminateContinuation?: (state: string | null) => Promise<void>;
-  readonly dispose: (options?: { readonly closeRemote?: boolean }) => Promise<void>;
-}
-
-/** Thin LLM driver: executes individual model steps while `Agent` owns the full turn state machine. */
-export interface LlmStepDriver extends BaseAgentDriver {
-  readonly mode: 'host_step';
-  readonly openSession: (params: {
-    readonly systemPrompt: string;
-    readonly state: string | null;
-    readonly initialChunks: readonly string[];
-  }) => HostStepSession;
-}
-
-/** Thin ACP driver: hosts a reusable remote session while `Agent` owns tools, budgeting, steering, and durability. */
-export interface AcpTurnDriver extends BaseAgentDriver {
-  readonly mode: 'remote_turn';
-  readonly acquireSession: (params: {
-    readonly systemPrompt: string;
-    readonly state: string | null;
-    readonly tools: readonly ToolSchema[];
-  }) => Promise<RemoteTurnSession>;
-}
-
-/** Thin protocol-only driver union keeping transport details outside `Agent` and control flow outside drivers. */
-export type AgentDriver = LlmStepDriver | AcpTurnDriver;
+export type {
+  AcpTurnDriver,
+  AgentDriver,
+  DriverColdCompactionParams,
+  DriverLiveCompactionParams,
+  DriverLiveCompactionResult,
+  HostStepResult,
+  HostStepSession,
+  HostToolResult,
+  LlmStepDriver,
+  RemoteToolCallRequest,
+  RemoteTurnResult,
+  RemoteTurnRunOptions,
+  RemoteTurnSession,
+};
 
 export interface AgentToolCallRecord {
   readonly callId: string;

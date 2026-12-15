@@ -13,10 +13,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@cahciua/acp": "workspace:*",
     "@cahciua/context": "workspace:*",
     "@cahciua/contracts": "workspace:*",
-    "@cahciua/llm": "workspace:*",
     "@guiiai/logg": "^1.2.11",
     "@valibot/to-json-schema": "^1.8.1",
     "valibot": "^1.6.0"

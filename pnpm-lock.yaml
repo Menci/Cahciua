@@ -92,18 +92,12 @@ importers:
 
   packages/agent:
     dependencies:
-      '@cahciua/acp':
-        specifier: workspace:*
-        version: link:../acp
       '@cahciua/context':
         specifier: workspace:*
         version: link:../context
       '@cahciua/contracts':
         specifier: workspace:*
         version: link:../contracts
-      '@cahciua/llm':
-        specifier: workspace:*
-        version: link:../llm
       '@guiiai/logg':
         specifier: ^1.2.11
         version: 1.2.11
@@ -139,6 +133,9 @@ importers:
       '@cahciua/db':
         specifier: workspace:*
         version: link:../db
+      '@cahciua/link-preview':
+        specifier: workspace:*
+        version: link:../link-preview
       '@cahciua/llm':
         specifier: workspace:*
         version: link:../llm
@@ -157,15 +154,9 @@ importers:
       '@guiiai/logg':
         specifier: ^1.2.11
         version: 1.2.11
-      htmlparser2:
-        specifier: ^12.0.0
-        version: 12.0.0
       p-limit:
         specifier: ^7.3.3
         version: 7.3.3
-      sharp:
-        specifier: ^0.34.5
-        version: 0.34.5
       valibot:
         specifier: ^1.6.0
         version: 1.6.0(typescript@5.9.3)
@@ -187,6 +178,27 @@ importers:
       drizzle-orm:
         specifier: ^0.38.0
         version: 0.38.4(@opentelemetry/api@1.10.0)(@types/better-sqlite3@7.6.13)(better-sqlite3@11.10.0)
+
+  packages/link-preview:
+    dependencies:
+      '@cahciua/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@cahciua/media':
+        specifier: workspace:*
+        version: link:../media
+      '@guiiai/logg':
+        specifier: ^1.2.11
+        version: 1.2.11
+      htmlparser2:
+        specifier: ^12.0.0
+        version: 12.0.0
+      p-limit:
+        specifier: ^7.3.3
+        version: 7.3.3
+      sharp:
+        specifier: ^0.34.5
+        version: 0.34.5
 
   packages/llm:
     dependencies:

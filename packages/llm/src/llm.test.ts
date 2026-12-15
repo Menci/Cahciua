@@ -7,7 +7,7 @@ import type { PromptEnvelope } from '@cahciua/contracts';
 import { createLogg } from '@guiiai/logg';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { callLlm, createLlmConversation, getLlmBackendKind } from './index';
+import { callLlm, createLlmConversation, createLlmDriver, getLlmBackendKind } from './index';
 import type {
   AnthropicMessagesEndpoint,
   OpenAiChatEndpoint,
@@ -23,7 +23,7 @@ interface RecordedRequest {
 const logger = createLogg('llm-test');
 
 const startMockServer = async (
-  handler: (req: RecordedRequest) => { status?: number; body: unknown },
+  handler: (req: RecordedRequest) => { status?: number; headers?: Record<string, string>; body: unknown },
 ): Promise<{ baseUrl: string; requests: RecordedRequest[]; close: () => Promise<void> }> => {
   const requests: RecordedRequest[] = [];
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -39,7 +39,7 @@ const startMockServer = async (
       requests.push(record);
       const reply = handler(record);
       const payload = JSON.stringify(reply.body);
-      res.writeHead(reply.status ?? 200, { 'content-type': 'application/json' });
+      res.writeHead(reply.status ?? 200, { 'content-type': 'application/json', ...reply.headers });
       res.end(payload);
     });
   });
@@ -511,5 +511,70 @@ describe('@cahciua/llm', () => {
     expect(mock.requests[3]!.body.include).toBeUndefined();
     const persisted = statelessConv.drainPendingChunks().map(c => JSON.parse(c) as Record<string, unknown>);
     expect(persisted[1]!.id).toBeUndefined();
+  });
+
+  it('exposes createLlmDriver live/cold compaction behavior and parses HTTP 429 Retry-After into ProviderError.retryAfterMs', async () => {
+    let reqIdx = 0;
+    const mock = await startMockServer(() => {
+      reqIdx += 1;
+      if (reqIdx === 1) {
+        return {
+          body: {
+            id: 'resp_tool',
+            object: 'response',
+            status: 'completed',
+            output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'reply', arguments: '{}' }],
+            usage: { input_tokens: 100, output_tokens: 5, total_tokens: 105 },
+          },
+        };
+      }
+      if (reqIdx === 2) {
+        return {
+          body: {
+            id: 'resp_cold',
+            object: 'response',
+            status: 'completed',
+            output: [{ type: 'message', id: 'm_cold', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Cold summary.', annotations: [] }] }],
+            usage: { input_tokens: 80, output_tokens: 10, total_tokens: 90 },
+          },
+        };
+      }
+      return {
+        status: 429,
+        headers: { 'retry-after': '3' },
+        body: { error: { message: 'rate limited', type: 'rate_limit_error' } },
+      };
+    });
+    cleanups.push(mock.close);
+
+    const endpoint: OpenAiResponsesEndpoint = {
+      apiFormat: 'responses',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'gpt-test',
+    };
+    const driver = createLlmDriver({ endpoint, chatId: '-1001', role: 'primary', logger });
+
+    const liveRes = await driver.compactLive({
+      systemPrompt: 'sys',
+      prompt: 'summarize',
+      state: null,
+      initialChunks: [],
+      toolSchemas: [{ name: 'reply', description: 'reply', parameters: { type: 'object', properties: {} } }],
+    });
+    expect(liveRes).toEqual({ ok: false, reason: 'attempted 1 tool call(s)' });
+
+    const coldRes = await driver.compactCold({
+      systemPrompt: 'compact sys',
+      prompt: plainPrompt([{ kind: 'text', text: 'history' }]),
+    });
+    expect(coldRes.text).toBe('Cold summary.');
+    expect(mock.requests[1]!.body.store).toBe(false);
+
+    const session = driver.openSession({ systemPrompt: 'sys', state: null, initialChunks: [] });
+    await expect(session.step({
+      userPrompt: plainPrompt([{ kind: 'text', text: 'hi' }]),
+      tools: [],
+    })).rejects.toSatisfy(err => isProviderError(err, 'rate_limited') && err.retryAfterMs === 3000);
   });
 });

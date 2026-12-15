@@ -1,0 +1,23 @@
+{
+  "name": "@cahciua/link-preview",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": "./src/index.ts",
+      "types": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@cahciua/contracts": "workspace:*",
+    "@cahciua/media": "workspace:*",
+    "@guiiai/logg": "^1.2.11",
+    "htmlparser2": "^12.0.0",
+    "p-limit": "^7.3.3",
+    "sharp": "^0.34.5"
+  }
+}

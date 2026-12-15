@@ -17,6 +17,21 @@ export type {
   ToolCall,
   ToolSchema,
 } from './content';
+export type {
+  AcpTurnDriver,
+  AgentDriver,
+  DriverColdCompactionParams,
+  DriverLiveCompactionParams,
+  DriverLiveCompactionResult,
+  HostStepResult,
+  HostStepSession,
+  HostToolResult,
+  LlmStepDriver,
+  RemoteToolCallRequest,
+  RemoteTurnResult,
+  RemoteTurnRunOptions,
+  RemoteTurnSession,
+} from './driver';
 export {
   isNonRetriableEnrichmentError,
   NonRetriableEnrichmentError,

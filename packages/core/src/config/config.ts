@@ -11,11 +11,14 @@ import type {
   WebFetchConfig,
   WebSearchConfig,
 } from '@cahciua/contracts';
+import { DEFAULT_LINK_PREVIEW_CONFIG } from '@cahciua/link-preview';
+import type { LinkPreviewConfig } from '@cahciua/link-preview';
 import type { LlmEndpoint } from '@cahciua/llm';
 import * as v from 'valibot';
 import { parse as parseYaml } from 'yaml';
 
-export type { ChatToolsConfig, RuntimeConfig, WebFetchConfig, WebSearchConfig };
+export { DEFAULT_LINK_PREVIEW_CONFIG };
+export type { ChatToolsConfig, LinkPreviewConfig, RuntimeConfig, WebFetchConfig, WebSearchConfig };
 
 export interface DebounceConfig {
   initialDelayMs: number;
@@ -38,24 +41,6 @@ export interface ImageMediaConfig {
   model: LlmEndpoint;
   maxConcurrency: number;
 }
-
-export interface LinkPreviewConfig {
-  maxUrlsPerMessage: number;
-  maxConcurrency: number;
-  nativeWaitMs: number;
-  fetchTimeoutMs: number;
-  totalTimeoutMs: number;
-  rewriteRules: ReadonlyArray<readonly [string, string]>;
-}
-
-export const DEFAULT_LINK_PREVIEW_CONFIG: LinkPreviewConfig = {
-  maxUrlsPerMessage: 3,
-  maxConcurrency: 4,
-  nativeWaitMs: 1_500,
-  fetchTimeoutMs: 3_500,
-  totalTimeoutMs: 5_000,
-  rewriteRules: [],
-};
 
 export type AgentBackendConfig =
   | { readonly kind: 'llm'; readonly key: string; readonly endpoint: LlmEndpoint }

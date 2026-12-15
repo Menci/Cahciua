@@ -16,7 +16,24 @@ import type { ParsedHtmlMeta } from './html-meta';
 import { guardedFetch } from './ssrf';
 import type { DnsLookupFn } from './ssrf';
 import { cleanResolvedUrl, extractMessageUrls, shouldEmitResolvedUrl } from './url';
-import type { LinkPreviewConfig } from '../config/config';
+
+export interface LinkPreviewConfig {
+  maxUrlsPerMessage: number;
+  maxConcurrency: number;
+  nativeWaitMs: number;
+  fetchTimeoutMs: number;
+  totalTimeoutMs: number;
+  rewriteRules: ReadonlyArray<readonly [string, string]>;
+}
+
+export const DEFAULT_LINK_PREVIEW_CONFIG: LinkPreviewConfig = {
+  maxUrlsPerMessage: 3,
+  maxConcurrency: 4,
+  nativeWaitMs: 1_500,
+  fetchTimeoutMs: 3_500,
+  totalTimeoutMs: 5_000,
+  rewriteRules: [],
+};
 
 const BOT_USER_AGENT = 'TelegramBot (like TwitterBot)';
 const BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -51,7 +68,7 @@ interface CacheEntry {
   expiresAt: number;
 }
 
-interface LinkPreviewerDeps {
+export interface LinkPreviewerDeps {
   configs: ReadonlyMap<string, LinkPreviewConfig>;
   logger: Logger;
   lookup?: DnsLookupFn;

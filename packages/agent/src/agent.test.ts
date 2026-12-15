@@ -1,11 +1,15 @@
-import { createServer } from 'node:http';
-import type { IncomingMessage, Server, ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
-
 import { plainPrompt, ProviderError } from '@cahciua/contracts';
-import type { BackgroundTaskCompletion } from '@cahciua/contracts';
+import type {
+  AcpTurnDriver,
+  BackgroundTaskCompletion,
+  DriverLiveCompactionResult,
+  HostStepResult,
+  LlmStepDriver,
+  PromptEnvelope,
+  TokenUsage,
+  ToolSchema,
+} from '@cahciua/contracts';
 import { createChatStores, createDatabase, runMigrations } from '@cahciua/db';
-import type { OpenAiResponsesEndpoint } from '@cahciua/llm';
 import { createLogg } from '@guiiai/logg';
 import * as v from 'valibot';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,48 +17,67 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAgent } from './agent';
 import { createBackgroundTaskManager } from './background-task';
 import { runWithOverflowRecovery } from './compaction';
-import { createLlmDriver } from './llm-driver';
 import { createSerialExecutor } from './serial-executor';
 import { createToolExecutor } from './tool-executor';
 import type { ToolDefinition } from './tool-types';
-import type { AcpTurnDriver, AgentHistory, AgentPhase, AgentToolCallRecord } from './types';
+import type { AgentHistory, AgentPhase, AgentToolCallRecord } from './types';
 
 const logger = createLogg('agent-test');
 
-const startResponsesMock = async (
-  handler: (body: Record<string, unknown>, idx: number) => { status?: number; headers?: Record<string, string>; body: unknown },
-): Promise<{ baseUrl: string; requests: Record<string, unknown>[]; close: () => Promise<void> }> => {
-  const requests: Record<string, unknown>[] = [];
-  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => chunks.push(c));
-    req.on('end', () => {
-      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
-      requests.push(parsed);
-      const reply = handler(parsed, requests.length);
-      res.writeHead(reply.status ?? 200, { 'content-type': 'application/json', ...reply.headers });
-      res.end(JSON.stringify(reply.body));
-    });
-  });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as AddressInfo;
-  return {
-    baseUrl: `http://127.0.0.1:${port}`,
-    requests,
-    close: () => new Promise<void>((resolve, reject) => {
-      server.close(err => (err ? reject(err) : resolve()));
-      server.closeAllConnections();
-    }),
-  };
-};
-
-const makeTextResponse = (id: string, text: string, inputTokens = 150) => ({
-  id,
-  object: 'response',
-  status: 'completed',
-  output: [{ type: 'message', id: `m_${id}`, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] }],
-  usage: { input_tokens: inputTokens, output_tokens: 10, total_tokens: inputTokens + 10 },
+const usageOf = (inputTokens: number, outputTokens = 10): TokenUsage => ({
+  inputTokens,
+  outputTokens,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
 });
+
+interface FakeLlmDriverOptions {
+  readonly maxImagesAllowed?: number;
+  readonly onStep: (ctx: {
+    readonly stepNumber: number;
+    readonly userPrompt?: PromptEnvelope;
+    readonly tools: readonly ToolSchema[];
+  }) => HostStepResult | Promise<HostStepResult>;
+  readonly onCompactLive?: () => DriverLiveCompactionResult | Promise<DriverLiveCompactionResult>;
+  readonly onCompactCold?: () => { text: string; usage: TokenUsage } | Promise<{ text: string; usage: TokenUsage }>;
+}
+
+const createFakeLlmDriver = (options: FakeLlmDriverOptions): {
+  driver: LlmStepDriver;
+  stepCount: () => number;
+} => {
+  let steps = 0;
+  const driver: LlmStepDriver = {
+    mode: 'host_step',
+    kind: 'llm:responses',
+    model: 'gpt-test',
+    ...(options.maxImagesAllowed !== undefined ? { maxImagesAllowed: options.maxImagesAllowed } : {}),
+    openSession: ({ state }) => {
+      let currentState = state;
+      const pendingChunks: string[] = [];
+      return {
+        async step({ userPrompt, tools }) {
+          steps += 1;
+          const res = await options.onStep({ stepNumber: steps, userPrompt, tools });
+          currentState = JSON.stringify({ step: steps });
+          pendingChunks.push(JSON.stringify({ step: steps, toolCalls: res.toolCalls.length }));
+          return res;
+        },
+        recordToolResults(results) {
+          pendingChunks.push(JSON.stringify({ toolResults: results.length }));
+        },
+        getState: () => currentState,
+        drainPendingChunks: () => pendingChunks.splice(0, pendingChunks.length),
+      };
+    },
+    compactLive: async () =>
+      options.onCompactLive ? await options.onCompactLive() : { ok: false, reason: 'unused' },
+    compactCold: async () =>
+      options.onCompactCold ? await options.onCompactCold() : { text: 'Compacted summary.', usage: usageOf(200) },
+    dispose: async () => {},
+  };
+  return { driver, stepCount: () => steps };
+};
 
 describe('agent runtime, compaction, retry, quarantine, and serial executor', () => {
   const cleanups: Array<() => Promise<void>> = [];
@@ -68,55 +91,26 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
 
-    let stepIdx = 0;
-    const mock = await startResponsesMock((body, reqNum) => {
-      stepIdx = reqNum;
-      // 1. Seed turn returns yield tool call
-      if (reqNum === 1) {
-        return {
-          body: {
-            id: 'resp_1',
-            object: 'response',
-            status: 'completed',
-            output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'reply', arguments: '{"text":"yo"}' }],
-            usage: { input_tokens: 500, output_tokens: 20, total_tokens: 520 },
-          },
-        };
-      }
-      // 2. Live compaction (Phase 1) attempts a tool call -> falls back to Phase 2 cold compaction
-      if (reqNum === 2) {
-        return {
-          body: {
-            id: 'resp_2',
-            object: 'response',
-            status: 'completed',
-            output: [{ type: 'function_call', id: 'fc_bad', call_id: 'call_bad', name: 'reply', arguments: '{}' }],
-            usage: { input_tokens: 520, output_tokens: 10, total_tokens: 530 },
-          },
-        };
-      }
-      // 3. Cold compaction (Phase 2) returns summary text
-      if (reqNum === 3) {
-        expect(body.store).toBe(false);
-        return { body: makeTextResponse('resp_3', 'Compacted summary.', 200) };
-      }
-      // 4. Epoch-fenced compaction test
-      if (reqNum === 4) {
-        epoch += 1;
-        return { body: makeTextResponse('resp_4', 'Stale summary.', 200) };
-      }
-      // 5. Recovery turn after crash completes cleanly
-      return { body: makeTextResponse(`resp_${stepIdx}`, 'recovered', 150) };
-    });
-    cleanups.push(mock.close);
-
-    const endpoint: OpenAiResponsesEndpoint = {
-      apiFormat: 'responses',
-      apiBaseUrl: `${mock.baseUrl}/v1`,
-      apiKey: 'k',
-      model: 'gpt-test',
+    let coldCount = 0;
+    const fake = createFakeLlmDriver({
       maxImagesAllowed: 2,
-    };
+      onStep: ({ stepNumber }) => {
+        if (stepNumber === 1) {
+          return {
+            text: '',
+            toolCalls: [{ callId: 'call_1', name: 'reply', args: '{"text":"yo"}' }],
+            usage: usageOf(500, 20),
+          };
+        }
+        return { text: 'recovered', toolCalls: [], usage: usageOf(150) };
+      },
+      onCompactLive: () => ({ ok: false, reason: 'live compaction attempted a tool call' }),
+      onCompactCold: () => {
+        coldCount += 1;
+        if (coldCount === 2) epoch += 1;
+        return { text: coldCount === 1 ? 'Compacted summary.' : 'Stale summary.', usage: usageOf(200) };
+      },
+    });
 
     const replyTool: ToolDefinition = {
       name: 'reply',
@@ -151,7 +145,6 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
       },
     };
 
-    const driver = createLlmDriver({ endpoint, chatId: '-1001', role: 'primary', logger });
     const agent = createAgent(
       {
         role: 'primary',
@@ -166,7 +159,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
         retry: { maxRetries: 0 },
       },
       {
-        driver,
+        driver: fake.driver,
         sessionStore,
         toolOutputStore: stores.toolOutputs,
         history,
@@ -195,7 +188,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
       },
     });
     expect(outcome1).toMatchObject({ status: 'completed', lastFedCursor: 10, terminated: false });
-    expect(mock.requests).toHaveLength(1);
+    expect(fake.stepCount()).toBe(1);
     expect(advancedCursor).toBe(10);
     expect(agent.getStats().activeImageCount).toBe(1);
     expect(agent.hasWarmSession()).toBe(true);
@@ -242,21 +235,14 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
 
-    const mock = await startResponsesMock((_body, reqNum) => {
-      if (reqNum === 1) {
-        return {
-          body: {
-            id: 'resp_tool',
-            object: 'response',
-            status: 'completed',
-            output: [{ type: 'function_call', id: 'fc_img', call_id: 'call_img', name: 'get_img', arguments: '{}' }],
-            usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },
-          },
-        };
-      }
-      return { body: makeTextResponse('resp_ok', 'clean reseed') };
+    const fake = createFakeLlmDriver({
+      maxImagesAllowed: 0,
+      onStep: () => ({
+        text: '',
+        toolCalls: [{ callId: 'call_img', name: 'get_img', args: '{}' }],
+        usage: usageOf(100),
+      }),
     });
-    cleanups.push(mock.close);
 
     const imgTool: ToolDefinition = {
       name: 'get_img',
@@ -266,13 +252,6 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
       execute: () => ({ content: [{ kind: 'image', data: Buffer.from('x'), mimeType: 'image/webp' }] }),
     };
 
-    const endpoint: OpenAiResponsesEndpoint = {
-      apiFormat: 'responses',
-      apiBaseUrl: `${mock.baseUrl}/v1`,
-      apiKey: 'k',
-      model: 'gpt-test',
-      maxImagesAllowed: 0,
-    };
     const agent = createAgent(
       {
         role: 'primary',
@@ -282,7 +261,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
         retry: { maxRetries: 0 },
       },
       {
-        driver: createLlmDriver({ endpoint, chatId: '-1001', role: 'primary', logger }),
+        driver: fake.driver,
         sessionStore: stores.session('primary'),
         toolOutputStore: stores.toolOutputs,
         history: {
@@ -310,36 +289,23 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     expect(stores.session('primary').load()).toBeNull();
   });
 
-  it('retries retryable 429/502 provider errors with Retry-After and triggers completionGuard follow-up', async () => {
+  it('retries retryable rate_limited/transient provider errors with Retry-After and triggers completionGuard follow-up', async () => {
     const db = createDatabase(':memory:', logger);
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
 
-    const mock = await startResponsesMock((_body, reqNum) => {
-      if (reqNum === 1) {
-        return {
-          status: 429,
-          headers: { 'retry-after': '0' },
-          body: { error: { message: 'slow down', type: 'rate_limit_error' } },
-        };
-      }
-      if (reqNum === 2) {
-        return {
-          status: 502,
-          body: { error: { message: 'bad gateway', type: 'server_error' } },
-        };
-      }
-      if (reqNum === 3) return { body: makeTextResponse('resp_3', 'plain draft') };
-      return { body: makeTextResponse('resp_4', 'finalized answer') };
+    const fake = createFakeLlmDriver({
+      onStep: ({ stepNumber }) => {
+        if (stepNumber === 1)
+          throw new ProviderError('rate_limited', 'slow down', { status: 429, retryAfterMs: 0 });
+        if (stepNumber === 2)
+          throw new ProviderError('transient', 'bad gateway', { status: 502 });
+        if (stepNumber === 3)
+          return { text: 'plain draft', toolCalls: [], usage: usageOf(150) };
+        return { text: 'finalized answer', toolCalls: [], usage: usageOf(150) };
+      },
     });
-    cleanups.push(mock.close);
 
-    const endpoint: OpenAiResponsesEndpoint = {
-      apiFormat: 'responses',
-      apiBaseUrl: `${mock.baseUrl}/v1`,
-      apiKey: 'k',
-      model: 'gpt-test',
-    };
     const texts: string[] = [];
     const agent = createAgent(
       {
@@ -353,7 +319,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
         },
       },
       {
-        driver: createLlmDriver({ endpoint, chatId: '-1001', role: 'subagent:sa-1', logger }),
+        driver: fake.driver,
         sessionStore: stores.session('subagent:sa-1'),
         toolOutputStore: stores.toolOutputs,
         history: {
@@ -374,7 +340,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
       },
     });
     expect(outcome.status).toBe('completed');
-    expect(mock.requests).toHaveLength(4);
+    expect(fake.stepCount()).toBe(4);
     expect(texts).toEqual(['plain draft', 'finalized answer']);
   });
 
@@ -400,7 +366,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
           // 2. First turn succeeds cleanly.
           if (turnCallIdx === 2) {
             options.onSendEntered?.();
-            return { stopReason: 'end_turn', text: 'first ok', usage: { inputTokens: 50, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 } };
+            return { stopReason: 'end_turn', text: 'first ok', usage: usageOf(50) };
           }
           // 3. Second turn fails AFTER onSendEntered -> MUST quarantine (reset session) so cursor 20 is never lost.
           options.onSendEntered?.();
@@ -412,7 +378,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
         isHealthy: () => healthy,
       }),
       compactLive: async () => ({ ok: false, reason: 'unused' }),
-      compactCold: async () => ({ text: 'sum', usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } }),
+      compactCold: async () => ({ text: 'sum', usage: usageOf(1, 1) }),
       terminateContinuation: async state => { terminatedStates.push(state); },
       dispose: async () => {},
     };
@@ -486,18 +452,10 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
 
-    const mock = await startResponsesMock(() => ({
-      status: 500,
-      body: { error: { message: 'boom', type: 'server_error' } },
-    }));
-    cleanups.push(mock.close);
+    const fake = createFakeLlmDriver({
+      onStep: () => { throw new ProviderError('transient', 'boom', { status: 500 }); },
+    });
 
-    const endpoint: OpenAiResponsesEndpoint = {
-      apiFormat: 'responses',
-      apiBaseUrl: `${mock.baseUrl}/v1`,
-      apiKey: 'k',
-      model: 'gpt-test',
-    };
     const agent = createAgent(
       {
         role: 'primary',
@@ -507,7 +465,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
         retry: { maxRetries: 0 },
       },
       {
-        driver: createLlmDriver({ endpoint, chatId: '-1001', role: 'primary', logger }),
+        driver: fake.driver,
         sessionStore: stores.session('primary'),
         toolOutputStore: stores.toolOutputs,
         history: {
