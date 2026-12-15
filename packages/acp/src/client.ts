@@ -14,6 +14,7 @@ import type {
   AgentRequestParamsByMethod,
   AgentRequestResponsesByMethod,
   ClientConnection,
+  PermissionOption,
   RequestPermissionResponse,
   SessionNotification,
   Usage as SdkUsage,
@@ -22,6 +23,7 @@ import { emptyTokenUsage, ProviderError } from '@cahciua/contracts';
 import type { TokenUsage } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
+import { evaluateAcpPermission } from './agy-provider';
 import type { AcpProviderAdapter, AcpSpawnSpec } from './agy-provider';
 import type { AcpContentBlock } from './encode-image';
 import type { AcpEndpoint } from './index';
@@ -30,18 +32,36 @@ const CANCEL_GRACE_MS = 5_000;
 const SHUTDOWN_GRACE_MS = 3_000;
 
 const CONTEXT_OVERFLOW_PATTERN = /context[_ -]?length|prompt.*too long|too many tokens|context window|input[_ -]?too[_ -]?long/i;
+const RATE_LIMIT_PATTERN = /quota|rate[_ -]?limit|too many requests|429|capacity|high traffic|exhausted/i;
+const AUTH_ERROR_PATTERN = /auth|unauthenticated|unauthorized|login required|sign in/i;
+// Exact AGY CortexStepErrorMessage alert frame format (`"\n⚠ %s\n"`, U+26A0 with optional U+FE0F).
+const AGY_ALERT_FRAME_PATTERN = /^\n?⚠\uFE0F?\s+([\s\S]+?)\n?$/;
 
 export interface AcpMcpServerConfig {
   type: 'http';
   name: string;
   url: string;
   headers: Array<{ name: string; value: string }>;
+  _meta?: Record<string, unknown>;
 }
 
 export interface AcpSessionParams {
   cwd: string;
   mcpServers: AcpMcpServerConfig[];
   meta?: Record<string, unknown>;
+}
+
+export interface AcpAgentCapabilities {
+  readonly supportsSystemPromptAppend: boolean;
+  readonly supportsResume: boolean;
+  readonly supportsLoad: boolean;
+}
+
+export interface AcpSessionPermissionPolicy {
+  readonly serverName: string;
+  readonly allowedTools: ReadonlySet<string>;
+  readonly refuseAll: () => boolean;
+  readonly onRefusedTool?: (toolName: string) => void;
 }
 
 export interface AcpClientDeps {
@@ -58,13 +78,20 @@ export interface AcpRawTurnResult {
   readonly usage: TokenUsage;
 }
 
+export interface AcpClientRunTurnOptions {
+  readonly onSendEntered?: () => void;
+}
+
 interface ActiveTurnState {
-  sessionId: string;
+  readonly turnId: number;
+  readonly sessionId: string;
   latestPromptSeq: number;
-  inFlightPrompts: number;
-  textChunks: string[];
-  thoughtChunks: string[];
-  usage: TokenUsage;
+  readonly livePromptSeqs: Set<number>;
+  readonly textChunks: string[];
+  readonly thoughtChunks: string[];
+  readonly alertMessages: string[];
+  latestTurnUsage?: SdkUsage;
+  finalUsage?: SdkUsage;
   timeoutMs: number;
   watchdog?: ReturnType<typeof setTimeout>;
   cancelGraceTimer?: ReturnType<typeof setTimeout>;
@@ -76,6 +103,12 @@ interface ActiveTurnState {
   rejectTurn: (error: Error) => void;
 }
 
+const DEFAULT_CAPABILITIES: AcpAgentCapabilities = {
+  supportsSystemPromptAppend: true,
+  supportsResume: true,
+  supportsLoad: true,
+};
+
 const defaultSpawn = (spec: AcpSpawnSpec, cwd: string): ChildProcessWithoutNullStreams =>
   spawn(spec.command, spec.args, {
     cwd,
@@ -83,12 +116,92 @@ const defaultSpawn = (spec: AcpSpawnSpec, cwd: string): ChildProcessWithoutNullS
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-const addSdkUsage = (target: TokenUsage, raw?: SdkUsage | null): void => {
-  if (!raw) return;
-  target.inputTokens += raw.inputTokens ?? 0;
-  target.outputTokens += raw.outputTokens ?? 0;
-  target.cacheReadTokens += raw.cachedReadTokens ?? 0;
-  target.cacheWriteTokens += raw.cachedWriteTokens ?? 0;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const sdkUsageToTokenUsage = (raw?: SdkUsage | null): TokenUsage => {
+  if (!raw) return emptyTokenUsage();
+  return {
+    inputTokens: raw.inputTokens ?? 0,
+    outputTokens: raw.outputTokens ?? 0,
+    cacheReadTokens: raw.cachedReadTokens ?? 0,
+    cacheWriteTokens: raw.cachedWriteTokens ?? 0,
+  };
+};
+
+const extractUsageUpdateTurnUsage = (update: unknown): SdkUsage | undefined => {
+  if (!isRecord(update)) return undefined;
+  const meta = isRecord(update._meta) ? update._meta : undefined;
+  const agy = isRecord(meta?.antigravity) ? meta.antigravity : undefined;
+  const turnUsage = isRecord(agy?.turnUsage) ? agy.turnUsage : undefined;
+  if (!turnUsage) return undefined;
+  const num = (key: string): number | undefined =>
+    typeof turnUsage[key] === 'number' && Number.isFinite(turnUsage[key]) ? turnUsage[key] : undefined;
+  const inputTokens = num('inputTokens');
+  const outputTokens = num('outputTokens');
+  if (inputTokens === undefined && outputTokens === undefined) return undefined;
+  return {
+    inputTokens: inputTokens ?? 0,
+    outputTokens: outputTokens ?? 0,
+    totalTokens: num('totalTokens') ?? ((inputTokens ?? 0) + (outputTokens ?? 0)),
+    ...(num('cachedReadTokens') !== undefined ? { cachedReadTokens: num('cachedReadTokens') } : {}),
+    ...(num('cachedWriteTokens') !== undefined ? { cachedWriteTokens: num('cachedWriteTokens') } : {}),
+    ...(num('thoughtTokens') !== undefined ? { thoughtTokens: num('thoughtTokens') } : {}),
+  };
+};
+
+const parseInitializeCapabilities = (raw: unknown): AcpAgentCapabilities => {
+  if (!isRecord(raw) || !isRecord(raw.agentCapabilities)) return DEFAULT_CAPABILITIES;
+  const caps = raw.agentCapabilities;
+  const meta = isRecord(caps._meta) ? caps._meta : undefined;
+  const agy = isRecord(meta?.antigravity) ? meta.antigravity : undefined;
+  const sysPrompt = isRecord(agy?.systemPrompt) ? agy.systemPrompt : undefined;
+  const supportsSystemPromptAppend = sysPrompt?.append !== false;
+
+  const sessionCaps = isRecord(caps.sessionCapabilities)
+    ? caps.sessionCapabilities
+    : (isRecord(caps.session_capabilities) ? caps.session_capabilities : undefined);
+  const supportsResume = sessionCaps ? 'resume' in sessionCaps : true;
+  const supportsLoad = sessionCaps ? ('load' in sessionCaps || caps.loadSession === true) : true;
+  return { supportsSystemPromptAppend, supportsResume, supportsLoad };
+};
+
+const pickPermissionOption = (
+  options: readonly PermissionOption[],
+  allow: boolean,
+): RequestPermissionResponse => {
+  if (allow) {
+    const chosen = options.find(opt => opt.kind === 'allow_once')
+      ?? options.find(opt => opt.optionId === 'allow');
+    return {
+      outcome: {
+        outcome: 'selected',
+        optionId: chosen?.optionId ?? 'allow',
+      },
+    };
+  }
+  const deny = options.find(opt => opt.kind === 'reject_once')
+    ?? options.find(opt => opt.optionId === 'deny');
+  if (deny) {
+    return {
+      outcome: {
+        outcome: 'selected',
+        optionId: deny.optionId,
+      },
+    };
+  }
+  return { outcome: { outcome: 'cancelled' } };
+};
+
+const classifyAlertError = (alerts: readonly string[]): ProviderError => {
+  const message = alerts.join(' | ');
+  if (CONTEXT_OVERFLOW_PATTERN.test(message))
+    return new ProviderError('context_overflow', `ACP alert: ${message}`);
+  if (RATE_LIMIT_PATTERN.test(message))
+    return new ProviderError('rate_limited', `ACP alert: ${message}`);
+  if (AUTH_ERROR_PATTERN.test(message))
+    return new ProviderError('auth', `ACP alert: ${message}`);
+  return new ProviderError('transient', `ACP alert: ${message}`);
 };
 
 const formatErrorData = (data: unknown): string => {
@@ -108,15 +221,24 @@ const mapAcpError = (error: unknown): Error => {
     const fullText = dataText ? `${error.message} (${dataText})` : error.message;
     if (error.code === -32002)
       return new ProviderError('session_not_found', fullText, { cause: error });
+    if (error.code === -32000)
+      return new ProviderError('auth', fullText, { cause: error });
     if (CONTEXT_OVERFLOW_PATTERN.test(fullText))
       return new ProviderError('context_overflow', fullText, { cause: error });
+    if (RATE_LIMIT_PATTERN.test(fullText))
+      return new ProviderError('rate_limited', fullText, { cause: error });
     return new ProviderError('fatal', `ACP RPC ${error.code}: ${fullText}`, { cause: error });
   }
   const message = error instanceof Error ? error.message : String(error);
   if (CONTEXT_OVERFLOW_PATTERN.test(message))
     return new ProviderError('context_overflow', message, { cause: error });
+  if (RATE_LIMIT_PATTERN.test(message))
+    return new ProviderError('rate_limited', message, { cause: error });
   return new ProviderError('transient', message, { cause: error });
 };
+
+const isMethodNotFoundError = (error: unknown): boolean =>
+  error instanceof RequestError && error.code === -32601;
 
 const isConnectionOpen = (conn: ClientConnection | null): conn is ClientConnection =>
   conn !== null && !conn.signal.aborted;
@@ -185,9 +307,13 @@ export const createAcpClient = (deps: AcpClientDeps) => {
   let connectingConn: ClientConnection | null = null;
   let startPromise: Promise<ClientConnection> | null = null;
   let resolvedWorkspaceCwd: string | null = null;
+  let capabilities: AcpAgentCapabilities = DEFAULT_CAPABILITIES;
+  let nextTurnId = 0;
   let disposed = false;
 
   const activeTurns = new Map<string, ActiveTurnState>();
+  const sessionPermissions = new Map<string, AcpSessionPermissionPolicy>();
+  const quarantinedSessions = new Set<string>();
   const exitListeners = new Set<() => void>();
 
   const onProcessExit = (listener: () => void): (() => void) => {
@@ -214,6 +340,30 @@ export const createAcpClient = (deps: AcpClientDeps) => {
         log.withError(error).withFields({ sessionId }).debug('Failed to send ACP session/cancel');
     });
 
+  const closeSessionBestEffort = (sessionId: string): void => {
+    if (!isConnectionOpen(connection)) return;
+    void requestAgent(connection, methods.agent.session.close, { sessionId }).catch(error => {
+      log.withError(error).withFields({ sessionId }).debug('Ignoring error while closing quarantined ACP session');
+    });
+  };
+
+  const quarantineSession = (sessionId: string, reason: string): void => {
+    if (quarantinedSessions.has(sessionId)) return;
+    quarantinedSessions.add(sessionId);
+    sessionPermissions.delete(sessionId);
+    log.withFields({ sessionId, reason }).warn('Quarantined unfenced ACP session');
+    closeSessionBestEffort(sessionId);
+  };
+
+  const settleActiveTurn = (state: ActiveTurnState): boolean => {
+    if (state.settled) return false;
+    state.settled = true;
+    clearTimers(state);
+    if (activeTurns.get(state.sessionId)?.turnId === state.turnId)
+      activeTurns.delete(state.sessionId);
+    return true;
+  };
+
   const resetWatchdog = (state: ActiveTurnState): void => {
     if (state.settled || state.timedOut || state.cancelled) return;
     if (state.watchdog) clearTimeout(state.watchdog);
@@ -223,10 +373,8 @@ export const createAcpClient = (deps: AcpClientDeps) => {
       log.withFields({ sessionId: state.sessionId, timeoutMs: state.timeoutMs }).warn('ACP turn idle timeout reached; sending session/cancel');
       if (isConnectionOpen(connection)) void sendCancelNotification(connection, state.sessionId);
       state.cancelGraceTimer = setTimeout(() => {
-        if (state.settled) return;
-        state.settled = true;
-        clearTimers(state);
-        activeTurns.delete(state.sessionId);
+        if (!settleActiveTurn(state)) return;
+        quarantineSession(state.sessionId, 'idle_timeout_grace_elapsed');
         state.rejectTurn(new ProviderError('transient', `ACP turn timed out after ${state.timeoutMs}ms`));
       }, CANCEL_GRACE_MS);
     }, state.timeoutMs);
@@ -239,18 +387,26 @@ export const createAcpClient = (deps: AcpClientDeps) => {
     resetWatchdog(state);
     const { update } = notification;
     if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
-      state.textChunks.push(update.content.text);
+      const alertMatch = AGY_ALERT_FRAME_PATTERN.exec(update.content.text);
+      if (alertMatch) {
+        const alertText = alertMatch[1]!.trim();
+        state.alertMessages.push(alertText);
+        log.withFields({ sessionId: notification.sessionId, alert: alertText }).warn('Received AGY alert frame');
+      } else {
+        state.textChunks.push(update.content.text);
+      }
     } else if (update.sessionUpdate === 'agent_thought_chunk' && update.content.type === 'text') {
       state.thoughtChunks.push(update.content.text);
+    } else if (update.sessionUpdate === 'usage_update') {
+      const turnUsage = extractUsageUpdateTurnUsage(update);
+      if (turnUsage) state.latestTurnUsage = turnUsage;
     }
   };
 
   const failActiveTurns = (error: Error): void => {
-    for (const [sessionId, state] of activeTurns) {
-      if (state.settled) continue;
-      state.settled = true;
-      clearTimers(state);
-      activeTurns.delete(sessionId);
+    for (const [sessionId, state] of [...activeTurns.entries()]) {
+      if (!settleActiveTurn(state)) continue;
+      quarantinedSessions.add(sessionId);
       state.rejectTurn(error);
     }
   };
@@ -291,13 +447,26 @@ export const createAcpClient = (deps: AcpClientDeps) => {
           .onNotification(methods.client.session.update, ({ params }) => {
             handleSessionUpdate(params);
           })
-          // Tools are exposed exclusively via loopback MCP; cancel any host permission prompt.
           .onRequest<unknown, RequestPermissionResponse>(
             methods.client.session.requestPermission,
             params => params,
-            () => {
-              log.warn('Cancelled unexpected ACP session/request_permission');
-              return { outcome: { outcome: 'cancelled' } };
+            ({ params }) => {
+              const req = isRecord(params) ? params : {};
+              const sessionId = typeof req.sessionId === 'string' ? req.sessionId : '';
+              const options = Array.isArray(req.options) ? (req.options as PermissionOption[]) : [];
+              const policy = sessionPermissions.get(sessionId);
+              const decision = evaluateAcpPermission(req.toolCall, policy);
+              if (decision.refusedByPolicy)
+                policy?.onRefusedTool?.(decision.toolName);
+              if (!decision.allow) {
+                log.withFields({
+                  sessionId,
+                  tool: decision.toolName,
+                  isOwnMcpTool: decision.isOwnMcpTool,
+                  refusedByPolicy: decision.refusedByPolicy,
+                }).warn('Denied ACP tool permission request');
+              }
+              return pickPermissionOption(options, decision.allow);
             },
           );
 
@@ -354,12 +523,13 @@ export const createAcpClient = (deps: AcpClientDeps) => {
         connectingChild = spawned;
         connectingConn = activeConn;
 
-        await requestAgent(activeConn, methods.agent.initialize, {
+        const initRes = await requestAgent(activeConn, methods.agent.initialize, {
           protocolVersion: PROTOCOL_VERSION,
           clientCapabilities: {},
           clientInfo: { name: 'cahciua', version: '1.0.0' },
         });
         if (disposed) throw new ProviderError('fatal', `ACP client ${deps.endpoint.name} has been disposed`);
+        capabilities = parseInitializeCapabilities(initRes);
 
         // Publish `connection` only after `initialize` succeeds so concurrent callers never skip handshake.
         connectingChild = null;
@@ -368,7 +538,11 @@ export const createAcpClient = (deps: AcpClientDeps) => {
         connection = activeConn;
         startPromise = null;
 
-        log.log('ACP subprocess initialized');
+        log.withFields({
+          systemPromptAppend: capabilities.supportsSystemPromptAppend,
+          resume: capabilities.supportsResume,
+          load: capabilities.supportsLoad,
+        }).log('ACP subprocess initialized');
         return activeConn;
       } catch (error) {
         if (connectingConn === conn) connectingConn = null;
@@ -387,53 +561,73 @@ export const createAcpClient = (deps: AcpClientDeps) => {
     return startPromise;
   };
 
-  const dispatchPrompt = (state: ActiveTurnState, conn: ClientConnection, prompt: AcpContentBlock[]): void => {
+  const dispatchPrompt = (
+    state: ActiveTurnState,
+    conn: ClientConnection,
+    prompt: AcpContentBlock[],
+    onSendEntered?: () => void,
+  ): void => {
     const seq = ++state.latestPromptSeq;
-    state.inFlightPrompts++;
+    state.livePromptSeqs.add(seq);
     resetWatchdog(state);
+    onSendEntered?.();
 
     void requestAgent(conn, methods.agent.session.prompt, {
       sessionId: state.sessionId,
       prompt,
     }).then(raw => {
-      state.inFlightPrompts--;
-      addSdkUsage(state.usage, raw?.usage);
+      state.livePromptSeqs.delete(seq);
+      if (raw?.usage) state.finalUsage = raw.usage;
       if (state.settled) return;
 
-      // Under AGY mid-turn steering, a newer prompt takes ownership of continuation.
-      if (seq < state.latestPromptSeq) return;
+      // Under AGY mid-turn steering, superseded earlier prompts return `end_turn` while the newer prompt owns the turn.
+      if (state.livePromptSeqs.size > 0) return;
 
-      state.settled = true;
-      clearTimers(state);
-      activeTurns.delete(state.sessionId);
+      if (!settleActiveTurn(state)) return;
       if (state.timedOut) {
+        quarantineSession(state.sessionId, 'idle_timeout');
         state.rejectTurn(new ProviderError('transient', `ACP turn timed out after ${state.timeoutMs}ms`));
         return;
       }
       if (state.cancelled) {
+        if (raw?.stopReason !== 'cancelled')
+          quarantineSession(state.sessionId, `cancel_stop_reason_${raw?.stopReason ?? 'unknown'}`);
         state.rejectTurn(new ProviderError('aborted', 'ACP turn cancelled', { cause: state.cancelReason }));
         return;
       }
-      state.resolveTurn({
-        stopReason: raw?.stopReason ?? 'end_turn',
-        text: state.textChunks.join(''),
-        thoughts: state.thoughtChunks.join(''),
-        usage: { ...state.usage },
-      });
-    }).catch(error => {
-      state.inFlightPrompts--;
-      if (state.settled) return;
 
-      if (seq < state.latestPromptSeq && state.inFlightPrompts > 0) {
-        log.withError(error).withFields({ sessionId: state.sessionId, seq }).warn('Superseded ACP prompt rejected while steering continues');
+      const text = state.textChunks.join('');
+      if (state.alertMessages.length > 0) {
+        quarantineSession(state.sessionId, 'agy_alert_frame');
+        state.rejectTurn(classifyAlertError(state.alertMessages));
         return;
       }
 
-      state.settled = true;
-      clearTimers(state);
-      activeTurns.delete(state.sessionId);
+      state.resolveTurn({
+        stopReason: raw?.stopReason ?? 'end_turn',
+        text,
+        thoughts: state.thoughtChunks.join(''),
+        usage: sdkUsageToTokenUsage(state.finalUsage ?? state.latestTurnUsage),
+      });
+    }).catch(error => {
+      state.livePromptSeqs.delete(seq);
+      if (state.settled) return;
+
+      // Never abort an active prompt when a concurrent steer RPC is rejected (e.g. while awaiting permission).
+      if (state.livePromptSeqs.size > 0) {
+        log.withError(error).withFields({ sessionId: state.sessionId, seq }).warn('Concurrent ACP prompt rejected while another prompt remains active');
+        return;
+      }
+
+      if (!settleActiveTurn(state)) return;
+      quarantineSession(state.sessionId, 'prompt_rpc_error');
       state.rejectTurn(mapAcpError(error));
     });
+  };
+
+  const getCapabilities = async (): Promise<AcpAgentCapabilities> => {
+    await ensureStarted();
+    return capabilities;
   };
 
   const createSession = async (params: AcpSessionParams): Promise<string> => {
@@ -444,20 +638,40 @@ export const createAcpClient = (deps: AcpClientDeps) => {
       ...(params.meta ? { _meta: params.meta } : {}),
     });
     if (!response?.sessionId) throw new ProviderError('fatal', 'ACP session/new returned no sessionId');
+    quarantinedSessions.delete(response.sessionId);
     return response.sessionId;
   };
 
   const resumeSession = async (sessionId: string, params: AcpSessionParams): Promise<void> => {
+    if (quarantinedSessions.has(sessionId))
+      throw new ProviderError('session_not_found', `ACP session ${sessionId} was quarantined`);
     const conn = await ensureStarted();
-    await requestAgent(conn, methods.agent.session.resume, {
+    const req = {
       sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers,
       ...(params.meta ? { _meta: params.meta } : {}),
-    });
+    };
+
+    if (!capabilities.supportsResume && capabilities.supportsLoad) {
+      await requestAgent(conn, methods.agent.session.load, req);
+      return;
+    }
+
+    try {
+      await conn.agent.request(methods.agent.session.resume, req);
+    } catch (error) {
+      if (isMethodNotFoundError(error) && capabilities.supportsLoad) {
+        log.withFields({ sessionId }).warn('ACP session/resume unsupported; falling back to session/load');
+        await requestAgent(conn, methods.agent.session.load, req);
+        return;
+      }
+      throw mapAcpError(error);
+    }
   };
 
   const closeSession = async (sessionId: string): Promise<void> => {
+    sessionPermissions.delete(sessionId);
     if (!isConnectionOpen(connection)) return;
     try {
       await requestAgent(connection, methods.agent.session.close, { sessionId });
@@ -482,10 +696,8 @@ export const createAcpClient = (deps: AcpClientDeps) => {
           state.watchdog = undefined;
         }
         state.cancelGraceTimer ??= setTimeout(() => {
-          if (state.settled) return;
-          state.settled = true;
-          clearTimers(state);
-          activeTurns.delete(state.sessionId);
+          if (!settleActiveTurn(state)) return;
+          quarantineSession(state.sessionId, 'cancel_grace_elapsed');
           state.rejectTurn(new ProviderError('aborted', 'ACP turn cancel grace period elapsed', { cause: state.cancelReason }));
         }, CANCEL_GRACE_MS);
       }
@@ -498,19 +710,23 @@ export const createAcpClient = (deps: AcpClientDeps) => {
     sessionId: string,
     prompt: AcpContentBlock[],
     timeoutMs: number,
+    options?: AcpClientRunTurnOptions,
   ): Promise<AcpRawTurnResult> => {
+    if (quarantinedSessions.has(sessionId))
+      throw new ProviderError('session_not_found', `ACP session ${sessionId} was quarantined`);
     if (activeTurns.has(sessionId))
       throw new ProviderError('fatal', `ACP session ${sessionId} already has an active turn`);
     const conn = await ensureStarted();
 
     return await new Promise<AcpRawTurnResult>((resolveTurn, rejectTurn) => {
       const state: ActiveTurnState = {
+        turnId: ++nextTurnId,
         sessionId,
         latestPromptSeq: 0,
-        inFlightPrompts: 0,
+        livePromptSeqs: new Set<number>(),
         textChunks: [],
         thoughtChunks: [],
-        usage: emptyTokenUsage(),
+        alertMessages: [],
         timeoutMs,
         timedOut: false,
         cancelled: false,
@@ -519,11 +735,12 @@ export const createAcpClient = (deps: AcpClientDeps) => {
         rejectTurn,
       };
       activeTurns.set(sessionId, state);
-      dispatchPrompt(state, conn, prompt);
+      dispatchPrompt(state, conn, prompt, options?.onSendEntered);
     });
   };
 
   const steerTurn = (sessionId: string, prompt: AcpContentBlock[]): boolean => {
+    if (quarantinedSessions.has(sessionId)) return false;
     const state = activeTurns.get(sessionId);
     if (!state || state.settled || state.timedOut || state.cancelled) return false;
     if (!isConnectionOpen(connection)) return false;
@@ -540,6 +757,7 @@ export const createAcpClient = (deps: AcpClientDeps) => {
     if (disposed) return;
     disposed = true;
     exitListeners.clear();
+    sessionPermissions.clear();
 
     const proc = child ?? connectingChild;
     const conn = connection ?? connectingConn;
@@ -587,10 +805,18 @@ export const createAcpClient = (deps: AcpClientDeps) => {
     provider: deps.provider,
     endpoint: deps.endpoint,
     ensureWorkspace,
+    getCapabilities,
     createSession,
     resumeSession,
     closeSession,
     setConfigOption,
+    setSessionPermissions: (sessionId: string, policy: AcpSessionPermissionPolicy): void => {
+      sessionPermissions.set(sessionId, policy);
+    },
+    clearSessionPermissions: (sessionId: string): void => {
+      sessionPermissions.delete(sessionId);
+    },
+    isSessionQuarantined: (sessionId: string): boolean => quarantinedSessions.has(sessionId),
     cancelTurn,
     runTurn,
     steerTurn,

@@ -7,7 +7,7 @@ import type {
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
-import { createAgyProvider } from './agy-provider';
+import { CAHCIUA_MCP_SERVER_NAME, createAgyProvider } from './agy-provider';
 import { createAcpClient } from './client';
 import type { AcpClient, AcpMcpServerConfig } from './client';
 import { encodePromptForAcp } from './encode-image';
@@ -35,7 +35,7 @@ export interface AcpPromptResult {
   readonly text: string;
   readonly thoughts: string;
   readonly usage: TokenUsage;
-  /** Non-empty when the model attempted tool calls under `toolMode.kind === 'refuse_all'` (e.g. live compaction). */
+  /** Non-empty when the model attempted tool calls under `refuse_all` or `refuseAllTools: true`. */
   readonly refusedToolCalls: readonly string[];
 }
 
@@ -58,16 +58,27 @@ export interface OpenAcpConversationParams {
   readonly toolMode: AcpToolMode;
 }
 
+export interface AcpRunTurnOptions {
+  readonly signal?: AbortSignal;
+  /** Fires strictly right before `session/prompt` enters the stdio transport (send fence). */
+  readonly onSendEntered?: () => void;
+  /** Temporarily refuse all tool calls for this single turn (e.g. live compaction on a warm session). */
+  readonly refuseAllTools?: boolean;
+}
+
 /**
  * Stateful remote ACP conversation symmetric with `LlmConversation`.
- * Seals loopback MCP registration, subprocess lifecycle/restarts, idle timeout
+ * Seals loopback MCP registration, eager tool exposure, native-tool permission
+ * enforcement, subprocess lifecycle/restarts, session quarantine, idle timeout
  * heartbeats, provider metadata, prompt byte limits, and PNG image encoding
  * inside `@cahciua/acp`.
  */
 export interface AcpConversation {
-  runTurn: (prompt: PromptEnvelope, options?: { signal?: AbortSignal }) => Promise<AcpPromptResult>;
+  runTurn: (prompt: PromptEnvelope, options?: AcpRunTurnOptions) => Promise<AcpPromptResult>;
   steer: (prompt: PromptEnvelope) => Promise<boolean>;
   getState: () => string | null;
+  /** False once closed, quarantined on unfenced cancel/timeout/error, or detached after process crash. */
+  isHealthy: () => boolean;
   close: (options?: { closeRemote?: boolean }) => Promise<void>;
 }
 
@@ -83,7 +94,6 @@ export interface CreateAcpRuntimeParams {
   readonly agyAuthSourceDir?: string;
 }
 
-const MCP_SERVER_NAME = 'cahciua';
 const REFUSE_ALL_MESSAGE = 'Tool calls are disabled during this operation. Respond directly in plain text without calling any tools.';
 
 const parseRemoteSessionId = (state?: string | null): string | null => {
@@ -144,20 +154,42 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
     const client = getOrCreateClient(openParams.endpoint);
     let remoteSessionId = parseRemoteSessionId(openParams.state);
     let sessionAttached = false;
+    let quarantined = false;
     const unsubscribeExit = client.onProcessExit(() => {
       sessionAttached = false;
     });
     let registeredMcp: RegisteredMcpEndpoint | null = null;
     let activeTurnAbort: AbortController | null = null;
+    let activeRefuseAllTools = openParams.toolMode.kind === 'refuse_all';
     let activeRefusedTools: string[] = [];
     const inFlightTools = new Set<Promise<void>>();
     let closed = false;
 
+    const allowedTools = new Set(
+      openParams.toolMode.kind === 'none' ? [] : openParams.toolMode.tools.map(t => t.name),
+    );
+
+    const registerPermissionPolicy = (sessionId: string): void => {
+      client.setSessionPermissions(sessionId, {
+        serverName: CAHCIUA_MCP_SERVER_NAME,
+        allowedTools,
+        refuseAll: () => activeRefuseAllTools,
+        onRefusedTool: name => {
+          activeRefusedTools.push(name);
+        },
+      });
+    };
+
     const ensureSessionReady = async (signal?: AbortSignal): Promise<string> => {
       if (closed) throw new Error('ACP conversation has been closed');
+      if (quarantined || (remoteSessionId && client.isSessionQuarantined(remoteSessionId))) {
+        quarantined = true;
+        throw new ProviderError('session_not_found', 'ACP session was quarantined');
+      }
       if (sessionAttached && remoteSessionId) return remoteSessionId;
 
       const cwd = await raceWithAbort(client.ensureWorkspace(), signal);
+      const capabilities = await raceWithAbort(client.getCapabilities(), signal);
       const tools = openParams.toolMode.kind === 'none' ? [] : openParams.toolMode.tools;
       const mcpServers: AcpMcpServerConfig[] = [];
 
@@ -165,14 +197,16 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
         const mode = openParams.toolMode;
         registeredMcp ??= await raceWithAbort(mcpServer.register({
           tools: mode.tools,
-          instructions: client.provider.buildMcpInstructions(mode.tools, MCP_SERVER_NAME),
+          instructions: client.provider.buildMcpInstructions(mode.tools, CAHCIUA_MCP_SERVER_NAME),
           callTool: async (name, args) => {
+            if (closed || !activeTurnAbort)
+              throw new Error(`ACP conversation is not accepting tool calls ("${name}")`);
             if (remoteSessionId) client.touchTurnActivity(remoteSessionId);
-            if (mode.kind === 'refuse_all') {
+            if (mode.kind === 'refuse_all' || activeRefuseAllTools) {
               activeRefusedTools.push(name);
               return [{ kind: 'text', text: REFUSE_ALL_MESSAGE }];
             }
-            const callSignal = activeTurnAbort?.signal;
+            const callSignal = activeTurnAbort.signal;
             let resolveTracked!: () => void;
             const tracked = new Promise<void>(resolve => { resolveTracked = resolve; });
             inFlightTools.add(tracked);
@@ -188,25 +222,39 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
         }), signal);
         mcpServers.push({
           type: 'http',
-          name: MCP_SERVER_NAME,
+          name: CAHCIUA_MCP_SERVER_NAME,
           url: registeredMcp.url,
           headers: [],
+          _meta: client.provider.buildMcpServerMeta(),
         });
       }
 
-      const meta = client.provider.buildSessionMeta(openParams.systemPrompt, tools, MCP_SERVER_NAME);
+      const meta = client.provider.buildSessionMeta(
+        openParams.systemPrompt,
+        tools,
+        CAHCIUA_MCP_SERVER_NAME,
+        capabilities,
+      );
 
       if (remoteSessionId) {
-        await raceWithAbort(client.resumeSession(remoteSessionId, { cwd, mcpServers, meta }), signal);
+        registerPermissionPolicy(remoteSessionId);
+        try {
+          await raceWithAbort(client.resumeSession(remoteSessionId, { cwd, mcpServers, meta }), signal);
+        } catch (error) {
+          client.clearSessionPermissions(remoteSessionId);
+          throw error;
+        }
       } else {
         const createdSessionId = await raceWithAbort(
           client.createSession({ cwd, mcpServers, meta }),
           signal,
         );
+        registerPermissionPolicy(createdSessionId);
         try {
           for (const opt of client.provider.buildConfigOptions(openParams.endpoint))
             await raceWithAbort(client.setConfigOption(createdSessionId, opt.configId, opt.value), signal);
         } catch (error) {
+          client.clearSessionPermissions(createdSessionId);
           await client.closeSession(createdSessionId);
           throw error;
         }
@@ -217,8 +265,13 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
       return remoteSessionId;
     };
 
+    const isHealthy = (): boolean =>
+      !closed
+      && !quarantined
+      && (!remoteSessionId || !client.isSessionQuarantined(remoteSessionId));
+
     return {
-      async runTurn(prompt: PromptEnvelope, options?: { signal?: AbortSignal }): Promise<AcpPromptResult> {
+      async runTurn(prompt: PromptEnvelope, options?: AcpRunTurnOptions): Promise<AcpPromptResult> {
         options?.signal?.throwIfAborted();
         const blocks = await encodePromptForAcp(prompt, client.provider.maxPromptBytes);
         options?.signal?.throwIfAborted();
@@ -227,6 +280,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
 
         const turnAbort = new AbortController();
         activeTurnAbort = turnAbort;
+        activeRefuseAllTools = openParams.toolMode.kind === 'refuse_all' || options?.refuseAllTools === true;
         activeRefusedTools = [];
 
         const onExternalAbort = (): void => {
@@ -242,7 +296,12 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
         }
 
         try {
-          const raw = await client.runTurn(sessionId, blocks, openParams.endpoint.turnTimeoutSec * 1000);
+          const raw = await client.runTurn(
+            sessionId,
+            blocks,
+            openParams.endpoint.turnTimeoutSec * 1000,
+            { onSendEntered: options?.onSendEntered },
+          );
           return {
             stopReason: raw.stopReason,
             text: raw.text,
@@ -251,22 +310,31 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
             refusedToolCalls: [...activeRefusedTools],
           };
         } finally {
+          if (client.isSessionQuarantined(sessionId)) {
+            quarantined = true;
+            sessionAttached = false;
+          }
           options?.signal?.removeEventListener('abort', onExternalAbort);
           if (activeTurnAbort === turnAbort) activeTurnAbort = null;
+          activeRefuseAllTools = openParams.toolMode.kind === 'refuse_all';
           if (inFlightTools.size > 0)
             await Promise.allSettled([...inFlightTools]);
         }
       },
 
       async steer(prompt: PromptEnvelope): Promise<boolean> {
-        if (closed || !sessionAttached || !remoteSessionId) return false;
+        if (!isHealthy() || !sessionAttached || !remoteSessionId) return false;
         const blocks = await encodePromptForAcp(prompt, client.provider.maxPromptBytes);
+        if (!isHealthy() || !sessionAttached || !remoteSessionId) return false;
         return client.steerTurn(remoteSessionId, blocks);
       },
 
       getState(): string | null {
+        if (quarantined) return null;
         return serializeRemoteSessionId(remoteSessionId);
       },
+
+      isHealthy,
 
       async close(options?: { closeRemote?: boolean }): Promise<void> {
         if (closed) return;
@@ -279,11 +347,14 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
           await Promise.allSettled([...inFlightTools]);
         registeredMcp?.unregister();
         registeredMcp = null;
-        if (options?.closeRemote && remoteSessionId) {
+        if (remoteSessionId) {
           const id = remoteSessionId;
-          remoteSessionId = null;
-          sessionAttached = false;
-          await client.closeSession(id);
+          client.clearSessionPermissions(id);
+          if (options?.closeRemote) {
+            remoteSessionId = null;
+            sessionAttached = false;
+            await client.closeSession(id);
+          }
         }
       },
     };
@@ -311,3 +382,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
     dispose,
   };
 };
+
+export { evaluateAcpPermission } from './agy-provider';
+export type { PermissionDecision } from './agy-provider';
+export type { AcpAgentCapabilities, AcpSessionPermissionPolicy } from './client';
