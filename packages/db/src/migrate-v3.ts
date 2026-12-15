@@ -9,6 +9,7 @@ import type {
   ChatServiceAction,
   ChatUser,
   RichTextNode,
+  ToolCallResultPart,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import Database from 'better-sqlite3';
@@ -103,10 +104,13 @@ const parseLegacyEntries = (raw: string): LegacyConversationEntry[] => {
   return data as LegacyConversationEntry[];
 };
 
-const formatLegacyToolResult = (payload: LegacyToolResult['payload']): string =>
-  typeof payload === 'string'
-    ? payload
-    : payload.map(p => (p.kind === 'text' ? p.text : '[image]')).join('\n');
+const legacyToolResultToParts = (payload: LegacyToolResult['payload']): ToolCallResultPart[] =>
+  [{
+    type: 'text',
+    text: typeof payload === 'string'
+      ? payload
+      : payload.map(p => (p.kind === 'text' ? p.text : '[image]')).join('\n'),
+  }];
 
 const requireNumber = (value: unknown, field: string): number => {
   if (value == null) throw new Error(`Missing required numeric column ${field}`);
@@ -609,7 +613,7 @@ export const migrateV2ToV3 = (
                 callId: part.callId,
                 name: part.name,
                 args: part.args,
-                ...(res ? { result: formatLegacyToolResult(res.payload) } : {}),
+                ...(res ? { result: legacyToolResultToParts(res.payload) } : {}),
               },
             });
           }

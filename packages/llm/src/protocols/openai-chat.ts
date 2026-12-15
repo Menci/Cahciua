@@ -1,6 +1,6 @@
-import { extractContentBlocksText, formatEntryList, truncateMiddle } from '../entry-format';
 import { postJson } from '../http';
 import { resolveForcing } from '../tool-choice';
+import { decodeDataUrlImage, extractContentParts, isRecord } from '../transcript';
 import type {
   InputPart,
   LlmCallResult,
@@ -10,10 +10,8 @@ import type {
   ToolCall,
   ToolResult,
   ToolSchema,
+  TranscriptItem,
 } from '../types';
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
 
 interface ChatCompletionsResponse {
   choices: Array<{ finish_reason: string; message: Record<string, unknown> }>;
@@ -141,25 +139,93 @@ const normalizeChatEntries = (entries: NativeEntry[]): NativeEntry[] => {
   return out;
 };
 
-const CHAT_TEXT_BLOCK_TYPES = new Set(['text']);
-const CHAT_IMAGE_BLOCK_TYPES = new Set(['image_url']);
+const HOISTED_TOOL_IMAGE_HEADER_RE = /^\(Images from tool result ([^)]+):\)$/;
+const formatHoistedToolImageHeader = (callId: string): string =>
+  `(Images from tool result ${callId}:)`;
+const parseHoistedToolImageHeader = (text: string): string | null =>
+  HOISTED_TOOL_IMAGE_HEADER_RE.exec(text)?.[1] ?? null;
+const formatHoistedToolImagePlaceholder = (callId: string): string =>
+  `[Refer to the image below for tool result ${callId}]`;
 
-const formatChatEntry = (entry: NativeEntry, maxChars: number): string => {
-  const role = typeof entry.role === 'string' ? entry.role : 'entry';
-  const parts: string[] = [];
-  const text = extractContentBlocksText(entry.content, CHAT_TEXT_BLOCK_TYPES, CHAT_IMAGE_BLOCK_TYPES);
-  if (text) parts.push(truncateMiddle(text, maxChars));
-  if (Array.isArray(entry.tool_calls)) {
-    for (const tc of entry.tool_calls) {
-      if (isRecord(tc) && isRecord(tc.function))
-        parts.push(`[tool_call ${String(tc.function.name ?? '')}(${String(tc.function.arguments ?? '')})]`);
-    }
+const decodeChatPart = (block: Record<string, unknown>): InputPart | null => {
+  if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0)
+    return { kind: 'text', text: block.text };
+  if (block.type === 'image_url') {
+    if (!isRecord(block.image_url) || typeof block.image_url.url !== 'string')
+      throw new Error('Persisted Chat Completions image_url block missing string url');
+    return decodeDataUrlImage(block.image_url.url, block.image_url.detail);
   }
-  if (parts.length === 0) return '';
-  const prefix = role === 'tool' && typeof entry.tool_call_id === 'string'
-    ? `tool(${entry.tool_call_id})`
-    : role;
-  return `${prefix}: ${parts.join('\n')}`;
+  return null;
+};
+
+const extractChatParts = (content: unknown): InputPart[] =>
+  extractContentParts(content, decodeChatPart);
+
+const extractChatTranscript = (entries: readonly NativeEntry[]): TranscriptItem[] => {
+  const items: TranscriptItem[] = [];
+  const toolResultByCallId = new Map<string, Extract<TranscriptItem, { kind: 'tool_result' }>>();
+
+  for (const entry of entries) {
+    if (entry.role === 'assistant') {
+      const parts = extractChatParts(entry.content);
+      if (parts.length > 0) items.push({ kind: 'message', role: 'assistant', parts });
+      if (entry.tool_calls != null) {
+        if (!Array.isArray(entry.tool_calls))
+          throw new Error('Persisted Chat Completions assistant tool_calls must be an array');
+        for (const tc of entry.tool_calls) {
+          const parsed = parseChatToolCall(tc);
+          items.push({ kind: 'tool_call', callId: parsed.callId, name: parsed.name, args: parsed.args });
+        }
+      }
+      continue;
+    }
+
+    if (entry.role === 'tool') {
+      if (typeof entry.tool_call_id !== 'string')
+        throw new Error('Persisted Chat Completions tool entry missing string tool_call_id');
+      const item: Extract<TranscriptItem, { kind: 'tool_result' }> = {
+        kind: 'tool_result',
+        callId: entry.tool_call_id,
+        parts: extractChatParts(entry.content),
+      };
+      items.push(item);
+      toolResultByCallId.set(entry.tool_call_id, item);
+      continue;
+    }
+
+    if (entry.role === 'user') {
+      const parts = extractChatParts(entry.content);
+      const remaining: InputPart[] = [];
+      let i = 0;
+      while (i < parts.length) {
+        const part = parts[i]!;
+        const hoistedCallId = part.kind === 'text' ? parseHoistedToolImageHeader(part.text) : null;
+        const targetResult = hoistedCallId ? toolResultByCallId.get(hoistedCallId) : undefined;
+        if (targetResult) {
+          let j = i + 1;
+          while (j < parts.length && parts[j]!.kind === 'image') j++;
+          if (j > i + 1) {
+            const placeholder = formatHoistedToolImagePlaceholder(targetResult.callId);
+            targetResult.parts = [
+              ...targetResult.parts.filter(p => !(p.kind === 'text' && p.text === placeholder)),
+              ...parts.slice(i + 1, j),
+            ];
+            i = j;
+            continue;
+          }
+        }
+        remaining.push(part);
+        i++;
+      }
+      if (remaining.length > 0) items.push({ kind: 'message', role: 'user', parts: remaining });
+      continue;
+    }
+
+    if (entry.role !== 'system' && entry.role !== 'developer')
+      throw new Error(`Unexpected Chat Completions persisted entry role: ${String(entry.role)}`);
+  }
+
+  return items;
 };
 
 export const openaiChatProtocol: LlmProtocol = {
@@ -191,7 +257,7 @@ export const openaiChatProtocol: LlmProtocol = {
       const hoistedImages = imageParts.map(toChatContent);
       const text = textParts.map(p => p.text).join('\n');
       const content = hoistedImages.length > 0 && text.length === 0
-        ? `[Refer to the image below for tool result ${r.callId}]`
+        ? formatHoistedToolImagePlaceholder(r.callId)
         : text;
 
       toolMessages.push({
@@ -204,7 +270,7 @@ export const openaiChatProtocol: LlmProtocol = {
         hoistedMessages.push({
           role: 'user',
           content: [
-            { type: 'text', text: `(Images from tool result ${r.callId}:)` },
+            { type: 'text', text: formatHoistedToolImageHeader(r.callId) },
             ...hoistedImages,
           ],
         });
@@ -280,7 +346,7 @@ export const openaiChatProtocol: LlmProtocol = {
     return count;
   },
 
-  formatEntriesAsText: (entries, options) => formatEntryList(entries, formatChatEntry, options),
+  extractTranscript: extractChatTranscript,
 
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
     const {

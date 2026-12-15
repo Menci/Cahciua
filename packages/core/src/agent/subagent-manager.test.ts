@@ -29,6 +29,7 @@ import { createManageTaskTool } from '../tools/manage-task';
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('subagent-manager-test');
 const anthropicCall = vi.spyOn(getLlmProtocol('anthropic-messages'), 'call');
+const responsesCall = vi.spyOn(getLlmProtocol('responses'), 'call');
 const mcpServers: ReturnType<typeof createLoopbackMcpServer>[] = [];
 
 const usage = { inputTokens: 80, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 };
@@ -1547,6 +1548,142 @@ describe('createSubagentManager', () => {
         final: true,
       });
       await manager.dispose();
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('carries forward persisted multimodal tool calls and images when a subagent resumes on a different LLM provider', async () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const chatId = '-1098';
+      const subagentStore = createSubagentStore(db, chatId);
+      const imgBytes = Buffer.from('subagent-chart-webp');
+
+      const anthropicEndpoint: LlmEndpoint = {
+        apiBaseUrl: 'https://llm.example',
+        apiKey: 'key',
+        model: 'claude-sub',
+        apiFormat: 'anthropic-messages',
+      };
+      const responsesEndpoint: LlmEndpoint = {
+        apiBaseUrl: 'https://llm.example',
+        apiKey: 'key',
+        model: 'gpt-sub',
+        apiFormat: 'responses',
+      };
+
+      const readImageTool = createTool({
+        name: 'read_image',
+        description: 'read image',
+        schema: v.object({ file: v.string() }),
+        execute: () => ({
+          content: [{ kind: 'image', data: imgBytes, mimeType: 'image/webp', detail: 'high' }],
+          requiresFollowUp: true,
+        }),
+      });
+      const bashTool = makeDummyTool('bash', '<message id="9"><b>raw html</b></message>');
+
+      const manager1 = createSubagentManager({
+        chatId,
+        config: {
+          backend: { kind: 'llm', modelKey: 'sub-model', model: anthropicEndpoint },
+          maxConcurrent: 1,
+          presets: new Map(),
+        },
+        maxContextEstTokens: 50_000,
+        models: new Map([['sub-model', anthropicEndpoint]]),
+        createInternalTools: () => [readImageTool, bashTool],
+        subagentStore,
+        createSessionStore: role => createAgentSessionStore(db, chatId, role),
+        onAgentMessageEvent: () => {},
+        logger,
+      });
+      manager1.start();
+
+      anthropicCall
+        .mockResolvedValueOnce(toolUseResult('c1', 'read_image', { file: 'chart.webp' }))
+        .mockResolvedValueOnce(toolUseResult('c2', 'bash', { input: 'cat log' }))
+        .mockResolvedValueOnce({
+          entries: [{ role: 'assistant', content: [{ type: 'text', text: 'Waiting for follow-up.' }] }],
+          text: 'Waiting for follow-up.',
+          toolCalls: [],
+          usage,
+          forceApplied: false,
+        });
+
+      expect(manager1.startSubagent({ task: 'Analyze chart and log' })).toMatchObject({ ok: true, subagentId: 'sa-1' });
+      await waitUntil(() => subagentStore.load('sa-1')?.status === 'idle' && manager1.getLoadedRuntimeIdsForTesting().length === 0);
+      await manager1.dispose();
+
+      responsesCall.mockReset();
+      responsesCall.mockResolvedValueOnce({
+        entries: [{
+          type: 'function_call',
+          call_id: 'fc_final',
+          name: 'finalize_subagent',
+          arguments: JSON.stringify({ message: 'Switched cleanly with image and XML intact' }),
+        }],
+        text: '',
+        toolCalls: [{
+          callId: 'fc_final',
+          name: 'finalize_subagent',
+          args: JSON.stringify({ message: 'Switched cleanly with image and XML intact' }),
+        }],
+        usage,
+        forceApplied: false,
+      });
+
+      const emitted: ChatEvent<AgentMessagePayload>[] = [];
+      const manager2 = createSubagentManager({
+        chatId,
+        config: {
+          backend: { kind: 'llm', modelKey: 'sub-model', model: responsesEndpoint },
+          maxConcurrent: 1,
+          presets: new Map(),
+        },
+        maxContextEstTokens: 50_000,
+        models: new Map([['sub-model', responsesEndpoint]]),
+        createInternalTools: () => [readImageTool, bashTool],
+        subagentStore,
+        createSessionStore: role => createAgentSessionStore(db, chatId, role),
+        onAgentMessageEvent: event => { emitted.push(event); },
+        logger,
+      });
+      manager2.start();
+
+      expect(await manager2.messageSubagent({
+        subagentId: 'sa-1',
+        type: 'instruction',
+        message: 'Now finalize based on the chart.',
+      })).toEqual({ ok: true, subagentId: 'sa-1', status: 'running' });
+      await waitUntil(() => subagentStore.load('sa-1')?.status === 'finalized' && manager2.getLoadedRuntimeIdsForTesting().length === 0);
+
+      const seededEntries = responsesCall.mock.calls[0]![0].entries;
+      const seededContent = (seededEntries[0] as { content: Array<{ type: string; text?: string; image_url?: string; detail?: string }> }).content;
+      const seededText = seededContent.filter(b => b.type === 'input_text').map(b => b.text).join('\n');
+      const seededImages = seededContent.filter(b => b.type === 'input_image');
+
+      expect(seededText).toContain('[Tool Call: read_image]');
+      expect(seededText).toContain('[Tool Call: bash]');
+      expect(seededText).toContain('<message id="9"><b>raw html</b></message>');
+      expect(seededText).toContain('[Assistant]\nWaiting for follow-up.\n[/Assistant]');
+      expect(seededText).toContain('Now finalize based on the chart.');
+      expect(seededImages).toHaveLength(1);
+      expect(seededImages[0]).toEqual({
+        type: 'input_image',
+        image_url: `data:image/webp;base64,${imgBytes.toString('base64')}`,
+        detail: 'low',
+      });
+      expect(emitted[0]!.payload).toMatchObject({
+        fromAgentId: 'sa-1',
+        messageType: 'result',
+        content: 'Switched cleanly with image and XML intact',
+        final: true,
+      });
+
+      await manager2.dispose();
     } finally {
       db.$client.close();
     }

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import { AcpSessionNotFoundError, truncateUtf8HeadTail } from '@cahciua/acp';
+import { AcpSessionNotFoundError } from '@cahciua/acp';
 import type {
   AcpClient,
   AcpContentBlock,
@@ -14,7 +14,6 @@ import type {
 import type {
   AgentCompactionResult,
   AgentDisposeOptions,
-  AgentSeedContext,
   AgentSession,
   AgentSessionRecord,
   AgentTurnDelta,
@@ -30,19 +29,19 @@ import sharp from 'sharp';
 
 import {
   countImageParts,
-  enforceContextPiecesImageBudget,
   enforceToolResultsImageBudget,
   remainingImageBudget,
   resolveSessionImageBudget,
 } from './image-budget';
-import type { SessionImageBudget } from './image-budget';
 import {
   createEmptyTokenUsage,
   createManagedAgentSession,
+  EMPTY_TURN_PLACEHOLDER,
   MAX_COMPACTION_RETRIES,
 } from './managed-session';
 import type { ManagedCompactionContext, ManagedTurnContext } from './managed-session';
 import { reportToolCallOutcome } from './tool-hooks';
+import { flattenHistory } from '../context';
 import { executeToolCall } from '../tools';
 import type { CahciuaTool, ExecutedToolResult } from '../tools';
 
@@ -68,77 +67,17 @@ const normalizeAcpInputTokens = (usage: AcpUsage): number => {
 const formatModelKey = (endpoint: AcpEndpoint): string =>
   `${endpoint.model ?? ''}|${endpoint.thoughtLevel ?? ''}`;
 
-const piecesToAcpBlocks = async (
-  pieces: ContextPiece[],
-  headerText: string | undefined,
-  trailerText: string | undefined,
-  maxBytes: number,
-  imageBudget?: SessionImageBudget,
-): Promise<{ blocks: AcpContentBlock[]; keptImages: number }> => {
-  const { pieces: budgetedPieces, keptImages } = await enforceContextPiecesImageBudget(pieces, imageBudget);
-
-  const rawTextParts: string[] = [];
-  if (headerText) rawTextParts.push(headerText);
-
-  const imageBlocks: AcpContentBlock[] = [];
-  for (const piece of budgetedPieces) {
+const encodeAcpBlocks = async (pieces: readonly ContextPiece[]): Promise<AcpContentBlock[]> => {
+  const blocks: AcpContentBlock[] = [];
+  for (const piece of pieces) {
     if (piece.type === 'text') {
-      rawTextParts.push(piece.text);
+      if (piece.text.trim().length > 0) blocks.push({ type: 'text', text: piece.text });
     } else {
       const png = piece.mimeType === 'image/png' ? piece.data : await sharp(piece.data).png().toBuffer();
-      imageBlocks.push({ type: 'image', mimeType: 'image/png', data: png.toString('base64') });
+      blocks.push({ type: 'image', mimeType: 'image/png', data: png.toString('base64') });
     }
   }
-  if (trailerText) rawTextParts.push(trailerText);
-
-  const combinedText = truncateUtf8HeadTail(rawTextParts.join('\n\n'), maxBytes);
-  const blocks: AcpContentBlock[] = [];
-  if (combinedText.trim().length > 0) blocks.push({ type: 'text', text: combinedText });
-  blocks.push(...imageBlocks);
-  return {
-    blocks: blocks.length > 0 ? blocks : [{ type: 'text', text: '[No new chatlog updates]' }],
-    keptImages,
-  };
-};
-
-const buildAcpSeedBlocks = async (
-  seed: AgentSeedContext,
-  envelopeText: string,
-  maxBytes: number,
-  imageBudget?: SessionImageBudget,
-): Promise<{ blocks: AcpContentBlock[]; keptImages: number }> => {
-  const summaryBlock = seed.summary ? `[Conversation summary]\n${seed.summary}` : '';
-  const historyHeader = '[Conversation history before this session]';
-  const overhead = (summaryBlock ? Buffer.byteLength(summaryBlock, 'utf8') + 2 : 0)
-    + Buffer.byteLength(envelopeText, 'utf8') + 2
-    + Buffer.byteLength(historyHeader, 'utf8') + 2;
-  const historyBudget = Math.max(4_096, maxBytes - overhead);
-
-  const keptIndices: number[] = [];
-  let usedBytes = 0;
-  for (let i = seed.segments.length - 1; i >= 0; i--) {
-    const segBytes = seed.segments[i]!.content.reduce((acc, piece) =>
-      acc + (piece.type === 'text' ? Buffer.byteLength(piece.text, 'utf8') + 1 : 0), 0);
-    if (keptIndices.length > 0 && usedBytes + segBytes > historyBudget) break;
-    keptIndices.push(i);
-    usedBytes += segBytes;
-  }
-  keptIndices.reverse();
-
-  const keptPieces: ContextPiece[] = [];
-  for (const idx of keptIndices) keptPieces.push(...seed.segments[idx]!.content);
-
-  const headerParts: string[] = [];
-  if (summaryBlock) headerParts.push(summaryBlock);
-  if (keptPieces.length > 0) headerParts.push(historyHeader);
-
-  return await piecesToAcpBlocks(
-    keptPieces,
-    headerParts.length > 0 ? headerParts.join('\n\n') : undefined,
-    envelopeText,
-    maxBytes,
-    imageBudget,
-  );
+  return blocks.length > 0 ? blocks : [{ type: 'text', text: EMPTY_TURN_PLACEHOLDER }];
 };
 
 interface ActiveTurnRuntime {
@@ -180,6 +119,26 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
 
   const adapterKind = `acp:${endpoint.provider}:${endpoint.name}`;
   const modelDisplayName = endpoint.model ?? `acp:${endpoint.provider}`;
+
+  const flattenToAcpBlocks = async (
+    segments: readonly { readonly content: readonly ContextPiece[]; readonly cacheGroup?: number }[],
+    options: {
+      summary?: string;
+      header?: string;
+      maxTokens?: number;
+      trailer?: string;
+      imageBudget?: { maxImagesAllowed: number; describeImage: ImageDescriber };
+    },
+  ): Promise<{ blocks: AcpContentBlock[]; keptImages: number }> => {
+    const flattened = await flattenHistory(segments, {
+      ...options,
+      maxBytes: deps.client.provider.maxPromptBytes,
+    });
+    return {
+      blocks: await encodeAcpBlocks(flattened.pieces),
+      keptImages: flattened.keptImages,
+    };
+  };
   const modelKey = formatModelKey(endpoint);
   const log = deps.logger.withContext(
     deps.subagentId ? `agent-acp:${deps.chatId}:${deps.subagentId}` : `agent-acp:${deps.chatId}`,
@@ -256,13 +215,10 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
             const steerBudget = imageBudget
               ? { maxImagesAllowed: grantedImages, describeImage: imageBudget.describeImage }
               : undefined;
-            const { blocks } = await piecesToAcpBlocks(
-              delta.pieces,
-              '[New messages arrived while you were working. Review them and adjust your current response or work as needed.]',
-              undefined,
-              deps.client.provider.maxPromptBytes,
-              steerBudget,
-            );
+            const { blocks } = await flattenToAcpBlocks([{ content: delta.pieces }], {
+              header: '[New messages arrived while you were working. Review them and adjust your current response or work as needed.]',
+              ...(steerBudget ? { imageBudget: steerBudget } : {}),
+            });
             if (activeTurn !== turn || turn.turnWindingDown || disposed) break;
             if (deps.client.steerTurn(turn.providerSessionId, blocks)) {
               steered = true;
@@ -325,7 +281,7 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       if (disposed || activeTurn !== turn)
         throw new Error(`MCP tool call "${name}" aborted: turn is no longer active`);
 
-      reportToolCallOutcome(turn.hooks, {
+      await reportToolCallOutcome(turn.hooks, {
         requestedAtMs: calledAtMs,
         callId,
         name,
@@ -463,12 +419,11 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       let seeded: { blocks: AcpContentBlock[]; keptImages: number };
       try {
         await applyConfigOptions(createdProviderId);
-        seeded = await buildAcpSeedBlocks(
-          seed,
-          request.envelopeText,
-          deps.client.provider.maxPromptBytes,
-          imageBudget,
-        );
+        seeded = await flattenToAcpBlocks(seed.segments, {
+          ...(seed.summary ? { summary: seed.summary } : {}),
+          trailer: request.envelopeText,
+          ...(imageBudget ? { imageBudget } : {}),
+        });
       } catch (setupError) {
         await deps.client.closeSession(createdProviderId);
         throw setupError;
@@ -492,16 +447,14 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       dbSessionId = reusableSession.id;
       targetCursorMs = reusableSession.cursorMs;
       targetSummary = reusableSession.seedSummary;
-      const budgeted = await piecesToAcpBlocks(
-        delta.pieces,
-        undefined,
-        request.envelopeText,
-        deps.client.provider.maxPromptBytes,
-        remainingImageBudget(imageBudget, activeImageCount),
-      );
+      const deltaBudget = remainingImageBudget(imageBudget, activeImageCount);
+      const { blocks, keptImages } = await flattenToAcpBlocks([{ content: delta.pieces }], {
+        trailer: request.envelopeText,
+        ...(deltaBudget ? { imageBudget: deltaBudget } : {}),
+      });
       if (disposed) return;
-      promptBlocks = budgeted.blocks;
-      activeImageCount += budgeted.keptImages;
+      promptBlocks = blocks;
+      activeImageCount += keptImages;
       initialLastFedEventId = delta.lastFedEventId;
     }
 
@@ -692,17 +645,17 @@ export const createAcpAgentSession = (deps: AcpAgentSessionDeps): AgentSession<C
       }
 
       const fallbackPrompt = request.fallbackPrompt ?? request.prompt;
-      const fallbackPieces = (await request.getFallbackPieces?.({ hasTranscript: false })) ?? [];
+      const fallbackCtx = await request.getFallbackContext?.();
       assertNotDisposed();
 
       const tempMeta = deps.client.provider.buildSessionMeta(request.fallbackSystem, [], MCP_SERVER_NAME);
-      const { blocks: promptBlocks } = await piecesToAcpBlocks(
-        [...fallbackPieces],
-        undefined,
-        fallbackPrompt,
-        deps.client.provider.maxPromptBytes,
-        imageBudget,
-      );
+      const { blocks: promptBlocks } = await flattenToAcpBlocks(fallbackCtx?.segments ?? [], {
+        ...(fallbackCtx?.summary ? { summary: fallbackCtx.summary } : {}),
+        ...(fallbackCtx?.header ? { header: fallbackCtx.header } : {}),
+        ...(fallbackCtx?.maxTokens !== undefined ? { maxTokens: fallbackCtx.maxTokens } : {}),
+        trailer: fallbackPrompt,
+        ...(imageBudget ? { imageBudget } : {}),
+      });
       assertNotDisposed();
 
       for (let attempt = 1; attempt <= MAX_COMPACTION_RETRIES; attempt++) {

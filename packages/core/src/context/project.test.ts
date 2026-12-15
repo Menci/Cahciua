@@ -1,8 +1,9 @@
 import type { ChatExternalReply, ChatProfile, ChatUser, ContextPass, ContextSegment, ProfileAvatar, RichTextNode, StoredChatEvent } from '@cahciua/contracts';
 import { describe, expect, it, vi } from 'vitest';
 
+import { flattenHistory } from './flatten';
 import { estimateSegmentsTokens } from './format';
-import { buildFlattenedParts } from './llm-parts';
+import { pieceToInputPart } from './llm-parts';
 import { createUserProfilePass } from './passes/user-profile';
 import {
   buildContext,
@@ -238,7 +239,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
         receivedAtMs: 4000,
         timestampSec: 4,
         utcOffsetMin: 480,
-        payload: { type: 'tool_call', callId: 'c1', name: 'bash', args: '{"command":"ls"}', result: 'ok' },
+        payload: { type: 'tool_call', callId: 'c1', name: 'bash', args: '{"command":"ls"}', result: [{ type: 'text', text: 'ok' }] },
       },
     };
 
@@ -253,7 +254,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     expect(fullXml).toContain('<user-profile uid="u1"');
     expect(fullXml).toContain('<marker count="1"/>');
     expect(fullXml).toContain('<marker count="3"/>');
-    expect(fullXml).toContain('<tool-call name="bash"');
+    expect(fullXml).toContain('[Tool Call: bash @ ');
 
     const deltaXml = segmentsToXml(buildContext(events, {}, {
       frozenCheckpoints: [1],
@@ -264,7 +265,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     expect(deltaXml).not.toContain('<marker count="1"/>');
     expect(deltaXml).toContain('<marker count="2"/>');
     expect(deltaXml).toContain('<marker count="3"/>');
-    expect(deltaXml).not.toContain('<tool-call');
+    expect(deltaXml).not.toContain('[Tool Call:');
 
     const oldXml = await renderOldMessagesXml([events[0]!, edit(5, '1', 'revised'), del(6, ['1', '999'])]);
     expect(oldXml).toContain('deleted="true"');
@@ -272,19 +273,8 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     expect(oldXml).not.toContain('<user-profile');
   });
 
-  it('truncates tool output and reply previews on grapheme boundaries without splitting ZWJ clusters or combining marks', () => {
+  it('truncates reply previews on grapheme boundaries without splitting ZWJ clusters or combining marks', () => {
     const zwj = '👨‍👩‍👧‍👦';
-    const longResult = `${'a'.repeat(405)}${zwj}${'x'.repeat(300)}${zwj}${'b'.repeat(405)}`;
-    const toolEvent: StoredChatEvent = {
-      id: 1,
-      event: {
-        chatId: '-1001',
-        receivedAtMs: 1000,
-        timestampSec: 1,
-        utcOffsetMin: 480,
-        payload: { type: 'tool_call', callId: 'c1', name: 'bash', args: '{}', result: longResult },
-      },
-    };
     const replyEvents: StoredChatEvent[] = [
       msg(2, '10', 'reply with zwj quote', {
         replyToMessageId: '1',
@@ -296,13 +286,8 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       }),
     ];
 
-    const xml = segmentsToXml(buildContext([toolEvent, ...replyEvents]).segments);
+    const xml = segmentsToXml(buildContext(replyEvents).segments);
 
-    expect(xml).not.toMatch(/[\uD800-\uDFFF]/);
-    expect(xml).toContain(
-      `<result><![CDATA[${'a'.repeat(405)}\n... [truncated ${longResult.length - 810} chars] ...\n${'b'.repeat(405)}]]></result>`,
-    );
-    expect(xml).not.toContain('\u200D');
     expect(xml).toContain(`<in-reply-to id="1" quoted="true"><b>${'a'.repeat(96)}…</b></in-reply-to>`);
     expect(xml).toContain(`<in-reply-to id="2" quoted="true">${'a'.repeat(99)}…</in-reply-to>`);
   });
@@ -466,7 +451,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     expect(xml).toContain('<hr><footer>Foot</footer><aside>Note</aside>');
   });
 
-  it('renders tool_call CDATA escaping, runtime-event task_completed, and service events cleanly', () => {
+  it('renders unescaped loose tool_call blocks, runtime-event task_completed, and service events cleanly', () => {
     const events: StoredChatEvent[] = [
       msg(1, '50', 'pin me & <check>'),
       {
@@ -476,7 +461,13 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
           receivedAtMs: 2000,
           timestampSec: 2,
           utcOffsetMin: 0,
-          payload: { type: 'tool_call', callId: 'c1', name: 'bash', args: 'echo "a]]>b"', result: 'out]]>end' },
+          payload: {
+            type: 'tool_call',
+            callId: 'c1',
+            name: 'read_old_messages',
+            args: '{"message_ids":["50"]}',
+            result: [{ type: 'text', text: '<message id="50"><b>pin me &amp;</b> ]]>end</message>' }],
+          },
         },
       },
       {
@@ -530,9 +521,19 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
 
     const xml = segmentsToXml(buildContext(events).segments);
 
-    expect(xml).toContain('<args><![CDATA[echo "a]]]]><![CDATA[>b"]]></args>');
-    expect(xml).toContain('<result><![CDATA[out]]]]><![CDATA[>end]]></result>');
-    expect(xml).toContain('<result>[no result — interrupted]</result>');
+    expect(xml).toContain([
+      '[Tool Call: read_old_messages @ 1970-01-01T00:00:02+00:00]',
+      'Args: {"message_ids":["50"]}',
+      'Result:',
+      '<message id="50"><b>pin me &amp;</b> ]]>end</message>',
+      '[/Tool Call: read_old_messages @ 1970-01-01T00:00:02+00:00]',
+    ].join('\n'));
+    expect(xml).toContain([
+      '[Tool Call: bash @ 1970-01-01T00:00:03+00:00]',
+      'Args: {}',
+      'Result: [no result — interrupted]',
+      '[/Tool Call: bash @ 1970-01-01T00:00:03+00:00]',
+    ].join('\n'));
     expect(xml).toContain([
       '<runtime-event type="task_completed" task-id="7" task-type="shell_execute" t="1970-01-01T00:00:04+00:00">',
       '<intention>run tests &amp; build</intention>',
@@ -688,7 +689,7 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     expect(describedOldXml).not.toContain('[thumbnail]');
   });
 
-  it('passes replying event id to lookupMessageSnapshot for point-in-time <in-reply-to> and coalesces contiguous text parts in buildFlattenedParts', () => {
+  it('passes replying event id to lookupMessageSnapshot for point-in-time <in-reply-to> and coalesces contiguous text parts in flattenHistory', async () => {
     const lookupCalls: Array<{ messageId: string; beforeEventId?: number }> = [];
     const replyEvent = msg(42, '500', 'good point', { replyToMessageId: '1' });
 
@@ -710,7 +711,8 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
       ...(i === 12 ? { thumbnailWebp: Buffer.from('img').toString('base64') } : {}),
     }));
     const builtBurst = buildContext(burst);
-    const parts = buildFlattenedParts(builtBurst.segments, 100_000, 'prior summary')!;
+    const parts = (await flattenHistory(builtBurst.segments, { maxTokens: 100_000, summary: 'prior summary' }))
+      .pieces.map(pieceToInputPart);
     expect(parts.map(p => p.kind)).toEqual(['text', 'text', 'image', 'text']);
     expect(parts[0]).toEqual({ kind: 'text', text: '[Conversation summary]\nprior summary' });
     expect(parts[1]!.kind === 'text' && parts[1]!.text).toContain('msg 1');
@@ -719,16 +721,14 @@ describe('buildContext (unified frozenCheckpoints model)', () => {
     expect(parts[3]!.kind === 'text' && parts[3]!.text).toContain('msg 25');
 
     // Bucket-bounded coalescing preserves frozen bucket 0 verbatim across Probe turns.
-    const probe1Parts = buildFlattenedParts(
+    const probe1Parts = (await flattenHistory(
       buildContext(burst.slice(0, 5), {}, { frozenCheckpoints: [] }).segments,
-      100_000,
-      'prior summary',
-    )!;
-    const probe2Parts = buildFlattenedParts(
+      { maxTokens: 100_000, summary: 'prior summary' },
+    )).pieces.map(pieceToInputPart);
+    const probe2Parts = (await flattenHistory(
       buildContext(burst, {}, { frozenCheckpoints: [5] }).segments,
-      100_000,
-      'prior summary',
-    )!;
+      { maxTokens: 100_000, summary: 'prior summary' },
+    )).pieces.map(pieceToInputPart);
     expect(probe1Parts.map(p => p.kind)).toEqual(['text', 'text']);
     expect(probe2Parts.map(p => p.kind)).toEqual(['text', 'text', 'text', 'image', 'text']);
     expect(probe2Parts.slice(0, 2)).toEqual(probe1Parts);

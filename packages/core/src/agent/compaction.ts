@@ -4,7 +4,6 @@ import type {
   AgentSessionRecord,
   CompactionMeta,
   ContextPass,
-  ContextPiece,
   ContextSegment,
   ImageDescriber,
 } from '@cahciua/contracts';
@@ -16,13 +15,13 @@ import type {
 } from '@cahciua/db';
 import type { Logger } from '@guiiai/logg';
 
+import { extractPersistedSessionSegments } from './session-transcript';
 import type { CompactionConfig } from '../config/config';
 import {
-  buildFlattenedPieces,
   estimateContextTokens,
   estimatePiecesTokens,
   projectContext,
-  renderMailboxMessageXml,
+  renderMailboxSegments,
 } from '../context';
 import type { ContextBuildParams, DescriptionLookup } from '../context';
 import {
@@ -209,16 +208,20 @@ export const maybeCompactChat = async <TTool = unknown>(params: {
       fallbackSystem,
       fallbackPrompt,
       ...(params.getLiveContext ? { getLiveContext: params.getLiveContext } : {}),
-      getFallbackPieces: async () => {
+      getFallbackContext: async () => {
         const budgetedWindow = params.primaryMaxImagesAllowed !== undefined
           ? await projected.renderSliceWithImageBudget(inEvictedWindow, {
             maxImagesAllowed: params.primaryMaxImagesAllowed,
             ...(params.describeImage ? { describeImage: params.describeImage } : {}),
           })
           : projected.segments.filter(seg => inEvictedWindow(seg.receivedAtMs));
-        const historyPieces = buildFlattenedPieces(budgetedWindow, COMPACT_MAX_TOKENS, existingSummary);
-        if (!historyPieces) throw new Error('compaction window is empty');
-        return historyPieces;
+        const segments = budgetedWindow.filter(seg => seg.content.length > 0);
+        if (segments.length === 0 && !existingSummary) throw new Error('compaction window is empty');
+        return {
+          segments,
+          ...(existingSummary ? { summary: existingSummary } : {}),
+          maxTokens: COMPACT_MAX_TOKENS,
+        };
       },
     });
     usedFallback = compactionResult.usedFallback;
@@ -297,7 +300,8 @@ export const compactSubagent = async <TTool = unknown>(params: {
   context: string | null;
   expectedOutput: string | null;
   maxContextEstTokens: number;
-  activeSession: Pick<AgentSessionRecord, 'id' | 'seedSummary' | 'lastInputTokens'>;
+  activeSession: AgentSessionRecord;
+  sessionStore: AgentSessionStore;
   subagentStore: SubagentStore;
   agentSession: Pick<AgentSession<TTool>, 'compact' | 'reset'>;
   getLiveContext: () => Promise<AgentLiveContext<TTool>> | AgentLiveContext<TTool>;
@@ -314,7 +318,6 @@ export const compactSubagent = async <TTool = unknown>(params: {
     `Task: ${params.task}`,
     ...(params.context ? [`Context:\n${params.context}`] : []),
     ...(params.expectedOutput ? [`Expected output:\n${params.expectedOutput}`] : []),
-    ...(activeSession.seedSummary ? [`Previous progress summary:\n${activeSession.seedSummary}`] : []),
   ];
 
   params.log.withFields({
@@ -329,22 +332,22 @@ export const compactSubagent = async <TTool = unknown>(params: {
     fallbackSystem: SUBAGENT_COMPACTION_SYSTEM_PROMPT,
     fallbackPrompt: SUBAGENT_FALLBACK_COMPACTION_PROMPT,
     getLiveContext: params.getLiveContext,
-    includeTranscriptInFallback: true,
-    getFallbackPieces: ({ hasTranscript }) => {
-      const pieces: ContextPiece[] = [{ type: 'text', text: headerLines.join('\n\n') }];
-      if (!hasTranscript) {
+    getFallbackContext: async () => {
+      const summary = activeSession.seedSummary;
+      let historySegments = extractPersistedSessionSegments(activeSession, params.sessionStore);
+      if (!historySegments) {
         const utcOffsetMin = -new Date().getTimezoneOffset();
         const deliveredMessages = params.subagentStore
           .loadMessages(params.subagentId, existingCompactedUpTo)
           .filter(m => m.id <= compactedUpToMessageId);
-        if (deliveredMessages.length > 0) {
-          const mailboxXml = deliveredMessages
-            .map(m => renderMailboxMessageXml(m, utcOffsetMin))
-            .join('\n');
-          pieces.push({ type: 'text', text: `Delivered mailbox messages:\n${mailboxXml}` });
-        }
+        historySegments = renderMailboxSegments(deliveredMessages, utcOffsetMin);
       }
-      return pieces;
+      return {
+        segments: historySegments,
+        ...(summary ? { summary } : {}),
+        header: headerLines.join('\n\n'),
+        maxTokens: COMPACT_MAX_TOKENS,
+      };
     },
   });
 

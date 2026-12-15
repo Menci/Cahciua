@@ -36,6 +36,13 @@
       "when": 1797278067445,
       "tag": "0004_chat_settings",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797315631971,
+      "tag": "0005_tool_call_result_parts",
+      "breakpoints": true
     }
   ]
 }

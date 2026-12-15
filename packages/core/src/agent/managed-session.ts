@@ -41,6 +41,7 @@ export interface ManagedTurnContext {
 }
 
 export const MAX_COMPACTION_RETRIES = 3;
+export const EMPTY_TURN_PLACEHOLDER = '[No new chatlog updates]';
 
 export const createEmptyTokenUsage = (): TokenUsage => ({
   inputTokens: 0,

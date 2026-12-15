@@ -1,6 +1,6 @@
-import { extractContentBlocksText, formatEntryList, truncateMiddle } from '../entry-format';
 import { postJson } from '../http';
 import { resolveForcing } from '../tool-choice';
+import { isRecord } from '../transcript';
 import type {
   InputPart,
   LlmCallResult,
@@ -10,10 +10,8 @@ import type {
   ToolCall,
   ToolResult,
   ToolSchema,
+  TranscriptItem,
 } from '../types';
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
 
 const DEFAULT_MAX_TOKENS = 8192;
 
@@ -158,33 +156,99 @@ const coalesceAdjacentUserEntries = (entries: NativeEntry[]): NativeEntry[] => {
   return out;
 };
 
-const ANTHROPIC_TEXT_BLOCK_TYPES = new Set(['text']);
-const ANTHROPIC_IMAGE_BLOCK_TYPES = new Set(['image']);
-
-const formatAnthropicBlock = (block: unknown, maxChars: number): string => {
-  if (typeof block === 'string') return truncateMiddle(block, maxChars);
-  if (!isRecord(block)) return '';
-  if (isThinkingBlock(block)) return '';
-  if (block.type === 'text')
-    return typeof block.text === 'string' ? truncateMiddle(block.text, maxChars) : '';
-  if (block.type === 'image') return '[image]';
-  if (block.type === 'tool_use')
-    return `[tool_call ${String(block.name ?? '')}(${JSON.stringify(block.input ?? {})})]`;
-  if (block.type === 'tool_result') {
-    const content = extractContentBlocksText(block.content, ANTHROPIC_TEXT_BLOCK_TYPES, ANTHROPIC_IMAGE_BLOCK_TYPES);
-    return `[tool_result ${String(block.tool_use_id ?? '')}]: ${truncateMiddle(content, maxChars)}`;
+const decodeAnthropicImageSource = (source: unknown): InputPart => {
+  if (
+    !isRecord(source)
+    || source.type !== 'base64'
+    || typeof source.media_type !== 'string'
+    || typeof source.data !== 'string'
+  ) {
+    throw new Error('Persisted Anthropic image block missing valid base64 source');
   }
-  return truncateMiddle(JSON.stringify(block), maxChars);
+  return {
+    kind: 'image',
+    mimeType: source.media_type,
+    data: Buffer.from(source.data, 'base64'),
+  };
 };
 
-const formatAnthropicEntry = (entry: NativeEntry, maxChars: number): string => {
-  const role = typeof entry.role === 'string' ? entry.role : 'entry';
-  const content = typeof entry.content === 'string'
-    ? truncateMiddle(entry.content, maxChars)
-    : Array.isArray(entry.content)
-      ? entry.content.map(block => formatAnthropicBlock(block, maxChars)).filter(Boolean).join('\n')
-      : '';
-  return content ? `${role}: ${content}` : '';
+const parseAnthropicToolUse = (block: Record<string, unknown>): ToolCall => {
+  if (typeof block.id !== 'string' || typeof block.name !== 'string')
+    throw new Error('Persisted Anthropic tool_use block missing string id or name');
+  return {
+    callId: block.id,
+    name: block.name,
+    args: JSON.stringify(block.input ?? {}),
+  };
+};
+
+const decodeAnthropicPart = (block: Record<string, unknown>): InputPart | null => {
+  if (block.type === 'text') {
+    if (typeof block.text !== 'string')
+      throw new Error('Persisted Anthropic text block missing string text');
+    return block.text.length > 0 ? { kind: 'text', text: block.text } : null;
+  }
+  if (block.type === 'image')
+    return decodeAnthropicImageSource(block.source);
+  return null;
+};
+
+const extractAnthropicToolResultParts = (content: unknown): InputPart[] => {
+  if (typeof content === 'string')
+    return content.length > 0 ? [{ kind: 'text', text: content }] : [];
+  if (!Array.isArray(content))
+    throw new Error('Expected Anthropic tool_result content to be a string or array');
+  const parts: InputPart[] = [];
+  for (const block of content) {
+    if (!isRecord(block))
+      throw new Error('Expected Anthropic content block to be an object');
+    const part = decodeAnthropicPart(block);
+    if (part) parts.push(part);
+  }
+  return parts;
+};
+
+const extractAnthropicTranscript = (entries: readonly NativeEntry[]): TranscriptItem[] => {
+  const items: TranscriptItem[] = [];
+  for (const entry of entries) {
+    if (entry.role !== 'assistant' && entry.role !== 'user')
+      throw new Error(`Unexpected Anthropic persisted entry role: ${String(entry.role)}`);
+    if (!Array.isArray(entry.content))
+      throw new Error(`Expected Anthropic ${entry.role} message content to be an array`);
+    const role = entry.role;
+
+    let pendingParts: InputPart[] = [];
+    const flushParts = (): void => {
+      if (pendingParts.length > 0) {
+        items.push({ kind: 'message', role, parts: pendingParts });
+        pendingParts = [];
+      }
+    };
+
+    for (const block of entry.content) {
+      if (!isRecord(block))
+        throw new Error('Expected Anthropic content block to be an object');
+      if (block.type === 'tool_use') {
+        flushParts();
+        const tc = parseAnthropicToolUse(block);
+        items.push({ kind: 'tool_call', callId: tc.callId, name: tc.name, args: tc.args });
+      } else if (block.type === 'tool_result') {
+        if (typeof block.tool_use_id !== 'string')
+          throw new Error('Persisted Anthropic tool_result block missing string tool_use_id');
+        flushParts();
+        items.push({
+          kind: 'tool_result',
+          callId: block.tool_use_id,
+          parts: extractAnthropicToolResultParts(block.content),
+        });
+      } else {
+        const part = decodeAnthropicPart(block);
+        if (part) pendingParts.push(part);
+      }
+    }
+    flushParts();
+  }
+  return items;
 };
 
 export const anthropicMessagesProtocol: LlmProtocol = {
@@ -229,13 +293,8 @@ export const anthropicMessagesProtocol: LlmProtocol = {
           if (!isRecord(block))
             throw new Error('Expected Anthropic content block to be an object');
           if (block.type === 'tool_use') {
-            if (typeof block.id !== 'string' || typeof block.name !== 'string')
-              throw new Error('Persisted Anthropic tool_use block missing string id or name');
-            pending.set(block.id, {
-              callId: block.id,
-              name: block.name,
-              args: JSON.stringify(block.input ?? {}),
-            });
+            const tc = parseAnthropicToolUse(block);
+            pending.set(tc.callId, tc);
           }
         }
       } else if (entry.role === 'user') {
@@ -280,7 +339,7 @@ export const anthropicMessagesProtocol: LlmProtocol = {
     return count;
   },
 
-  formatEntriesAsText: (entries, options) => formatEntryList(entries, formatAnthropicEntry, options),
+  extractTranscript: extractAnthropicTranscript,
 
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
     const { endpoint, entries, system, tools, forceToolChoice: requestedForce, signal, log, label, dumpId } = params;

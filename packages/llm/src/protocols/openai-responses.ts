@@ -1,6 +1,6 @@
-import { extractContentBlocksText, formatEntryList, truncateMiddle } from '../entry-format';
 import { postJson } from '../http';
 import { resolveForcing } from '../tool-choice';
+import { decodeDataUrlImage, extractContentParts, isRecord } from '../transcript';
 import type {
   InputPart,
   LlmCallResult,
@@ -10,10 +10,8 @@ import type {
   ToolCall,
   ToolResult,
   ToolSchema,
+  TranscriptItem,
 } from '../types';
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
 
 interface ResponsesApiResponse {
   output: Record<string, unknown>[];
@@ -64,20 +62,50 @@ const requireFunctionCall = (entry: NativeEntry): ToolCall => {
   };
 };
 
-const RESPONSES_TEXT_BLOCK_TYPES = new Set(['input_text', 'output_text', 'text']);
-const RESPONSES_IMAGE_BLOCK_TYPES = new Set(['input_image', 'image']);
-
-const formatResponsesEntry = (entry: NativeEntry, maxChars: number): string => {
-  if (entry.type === 'reasoning') return '';
-  if (entry.type === 'function_call')
-    return `assistant: [tool_call ${String(entry.name ?? '')}(${String(entry.arguments ?? '')})]`;
-  if (entry.type === 'function_call_output') {
-    const output = extractContentBlocksText(entry.output, RESPONSES_TEXT_BLOCK_TYPES, RESPONSES_IMAGE_BLOCK_TYPES);
-    return `tool(${String(entry.call_id ?? '')}): ${truncateMiddle(output, maxChars)}`;
+const decodeResponsesPart = (block: Record<string, unknown>): InputPart | null => {
+  if (
+    (block.type === 'input_text' || block.type === 'output_text')
+    && typeof block.text === 'string'
+    && block.text.length > 0
+  ) {
+    return { kind: 'text', text: block.text };
   }
-  const role = typeof entry.role === 'string' ? entry.role : 'entry';
-  const text = extractContentBlocksText(entry.content, RESPONSES_TEXT_BLOCK_TYPES, RESPONSES_IMAGE_BLOCK_TYPES);
-  return text ? `${role}: ${truncateMiddle(text, maxChars)}` : '';
+  if (block.type === 'input_image') {
+    if (typeof block.image_url !== 'string')
+      throw new Error('Persisted Responses API input_image block missing string image_url');
+    return decodeDataUrlImage(block.image_url, block.detail);
+  }
+  return null;
+};
+
+const extractResponsesParts = (content: unknown): InputPart[] =>
+  extractContentParts(content, decodeResponsesPart);
+
+const extractResponsesTranscript = (entries: readonly NativeEntry[]): TranscriptItem[] => {
+  const items: TranscriptItem[] = [];
+  for (const entry of entries) {
+    if (typeof entry.type !== 'string')
+      throw new Error(`Persisted Responses API entry missing string type: ${String(entry.type)}`);
+    if (entry.type === 'reasoning') continue;
+    if (entry.type === 'function_call') {
+      const tc = requireFunctionCall(entry);
+      items.push({ kind: 'tool_call', callId: tc.callId, name: tc.name, args: tc.args });
+      continue;
+    }
+    if (entry.type === 'function_call_output') {
+      if (typeof entry.call_id !== 'string')
+        throw new Error('Persisted Responses API function_call_output entry missing string call_id');
+      items.push({ kind: 'tool_result', callId: entry.call_id, parts: extractResponsesParts(entry.output) });
+      continue;
+    }
+    if (entry.type === 'message') {
+      if (entry.role !== 'assistant' && entry.role !== 'user')
+        throw new Error(`Unexpected Responses API message role: ${String(entry.role)}`);
+      const parts = extractResponsesParts(entry.content);
+      if (parts.length > 0) items.push({ kind: 'message', role: entry.role, parts });
+    }
+  }
+  return items;
 };
 
 export const openaiResponsesProtocol: LlmProtocol = {
@@ -141,7 +169,7 @@ export const openaiResponsesProtocol: LlmProtocol = {
     return count;
   },
 
-  formatEntriesAsText: (entries, options) => formatEntryList(entries, formatResponsesEntry, options),
+  extractTranscript: extractResponsesTranscript,
 
   call: async (params: LlmProtocolCallParams): Promise<LlmCallResult> => {
     const {

@@ -22,15 +22,18 @@ import type {
   ToolCallPayload,
 } from '@cahciua/contracts';
 
-import { block, cdata, el, frag, htmlBlock, htmlEl, renderXml, voidEl } from './xml';
+import { block, el, frag, htmlBlock, htmlEl, renderXml, voidEl } from './xml';
 import type { XmlAttrs, XmlChild, XmlNode } from './xml';
 
 // ~2 chars per token for mixed CJK/English/XML.
-export const CHARS_PER_TOKEN = 2;
+const CHARS_PER_TOKEN = 2;
 // Thumbnail images <= 75,000 px -> ~100 tokens under Claude's formula.
 export const IMAGE_TOKENS = 100;
 
-const estimatePieceTokens = (piece: ContextPiece): number =>
+export const formatImageDescriptionText = (altText: string): string =>
+  `[Image description: ${altText}]`;
+
+export const estimatePieceTokens = (piece: ContextPiece): number =>
   piece.type === 'text' ? Math.ceil(piece.text.length / CHARS_PER_TOKEN) : IMAGE_TOKENS;
 
 export const estimatePiecesTokens = (pieces: readonly ContextPiece[]): number => {
@@ -47,8 +50,11 @@ export const estimateSegmentsTokens = (segments: readonly ContextSegment[]): num
   return total;
 };
 
-const formatSummaryPiece = (summary?: string): ContextPiece | undefined =>
-  summary ? { type: 'text', text: `[Conversation summary]\n${summary}` } : undefined;
+export const formatSummaryText = (summary: string): string =>
+  `[Conversation summary]\n${summary}`;
+
+export const formatSummaryPiece = (summary?: string): ContextPiece | undefined =>
+  summary ? { type: 'text', text: formatSummaryText(summary) } : undefined;
 
 export const estimateContextTokens = (
   segments: readonly ContextSegment[],
@@ -74,7 +80,7 @@ export const coalesceTextPieces = (pieces: readonly ContextPiece[]): ContextPiec
   return out;
 };
 
-const coalesceGroupedTextPieces = (
+export const coalesceGroupedTextPieces = (
   items: readonly { piece: ContextPiece; group: number | undefined }[],
 ): ContextPiece[] => {
   const out: ContextPiece[] = [];
@@ -89,28 +95,6 @@ const coalesceGroupedTextPieces = (
     }
   }
   return out;
-};
-
-export const buildFlattenedPieces = (
-  segments: readonly ContextSegment[],
-  maxTokens: number,
-  summary?: string,
-): ContextPiece[] | null => {
-  const kept = segments.flatMap(seg => seg.content.map(piece => ({ piece, group: seg.cacheGroup })));
-  if (kept.length === 0 && !summary) return null;
-
-  const summaryPiece = formatSummaryPiece(summary);
-
-  let total = (summaryPiece ? estimatePieceTokens(summaryPiece) : 0)
-    + kept.reduce((sum, item) => sum + estimatePieceTokens(item.piece), 0);
-  while (total > maxTokens && kept.length > 1)
-    total -= estimatePieceTokens(kept.shift()!.piece);
-
-  // Coalesce adjacent text only within each checkpoint bucket (keeping summary in
-  // its own leading block) so multi-turn Probe prefixes stay block-identical for
-  // Anthropic's 20-block prompt cache lookback.
-  const coalesced = coalesceGroupedTextPieces(kept);
-  return summaryPiece ? [summaryPiece, ...coalesced] : coalesced;
 };
 
 export interface MediaDescriptionLookup {
@@ -205,7 +189,6 @@ interface DowngradedBodyAlts {
 const REPLY_PREVIEW_MAX_CHARS = 100;
 const LINK_PREVIEW_TITLE_MAX_CHARS = 150;
 const LINK_PREVIEW_DESC_MAX_CHARS = 350;
-const TOOL_TEXT_TRUNCATE = 1024;
 
 const graphemeSegmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
 
@@ -214,24 +197,6 @@ const safePrefix = (text: string, maxLen: number): string => {
   if (end <= 0) return '';
   if (text.length <= end) return text;
   return text.slice(0, graphemeSegmenter.segment(text).containing(end)!.index);
-};
-
-const safeSuffix = (text: string, maxLen: number): string => {
-  const len = Math.floor(maxLen);
-  if (len <= 0) return '';
-  if (text.length <= len) return text;
-  const start = text.length - len;
-  const hit = graphemeSegmenter.segment(text).containing(start)!;
-  return text.slice(hit.index < start ? hit.index + hit.segment.length : start);
-};
-
-export const truncateToolText = (text: string): string => {
-  if (text.length <= TOOL_TEXT_TRUNCATE) return text;
-  const head = Math.floor(TOOL_TEXT_TRUNCATE * 0.4);
-  const tail = Math.floor(TOOL_TEXT_TRUNCATE * 0.4);
-  const prefix = safePrefix(text, head);
-  const suffix = safeSuffix(text, tail);
-  return `${prefix}\n... [truncated ${text.length - prefix.length - suffix.length} chars] ...\n${suffix}`;
 };
 
 export const formatSender = (user: ChatUser, contactNames?: Map<string, string>): string => {
@@ -391,11 +356,6 @@ export const truncateXmlNodes = (
       if (typeof child === 'string') {
         const kept = consumeText(child);
         if (kept !== null) out.push(kept);
-        continue;
-      }
-      if (child.kind === 'cdata') {
-        const kept = consumeText(child.text);
-        if (kept !== null) out.push(cdata(kept));
         continue;
       }
       if (child.kind === 'element' && child.children.length === 0) {
@@ -889,13 +849,81 @@ export const renderTaskCompletedXml = (payload: TaskCompletedPayload, timestampS
     payload.hasFullOutput ? el('note', null, 'Full output available. Use manage_task(action="output") to view.') : null,
   ]));
 
-export const renderToolCallXml = (payload: ToolCallPayload, receivedAtMs: number): string =>
-  renderXml(block('tool-call', { name: payload.name, t: new Date(receivedAtMs).toISOString() }, [
-    el('args', null, cdata(truncateToolText(payload.args))),
-    el('result', null, payload.result != null
-      ? cdata(truncateToolText(payload.result))
-      : '[no result — interrupted]'),
-  ]));
+interface ToolCallRenderInput {
+  name: string;
+  args: string;
+  timestamp?: string;
+  result?: readonly ContextPiece[];
+}
+
+export const renderToolCallPieces = (
+  input: ToolCallRenderInput,
+  downgradedImages?: ReadonlyMap<number, string>,
+): ContextPiece[] => {
+  const label = input.timestamp
+    ? `${input.name} @ ${input.timestamp}`
+    : input.name;
+  const openTag = `[Tool Call: ${label}]`;
+  const closeTag = `[/Tool Call: ${label}]`;
+  if (input.result === undefined) {
+    return [{
+      type: 'text',
+      text: `${openTag}\nArgs: ${input.args}\nResult: [no result — interrupted]\n${closeTag}`,
+    }];
+  }
+
+  const pieces: ContextPiece[] = [{
+    type: 'text',
+    text: `${openTag}\nArgs: ${input.args}\nResult:`,
+  }];
+  let imageIdx = 0;
+  for (const part of input.result) {
+    if (part.type === 'text') {
+      pieces.push(part);
+    } else {
+      const alt = downgradedImages?.get(imageIdx++);
+      pieces.push(alt !== undefined ? { type: 'text', text: formatImageDescriptionText(alt) } : part);
+    }
+  }
+  pieces.push({ type: 'text', text: closeTag });
+  return coalesceTextPieces(pieces);
+};
+
+export const renderToolCallSegment = (
+  payload: ToolCallPayload,
+  receivedAtMs: number,
+  timestampSec: number,
+  utcOffsetMin: number,
+): ContextPassSegment => {
+  const timestamp = formatTimestamp(timestampSec, utcOffsetMin);
+  const resultPieces: ContextPiece[] | undefined = payload.result?.map(part =>
+    part.type === 'text'
+      ? { type: 'text', text: part.text }
+      : { type: 'image', data: Buffer.from(part.thumbnailWebp, 'base64'), mimeType: 'image/webp' });
+  const imageSlots = resultPieces
+    ? resultPieces
+        .filter((p): p is Extract<ContextPiece, { type: 'image' }> => p.type === 'image')
+        .map(p => ({ buffer: p.data }))
+    : [];
+  const input: ToolCallRenderInput = {
+    name: payload.name,
+    args: payload.args,
+    timestamp,
+    ...(resultPieces !== undefined ? { result: resultPieces } : {}),
+  };
+  return {
+    receivedAtMs,
+    content: renderToolCallPieces(input),
+    ...(imageSlots.length > 0
+      ? {
+          imageBudget: {
+            slots: imageSlots,
+            render: downgraded => renderToolCallPieces(input, downgraded),
+          },
+        }
+      : {}),
+  };
+};
 
 export const renderAgentMessageXml = (
   payload: AgentMessagePayload,
@@ -919,6 +947,15 @@ export const renderMailboxMessageXml = (msg: SubagentInboxMessage, utcOffsetMin:
     t: formatTimestamp(Math.floor(msg.createdAt / 1000), utcOffsetMin),
   }, msg.content));
 };
+
+export const renderMailboxSegments = (
+  messages: readonly SubagentInboxMessage[],
+  utcOffsetMin: number,
+): ContextSegment[] =>
+  messages.map(msg => ({
+    receivedAtMs: msg.createdAt,
+    content: [{ type: 'text', text: renderMailboxMessageXml(msg, utcOffsetMin) }],
+  }));
 
 export const segmentsToXml = (segments: readonly ContextSegment[]): string =>
   segments

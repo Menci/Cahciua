@@ -15,7 +15,6 @@ type XmlElementSyntax = 'xml' | 'html' | 'html-void';
 
 export type XmlNode =
   | { kind: 'element'; tag: string; attrs?: XmlAttrs; children: XmlChild[]; block: boolean; syntax: XmlElementSyntax }
-  | { kind: 'cdata'; text: string }
   | { kind: 'fragment'; children: XmlChild[] };
 
 const isChildArray = (value: XmlChild | readonly XmlChild[]): value is readonly XmlChild[] =>
@@ -51,8 +50,6 @@ export const htmlBlock = (tag: string, attrs?: XmlAttrs | null, children?: XmlCh
 export const voidEl = (tag: string, attrs?: XmlAttrs | null): XmlNode =>
   makeElement(tag, false, attrs, undefined, 'html-void');
 
-export const cdata = (text: string): XmlNode => ({ kind: 'cdata', text });
-
 export const frag = (children: readonly XmlChild[]): XmlNode => ({ kind: 'fragment', children: [...children] });
 
 const formatAttrs = (attrs: XmlAttrs | undefined, htmlBool: boolean): string => {
@@ -83,7 +80,6 @@ const renderEmptyElement = (tag: string, attrStr: string, syntax: XmlElementSynt
 };
 
 const renderNode = (node: XmlNode): string => {
-  if (node.kind === 'cdata') return `<![CDATA[${node.text.replace(/]]>/g, ']]]]><![CDATA[>')}]]>`;
   if (node.kind === 'fragment') return node.children.map(renderChild).join('');
   const attrStr = formatAttrs(node.attrs, node.syntax !== 'xml');
   if (node.block) {

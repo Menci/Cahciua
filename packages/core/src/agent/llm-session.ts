@@ -1,7 +1,6 @@
 import type {
   AgentCompactionResult,
   AgentSession,
-  ContextPiece,
   ImageDescriber,
   TokenUsage,
 } from '@cahciua/contracts';
@@ -13,12 +12,10 @@ import type {
   LlmEndpoint,
   LlmProtocol,
   NativeEntry,
-  ProviderFormat,
 } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
 import {
-  enforceInputPartsImageBudget,
   enforceToolResultsImageBudget,
   remainingImageBudget,
   resolveSessionImageBudget,
@@ -26,21 +23,15 @@ import {
 import {
   createEmptyTokenUsage,
   createManagedAgentSession,
+  EMPTY_TURN_PLACEHOLDER,
   MAX_COMPACTION_RETRIES,
 } from './managed-session';
 import type { ManagedCompactionContext, ManagedTurnContext } from './managed-session';
+import { LLM_ADAPTER_KIND } from './session-transcript';
 import { reportToolCallOutcome } from './tool-hooks';
-import { buildFlattenedParts, CHARS_PER_TOKEN, coalesceTextPieces, pieceToInputPart } from '../context';
+import { flattenHistory, pieceToInputPart, transcriptToSegments } from '../context';
 import { executeToolCall, toToolSchema } from '../tools';
 import type { CahciuaTool, ExecutedToolResult, ToolExecutionMode } from '../tools';
-
-const LLM_ADAPTER_KIND: Record<ProviderFormat, string> = {
-  'anthropic-messages': 'llm:anthropic-messages',
-  'responses': 'llm:openai-responses',
-  'openai-chat': 'llm:openai-chat',
-};
-
-const COMPACT_TRANSCRIPT_MAX_CHARS = 200_000 * CHARS_PER_TOKEN;
 
 const INTERRUPTED_TOOL_RESULT_ERROR =
   'Tool execution was interrupted by a process restart before completion; side effects and final state are unknown. Inspect current state before retrying.';
@@ -73,13 +64,6 @@ const resolveToolExecutionMode = (tool: CahciuaTool | undefined, rawArgs: string
   } catch {
     return tool.resolveExecutionMode(undefined);
   }
-};
-
-const buildTurnInputParts = (pieces: ContextPiece[], envelopeText: string): InputPart[] => {
-  const parts: InputPart[] = coalesceTextPieces(pieces).map(pieceToInputPart);
-  if (envelopeText.trim().length > 0) parts.push({ kind: 'text', text: envelopeText });
-  if (parts.length === 0) parts.push({ kind: 'text', text: '[No new chatlog updates]' });
-  return parts;
 };
 
 export interface LlmAgentSessionDeps {
@@ -145,23 +129,22 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
       if (!warmSession) {
         const seed = await request.getSeedContext();
         if (disposed) return;
-        const historyParts = buildFlattenedParts(seed.segments, deps.maxContextEstTokens, seed.summary);
-        if (!historyParts) return;
+        const flattened = await flattenHistory(seed.segments, {
+          ...(seed.summary ? { summary: seed.summary } : {}),
+          maxTokens: deps.maxContextEstTokens,
+          trailer: request.envelopeText,
+          ...(imageBudget ? { imageBudget } : {}),
+        });
+        if (disposed || !flattened.hasHistory) return;
 
         sessionId = ctx.resolvePendingSeedRowId(seed.cursorMs);
         targetCursorMs = seed.cursorMs;
         targetSummary = seed.summary ?? null;
         targetLastFedEventId = seed.lastFedEventId;
 
-        const budgetedSeed = await enforceInputPartsImageBudget(
-          [...historyParts, { kind: 'text', text: request.envelopeText }],
-          imageBudget,
-        );
-        if (disposed) return;
-
         persistedRows = [];
-        pendingPrefix = [{ modelName: 'input', entry: protocol.makeUserMessage(budgetedSeed.parts) }];
-        turnImageCount = budgetedSeed.keptImages;
+        pendingPrefix = [{ modelName: 'input', entry: protocol.makeUserMessage(flattened.pieces.map(pieceToInputPart)) }];
+        turnImageCount = flattened.keptImages;
       } else {
         const delta = await request.getDelta();
         if (disposed) return;
@@ -184,7 +167,7 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
               callId: tc.callId,
               name: tc.name,
               args: tc.args,
-              result: errorPayload,
+              result: [{ type: 'text', text: errorPayload }],
             });
           }
         }
@@ -193,18 +176,22 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
         cachedSessionId = warmSession.id;
         cachedImageCount = priorImages;
 
-        const budgetedDelta = await enforceInputPartsImageBudget(
-          buildTurnInputParts(delta.pieces, request.envelopeText),
-          remainingImageBudget(imageBudget, priorImages),
-        );
+        const deltaBudget = remainingImageBudget(imageBudget, priorImages);
+        const flattenedDelta = await flattenHistory([{ content: delta.pieces }], {
+          trailer: request.envelopeText,
+          ...(deltaBudget ? { imageBudget: deltaBudget } : {}),
+        });
         if (disposed) return;
+        const deltaParts: InputPart[] = flattenedDelta.pieces.length > 0
+          ? flattenedDelta.pieces.map(pieceToInputPart)
+          : [{ kind: 'text', text: EMPTY_TURN_PLACEHOLDER }];
 
         sessionId = warmSession.id;
         targetCursorMs = warmSession.cursorMs;
         targetSummary = warmSession.seedSummary;
-        pendingPrefix = [{ modelName: 'input', entry: protocol.makeUserMessage(budgetedDelta.parts) }];
+        pendingPrefix = [{ modelName: 'input', entry: protocol.makeUserMessage(deltaParts) }];
         targetLastFedEventId = delta.lastFedEventId;
-        turnImageCount = priorImages + budgetedDelta.keptImages;
+        turnImageCount = priorImages + flattenedDelta.keptImages;
       }
 
       let workingEntries = materializeWorkingEntries(
@@ -312,7 +299,7 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
             const reportedResult = !rawToolResult.requiresFollowUp && hasActiveOrFollowUpSiblings
               ? { ...rawToolResult, requiresFollowUp: true }
               : rawToolResult;
-            reportToolCallOutcome(request.hooks, {
+            await reportToolCallOutcome(request.hooks, {
               requestedAtMs: stepRequestedAtMs,
               callId: tc.callId,
               name: tc.name,
@@ -514,29 +501,22 @@ export const createLlmAgentSession = (deps: LlmAgentSessionDeps): AgentSession<C
       // Tool-less fallback & cold-start path: Anthropic rejects 400 when raw
       // `tool_use`/`tool_result` entries appear without `tools`, so send plain user parts only.
       const fallbackPrompt = request.fallbackPrompt ?? request.prompt;
-      const hasTranscript = liveEntries.length > 0;
-      const fallbackPieces = (await request.getFallbackPieces?.({ hasTranscript })) ?? [];
+      const fallbackCtx = await request.getFallbackContext?.();
       assertNotDisposed();
 
-      const fallbackParts: InputPart[] = [];
-      if (fallbackPieces.length > 0) {
-        const budgeted = await enforceInputPartsImageBudget(
-          fallbackPieces.map(pieceToInputPart),
-          imageBudget,
-        );
-        assertNotDisposed();
-        fallbackParts.push(...budgeted.parts);
-      }
-      if (hasTranscript && (request.includeTranscriptInFallback || fallbackPieces.length === 0)) {
-        const transcript = protocol.formatEntriesAsText(liveEntries, {
-          maxTotalChars: COMPACT_TRANSCRIPT_MAX_CHARS,
-        });
-        if (transcript)
-          fallbackParts.push({ kind: 'text', text: `Session transcript:\n${transcript}` });
-      }
-      fallbackParts.push({ kind: 'text', text: fallbackPrompt });
+      const fallbackSegments = fallbackCtx
+        ? fallbackCtx.segments
+        : transcriptToSegments(protocol.extractTranscript(liveEntries));
+      const flattenedFallback = await flattenHistory(fallbackSegments, {
+        ...(fallbackCtx?.summary ? { summary: fallbackCtx.summary } : {}),
+        ...(fallbackCtx?.header ? { header: fallbackCtx.header } : {}),
+        maxTokens: fallbackCtx?.maxTokens ?? deps.maxContextEstTokens,
+        trailer: fallbackPrompt,
+        ...(imageBudget ? { imageBudget } : {}),
+      });
+      assertNotDisposed();
 
-      const fallbackEntry = protocol.makeUserMessage(fallbackParts);
+      const fallbackEntry = protocol.makeUserMessage(flattenedFallback.pieces.map(pieceToInputPart));
       for (let attempt = 1; attempt <= MAX_COMPACTION_RETRIES; attempt++) {
         const result = await protocol.call({
           endpoint: deps.endpoint,

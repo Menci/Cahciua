@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { block, cdata, el, escapeXml, frag, htmlBlock, htmlEl, renderXml, voidEl } from './xml';
+import { block, el, escapeXml, frag, htmlBlock, htmlEl, renderXml, voidEl } from './xml';
 
 describe('xml serializer', () => {
   it('escapes XML special characters and renders typed attributes cleanly', () => {
@@ -17,7 +17,7 @@ describe('xml serializer', () => {
     expect(renderXml(voidEl('hr'))).toBe('<hr>');
   });
 
-  it('renders inline elements, fragments, block elements, and CDATA sections', () => {
+  it('renders inline elements, fragments, and block elements', () => {
     expect(renderXml(el('b', null, ['hi ', el('i', null, '<world>')]))).toBe('<b>hi <i>&lt;world&gt;</i></b>');
     expect(renderXml([el('b', null, 'a'), ' & ', el('i', null, 'b')])).toBe('<b>a</b> &amp; <i>b</i>');
     expect(renderXml(block('message', { id: '1' }, [
@@ -34,6 +34,5 @@ describe('xml serializer', () => {
       '</message>',
     ].join('\n'));
     expect(renderXml(block('empty', { deleted: true }, [null, false, '']))).toBe('<empty deleted="true"/>');
-    expect(renderXml(el('args', null, cdata('a]]>b]]>c')))).toBe('<args><![CDATA[a]]]]><![CDATA[>b]]]]><![CDATA[>c]]></args>');
   });
 });

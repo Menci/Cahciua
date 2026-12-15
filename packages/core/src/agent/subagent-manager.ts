@@ -24,6 +24,7 @@ import type { Logger } from '@guiiai/logg';
 import { compactSubagent, shouldCompactSubagentSession } from './compaction';
 import { createAgentSession } from './create-session';
 import type { AcpRuntimeResources } from './create-session';
+import { extractPersistedSessionSegments } from './session-transcript';
 import { formatSubagentOwnerKey } from '../background-task';
 import type { BackgroundTaskCompletion } from '../background-task';
 import type {
@@ -31,7 +32,7 @@ import type {
   ResolvedSubagentPresetConfig,
   ResolvedSubagentsConfig,
 } from '../config/config';
-import { formatTimestamp, renderMailboxMessageXml, renderTaskCompletedXml } from '../context';
+import { formatTimestamp, renderMailboxMessageXml, renderMailboxSegments, renderTaskCompletedXml } from '../context';
 import { renderSubagentSystemPrompt } from '../prompt';
 import { createSubagentRuntimeTools, filterSubagentInternalTools } from '../tools';
 import type { CahciuaTool } from '../tools';
@@ -460,7 +461,7 @@ export const createSubagentManager = (deps: SubagentManagerDeps): SubagentManage
       let overflowRecovered = false;
 
       const runCompact = async (
-        activeSession: Pick<AgentSessionRecord, 'id' | 'seedSummary' | 'lastInputTokens'>,
+        activeSession: AgentSessionRecord,
         systemPrompt: string,
       ): Promise<void> => {
         await compactSubagent({
@@ -471,6 +472,7 @@ export const createSubagentManager = (deps: SubagentManagerDeps): SubagentManage
           expectedOutput: runtime.expectedOutput,
           maxContextEstTokens: deps.maxContextEstTokens,
           activeSession,
+          sessionStore: runtime.sessionStore,
           subagentStore: deps.subagentStore,
           agentSession: runtime.session,
           getLiveContext: () => ({ systemPrompt, tools: runtime.tools }),
@@ -517,6 +519,26 @@ export const createSubagentManager = (deps: SubagentManagerDeps): SubagentManage
           const getSeedContext = async (): Promise<AgentSeedContext> => {
             const activeSession = runtime.sessionStore.loadActive();
             const summary = activeSession?.seedSummary ?? undefined;
+
+            // Subagent mailbox storage omits assistant turns and tool calls/results;
+            // carry forward the prior LLM transcript when switching provider backends.
+            if (activeSession && activeSession.adapterKind !== runtime.session.adapterKind) {
+              const transcriptSegments = extractPersistedSessionSegments(activeSession, runtime.sessionStore);
+              if (transcriptSegments) {
+                const pendingAfter = activeSession.lastFedEventId;
+                const undelivered = deps.subagentStore.loadMessages(runtime.subagentId, pendingAfter);
+                const latest = undelivered.at(-1);
+                const seedLastFedId = latest ? latest.id : pendingAfter;
+                fedMessageId = seedLastFedId;
+                return {
+                  ...(summary ? { summary } : {}),
+                  segments: [...transcriptSegments, ...renderMailboxSegments(undelivered, utcOffsetMin)],
+                  lastFedEventId: seedLastFedId,
+                  cursorMs: 0,
+                };
+              }
+            }
+
             const compactedUpTo = deps.subagentStore.load(runtime.subagentId)?.compactedUpToMessageId ?? 0;
             const history = deps.subagentStore.loadMessages(runtime.subagentId, compactedUpTo);
             const latest = history.at(-1);
@@ -526,10 +548,7 @@ export const createSubagentManager = (deps: SubagentManagerDeps): SubagentManage
             fedMessageId = seedLastFedId;
             return {
               ...(summary ? { summary } : {}),
-              segments: history.map(m => ({
-                receivedAtMs: m.createdAt,
-                content: [{ type: 'text', text: renderMailboxMessageXml(m, utcOffsetMin) }],
-              })),
+              segments: renderMailboxSegments(history, utcOffsetMin),
               lastFedEventId: seedLastFedId,
               cursorMs: 0,
             };

@@ -2,7 +2,6 @@ export {
   AcpSessionNotFoundError,
   createAcpClientPool,
   createAgyProvider,
-  truncateUtf8HeadTail,
 } from './acp';
 export type {
   AcpClient,

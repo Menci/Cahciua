@@ -15,4 +15,5 @@ export type {
   ToolCall,
   ToolResult,
   ToolSchema,
+  TranscriptItem,
 } from './types';

@@ -31,13 +31,17 @@ export const sliceUtf8Suffix = (text: string, maxBytes: number): string => {
 };
 
 export const truncateUtf8HeadTail = (text: string, maxBytes: number): string => {
+  if (maxBytes <= 0) return '';
   const totalBytes = Buffer.byteLength(text, 'utf8');
   if (totalBytes <= maxBytes) return text;
 
   const markerTemplate = (omitted: number) =>
     `\n... [truncated ${omitted} bytes to fit prompt budget] ...\n`;
   const maxMarkerBytes = Buffer.byteLength(markerTemplate(totalBytes), 'utf8');
-  const available = Math.max(0, maxBytes - maxMarkerBytes);
+  if (maxBytes < maxMarkerBytes)
+    return sliceUtf8Prefix(text, maxBytes);
+
+  const available = maxBytes - maxMarkerBytes;
   const headBudget = Math.floor(available * 0.6);
   const tailBudget = available - headBudget;
 

@@ -389,8 +389,8 @@ describe('@cahciua/db v3 schema & persistence', () => {
         type: 'animation',
         animationHash: 'inline-anim',
       });
-      expect(evs[1]!.event.payload).toMatchObject({ type: 'tool_call', name: 'bash', result: 'ok.txt' });
-      expect(evs[2]!.event.payload).toMatchObject({ type: 'tool_call', name: 'view_image', result: 'screenshot\n[image]' });
+      expect(evs[1]!.event.payload).toMatchObject({ type: 'tool_call', name: 'bash', result: [{ type: 'text', text: 'ok.txt' }] });
+      expect(evs[2]!.event.payload).toMatchObject({ type: 'tool_call', name: 'view_image', result: [{ type: 'text', text: 'screenshot\n[image]' }] });
       expect(evs[3]!.event.payload).toEqual({ type: 'delete', messageIds: ['10'] });
       expect(evs[4]!.event.payload).toEqual({
         type: 'task_completed',
@@ -1716,6 +1716,69 @@ describe('@cahciua/db v3 schema & persistence', () => {
       expect(compactionStore.loadLatest()?.id).toBe(resetId);
       expect(compactionStore.loadLatestWindowAdvance()?.id).toBe(advanceId);
       expect(compactionStore.loadLatestWindowAdvance()?.createdAt).toBe(5_000);
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it('0005_tool_call_result_parts migration upgrades string tool_call results into ToolCallResultPart[]', () => {
+    const db = createDatabase(':memory:', logger);
+    try {
+      runMigrations(db, logger);
+      const rawInsert = db.$client.prepare(`
+        INSERT INTO events (chat_id, type, received_at, timestamp, utc_offset_min, is_self_sent, payload)
+        VALUES (?, 'tool_call', ?, ?, 480, 0, ?)
+      `);
+      rawInsert.run('-1009', 1000, 1, JSON.stringify({
+        type: 'tool_call',
+        callId: 'c1',
+        name: 'read_old_messages',
+        args: '{"message_ids":["1"]}',
+        result: '<message id="1"><b>hi</b></message>',
+      }));
+      rawInsert.run('-1009', 2000, 2, JSON.stringify({
+        type: 'tool_call',
+        callId: 'c2',
+        name: 'bash',
+        args: '{"command":"ls"}',
+      }));
+      rawInsert.run('-1009', 3000, 3, JSON.stringify({
+        type: 'tool_call',
+        callId: 'c3',
+        name: 'read_image',
+        args: '{"file_id":"1:0"}',
+        result: [{ type: 'image', thumbnailWebp: 'AQID' }],
+      }));
+
+      const migrationSql = readFileSync(
+        resolve(import.meta.dirname, '../drizzle/0005_tool_call_result_parts.sql'),
+        'utf8',
+      );
+      db.$client.exec(migrationSql);
+
+      const evs = loadEvents(db, '-1009');
+      expect(evs.map(e => e.event.payload)).toEqual([
+        {
+          type: 'tool_call',
+          callId: 'c1',
+          name: 'read_old_messages',
+          args: '{"message_ids":["1"]}',
+          result: [{ type: 'text', text: '<message id="1"><b>hi</b></message>' }],
+        },
+        {
+          type: 'tool_call',
+          callId: 'c2',
+          name: 'bash',
+          args: '{"command":"ls"}',
+        },
+        {
+          type: 'tool_call',
+          callId: 'c3',
+          name: 'read_image',
+          args: '{"file_id":"1:0"}',
+          result: [{ type: 'image', thumbnailWebp: 'AQID' }],
+        },
+      ]);
     } finally {
       db.$client.close();
     }

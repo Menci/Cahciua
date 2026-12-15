@@ -324,12 +324,16 @@ export interface TaskCompletedPayload {
   hasFullOutput: boolean;
 }
 
+export type ToolCallResultPart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; thumbnailWebp: string };
+
 export interface ToolCallPayload {
   type: 'tool_call';
   callId: string;
   name: string;
   args: string;
-  result?: string;
+  result?: ToolCallResultPart[];
 }
 
 export interface AgentMessagePayload {

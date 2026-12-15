@@ -987,7 +987,8 @@ describe('ChatSession', () => {
       expect(turn3Json).toContain('<image type=\\"photo\\" file-id=\\"3:0\\">desc:p3(ocean)</image>');
       expect(turn3Json).toContain('<attachment type=\\"photo\\" file-id=\\"4:0\\"/>');
       expect(turn3Json).toContain('<attachment type=\\"photo\\" file-id=\\"5:0\\"/>');
-      expect(turn3Json).not.toContain('[Image description:');
+      expect(turn3Json).toContain('[Tool Call: read_image @ ');
+      expect(turn3Json).toContain('[Image description:');
 
       await session.dispose();
     } finally {
@@ -1150,7 +1151,10 @@ describe('ChatSession', () => {
       await waitUntil(() => capturedSteers.length === 1);
       const steerBlocks = capturedSteers[0]!;
       expect(steerBlocks.filter(b => b.type === 'image')).toHaveLength(1);
-      const steerText = steerBlocks.find(b => b.type === 'text')?.text ?? '';
+      const steerText = steerBlocks
+        .filter((b): b is Extract<AcpContentBlock, { type: 'text' }> => b.type === 'text')
+        .map(b => b.text)
+        .join('\n');
       expect(steerText).toContain('<image type="photo" file-id="2:0">low:p2(dog)</image>');
       expect(steerText).toContain('<attachment type="photo" file-id="3:0"/>');
       expect(steerText).not.toContain('[Image description:');
@@ -1165,8 +1169,11 @@ describe('ChatSession', () => {
       expect(closedSessions).toEqual(['acp-1']);
       expect(createdSessions).toEqual(['acp-1', 'acp-2']);
       const reseedBlocks = promptsBySession[1]!.blocks;
-      expect(reseedBlocks.filter(b => b.type === 'image')).toHaveLength(1);
-      const reseedText = reseedBlocks.find(b => b.type === 'text')?.text ?? '';
+      expect(reseedBlocks.map(b => b.type)).toEqual(['text', 'image', 'text']);
+      const reseedText = reseedBlocks
+        .filter((b): b is Extract<AcpContentBlock, { type: 'text' }> => b.type === 'text')
+        .map(b => b.text)
+        .join('\n');
       expect(reseedText).toContain('<image type="photo" file-id="1:0">low:p1(cat)</image>');
       expect(reseedText).toContain('<image type="photo" file-id="2:0">low:p2(dog)</image>');
       expect(reseedText).toContain('<image type="photo" file-id="3:0">low:p3(bird)</image>');

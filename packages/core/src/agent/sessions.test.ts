@@ -78,6 +78,12 @@ const makeBashTool = () => createTool({
   execute: () => ({ content: 'hello.txt', requiresFollowUp: true }),
 });
 
+let tinyPngBytes: Buffer;
+const makeTestPng = (r: number): Promise<Buffer> =>
+  sharp({ create: { width: 1, height: 1, channels: 4, background: { r, g: 40, b: 80, alpha: 1 } } })
+    .png()
+    .toBuffer();
+
 const makeImageTool = () => createTool({
   name: 'read_image',
   description: 'read image',
@@ -85,7 +91,7 @@ const makeImageTool = () => createTool({
   execute: () => ({
     content: [
       { kind: 'text', text: 'caption' },
-      { kind: 'image', data: Buffer.from('img'), mimeType: 'image/png' },
+      { kind: 'image', data: tinyPngBytes, mimeType: 'image/png' },
     ],
     requiresFollowUp: false,
   }),
@@ -99,7 +105,8 @@ const waitUntil = async (predicate: () => boolean, timeoutMs = 2000): Promise<vo
   }
 };
 
-beforeEach(() => {
+beforeEach(async () => {
+  tinyPngBytes ??= await makeTestPng(10);
   anthropicCall.mockReset();
   openaiChatCall.mockReset();
 });
@@ -203,8 +210,19 @@ describe('createLlmAgentSession', () => {
         });
       await session.runTurn(req('<message id="2">list files</message>', 2, 2000));
       expect(toolEvents).toHaveLength(2);
-      expect(toolEvents[0]).toMatchObject({ name: 'bash', result: 'hello.txt' });
-      expect(toolEvents[1]).toMatchObject({ name: 'read_image', result: 'caption\n[image]' });
+      expect(toolEvents[0]).toMatchObject({ name: 'bash', result: [{ type: 'text', text: 'hello.txt' }] });
+      expect(toolEvents[1]).toMatchObject({
+        name: 'read_image',
+        result: [
+          { type: 'text', text: 'caption' },
+          { type: 'image', thumbnailWebp: expect.any(String) },
+        ],
+      });
+      const recordedThumb = Buffer.from(
+        (toolEvents[1]!.result![1] as { type: 'image'; thumbnailWebp: string }).thumbnailWebp,
+        'base64',
+      );
+      expect((await sharp(recordedThumb).metadata()).format).toBe('webp');
       expect(toolCompletedFlags).toEqual([true, false, false]);
       expect(session.getLastFedEventId()).toBe(2);
 
@@ -406,8 +424,16 @@ describe('createLlmAgentSession', () => {
     try {
       runMigrations(db, logger);
       const store = createAgentSessionStore(db, '-1010');
+      const imgBuffers = new Map<string, Buffer>([
+        ['img-a', await makeTestPng(11)],
+        ['img-b', await makeTestPng(22)],
+        ['chat-hi', await makeTestPng(33)],
+      ]);
+      const labelByBufferHex = new Map<string, string>(
+        [...imgBuffers.entries()].map(([label, buf]) => [buf.toString('hex'), label]),
+      );
       const describeImage = vi.fn(async ({ buffer, detail }: { buffer: Buffer; detail?: 'low' | 'high' }) =>
-        `${detail ?? 'low'}:${buffer.toString('utf8')}`);
+        `${detail ?? 'low'}:${labelByBufferHex.get(buffer.toString('hex')) ?? buffer.toString('utf8')}`);
       const anthropicProtocol = getLlmProtocol('anthropic-messages');
 
       const session = createLlmAgentSession({
@@ -427,7 +453,7 @@ describe('createLlmAgentSession', () => {
         description: 'read high-res image',
         schema: v.object({ label: v.string() }),
         execute: ({ label }) => ({
-          content: [{ kind: 'image', data: Buffer.from(label), mimeType: 'image/png', detail: 'high' }],
+          content: [{ kind: 'image', data: imgBuffers.get(label) ?? Buffer.from(label), mimeType: 'image/png', detail: 'high' }],
           requiresFollowUp: true,
         }),
       });
@@ -518,7 +544,7 @@ describe('createLlmAgentSession', () => {
 
       expect(describeImage).toHaveBeenCalledTimes(1);
       expect(describeImage).toHaveBeenCalledWith({
-        buffer: Buffer.from('img-b'),
+        buffer: imgBuffers.get('img-b'),
         detail: 'high',
       });
       expect(reloaded.getActiveImageCount()).toBe(2);
@@ -830,8 +856,8 @@ describe('createLlmAgentSession', () => {
       expect(tool3Executed).toBe(false);
       // Both tc_1 and tc_2 actually completed, so both outcomes are recorded truthfully.
       expect(turn1ToolEvents.map(e => [e.callId, e.result])).toEqual([
-        ['tc_1', 'real-tool-1-output'],
-        ['tc_2', 'completed-during-dispose-output'],
+        ['tc_1', [{ type: 'text', text: 'real-tool-1-output' }]],
+        ['tc_2', [{ type: 'text', text: 'completed-during-dispose-output' }]],
       ]);
       const crashedRow = store.loadActive()!;
       expect(crashedRow.interrupted).toBe(true);
@@ -871,7 +897,10 @@ describe('createLlmAgentSession', () => {
         name: 'ban_spammer',
         args: '{"message_id":"99"}',
       });
-      const synthesizedResult = resumeToolEvents[0]!.result!;
+      const synthesizedParts = resumeToolEvents[0]!.result!;
+      expect(synthesizedParts).toHaveLength(1);
+      expect(synthesizedParts[0]!.type).toBe('text');
+      const synthesizedResult = (synthesizedParts[0] as { type: 'text'; text: string }).text;
       const parsedError = JSON.parse(synthesizedResult) as { error?: unknown };
       expect(typeof parsedError.error).toBe('string');
       expect((parsedError.error as string).length).toBeGreaterThan(0);
@@ -1196,7 +1225,7 @@ describe('createAcpAgentSession', () => {
       await runP;
 
       expect(toolCalls).toHaveLength(1);
-      expect(toolCalls[0]).toMatchObject({ name: 'bash', result: 'hello.txt' });
+      expect(toolCalls[0]).toMatchObject({ name: 'bash', result: [{ type: 'text', text: 'hello.txt' }] });
       expect(store.loadActive()?.lastFedEventId).toBe(2);
       expect(store.loadActive()?.lastInputTokens).toBe(180);
       expect(processedIds).toEqual([2, 2]);
@@ -1921,7 +1950,7 @@ describe('createAcpAgentSession', () => {
 });
 
 describe('LlmAgentSession.compact (two-stage cache-friendly compaction)', () => {
-  it('uses Attempt 1 live prefix (exact system + tools + entries) without mutating agent_session_entries or calling getFallbackPieces', async () => {
+  it('uses Attempt 1 live prefix (exact system + tools + entries) without mutating agent_session_entries or calling getFallbackContext', async () => {
     const db = createDatabase(':memory:', logger);
     try {
       runMigrations(db, logger);
@@ -1958,7 +1987,9 @@ describe('LlmAgentSession.compact (two-stage cache-friendly compaction)', () => 
 
       const activeId = store.loadActive()!.id;
       const entriesBefore = store.loadEntries(activeId);
-      const getFallbackPieces = vi.fn(() => [{ type: 'text' as const, text: 'unused fallback' }]);
+      const getFallbackContext = vi.fn(() => ({
+        segments: [{ receivedAtMs: 0, content: [{ type: 'text' as const, text: 'unused fallback' }] }],
+      }));
 
       anthropicCall.mockResolvedValueOnce({
         entries: [{ role: 'assistant', content: [{ type: 'text', text: '  Live compacted summary  ' }] }],
@@ -1972,7 +2003,7 @@ describe('LlmAgentSession.compact (two-stage cache-friendly compaction)', () => 
         prompt: 'LIVE_COMPACT_PROMPT',
         fallbackSystem: 'FALLBACK_SYS',
         fallbackPrompt: 'FALLBACK_PROMPT',
-        getFallbackPieces,
+        getFallbackContext,
       });
 
       expect(result).toEqual({
@@ -1980,7 +2011,7 @@ describe('LlmAgentSession.compact (two-stage cache-friendly compaction)', () => 
         usage: { inputTokens: 150, outputTokens: 30, cacheReadTokens: 120, cacheWriteTokens: 0 },
         usedFallback: false,
       });
-      expect(getFallbackPieces).not.toHaveBeenCalled();
+      expect(getFallbackContext).not.toHaveBeenCalled();
       expect(store.loadEntries(activeId)).toEqual(entriesBefore);
 
       const compactCall = anthropicCall.mock.calls[1]![0];
@@ -2020,7 +2051,9 @@ describe('LlmAgentSession.compact (two-stage cache-friendly compaction)', () => 
         prompt: 'LIVE_PROMPT',
         fallbackSystem: 'FALLBACK_SYS',
         fallbackPrompt: 'FALLBACK_PROMPT',
-        getFallbackPieces: () => [{ type: 'text', text: 'evicted history' }],
+        getFallbackContext: () => ({
+          segments: [{ receivedAtMs: 0, content: [{ type: 'text', text: 'evicted history' }] }],
+        }),
       });
       expect(coldResult).toEqual({
         summary: 'cold start summary',
@@ -2087,11 +2120,6 @@ describe('LlmAgentSession.compact (two-stage cache-friendly compaction)', () => 
         prompt: 'LIVE_PROMPT',
         fallbackSystem: 'FALLBACK_SYS',
         fallbackPrompt: 'FALLBACK_PROMPT',
-        includeTranscriptInFallback: true,
-        getFallbackPieces: ({ hasTranscript }) => {
-          expect(hasTranscript).toBe(true);
-          return [{ type: 'text', text: 'Subagent Header' }];
-        },
       });
       expect(toolFallback).toEqual({
         summary: 'fallback after tool call',
@@ -2104,7 +2132,7 @@ describe('LlmAgentSession.compact (two-stage cache-friendly compaction)', () => 
       expect(fallbackCall.entries).toHaveLength(1);
       const fallbackBlocks = (fallbackCall.entries[0] as { content: Array<{ type: string; text?: string }> }).content;
       const fallbackText = fallbackBlocks.map(b => b.text ?? '').join('\n');
-      expect(fallbackText).toContain('Subagent Header');
+      expect(fallbackText).toContain('[Tool Call: bash]');
       expect(fallbackText).toContain('hello.txt');
       const serialized = JSON.stringify(fallbackCall.entries);
       expect(serialized).not.toContain('"type":"tool_use"');
@@ -2219,16 +2247,23 @@ describe('AcpAgentSession.compact (two-stage cache-friendly compaction)', () => 
         prompt: 'LIVE_PROMPT',
         fallbackSystem: 'ACP_FALLBACK_SYS',
         fallbackPrompt: 'ACP_FALLBACK_PROMPT',
-        getFallbackPieces: ({ hasTranscript }) => {
-          expect(hasTranscript).toBe(false);
-          return [{ type: 'text', text: 'cold history' }];
-        },
+        getFallbackContext: () => ({
+          summary: 'prior cold summary',
+          header: 'Task: keep blocks isolated',
+          segments: [{ receivedAtMs: 0, content: [{ type: 'text', text: 'cold history' }] }],
+        }),
       });
       expect(coldResult).toEqual({
         summary: 'cold ACP summary',
         usage: { inputTokens: 60, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 },
         usedFallback: true,
       });
+      expect(promptCalls[0]?.blocks).toEqual([
+        { type: 'text', text: '[Conversation summary]\nprior cold summary' },
+        { type: 'text', text: 'Task: keep blocks isolated' },
+        { type: 'text', text: 'cold history' },
+        { type: 'text', text: 'ACP_FALLBACK_PROMPT' },
+      ]);
       expect(createdSessions[0]).toMatchObject({
         sid: 'acp-1',
         mcpServers: [],
@@ -2257,7 +2292,9 @@ describe('AcpAgentSession.compact (two-stage cache-friendly compaction)', () => 
         hooks: { onProcessedEventId: () => {} },
       });
 
-      const unusedFallback = vi.fn(() => [{ type: 'text' as const, text: 'unused' }]);
+      const unusedFallback = vi.fn(() => ({
+        segments: [{ receivedAtMs: 0, content: [{ type: 'text' as const, text: 'unused' }] }],
+      }));
       turnHandler = async sid => {
         expect(sid).toBe('acp-2');
         return {
@@ -2270,7 +2307,7 @@ describe('AcpAgentSession.compact (two-stage cache-friendly compaction)', () => 
       const liveResult = await session.compact({
         prompt: 'LIVE_ACP_PROMPT',
         fallbackSystem: 'ACP_FALLBACK_SYS',
-        getFallbackPieces: unusedFallback,
+        getFallbackContext: unusedFallback,
       });
       expect(liveResult).toEqual({
         summary: 'live ACP summary',
@@ -2315,7 +2352,9 @@ describe('AcpAgentSession.compact (two-stage cache-friendly compaction)', () => 
         prompt: 'LIVE_ACP_PROMPT',
         fallbackSystem: 'ACP_FALLBACK_SYS',
         fallbackPrompt: 'ACP_FALLBACK_PROMPT',
-        getFallbackPieces: () => [{ type: 'text', text: 'fallback slice' }],
+        getFallbackContext: () => ({
+          segments: [{ receivedAtMs: 0, content: [{ type: 'text', text: 'fallback slice' }] }],
+        }),
       });
       expect(sideEffectToolSpy).not.toHaveBeenCalled();
       expect(toolFallbackResult).toEqual({
@@ -2344,7 +2383,9 @@ describe('AcpAgentSession.compact (two-stage cache-friendly compaction)', () => 
         fallbackSystem: 'ACP_FALLBACK_SYS',
         fallbackPrompt: 'ACP_FALLBACK_PROMPT',
         getLiveContext: () => ({ systemPrompt: 'LIVE_ACP_SYS', tools: [guardedTool] }),
-        getFallbackPieces: () => [{ type: 'text', text: 'evicted after expiry' }],
+        getFallbackContext: () => ({
+          segments: [{ receivedAtMs: 0, content: [{ type: 'text', text: 'evicted after expiry' }] }],
+        }),
       });
       expect(resumeThrowsExpired).toBe(false);
       expect(expiredResult).toEqual({
@@ -2746,7 +2787,9 @@ describe('maybeCompactChat (new agent_sessions row per compaction)', () => {
         prompt: 'summarize live',
         fallbackSystem: 'fallback sys',
         fallbackPrompt: 'summarize fallback',
-        getFallbackPieces: () => [{ type: 'text', text: 'condensed history' }],
+        getFallbackContext: () => ({
+          segments: [{ receivedAtMs: 0, content: [{ type: 'text', text: 'condensed history' }] }],
+        }),
       });
       expect(compacted.usedFallback).toBe(true);
       expect(compacted.summary).toBe('fallback summary');

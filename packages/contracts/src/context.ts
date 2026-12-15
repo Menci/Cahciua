@@ -2,7 +2,7 @@ import type { ChatProfile, ChatUser, RichTextNode, StoredChatEvent } from './eve
 
 export type ContextPiece =
   | { type: 'text'; text: string }
-  | { type: 'image'; data: Buffer; mimeType: string };
+  | { type: 'image'; data: Buffer; mimeType: string; detail?: 'low' | 'high' };
 
 export interface ContextSegment {
   receivedAtMs: number;

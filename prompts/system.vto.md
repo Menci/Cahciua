@@ -264,12 +264,13 @@ Summary of findings from the subagent.
 ```
 {{ else if mode === 'probe' }}
 
-The chatbots's recent tool actions (running shell commands, web searches, reactions, etc.) are logged as `<tool-call>` elements interleaved in the chatlog:
-```xml
-<tool-call name="bash" t="2025-03-13T14:30:01Z">
-<args><![CDATA[{"command":"ls"}]]></args>
-<result><![CDATA[{"exit_code":0,"output":"foo\nbar"}]]></result>
-</tool-call>
+The chatbot's recent tool actions (running shell commands, web searches, reactions, etc.) are logged as `[Tool Call: ...]` blocks interleaved in the chatlog:
+```text
+[Tool Call: bash @ 2025-03-13T14:30:01+08:00]
+Args: {"command":"ls"}
+Result:
+{"exit_code":0,"output":"foo\nbar"}
+[/Tool Call: bash @ 2025-03-13T14:30:01+08:00]
 ```
 
 The chatbot can launch background tasks (`bash` waits synchronously up to `wait_ms`, default 10s, and moves longer-running commands to the background; `manage_task` inspects or cancels them). Active running tasks are listed after the chatlog. When a background task finishes, a `<runtime-event>` is interleaved into the chatlog:

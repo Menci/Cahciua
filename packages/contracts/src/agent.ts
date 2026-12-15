@@ -1,4 +1,5 @@
 import type { ContextPiece, ContextSegment } from './context';
+import type { ToolCallResultPart } from './events';
 
 export type AgentActivationAction = 'send_message' | 'any';
 
@@ -41,7 +42,7 @@ export interface ToolCallEventRecord {
   callId: string;
   name: string;
   args: string;
-  result?: string;
+  result?: ToolCallResultPart[];
 }
 
 export interface AgentTurnHooks {
@@ -76,8 +77,10 @@ export interface AgentLiveContext<TTool = unknown> {
 }
 
 export interface AgentCompactionFallbackContext {
-  /** Whether the backend holds a local transcript it can serialize into the fallback request. */
-  hasTranscript: boolean;
+  segments: ContextSegment[];
+  summary?: string;
+  header?: string;
+  maxTokens?: number;
 }
 
 export interface AgentCompactionRequest<TTool = unknown> {
@@ -94,18 +97,10 @@ export interface AgentCompactionRequest<TTool = unknown> {
    */
   getLiveContext?: () => Promise<AgentLiveContext<TTool>> | AgentLiveContext<TTool>;
   /**
-   * Lazy builder for fallback compaction input pieces; invoked only when
+   * Lazy builder for fallback compaction input context; invoked only when
    * fallback compaction runs.
    */
-  getFallbackPieces?: (
-    ctx: AgentCompactionFallbackContext,
-  ) => Promise<readonly ContextPiece[] | null> | readonly ContextPiece[] | null;
-  /**
-   * Appends the backend's serialized session transcript (when available) after
-   * `getFallbackPieces` during fallback compaction; when omitted or false, the
-   * transcript is included only when `getFallbackPieces` returns no pieces.
-   */
-  includeTranscriptInFallback?: boolean;
+  getFallbackContext?: () => Promise<AgentCompactionFallbackContext | null> | AgentCompactionFallbackContext | null;
 }
 
 export interface AgentCompactionResult {

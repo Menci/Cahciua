@@ -5,7 +5,7 @@ import type { Logger } from '@guiiai/logg';
 
 import type { ActiveTaskInfo } from '../background-task';
 import type { ResolvedChatConfig } from '../config/config';
-import { buildContextWithImageBudget, buildFlattenedParts } from '../context';
+import { buildContextWithImageBudget, flattenHistory, pieceToInputPart } from '../context';
 import type { ContextBuildParams } from '../context';
 import { renderProbeLateBindingPrompt, renderProbeSystemPrompt } from '../prompt';
 import { createDecideTool, extractDecideResult, toToolSchema } from '../tools';
@@ -59,13 +59,6 @@ export const runProbe = async (params: {
     },
   });
 
-  // Allow headroom above `maxContextEstTokens` so crossing the compaction
-  // threshold does not front-truncate messages (shifting the KV-cache prefix on
-  // every new message) before post-probe compaction advances the window.
-  const probeSafetyCeiling = Math.ceil(params.chatConfig.compaction.maxContextEstTokens * PROBE_SAFETY_CEILING_FACTOR);
-  const historyParts = buildFlattenedParts(segments, probeSafetyCeiling, params.summary);
-  if (!historyParts) throw new Error('probe context is empty');
-
   const system = await renderProbeSystemPrompt({
     currentChannel: params.channelName,
     modelName: params.chatConfig.probe.model.model,
@@ -80,11 +73,22 @@ export const runProbe = async (params: {
     activeSubagents: params.activeSubagents,
   });
 
+  // Allow headroom above `maxContextEstTokens` so crossing the compaction
+  // threshold does not front-truncate messages (shifting the KV-cache prefix on
+  // every new message) before post-probe compaction advances the window.
+  const probeSafetyCeiling = Math.ceil(params.chatConfig.compaction.maxContextEstTokens * PROBE_SAFETY_CEILING_FACTOR);
+  const flattened = await flattenHistory(segments, {
+    ...(params.summary ? { summary: params.summary } : {}),
+    maxTokens: probeSafetyCeiling,
+    trailer: lateBinding,
+  });
+  if (!flattened.hasHistory) throw new Error('probe context is empty');
+
   const requestedAtMs = Date.now();
   const result = await callLlm({
     endpoint: params.chatConfig.probe.model,
     system,
-    userParts: [...historyParts, { kind: 'text', text: lateBinding }],
+    userParts: flattened.pieces.map(pieceToInputPart),
     tools: PROBE_TOOL_SCHEMAS,
     forceToolChoice: { name: 'decide' },
     log: params.log,

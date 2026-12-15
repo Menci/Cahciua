@@ -8,7 +8,6 @@ import type { AcpEndpoint, AcpProviderAdapter, AcpProviderKind } from './types';
 export { AGY_MAX_PROMPT_BYTES, createAgyProvider } from './agy-provider';
 export { createAcpClient } from './client';
 export type { AcpClient, AcpClientDeps, AcpRunTurnOptions, AcpSessionParams } from './client';
-export { truncateUtf8HeadTail } from '../text-slice';
 export {
   AcpRpcError,
   AcpSessionNotFoundError,

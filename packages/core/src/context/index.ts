@@ -1,12 +1,15 @@
 export {
-  buildFlattenedPieces,
-  CHARS_PER_TOKEN,
-  coalesceTextPieces,
+  flattenHistory,
+  transcriptToSegments,
+} from './flatten';
+export {
   estimateContextTokens,
   estimatePiecesTokens,
+  formatImageDescriptionText,
   formatTimestamp,
   IMAGE_TOKENS,
   renderMailboxMessageXml,
+  renderMailboxSegments,
   renderTaskCompletedXml,
 } from './format';
 export type {
@@ -15,11 +18,10 @@ export type {
   InitialChatProfile,
   MediaDescriptionLookup,
 } from './format';
-export { buildFlattenedParts, pieceToInputPart } from './llm-parts';
+export { pieceToInputPart } from './llm-parts';
 export {
   buildContext,
   buildContextWithImageBudget,
-  formatImageDescriptionText,
   isExternalActor,
   projectContext,
   renderOldMessagesXml,

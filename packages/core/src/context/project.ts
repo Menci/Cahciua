@@ -14,6 +14,7 @@ import type {
 
 import {
   collectBodyImageSlots,
+  formatImageDescriptionText,
   isMessageSuppressed,
   renderAgentMessageXml,
   renderDeleteDeltaXml,
@@ -23,7 +24,7 @@ import {
   renderReactionDeltaXml,
   renderServiceXml,
   renderTaskCompletedXml,
-  renderToolCallXml,
+  renderToolCallSegment,
   segmentsToXml,
 } from './format';
 import type {
@@ -82,9 +83,6 @@ export interface ContextBuildResult {
   lastFedEventId: number;
   hasExternalEvents: boolean;
 }
-
-export const formatImageDescriptionText = (altText: string): string =>
-  `[Image description: ${altText}]`;
 
 export const computeImageDowngradeCount = (
   totalImages: number,
@@ -714,10 +712,7 @@ const projectWorkingEntries = (
 
     // tool_call: visible in full-window views (Probe, Compaction, Seed); skipped in warm deltas.
     if (p.type !== 'tool_call' || !emit || excludeSelfActions) return false;
-    zones.appendSegment(curBucket, {
-      receivedAtMs: event.receivedAtMs,
-      content: [{ type: 'text', text: renderToolCallXml(p, event.receivedAtMs) }],
-    });
+    zones.appendSegment(curBucket, renderToolCallSegment(p, event.receivedAtMs, event.timestampSec, event.utcOffsetMin));
     return true;
   };
 

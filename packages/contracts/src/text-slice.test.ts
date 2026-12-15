@@ -29,5 +29,10 @@ describe('UTF-8 grapheme-safe prompt slicing', () => {
     expect(tail!.startsWith('\u0301')).toBe(false);
     expect(head!).toMatch(/^(?:👨‍👩‍👧‍👦|e\u0301)*$/u);
     expect(tail!).toMatch(/^(?:👨‍👩‍👧‍👦|e\u0301)*$/u);
+
+    const tiny = truncateUtf8HeadTail(repeated, 30);
+    expect(Buffer.byteLength(tiny, 'utf8')).toBeLessThanOrEqual(30);
+    expect(tiny).toBe(`${family}${accented}`);
+    expect(truncateUtf8HeadTail(repeated, 0)).toBe('');
   });
 });

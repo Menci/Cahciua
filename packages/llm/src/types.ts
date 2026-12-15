@@ -61,6 +61,11 @@ export interface LlmCallUsage {
 
 export type NativeEntry = Record<string, unknown>;
 
+export type TranscriptItem =
+  | { kind: 'message'; role: 'user' | 'assistant'; parts: InputPart[] }
+  | { kind: 'tool_call'; callId: string; name: string; args: string }
+  | { kind: 'tool_result'; callId: string; parts: InputPart[] };
+
 export interface LlmProtocolCallParams {
   endpoint: LlmEndpoint;
   entries: NativeEntry[];
@@ -89,10 +94,7 @@ export interface LlmProtocol {
   findPendingToolCalls: (entries: NativeEntry[]) => ToolCall[];
   stripReasoning: (entry: NativeEntry) => NativeEntry | null;
   countEntryImages: (entries: readonly NativeEntry[]) => number;
-  formatEntriesAsText: (
-    entries: readonly NativeEntry[],
-    options?: { maxEntryChars?: number; maxTotalChars?: number },
-  ) => string;
+  extractTranscript: (entries: readonly NativeEntry[]) => TranscriptItem[];
   call: (params: LlmProtocolCallParams) => Promise<LlmCallResult>;
 }
 

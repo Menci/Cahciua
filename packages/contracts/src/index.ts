@@ -81,6 +81,7 @@ export type {
   StoredChatEvent,
   TaskCompletedPayload,
   ToolCallPayload,
+  ToolCallResultPart,
 } from './events';
 export { emojiCacheKey, imageCacheKey } from './media';
 export type {
@@ -120,3 +121,4 @@ export type {
   SubagentStatus,
   SubagentToMainMessageType,
 } from './subagent';
+export { truncateUtf8HeadTail } from './text-slice';

@@ -3,14 +3,13 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
+import { truncateUtf8HeadTail } from '@cahciua/contracts';
 import type { InputPart, ToolResult, ToolSchema } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { CallToolResult, Tool as McpTool } from '@modelcontextprotocol/sdk/types.js';
-
-import { truncateUtf8HeadTail } from '../text-slice';
 
 const MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024;
 // Transport safety net below AGY's 10,163-byte middle-truncation threshold for any

@@ -7,7 +7,7 @@ Enforceable repository rules and workspace index for contributors and agents.
 | Scope | Requirement | Enforcement |
 |---|---|---|
 | Index maintenance | Keep `Index` sorted and accurate whenever commands, docs, packages, or scripts are added, renamed, or removed. | Repository review |
-| Package DAG & imports | Preserve the acyclic workspace DAG (leaves `contracts` and `llm` -> `acp` [`llm`], `db` [`contracts`], `media` [`contracts`, `llm`], `platform-telegram` [`contracts`] -> `core`), declare all runtime and workspace imports per package, use `@cahciua/*` across packages, and use relative paths within a package. | ESLint (`import/no-extraneous-dependencies`) and `pnpm typecheck` |
+| Package DAG & imports | Preserve the acyclic workspace DAG (leaves `contracts` and `llm` -> `acp` [`contracts`, `llm`], `db` [`contracts`], `media` [`contracts`, `llm`], `platform-telegram` [`contracts`] -> `core`), declare all runtime and workspace imports per package, use `@cahciua/*` across packages, and use relative paths within a package. | ESLint (`import/no-extraneous-dependencies`) and `pnpm typecheck` |
 | Runtime compatibility | Never add runtime fallbacks for legacy v1/v2 data; migrate historical v2 SQLite databases losslessly via `pnpm db:migrate-v3`. | Code review and `packages/db/src/migrate-v3.ts` |
 | Error propagation | Propagate failures with their original error or error chain; never silently catch errors or invent fallback defaults for invalid data. | Tests and code review |
 | Code style & conventions | Use functional factories, `const`, arrow functions (classes only for library contracts or `Error` subclasses), strict TypeScript without `any`, `import type`, kebab-case filenames, `@guiiai/logg` for runtime logs (`console.log` for CLI output only), and 2-space / single-quote / semicolon / multiline-trailing-comma / 1TBS / LF formatting. | ESLint (`pnpm lint`) and `pnpm typecheck` |
@@ -33,7 +33,7 @@ Enforceable repository rules and workspace index for contributors and agents.
 | Command | `pnpm typecheck` | Typechecks all workspace packages and the ESLint TypeScript project. |
 | Doc | `docs/content-aware-frame-selection.md` | Deferred MSE-based key-frame selection notes for animation and video descriptions. |
 | Doc | `docs/next-phase-backlog.md` | Deferred follow-up work for content-aware frame selection and additional providers/platforms. |
-| Package | `packages/acp` | `@cahciua/acp` (`llm`): ACP stdio JSON-RPC client pool (AGY) and loopback HTTP MCP server. |
+| Package | `packages/acp` | `@cahciua/acp` (`contracts`, `llm`): ACP stdio JSON-RPC client pool (AGY) and loopback HTTP MCP server. |
 | Package | `packages/contracts` | `@cahciua/contracts` (leaf): Zero-dependency platform-neutral domain contracts (`ChatEvent`, `ChatPlatform`, `PlatformStore`, `ContextPass`, `AgentSession`, `SubagentRecord`, `MediaDescriber`, `InboundEnrichmentPipeline`). |
 | Package | `packages/core` | `@cahciua/core` (all packages): Config, inbound enrichment pipeline, link previewer, `frozenCheckpoints` context builder with pluggable `ContextPass`es, `ChatSession`/Probe/compaction loop, builtin LLM & ACP `AgentSession`s, durable subagents, Valibot-typed tools, in-memory background command manager, and `app.ts` entrypoint. |
 | Package | `packages/db` | `@cahciua/db` (`contracts`): 13-table Drizzle/SQLite schema, SQL migrations, synchronous persistence queries, and lossless v2 -> v3 migration. |

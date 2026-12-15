@@ -730,52 +730,102 @@ describe('postJson HTTP transport', () => {
   });
 });
 
-describe('formatEntriesAsText across all protocols', () => {
-  it('renders plain text, image placeholders, tool calls/results, skips reasoning, and truncates long payloads', () => {
+describe('extractTranscript across all protocols', () => {
+  it('extracts text, decoded images, and tool calls/results while stripping reasoning and folding hoisted chat images', () => {
+    const imgBytes = Buffer.from('fake-webp-bytes');
+    const imgB64 = imgBytes.toString('base64');
+
     const anthropic = getLlmProtocol('anthropic-messages');
-    expect(anthropic.formatEntriesAsText([{
-      role: 'assistant',
-      content: [
-        { type: 'thinking', thinking: 'secret' },
-        { type: 'text', text: 'checking logs' },
-        { type: 'tool_use', id: 'tu_1', name: 'bash', input: { command: 'ls' } },
-      ],
-    }])).toBe('assistant: checking logs\n[tool_call bash({"command":"ls"})]');
-    expect(anthropic.formatEntriesAsText([{
-      role: 'user',
-      content: [
-        { type: 'tool_result', tool_use_id: 'tu_1', content: [{ type: 'text', text: 'ok' }, { type: 'image', source: {} }] },
-      ],
-    }])).toBe('user: [tool_result tu_1]: ok\n[image]');
-    expect(anthropic.formatEntriesAsText([{
-      role: 'assistant',
-      content: [{ type: 'redacted_thinking', data: 'opaque' }],
-    }])).toBe('');
+    expect(anthropic.extractTranscript([
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'secret' },
+          { type: 'text', text: 'checking logs' },
+          { type: 'tool_use', id: 'tu_1', name: 'read_image', input: { file_id: '1:0' } },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'tu_1',
+            content: [
+              { type: 'text', text: 'ok' },
+              { type: 'image', source: { type: 'base64', media_type: 'image/webp', data: imgB64 } },
+            ],
+          },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: [{ type: 'redacted_thinking', data: 'opaque' }],
+      },
+    ])).toEqual([
+      { kind: 'message', role: 'assistant', parts: [{ kind: 'text', text: 'checking logs' }] },
+      { kind: 'tool_call', callId: 'tu_1', name: 'read_image', args: '{"file_id":"1:0"}' },
+      {
+        kind: 'tool_result',
+        callId: 'tu_1',
+        parts: [
+          { kind: 'text', text: 'ok' },
+          { kind: 'image', mimeType: 'image/webp', data: imgBytes },
+        ],
+      },
+    ]);
 
     const chat = getLlmProtocol('openai-chat');
-    expect(chat.formatEntriesAsText([{
-      role: 'assistant',
-      content: null,
-      tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'bash', arguments: '{"command":"pwd"}' } }],
-    }])).toBe('assistant: [tool_call bash({"command":"pwd"})]');
-    expect(chat.formatEntriesAsText([{
-      role: 'tool',
-      tool_call_id: 'tc_1',
-      content: 'a'.repeat(40),
-    }], { maxEntryChars: 20 })).toContain('[truncated 20 chars]');
+    const chatToolEntries = chat.makeToolResultEntries([
+      { callId: 'tc_1', payload: [{ kind: 'image', mimeType: 'image/webp', data: imgBytes, detail: 'high' }] },
+    ]);
+    const coalescedChatEntries = chat.appendUserMessage([
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'read_image', arguments: '{"file_id":"1:0"}' } }],
+      },
+      ...chatToolEntries,
+    ], chat.makeUserMessage([{ kind: 'text', text: 'follow-up user turn' }]));
+    expect(chat.extractTranscript(coalescedChatEntries)).toEqual([
+      { kind: 'tool_call', callId: 'tc_1', name: 'read_image', args: '{"file_id":"1:0"}' },
+      {
+        kind: 'tool_result',
+        callId: 'tc_1',
+        parts: [{ kind: 'image', mimeType: 'image/webp', data: imgBytes, detail: 'high' }],
+      },
+      { kind: 'message', role: 'user', parts: [{ kind: 'text', text: 'follow-up user turn' }] },
+    ]);
 
     const responses = getLlmProtocol('responses');
-    expect(responses.formatEntriesAsText([{ type: 'reasoning', summary: [] }])).toBe('');
-    expect(responses.formatEntriesAsText([{
-      type: 'function_call',
-      call_id: 'fc_1',
-      name: 'bash',
-      arguments: '{"command":"id"}',
-    }])).toBe('assistant: [tool_call bash({"command":"id"})]');
-    expect(responses.formatEntriesAsText([{
-      type: 'function_call_output',
-      call_id: 'fc_1',
-      output: [{ type: 'input_text', text: 'uid=0' }, { type: 'input_image', image_url: 'data:...' }],
-    }])).toBe('tool(fc_1): uid=0\n[image]');
+    expect(responses.extractTranscript([
+      { type: 'reasoning', summary: [] },
+      { type: 'function_call', call_id: 'fc_1', name: 'read_image', arguments: '{"file_id":"1:0"}' },
+      {
+        type: 'function_call_output',
+        call_id: 'fc_1',
+        output: [
+          { type: 'input_text', text: 'caption' },
+          { type: 'input_image', image_url: `data:image/webp;base64,${imgB64}`, detail: 'low' },
+        ],
+      },
+    ])).toEqual([
+      { kind: 'tool_call', callId: 'fc_1', name: 'read_image', args: '{"file_id":"1:0"}' },
+      {
+        kind: 'tool_result',
+        callId: 'fc_1',
+        parts: [
+          { kind: 'text', text: 'caption' },
+          { kind: 'image', mimeType: 'image/webp', data: imgBytes, detail: 'low' },
+        ],
+      },
+    ]);
+
+    expect(() => anthropic.extractTranscript([{ role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1' }] }])).toThrow();
+    expect(() => anthropic.extractTranscript([{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: 'https://x.test/a.png' } }] }])).toThrow();
+    expect(() => chat.extractTranscript([{ role: 'tool', content: 'ok' }])).toThrow();
+    expect(() => chat.extractTranscript([{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://x.test/a.png' } }] }])).toThrow();
+    expect(() => responses.extractTranscript([{ type: 'function_call_output', output: 'ok' }])).toThrow();
+    expect(() => responses.extractTranscript([{ role: 'user', content: [] }])).toThrow();
   });
 });
