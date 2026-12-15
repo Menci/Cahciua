@@ -16,6 +16,7 @@
     "@anthropic-ai/sdk": "^1.21.0",
     "@cahciua/contracts": "workspace:*",
     "@guiiai/logg": "^1.2.11",
-    "openai": "^7.74.1"
+    "openai": "^7.74.1",
+    "undici": "^8.14.1"
   }
 }

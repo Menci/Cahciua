@@ -36,8 +36,11 @@ export interface OpenAiResponsesReasoningConfig {
 
 /**
  * Native `openai` Responses API endpoint configuration.
- * Defaults to `stateful: true` (`previous_response_id` + `store: true`) for
- * `createLlmConversation`; stateless `callLlm` always forces `store: false`.
+ * Conversations always retain full local replay history and record the latest
+ * `previous_response_id`; `stateful` (default `true`) toggles whether steps
+ * send `previous_response_id` + `store: true` (with automatic single-step full
+ * replay fallback on `session_not_found`). Stateless `callLlm` always uses
+ * `store: false`.
  */
 export interface OpenAiResponsesEndpoint extends BaseLlmEndpoint {
   apiFormat: 'responses';
@@ -109,15 +112,15 @@ export interface LlmStepResult {
 }
 
 /**
- * Stateful-first, storage-pure, protocol-opaque conversation backed by 1st-party
+ * Protocol-opaque, storage-pure multi-turn conversation backed by 1st-party
  * SDKs (`@anthropic-ai/sdk` and `openai`).
  *
  * - `recordToolResults` may be called once per step or incrementally per tool;
- *   stateless Anthropic coalesces consecutive tool-result chunks on replay, and
- *   stateful `previous_response_id` buffers results in `state` until the next
- *   `step({ userPrompt })` so early-stopped turns cost zero extra round-trips.
- * - `drainPendingChunks` hands newly produced stateless replay chunks back to
- *   the caller so `(agent_sessions + agent_session_chunks)` commit atomically.
+ *   Anthropic coalesces consecutive tool-result chunks on replay, and Responses
+ *   tracks unsent items via `syncedHistoryCount` so early-stopped turns cost
+ *   zero extra round-trips whether `stateful` is on or off.
+ * - `drainPendingChunks` hands newly produced replay chunks back to the caller
+ *   so `(agent_sessions + agent_session_chunks)` commit atomically.
  */
 export interface LlmConversation {
   recordToolResults: (results: readonly ToolResult[]) => void;

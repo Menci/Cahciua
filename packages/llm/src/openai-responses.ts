@@ -1,4 +1,4 @@
-import { flattenPromptEnvelope, ProviderError } from '@cahciua/contracts';
+import { flattenPromptEnvelope, isProviderError, ProviderError } from '@cahciua/contracts';
 import type {
   ContentPart,
   PromptEnvelope,
@@ -19,14 +19,12 @@ import {
   classifyLlmError,
   createDumpingFetch,
   DEFAULT_TIMEOUT_SEC,
-  deserializeToolResult,
   logLlmResponse,
   makeTokenUsage,
   normalizeOpenAiBaseUrl,
-  serializeToolResult,
   toDataUrl,
 } from './shared';
-import type { DumpContext, SerializedToolResult } from './shared';
+import type { DumpContext } from './shared';
 import type {
   CreateLlmConversationParams,
   LlmCallParams,
@@ -38,44 +36,30 @@ import type {
   ToolResult,
 } from './types';
 
-interface StatefulResponsesState {
+interface ResponsesState {
   previousResponseId: string | null;
-  bufferedToolResults: SerializedToolResult[];
+  syncedHistoryCount: number;
 }
 
-const isValidSerializedPart = (value: unknown): boolean => {
-  if (typeof value !== 'object' || value === null) return false;
-  const part = value as Record<string, unknown>;
-  if (part.kind === 'text') return typeof part.text === 'string';
-  if (part.kind === 'image')
-    return typeof part.dataBase64 === 'string' && typeof part.mimeType === 'string';
-  return false;
-};
-
-const isValidSerializedToolResult = (value: unknown): value is SerializedToolResult => {
-  if (typeof value !== 'object' || value === null) return false;
-  const item = value as Record<string, unknown>;
-  return typeof item.callId === 'string'
-    && Array.isArray(item.content)
-    && item.content.every(isValidSerializedPart);
-};
-
-const parseStatefulState = (raw?: string | null): StatefulResponsesState => {
-  if (!raw) return { previousResponseId: null, bufferedToolResults: [] };
+const parseResponsesState = (raw: string | null | undefined, historyLength: number): ResponsesState => {
+  if (!raw) return { previousResponseId: null, syncedHistoryCount: 0 };
   const parsed: unknown = JSON.parse(raw);
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
-    throw new Error('Malformed persisted stateful Responses state: expected object');
+    throw new Error('Malformed persisted Responses state: expected object');
   const obj = parsed as Record<string, unknown>;
   const previousResponseId = obj.previousResponseId;
   if (previousResponseId !== null && (typeof previousResponseId !== 'string' || previousResponseId.length === 0))
-    throw new Error('Malformed persisted stateful Responses state: invalid previousResponseId');
-  const bufferedToolResults = obj.bufferedToolResults;
-  if (!Array.isArray(bufferedToolResults) || !bufferedToolResults.every(isValidSerializedToolResult))
-    throw new Error('Malformed persisted stateful Responses state: invalid bufferedToolResults');
-  return {
-    previousResponseId,
-    bufferedToolResults: [...bufferedToolResults],
-  };
+    throw new Error('Malformed persisted Responses state: invalid previousResponseId');
+  const syncedHistoryCount = obj.syncedHistoryCount;
+  if (
+    typeof syncedHistoryCount !== 'number'
+    || !Number.isInteger(syncedHistoryCount)
+    || syncedHistoryCount < 0
+    || syncedHistoryCount > historyLength
+  ) {
+    throw new Error('Malformed persisted Responses state: invalid syncedHistoryCount');
+  }
+  return { previousResponseId, syncedHistoryCount };
 };
 
 const partToResponsesContent = (part: ContentPart): ResponseInputContent => {
@@ -306,92 +290,46 @@ export const createOpenAiResponsesConversation = (
   endpoint: OpenAiResponsesEndpoint,
   params: CreateLlmConversationParams,
 ): LlmConversation => {
-  const stateful = endpoint.stateful !== false;
+  const useStateful = endpoint.stateful !== false;
   const dumpCtx: DumpContext = {};
   const client = buildClient(endpoint, dumpCtx);
-  const log = params.logger.withContext(stateful ? 'llm:responses:stateful' : 'llm:responses:stateless');
+  const log = params.logger.withContext('llm:responses');
 
-  if (stateful) {
-    const state = parseStatefulState(params.state);
-
-    return {
-      recordToolResults(results: readonly ToolResult[]): void {
-        for (const result of results)
-          state.bufferedToolResults.push(serializeToolResult(result));
-      },
-
-      async step(stepParams: LlmStepParams): Promise<LlmStepResult> {
-        const input: ResponseInputItem[] = state.bufferedToolResults
-          .map(deserializeToolResult)
-          .map(toolResultToInputItem);
-
-        if (stepParams.userPrompt)
-          input.push(envelopeToUserItem(stepParams.userPrompt));
-
-        const request = buildRequest({
-          endpoint,
-          system: params.system,
-          input,
-          store: true,
-          previousResponseId: state.previousResponseId,
-          tools: stepParams.tools,
-          promptCacheKey: params.promptCacheKey,
-        });
-
-        dumpCtx.dumpId = stepParams.dumpId;
-        const startedAt = Date.now();
-        log.withFields({
-          label: stepParams.label,
-          model: endpoint.model,
-          hasPreviousResponse: state.previousResponseId !== null,
-          inputItems: input.length,
-        }).debug('Stepping stateful Responses conversation');
-
-        let response: OpenAiResponse;
-        try {
-          response = await client.responses.create(request, { signal: stepParams.signal });
-        } catch (error) {
-          return classifyLlmError(error, stepParams.signal);
-        } finally {
-          dumpCtx.dumpId = undefined;
-        }
-
-        const { text, reasoning, toolCalls } = extractResponse(response);
-        const usage = extractUsage(response);
-        state.previousResponseId = response.id;
-        state.bufferedToolResults.length = 0;
-
-        logLlmResponse(log, {
-          label: stepParams.label,
-          model: endpoint.model,
-          ms: Date.now() - startedAt,
-          usage,
-          text,
-          reasoning,
-          toolCalls,
-        });
-        return { text, toolCalls, usage };
-      },
-
-      getState(): string | null {
-        if (state.previousResponseId === null && state.bufferedToolResults.length === 0)
-          return null;
-        return JSON.stringify(state);
-      },
-
-      drainPendingChunks(): string[] {
-        return [];
-      },
-    };
-  }
-
-  // Stateless replay mode (`store: false` + `reasoning.encrypted_content`).
   const history: ResponseInputItem[] = (params.initialChunks ?? []).map(raw => JSON.parse(raw) as ResponseInputItem);
+  const state = parseResponsesState(params.state, history.length);
   const pendingChunks: string[] = [];
 
   const pushItem = (item: ResponseInputItem): void => {
     history.push(item);
     pendingChunks.push(JSON.stringify(item));
+  };
+
+  const sendRequest = async (opts: {
+    input: ResponseInputItem[];
+    store: boolean;
+    previousResponseId?: string | null;
+    tools?: readonly ToolSchema[];
+    signal?: AbortSignal;
+    dumpId?: string;
+  }): Promise<OpenAiResponse> => {
+    const request = buildRequest({
+      endpoint,
+      system: params.system,
+      input: opts.input,
+      store: opts.store,
+      includeEncryptedReasoning: true,
+      previousResponseId: opts.previousResponseId,
+      tools: opts.tools,
+      promptCacheKey: params.promptCacheKey,
+    });
+    dumpCtx.dumpId = opts.dumpId;
+    try {
+      return await client.responses.create(request, { signal: opts.signal });
+    } catch (error) {
+      return classifyLlmError(error, opts.signal);
+    } finally {
+      dumpCtx.dumpId = undefined;
+    }
   };
 
   return {
@@ -402,37 +340,72 @@ export const createOpenAiResponsesConversation = (
 
     async step(stepParams: LlmStepParams): Promise<LlmStepResult> {
       const userItem = stepParams.userPrompt ? envelopeToUserItem(stepParams.userPrompt) : undefined;
-      const input = userItem ? [...history, userItem] : [...history];
-
-      const request = buildRequest({
-        endpoint,
-        system: params.system,
-        input,
-        store: false,
-        includeEncryptedReasoning: true,
-        tools: stepParams.tools,
-        promptCacheKey: params.promptCacheKey,
-      });
-
-      dumpCtx.dumpId = stepParams.dumpId;
+      const fullInput = userItem ? [...history, userItem] : [...history];
       const startedAt = Date.now();
-      log.withFields({ label: stepParams.label, model: endpoint.model, inputItems: input.length }).debug('Stepping stateless Responses conversation');
 
       let response: OpenAiResponse;
-      try {
-        response = await client.responses.create(request, { signal: stepParams.signal });
-      } catch (error) {
-        return classifyLlmError(error, stepParams.signal);
-      } finally {
-        dumpCtx.dumpId = undefined;
+      if (useStateful && state.previousResponseId !== null) {
+        const deltaInput = userItem
+          ? [...history.slice(state.syncedHistoryCount), userItem]
+          : history.slice(state.syncedHistoryCount);
+        log.withFields({
+          label: stepParams.label,
+          model: endpoint.model,
+          previousResponseId: state.previousResponseId,
+          inputItems: deltaInput.length,
+        }).debug('Stepping Responses conversation (stateful)');
+
+        try {
+          response = await sendRequest({
+            input: deltaInput,
+            store: true,
+            previousResponseId: state.previousResponseId,
+            tools: stepParams.tools,
+            signal: stepParams.signal,
+            dumpId: stepParams.dumpId,
+          });
+        } catch (error) {
+          if (!isProviderError(error, 'session_not_found')) throw error;
+          log.withFields({
+            label: stepParams.label,
+            model: endpoint.model,
+            previousResponseId: state.previousResponseId,
+            inputItems: fullInput.length,
+          }).warn('Previous response not found; falling back to full replay for this step');
+          response = await sendRequest({
+            input: fullInput,
+            store: true,
+            tools: stepParams.tools,
+            signal: stepParams.signal,
+            dumpId: stepParams.dumpId ? `${stepParams.dumpId}-fallback` : undefined,
+          });
+        }
+      } else {
+        log.withFields({
+          label: stepParams.label,
+          model: endpoint.model,
+          stateful: useStateful,
+          inputItems: fullInput.length,
+        }).debug('Stepping Responses conversation');
+
+        response = await sendRequest({
+          input: fullInput,
+          store: useStateful,
+          tools: stepParams.tools,
+          signal: stepParams.signal,
+          dumpId: stepParams.dumpId,
+        });
       }
 
       const { text, reasoning, toolCalls } = extractResponse(response);
       const usage = extractUsage(response);
       if (userItem) pushItem(userItem);
-      // Persist output items (without server-only `id`s) so encrypted reasoning items echo faithfully.
+      // Always retain sanitized output items locally so toggling `stateful` or falling back on
+      // `previous_response_id` expiry replays full history (including encrypted reasoning) seamlessly.
       for (const outputItem of response.output)
         pushItem(sanitizeStatelessOutputItem(outputItem));
+      state.previousResponseId = response.id.length > 0 ? response.id : null;
+      state.syncedHistoryCount = history.length;
 
       logLlmResponse(log, {
         label: stepParams.label,
@@ -447,7 +420,8 @@ export const createOpenAiResponsesConversation = (
     },
 
     getState(): string | null {
-      return null;
+      if (state.previousResponseId === null) return null;
+      return JSON.stringify(state);
     },
 
     drainPendingChunks(): string[] {

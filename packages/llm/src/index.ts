@@ -11,11 +11,14 @@ import type {
 
 /** Derives the opaque wire/session identity string for an LLM endpoint. */
 export const getLlmBackendKind = (endpoint: LlmEndpoint): `llm:${string}` => {
-  if (endpoint.apiFormat === 'responses')
-    return endpoint.stateful === false ? 'llm:responses:stateless' : 'llm:responses:stateful';
-  if (endpoint.apiFormat === 'anthropic-messages')
+  switch (endpoint.apiFormat) {
+  case 'responses':
+    return 'llm:responses';
+  case 'anthropic-messages':
     return 'llm:anthropic-messages';
-  return 'llm:openai-chat';
+  case 'openai-chat':
+    return 'llm:openai-chat';
+  }
 };
 
 /** Stateless single-turn text/multimodal LLM call backed by 1st-party SDKs (media, Probe, fallback compaction). */

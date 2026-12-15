@@ -3,7 +3,6 @@ import {
   countContentImages,
   countPromptImages,
   emptyTokenUsage,
-  isProviderError,
   plainPrompt,
 } from '@cahciua/contracts';
 import type {
@@ -39,7 +38,6 @@ export const createLlmBackend = (params: CreateLlmBackendParams): AgentBackend =
   const model = endpoint.model;
   const maxImagesAllowed = endpoint.maxImagesAllowed;
   const promptCacheKey = `${chatId}:${role}`;
-  const log = logger.withContext(`agent:${role}`);
 
   let newEventsPending = false;
 
@@ -66,7 +64,6 @@ export const createLlmBackend = (params: CreateLlmBackendParams): AgentBackend =
       const { systemPrompt, ledger, toolExecutor, context, resetSession, signal, hooks } = turn;
       const totalUsage = emptyTokenUsage();
       let forceReseed = false;
-      let sessionNotFoundRetried = false;
 
       while (true) {
         if (signal?.aborted) return { status: 'aborted' };
@@ -157,27 +154,13 @@ export const createLlmBackend = (params: CreateLlmBackendParams): AgentBackend =
             if (signal?.aborted) return { status: 'aborted' };
             consumeNewEventsFlag();
 
-            let stepRes;
-            try {
-              stepRes = await conv.step({
-                ...(pendingUserPrompt ? { userPrompt: pendingUserPrompt } : {}),
-                tools: toolExecutor.schemas,
-                signal,
-                label: role,
-                dumpId: `${chatId}-${role}-${Date.now()}`,
-              });
-            } catch (error) {
-              if (signal?.aborted) return { status: 'aborted' };
-              if (isProviderError(error, 'session_not_found') && !sessionNotFoundRetried) {
-                log.withError(error).warn('Stateful provider session expired; re-seeding cleanly');
-                sessionNotFoundRetried = true;
-                await resetSession();
-                forceReseed = true;
-                restartedForReseed = true;
-                break;
-              }
-              throw error;
-            }
+            const stepRes = await conv.step({
+              ...(pendingUserPrompt ? { userPrompt: pendingUserPrompt } : {}),
+              tools: toolExecutor.schemas,
+              signal,
+              label: role,
+              dumpId: `${chatId}-${role}-${Date.now()}`,
+            });
 
             pendingUserPrompt = undefined;
             currentFedCursor = Math.max(currentFedCursor, nextCursor);

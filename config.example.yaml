@@ -11,7 +11,7 @@ models:
       apiFormat: "responses" # openai-chat | responses | anthropic-messages
       timeoutSec: 120
       maxImagesAllowed: 100
-      # OpenAI Responses SDK native options (`stateful` defaults to true using previous_response_id):
+      # OpenAI Responses SDK native options (`stateful` defaults to true: sends previous_response_id with automatic single-step full-replay fallback on not-found):
       # stateful: true
       # reasoning:
       #   effort: "high"

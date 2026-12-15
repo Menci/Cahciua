@@ -88,10 +88,10 @@ describe('@cahciua/db stores and migrations', () => {
     expect(primary.load()).toMatchObject({ lastFedCursor: 50, stepCount: 2, turnState: { status: 'idle' } });
 
     const sess2 = primary.replace({
-      backendKind: 'llm:responses:stateful',
+      backendKind: 'llm:responses',
       modelName: 'gpt-test',
       systemHash: 'h2',
-      backendState: '{"previousResponseId":"r1"}',
+      backendState: '{"previousResponseId":"r1","syncedHistoryCount":0}',
     });
     expect(primary.loadChunks(sess1.id)).toEqual([]);
     expect(primary.load()?.id).toBe(sess2.id);

@@ -1,13 +1,21 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { ProviderError } from '@cahciua/contracts';
-import type { ContentPart, ImageDetail, TokenUsage, ToolCall } from '@cahciua/contracts';
+import type { TokenUsage, ToolCall } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import OpenAI from 'openai';
+import { Agent as UndiciAgent, fetch as undiciFetch } from 'undici';
+import type { RequestInfo as UndiciRequestInfo, RequestInit as UndiciRequestInit } from 'undici';
 
 import { dumpLlmPayload } from './request-dump';
-import type { ToolResult } from './types';
 
-export const DEFAULT_TIMEOUT_SEC = 120;
+export const DEFAULT_TIMEOUT_SEC = 300;
+
+// Disable undici's built-in 300s headers/body timeouts so each SDK client's
+// configured `timeoutSec` (plus caller AbortSignal) is the sole timeout authority.
+const llmHttpAgent = new UndiciAgent({
+  headersTimeout: 0,
+  bodyTimeout: 0,
+});
 
 const CONTEXT_OVERFLOW_PATTERNS = [
   /context[_ -]?length/i,
@@ -72,7 +80,10 @@ export const createDumpingFetch = (dumpCtx: DumpContext): typeof fetch =>
     if (dumpId && typeof init?.body === 'string')
       dumpLlmPayload(dumpId, 'req', tryParseJson(init.body));
 
-    const response = await fetch(input, init);
+    const response = await undiciFetch(
+      input as UndiciRequestInfo,
+      { ...(init as UndiciRequestInit | undefined), dispatcher: llmHttpAgent },
+    ) as unknown as Response;
     if (!dumpId) return response;
 
     const rawText = await response.text();
@@ -178,51 +189,6 @@ export const classifyLlmError = (error: unknown, signal?: AbortSignal): never =>
 
   throw new ProviderError('fatal', message, { cause: error, status });
 };
-
-export interface SerializedContentPartText {
-  readonly kind: 'text';
-  readonly text: string;
-}
-
-export interface SerializedContentPartImage {
-  readonly kind: 'image';
-  readonly dataBase64: string;
-  readonly mimeType: string;
-  readonly detail?: ImageDetail;
-}
-
-export type SerializedContentPart = SerializedContentPartText | SerializedContentPartImage;
-
-export interface SerializedToolResult {
-  readonly callId: string;
-  readonly content: readonly SerializedContentPart[];
-}
-
-export const serializeToolResult = (result: ToolResult): SerializedToolResult => ({
-  callId: result.callId,
-  content: result.content.map(part =>
-    part.kind === 'text'
-      ? { kind: 'text', text: part.text }
-      : {
-          kind: 'image',
-          dataBase64: part.data.toString('base64'),
-          mimeType: part.mimeType,
-          ...(part.detail ? { detail: part.detail } : {}),
-        }),
-});
-
-export const deserializeToolResult = (raw: SerializedToolResult): ToolResult => ({
-  callId: raw.callId,
-  content: raw.content.map((part): ContentPart =>
-    part.kind === 'text'
-      ? { kind: 'text', text: part.text }
-      : {
-          kind: 'image',
-          data: Buffer.from(part.dataBase64, 'base64'),
-          mimeType: part.mimeType,
-          ...(part.detail ? { detail: part.detail } : {}),
-        }),
-});
 
 export const makeTokenUsage = (
   inputTokens: number,

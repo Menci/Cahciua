@@ -7,7 +7,7 @@ import type { PromptEnvelope } from '@cahciua/contracts';
 import { createLogg } from '@guiiai/logg';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { callLlm, createLlmConversation } from './index';
+import { callLlm, createLlmConversation, getLlmBackendKind } from './index';
 import type {
   AnthropicMessagesEndpoint,
   OpenAiChatEndpoint,
@@ -63,9 +63,9 @@ describe('@cahciua/llm', () => {
     while (cleanups.length > 0) await cleanups.pop()!();
   });
 
-  it('supports stateful OpenAI Responses with buffered tool results across restarts and forces store=false for callLlm', async () => {
+  it('unifies stateful and stateless OpenAI Responses with single-step not-found fallback, seamless toggling, and store=false for callLlm', async () => {
     let callIndex = 0;
-    const mock = await startMockServer(() => {
+    const mock = await startMockServer(req => {
       callIndex++;
       if (callIndex === 1) {
         return {
@@ -85,13 +85,27 @@ describe('@cahciua/llm', () => {
           },
         };
       }
+      // Step 2 stateful attempt with resp_1 fails with previous_response_not_found -> triggers single-step full replay fallback
+      if (req.body.previous_response_id === 'resp_1') {
+        return {
+          status: 400,
+          body: {
+            error: {
+              message: "Previous response with id 'resp_1' not found.",
+              type: 'invalid_request_error',
+              param: 'previous_response_id',
+              code: 'previous_response_not_found',
+            },
+          },
+        };
+      }
       return {
         body: {
           id: `resp_${callIndex}`,
           object: 'response',
           status: 'completed',
           output: [
-            { type: 'message', id: 'msg_2', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'done', annotations: [] }] },
+            { type: 'message', id: `msg_${callIndex}`, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'done', annotations: [] }] },
           ],
           usage: {
             input_tokens: 200,
@@ -111,6 +125,8 @@ describe('@cahciua/llm', () => {
       model: 'gpt-test',
       reasoning: { effort: 'medium', summary: 'auto' },
     };
+    expect(getLlmBackendKind(endpoint)).toBe('llm:responses');
+    expect(getLlmBackendKind({ ...endpoint, stateful: false })).toBe('llm:responses');
 
     const conv = createLlmConversation({
       endpoint,
@@ -127,9 +143,8 @@ describe('@cahciua/llm', () => {
 
     expect(step1.toolCalls).toEqual([{ callId: 'call_1', name: 'send_message', args: '{"text":"hi"}' }]);
     expect(step1.usage).toEqual({ inputTokens: 120, outputTokens: 20, cacheReadTokens: 50, cacheWriteTokens: 0 });
-    expect(conv.drainPendingChunks()).toEqual([]);
 
-    // Early-stop: record tool result with image, persist state, and restore in a fresh conversation instance.
+    // Early-stop: record tool result with image, persist both chunks and state, and restore across restart.
     conv.recordToolResults([{
       callId: 'call_1',
       content: [
@@ -137,32 +152,75 @@ describe('@cahciua/llm', () => {
         { kind: 'image', data: Buffer.from('webp-bytes'), mimeType: 'image/webp', detail: 'high' },
       ],
     }]);
+    const chunksAfter1 = conv.drainPendingChunks();
+    expect(chunksAfter1).toHaveLength(3);
     const savedState = conv.getState();
-    expect(savedState).not.toBeNull();
+    expect(savedState).toBe(JSON.stringify({ previousResponseId: 'resp_1', syncedHistoryCount: 2 }));
 
     const restored = createLlmConversation({
       endpoint,
       system: 'sys',
       state: savedState,
+      initialChunks: chunksAfter1,
       logger,
       promptCacheKey: 'chat:1',
     });
 
+    // Step 2 tries previous_response_id='resp_1' (delta only), receives 400 not found,
+    // and transparently falls back to full replay for this step only (acquiring resp_3).
     const step2 = await restored.step({
       userPrompt: plainPrompt([{ kind: 'text', text: 'next message' }]),
       label: 'primary',
     });
     expect(step2.text).toBe('done');
-    expect(mock.requests).toHaveLength(2);
+    expect(mock.requests).toHaveLength(3);
+
+    // Attempt 1 of step 2: delta only with previous_response_id
     expect(mock.requests[1]!.body).toMatchObject({
       store: true,
       previous_response_id: 'resp_1',
       prompt_cache_key: 'chat:1',
     });
-    const input2 = mock.requests[1]!.body.input as Array<Record<string, unknown>>;
-    expect(input2).toHaveLength(2);
-    expect(input2[0]).toMatchObject({ type: 'function_call_output', call_id: 'call_1' });
-    expect(input2[1]).toMatchObject({ type: 'message', role: 'user' });
+    const deltaInput2 = mock.requests[1]!.body.input as Array<Record<string, unknown>>;
+    expect(deltaInput2).toHaveLength(2);
+    expect(deltaInput2[0]).toMatchObject({ type: 'function_call_output', call_id: 'call_1' });
+    expect(deltaInput2[1]).toMatchObject({ type: 'message', role: 'user' });
+
+    // Fallback attempt of step 2: full replay without previous_response_id, still store=true
+    expect(mock.requests[2]!.body.previous_response_id).toBeUndefined();
+    expect(mock.requests[2]!.body.store).toBe(true);
+    expect((mock.requests[2]!.body.input as unknown[])).toHaveLength(4);
+
+    // Step 3 resumes stateful using the fresh resp_3 from fallback!
+    const step3 = await restored.step({
+      userPrompt: plainPrompt([{ kind: 'text', text: 'third turn' }]),
+      label: 'primary',
+    });
+    expect(step3.text).toBe('done');
+    expect(mock.requests[3]!.body).toMatchObject({
+      store: true,
+      previous_response_id: 'resp_3',
+    });
+    expect((mock.requests[3]!.body.input as unknown[])).toHaveLength(1);
+
+    // Toggling stateful -> false on the same persisted session/chunks replays full history and still records previousResponseId
+    const chunksAfter3 = [...chunksAfter1, ...restored.drainPendingChunks()];
+    const toggledOff = createLlmConversation({
+      endpoint: { ...endpoint, stateful: false },
+      system: 'sys',
+      state: restored.getState(),
+      initialChunks: chunksAfter3,
+      logger,
+      promptCacheKey: 'chat:1',
+    });
+    await toggledOff.step({
+      userPrompt: plainPrompt([{ kind: 'text', text: 'fourth turn stateless' }]),
+      label: 'primary',
+    });
+    expect(mock.requests[4]!.body.previous_response_id).toBeUndefined();
+    expect(mock.requests[4]!.body.store).toBe(false);
+    expect((mock.requests[4]!.body.input as unknown[])).toHaveLength(8);
+    expect(toggledOff.getState()).toBe(JSON.stringify({ previousResponseId: 'resp_5', syncedHistoryCount: 9 }));
 
     // Stateless callLlm always forces store=false even when endpoint defaults to stateful.
     const probeRes = await callLlm({
@@ -173,7 +231,7 @@ describe('@cahciua/llm', () => {
       label: 'probe',
     });
     expect(probeRes.text).toBe('done');
-    expect(mock.requests[2]!.body.store).toBe(false);
+    expect(mock.requests[5]!.body.store).toBe(false);
   });
 
   it('normalizes Anthropic /v1 baseURL, enforces <=4 cache breakpoints, and echoes thinking blocks verbatim', async () => {
