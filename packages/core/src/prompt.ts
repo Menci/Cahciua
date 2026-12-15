@@ -31,16 +31,21 @@ const lateBindingTemplate = compilePrompt('late-binding.vto.md');
 const compactionSystemTemplate = compilePrompt('compaction-system.vto.md');
 const compactionUserTemplate = compilePrompt('compaction-late-binding.vto.md');
 const subagentSystemTemplate = compilePrompt('subagent-system.vto.md');
+const spamModerationTemplate = compilePrompt('spam-moderation.vto.md');
 
 interface SystemPromptParams {
   modelName: string;
   currentChannel?: string;
   chatId: string;
   systemFiles?: { filename: string; content: string }[];
+  hasModeration?: boolean;
 }
 
-const renderSystemPrompt = async (params: SystemPromptParams, mode: 'primary' | 'probe'): Promise<string> =>
-  (await systemPromptTemplate({
+const renderSystemPrompt = async (params: SystemPromptParams, mode: 'primary' | 'probe'): Promise<string> => {
+  const moderationPrompt = params.hasModeration
+    ? (await spamModerationTemplate({ mode })).content.trim()
+    : undefined;
+  return (await systemPromptTemplate({
     mode,
     modelName: params.modelName,
     currentChannel: params.currentChannel ?? 'telegram',
@@ -49,7 +54,9 @@ const renderSystemPrompt = async (params: SystemPromptParams, mode: 'primary' | 
       filename: file.filename,
       content: file.content.trim(),
     })),
+    moderationPrompt,
   })).content.trim();
+};
 
 export const renderPrimarySystemPrompt = async (params: SystemPromptParams): Promise<string> =>
   await renderSystemPrompt(params, 'primary');

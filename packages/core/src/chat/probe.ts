@@ -64,6 +64,7 @@ export const runProbe = async (params: {
     modelName: params.chatConfig.probe.model.model,
     chatId: params.chatId,
     systemFiles: params.chatConfig.systemFiles,
+    hasModeration: params.chatConfig.tools.banSpammer,
   });
 
   const lateBinding = await renderProbeLateBindingPrompt({

@@ -313,6 +313,10 @@ When a subagent reports a final result (`final="true"`), the chatbot typically s
 {{ /for }}
 {{ /if }}
 {{ /if }}
+{{ if moderationPrompt }}
+
+{{ moderationPrompt }}
+{{ /if }}
 
 ## Chatroom information
 

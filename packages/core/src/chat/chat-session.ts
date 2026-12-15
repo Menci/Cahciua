@@ -270,6 +270,7 @@ export const createChatSession = (deps: ChatSessionDeps): ChatSession => {
       modelName: agentSession.modelDisplayName,
       chatId,
       systemFiles: chatConfig.systemFiles,
+      hasModeration: chatConfig.tools.banSpammer,
     });
 
   const runMaybeCompact = async (force = false, probeInputTokens?: number): Promise<boolean> =>

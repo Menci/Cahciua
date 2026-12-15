@@ -149,7 +149,7 @@ chats:
       #       tools: ["bash", "manage_task"]
 
       tools:
-        # Enable per chat only; moderation policy belongs in that chat's systemFiles.
+        # Enable per chat only; automatically includes built-in spam moderation policy for Probe and Primary.
         banSpammer: false
         bash:
           defaultWaitMs: 10000
@@ -161,10 +161,7 @@ chats:
     # Replace with a Telegram chat ID to enable chat session processing.
     "-1000000000000":
       use: [default]
-    # To enable moderation for a specific group:
+    # To enable spam moderation for a specific group:
     # "-1001234567890":
     #   use: [default]
     #   tools: { banSpammer: true }
-    #   systemFiles:
-    #     - "prompts/IDENTITY.md"
-    #     - "prompts/group-moderation.md"

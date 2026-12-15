@@ -198,6 +198,26 @@ describe('system and compaction prompts', () => {
     expectCompiled(await renderCompactionSystemPrompt());
     expectCompiled(await renderCompactionUserInstruction());
   });
+
+  it('injects mode-specific spam moderation prompt only when hasModeration is true', async () => {
+    const primaryOff = await renderPrimarySystemPrompt(SYSTEM_PROPS);
+    const probeOff = await renderProbeSystemPrompt(SYSTEM_PROPS);
+    expect(primaryOff).not.toContain('## Group Spam Moderation');
+    expect(probeOff).not.toContain('## Group Spam Moderation');
+
+    const primaryOn = await renderPrimarySystemPrompt({ ...SYSTEM_PROPS, hasModeration: true });
+    const probeOn = await renderProbeSystemPrompt({ ...SYSTEM_PROPS, hasModeration: true });
+    expectCompiled(primaryOn);
+    expectCompiled(probeOn);
+
+    expect(primaryOn).toContain('## Group Spam Moderation');
+    expect(primaryOn).toContain('### Executing `ban_spammer` And Silent Cleanup');
+    expect(primaryOn).not.toContain('### Probe Evaluation For Spam Moderation');
+
+    expect(probeOn).toContain('## Group Spam Moderation');
+    expect(probeOn).toContain('### Probe Evaluation For Spam Moderation');
+    expect(probeOn).not.toContain('### Executing `ban_spammer` And Silent Cleanup');
+  });
 });
 
 describe('systemFiles raw Markdown preservation', () => {
