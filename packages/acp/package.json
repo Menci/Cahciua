@@ -15,8 +15,8 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.15.0",
     "@cahciua/contracts": "workspace:*",
-    "@cahciua/llm": "workspace:*",
     "@guiiai/logg": "^1.2.11",
-    "@modelcontextprotocol/sdk": "^1.32.2"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "sharp": "^0.34.5"
   }
 }

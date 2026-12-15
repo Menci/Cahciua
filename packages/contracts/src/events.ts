@@ -1,4 +1,5 @@
-import type { SubagentToMainMessageType } from './subagent';
+import type { ImageDetail, ImageMeta } from './content';
+import type { SubagentToMainMessageType } from './records';
 
 export type ChatUserRole = 'creator' | 'admin';
 
@@ -30,7 +31,10 @@ export interface ChatAttachment {
   height?: number;
   duration?: number;
   thumbnailWebp?: string;
-  animationHash?: string;
+  /** Sampled frame timestamps in seconds when `thumbnailWebp` is a horizontal multi-frame strip. */
+  frameTimestamps?: number[];
+  /** Explicit error text recorded when ingress thumbnail or frame-strip generation failed. */
+  mediaError?: string;
   stickerSetName?: string;
   stickerSetShortName?: string;
   documentId?: string;
@@ -259,6 +263,8 @@ export interface ChatLinkPreviewImage {
   imageUrl?: string;
   /** Routes on-demand full-res downloads to `ChatPlatform.downloadWebPagePhoto`. */
   fromPlatformWebPage?: boolean;
+  /** Explicit error text recorded when link preview image thumbnailing failed. */
+  mediaError?: string;
 }
 
 export interface ChatLinkPreview {
@@ -321,12 +327,19 @@ export interface TaskCompletedPayload {
   taskType: string;
   intention?: string;
   finalSummary: string;
-  hasFullOutput: boolean;
+  /** SQLite `tool_outputs.id` when the completed task's full output exceeded truncation limits; readable via `read_tool_output`. */
+  outputId?: number;
 }
 
 export type ToolCallResultPart =
   | { type: 'text'; text: string }
-  | { type: 'image'; thumbnailWebp: string };
+  | { type: 'image'; thumbnailWebp: string; detail?: ImageDetail; meta?: ImageMeta };
+
+export interface MessageSnapshot {
+  sender?: ChatUser;
+  content: RichTextNode[];
+  plainText: string;
+}
 
 export interface ToolCallPayload {
   type: 'tool_call';

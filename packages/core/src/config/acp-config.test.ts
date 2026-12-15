@@ -44,13 +44,15 @@ describe('ACP primary config parsing and resolution', () => {
     const llmChat = config.chats.get('-1001')!;
     expect(llmChat.primary).toMatchObject({
       kind: 'llm',
-      model: { model: 'gpt-5' },
+      key: 'main',
+      endpoint: { model: 'gpt-5' },
     });
 
     const acpChat = config.chats.get('-1002')!;
     expect(acpChat.primary).toEqual({
       kind: 'acp',
-      acp: {
+      key: 'agy',
+      endpoint: {
         name: 'agy',
         provider: 'agy',
         model: 'claude-sonnet-4-6',
@@ -85,7 +87,8 @@ describe('ACP primary config parsing and resolution', () => {
     expect(config.chats.get('-1001')!.primary.kind).toBe('acp');
     expect(config.chats.get('-1002')!.primary).toMatchObject({
       kind: 'llm',
-      model: { model: 'gpt-5' },
+      key: 'main',
+      endpoint: { model: 'gpt-5' },
     });
   });
 
@@ -144,7 +147,8 @@ describe('ACP primary config parsing and resolution', () => {
     });
     expect(valid.chats.get('-1002')?.primary).toMatchObject({
       kind: 'acp',
-      acp: { maxImagesAllowed: 8 },
+      key: 'agy',
+      endpoint: { maxImagesAllowed: 8 },
     });
   });
 

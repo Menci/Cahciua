@@ -1,0 +1,457 @@
+import { createServer } from 'node:http';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+import { isProviderError, plainPrompt } from '@cahciua/contracts';
+import type { PromptEnvelope } from '@cahciua/contracts';
+import { createLogg } from '@guiiai/logg';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { callLlm, createLlmConversation } from './index';
+import type {
+  AnthropicMessagesEndpoint,
+  OpenAiChatEndpoint,
+  OpenAiResponsesEndpoint,
+} from './types';
+
+interface RecordedRequest {
+  url: string;
+  headers: Record<string, string | string[] | undefined>;
+  body: Record<string, unknown>;
+}
+
+const logger = createLogg('llm-test');
+
+const startMockServer = async (
+  handler: (req: RecordedRequest) => { status?: number; body: unknown },
+): Promise<{ baseUrl: string; requests: RecordedRequest[]; close: () => Promise<void> }> => {
+  const requests: RecordedRequest[] = [];
+  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      const record: RecordedRequest = {
+        url: req.url ?? '/',
+        headers: req.headers,
+        body: parsed,
+      };
+      requests.push(record);
+      const reply = handler(record);
+      const payload = JSON.stringify(reply.body);
+      res.writeHead(reply.status ?? 200, { 'content-type': 'application/json' });
+      res.end(payload);
+    });
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    requests,
+    close: () => new Promise<void>((resolve, reject) => {
+      server.close(err => (err ? reject(err) : resolve()));
+      server.closeAllConnections();
+    }),
+  };
+};
+
+describe('@cahciua/llm', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!();
+  });
+
+  it('supports stateful OpenAI Responses with buffered tool results across restarts and forces store=false for callLlm', async () => {
+    let callIndex = 0;
+    const mock = await startMockServer(() => {
+      callIndex++;
+      if (callIndex === 1) {
+        return {
+          body: {
+            id: 'resp_1',
+            object: 'response',
+            status: 'completed',
+            output: [
+              { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'send_message', arguments: '{"text":"hi"}' },
+            ],
+            usage: {
+              input_tokens: 120,
+              output_tokens: 20,
+              input_tokens_details: { cached_tokens: 50 },
+              total_tokens: 140,
+            },
+          },
+        };
+      }
+      return {
+        body: {
+          id: `resp_${callIndex}`,
+          object: 'response',
+          status: 'completed',
+          output: [
+            { type: 'message', id: 'msg_2', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'done', annotations: [] }] },
+          ],
+          usage: {
+            input_tokens: 200,
+            output_tokens: 10,
+            input_tokens_details: { cached_tokens: 150 },
+            total_tokens: 210,
+          },
+        },
+      };
+    });
+    cleanups.push(mock.close);
+
+    const endpoint: OpenAiResponsesEndpoint = {
+      apiFormat: 'responses',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'test-key',
+      model: 'gpt-test',
+      reasoning: { effort: 'medium', summary: 'auto' },
+    };
+
+    const conv = createLlmConversation({
+      endpoint,
+      system: 'sys',
+      logger,
+      promptCacheKey: 'chat:1',
+    });
+
+    const step1 = await conv.step({
+      userPrompt: plainPrompt([{ kind: 'text', text: 'hello' }]),
+      tools: [{ name: 'send_message', description: 'send', parameters: { type: 'object', properties: {} } }],
+      label: 'primary',
+    });
+
+    expect(step1.toolCalls).toEqual([{ callId: 'call_1', name: 'send_message', args: '{"text":"hi"}' }]);
+    expect(step1.usage).toEqual({ inputTokens: 120, outputTokens: 20, cacheReadTokens: 50, cacheWriteTokens: 0 });
+    expect(conv.drainPendingChunks()).toEqual([]);
+
+    // Early-stop: record tool result with image, persist state, and restore in a fresh conversation instance.
+    conv.recordToolResults([{
+      callId: 'call_1',
+      content: [
+        { kind: 'text', text: 'ok' },
+        { kind: 'image', data: Buffer.from('webp-bytes'), mimeType: 'image/webp', detail: 'high' },
+      ],
+    }]);
+    const savedState = conv.getState();
+    expect(savedState).not.toBeNull();
+
+    const restored = createLlmConversation({
+      endpoint,
+      system: 'sys',
+      state: savedState,
+      logger,
+      promptCacheKey: 'chat:1',
+    });
+
+    const step2 = await restored.step({
+      userPrompt: plainPrompt([{ kind: 'text', text: 'next message' }]),
+      label: 'primary',
+    });
+    expect(step2.text).toBe('done');
+    expect(mock.requests).toHaveLength(2);
+    expect(mock.requests[1]!.body).toMatchObject({
+      store: true,
+      previous_response_id: 'resp_1',
+      prompt_cache_key: 'chat:1',
+    });
+    const input2 = mock.requests[1]!.body.input as Array<Record<string, unknown>>;
+    expect(input2).toHaveLength(2);
+    expect(input2[0]).toMatchObject({ type: 'function_call_output', call_id: 'call_1' });
+    expect(input2[1]).toMatchObject({ type: 'message', role: 'user' });
+
+    // Stateless callLlm always forces store=false even when endpoint defaults to stateful.
+    const probeRes = await callLlm({
+      endpoint,
+      system: 'probe',
+      prompt: plainPrompt([{ kind: 'text', text: 'decide' }]),
+      logger,
+      label: 'probe',
+    });
+    expect(probeRes.text).toBe('done');
+    expect(mock.requests[2]!.body.store).toBe(false);
+  });
+
+  it('normalizes Anthropic /v1 baseURL, enforces <=4 cache breakpoints, and echoes thinking blocks verbatim', async () => {
+    let step = 0;
+    const mock = await startMockServer(() => {
+      step++;
+      if (step === 1) {
+        return {
+          body: {
+            id: 'msg_1',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-test',
+            stop_reason: 'tool_use',
+            content: [
+              { type: 'thinking', thinking: 'internal', signature: 'sig_abc' },
+              { type: 'tool_use', id: 'tu_1', name: 'bash', input: { command: 'ls' } },
+            ],
+            usage: {
+              input_tokens: 10,
+              cache_read_input_tokens: 80,
+              cache_creation_input_tokens: 20,
+              output_tokens: 15,
+            },
+          },
+        };
+      }
+      return {
+        body: {
+          id: 'msg_2',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-test',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'all good' }],
+          usage: { input_tokens: 5, cache_read_input_tokens: 100, output_tokens: 8 },
+        },
+      };
+    });
+    cleanups.push(mock.close);
+
+    const endpoint: AnthropicMessagesEndpoint = {
+      apiFormat: 'anthropic-messages',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'ant-key',
+      model: 'claude-test',
+      betas: ['interleaved-thinking-2025-05-14'],
+      thinking: { type: 'adaptive' },
+      effort: 'high',
+    };
+
+    const conv = createLlmConversation({ endpoint, system: 'sys', logger });
+    const envelope: PromptEnvelope = {
+      stableGroups: [
+        [{ kind: 'text', text: 'g0' }],
+        [{ kind: 'text', text: 'g1' }],
+        [{ kind: 'text', text: 'g2' }],
+        [{ kind: 'text', text: 'g3' }],
+      ],
+      volatileTail: [{ kind: 'text', text: 'now' }],
+    };
+
+    const res1 = await conv.step({
+      userPrompt: envelope,
+      tools: [{ name: 'bash', description: 'run', parameters: { type: 'object' } }],
+      label: 'primary',
+    });
+
+    expect(res1.usage).toEqual({
+      inputTokens: 110,
+      outputTokens: 15,
+      cacheReadTokens: 80,
+      cacheWriteTokens: 20,
+    });
+    expect(mock.requests[0]!.url).toBe('/v1/messages');
+    expect(mock.requests[0]!.headers['anthropic-beta']).toContain('interleaved-thinking-2025-05-14');
+    expect(mock.requests[0]!.body.output_config).toEqual({ effort: 'high' });
+
+    // Count cache_control on messages (must be <= 3, never on volatileTail 'now').
+    const wireMsgs1 = mock.requests[0]!.body.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    const cachedBlocks = wireMsgs1[0]!.content.filter(b => b.cache_control !== undefined);
+    expect(cachedBlocks).toHaveLength(3);
+    expect(wireMsgs1[0]!.content.at(-1)!.cache_control).toBeUndefined();
+
+    // Incremental tool results coalesce cleanly and echo raw thinking signature back verbatim.
+    conv.recordToolResults([{ callId: 'tu_1', content: [{ kind: 'text', text: 'out' }] }]);
+    const chunksAfter1 = conv.drainPendingChunks();
+    expect(chunksAfter1).toHaveLength(3);
+
+    const resumed = createLlmConversation({
+      endpoint,
+      system: 'sys',
+      initialChunks: chunksAfter1,
+      logger,
+    });
+    const res2 = await resumed.step({
+      userPrompt: plainPrompt([{ kind: 'text', text: 'follow up' }]),
+      label: 'primary',
+    });
+    expect(res2.text).toBe('all good');
+
+    const wireMsgs2 = mock.requests[1]!.body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    expect(wireMsgs2.map(m => m.role)).toEqual(['user', 'assistant', 'user']);
+    expect(wireMsgs2[1]!.content[0]).toMatchObject({ type: 'thinking', signature: 'sig_abc' });
+  });
+
+  it('supports OpenAI Chat Completions and classifies provider errors cleanly', async () => {
+    let mode: 'ok' | 'overflow' | 'ratelimit' = 'ok';
+    const mock = await startMockServer(() => {
+      if (mode === 'overflow') {
+        return {
+          status: 400,
+          body: { error: { message: 'This model maximum context length is 128000 tokens', type: 'invalid_request_error' } },
+        };
+      }
+      if (mode === 'ratelimit') {
+        return {
+          status: 429,
+          body: { error: { message: 'Too many requests', type: 'rate_limit_error' } },
+        };
+      }
+      return {
+        body: {
+          id: 'chatcmpl_1',
+          object: 'chat.completion',
+          created: 1,
+          model: 'chat-test',
+          choices: [{
+            index: 0,
+            finish_reason: 'stop',
+            message: { role: 'assistant', content: 'hello back' },
+          }],
+          usage: {
+            prompt_tokens: 50,
+            completion_tokens: 10,
+            total_tokens: 60,
+            prompt_tokens_details: { cached_tokens: 20 },
+          },
+        },
+      };
+    });
+    cleanups.push(mock.close);
+
+    const endpoint: OpenAiChatEndpoint = {
+      apiFormat: 'openai-chat',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'chat-test',
+      reasoningEffort: 'low',
+    };
+
+    const res = await callLlm({
+      endpoint,
+      system: 'sys',
+      prompt: plainPrompt([{ kind: 'text', text: 'hi' }]),
+      logger,
+      label: 'test',
+      promptCacheKey: 'chat:2',
+    });
+    expect(res.text).toBe('hello back');
+    expect(res.usage).toEqual({ inputTokens: 50, outputTokens: 10, cacheReadTokens: 20, cacheWriteTokens: 0 });
+    expect(mock.requests[0]!.body).toMatchObject({
+      reasoning_effort: 'low',
+      prompt_cache_key: 'chat:2',
+    });
+
+    mode = 'overflow';
+    await expect(callLlm({
+      endpoint,
+      system: 'sys',
+      prompt: plainPrompt([{ kind: 'text', text: 'hi' }]),
+      logger,
+      label: 'test',
+    })).rejects.toSatisfy(err => isProviderError(err, 'context_overflow'));
+
+    mode = 'ratelimit';
+    await expect(callLlm({
+      endpoint,
+      system: 'sys',
+      prompt: plainPrompt([{ kind: 'text', text: 'hi' }]),
+      logger,
+      label: 'test',
+    })).rejects.toSatisfy(err => isProviderError(err, 'rate_limited'));
+  });
+
+  it('classifies previous_response_not_found & 413, guards failed Responses status, strips stateless ids, and skips caching volatileTail', async () => {
+    let scenario: 'session_missing' | 'too_large' | 'failed_status' | 'stateless_ok' = 'session_missing';
+    const mock = await startMockServer(() => {
+      if (scenario === 'session_missing') {
+        return {
+          status: 400,
+          body: { error: { message: "Previous response with id 'resp_gone' not found.", type: 'invalid_request_error', param: 'previous_response_id', code: 'previous_response_not_found' } },
+        };
+      }
+      if (scenario === 'too_large') {
+        return {
+          status: 413,
+          body: { type: 'error', error: { type: 'request_too_large', message: 'Request exceeds maximum size' } },
+        };
+      }
+      if (scenario === 'failed_status') {
+        return {
+          body: {
+            id: 'resp_failed',
+            object: 'response',
+            status: 'failed',
+            error: { code: 'server_error', message: 'backend boom' },
+            output: [],
+          },
+        };
+      }
+      return {
+        body: {
+          id: 'resp_ok',
+          object: 'response',
+          status: 'completed',
+          output: [
+            { type: 'message', id: 'msg_server_id', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok', annotations: [] }] },
+          ],
+          usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+        },
+      };
+    });
+    cleanups.push(mock.close);
+
+    const responsesEp: OpenAiResponsesEndpoint = {
+      apiFormat: 'responses',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'gpt-4o',
+    };
+    await expect(callLlm({
+      endpoint: responsesEp,
+      system: 's',
+      prompt: plainPrompt([{ kind: 'text', text: 'hi' }]),
+      logger,
+      label: 't',
+    })).rejects.toSatisfy(err => isProviderError(err, 'session_not_found'));
+
+    // HTTP 413 classifies as context_overflow
+    scenario = 'too_large';
+    const anthropicEp: AnthropicMessagesEndpoint = {
+      apiFormat: 'anthropic-messages',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'claude-test',
+    };
+    await expect(callLlm({
+      endpoint: anthropicEp,
+      system: 's',
+      prompt: { stableGroups: [], volatileTail: [{ kind: 'text', text: 'volatile-only' }] },
+      logger,
+      label: 't',
+    })).rejects.toSatisfy(err => isProviderError(err, 'context_overflow'));
+
+    // Pure volatileTail must NOT receive cache_control on Anthropic
+    const antMsgs = mock.requests[1]!.body.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    expect(antMsgs[0]!.content[0]!.cache_control).toBeUndefined();
+
+    // Failed Responses status rejects without mutating previousResponseId
+    scenario = 'failed_status';
+    const statefulConv = createLlmConversation({ endpoint: responsesEp, system: 's', logger });
+    await expect(statefulConv.step({
+      userPrompt: plainPrompt([{ kind: 'text', text: 'hi' }]),
+      label: 't',
+    })).rejects.toSatisfy(err => isProviderError(err, 'transient'));
+    expect(statefulConv.getState()).toBeNull();
+
+    // Stateless Responses without reasoning omits `include` and strips server `id` from persisted replay items
+    scenario = 'stateless_ok';
+    const statelessConv = createLlmConversation({
+      endpoint: { ...responsesEp, stateful: false },
+      system: 's',
+      logger,
+    });
+    await statelessConv.step({ userPrompt: plainPrompt([{ kind: 'text', text: 'hi' }]), label: 't' });
+    expect(mock.requests[3]!.body.include).toBeUndefined();
+    const persisted = statelessConv.drainPendingChunks().map(c => JSON.parse(c) as Record<string, unknown>);
+    expect(persisted[1]!.id).toBeUndefined();
+  });
+});

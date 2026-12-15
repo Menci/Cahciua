@@ -13,7 +13,6 @@ export const loadMediaDescription = (db: DB, hash: string): MediaDescription | n
     ? {
         hash: row.hash,
         altText: row.altText,
-        ...(row.stickerSetName ? { stickerSetName: row.stickerSetName } : {}),
       }
     : null;
 };
@@ -23,14 +22,12 @@ export const persistMediaDescription = (db: DB, record: MediaDescription): void 
     .values({
       hash: record.hash,
       altText: record.altText,
-      stickerSetName: record.stickerSetName ?? null,
       createdAt: Date.now(),
     })
     .onConflictDoUpdate({
       target: mediaDescriptions.hash,
       set: {
         altText: record.altText,
-        stickerSetName: record.stickerSetName ?? null,
       },
     })
     .run();

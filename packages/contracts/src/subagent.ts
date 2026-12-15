@@ -1,65 +1,72 @@
-export type SubagentRole = `subagent:${string}`;
+import type { SubagentStatus } from './records';
 
-export type SubagentStatus = 'running' | 'idle' | 'finalized' | 'killed' | 'failed';
+export type LiveSubagentStatus = Exclude<SubagentStatus, 'active'> | 'running' | 'idle';
 
-export type MainToSubagentMessageType = 'task' | 'instruction' | 'status_request';
-
-export type SubagentInboxMessageType = MainToSubagentMessageType | 'task_completed';
-
-export type SubagentToMainMessageType = 'update' | 'question' | 'result' | 'error';
-
-export type SubagentBackendRef =
-  | { kind: 'llm'; modelKey: string }
-  | { kind: 'acp'; acpKey: string };
-
-/**
- * Persisted backend reference and tool allowlist per subagent so idle
- * re-hydration and restart resume preserve original bounds across preset
- * changes; holds only symbolic config keys, keeping credentials in live config.
- */
-export interface SubagentConfigSnapshot {
-  backendRef: SubagentBackendRef;
-  toolNames: string[];
+interface SubagentInfoBase {
+  readonly subagentId: string;
+  readonly preset?: string;
+  readonly backend: string;
+  readonly task: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
 }
 
-export interface SubagentRecord {
-  id: number;
-  chatId: string;
-  subagentId: string;
-  status: SubagentStatus;
-  preset: string | null;
-  backend: string;
-  configSnapshot: SubagentConfigSnapshot;
-  task: string;
-  context: string | null;
-  expectedOutput: string | null;
-  errorMessage: string | null;
-  compactedUpToMessageId: number | null;
-  createdAt: number;
-  updatedAt: number;
-  finalizedAt: number | null;
+/** Canonical subagent view shared by `list_subagents` and volatile-tail status summaries. */
+export type SubagentInfo =
+  | (SubagentInfoBase & {
+    readonly status: 'running';
+    readonly startedAt: number;
+    readonly currentTool?: string;
+    readonly lastTool?: string;
+    readonly toolCallCount: number;
+    readonly errorMessage?: string;
+  })
+  | (SubagentInfoBase & {
+    readonly status: 'idle';
+    readonly lastTool?: string;
+    readonly toolCallCount: number;
+    readonly errorMessage?: string;
+  })
+  | (SubagentInfoBase & {
+    readonly status: 'finalized' | 'killed';
+    readonly finalizedAt: number;
+  })
+  | (SubagentInfoBase & {
+    readonly status: 'failed';
+    readonly errorMessage: string;
+    readonly finalizedAt: number;
+  });
+
+export type ActiveSubagentInfo = Extract<SubagentInfo, { readonly status: 'running' | 'idle' }>;
+
+export interface StartSubagentInput {
+  readonly task: string;
+  readonly context?: string;
+  readonly expectedOutput?: string;
+  readonly preset?: string;
 }
 
-export interface ActiveSubagentInfo {
-  subagentId: string;
-  status: 'running' | 'idle';
-  preset?: string;
-  backend: string;
-  task: string;
-  updatedAt: number;
-  startedAt?: number;
-  currentTool?: string;
-  lastTool?: string;
-  toolCallCount?: number;
-}
+export type StartSubagentResult =
+  | { readonly subagentId: string; readonly status: 'running' }
+  | { readonly error: string };
 
-/** Main -> subagent and runtime task-completion inbox item; subagent -> main reports use `AgentMessagePayload` (`agent_message`) chat events. */
-export interface SubagentInboxMessage {
-  id: number;
-  chatId: string;
-  subagentId: string;
-  messageType: SubagentInboxMessageType;
-  content: string;
-  createdAt: number;
-  deliveredAt: number | null;
+export type MessageSubagentInput =
+  | { readonly subagentId: string; readonly type: 'instruction'; readonly message: string }
+  | { readonly subagentId: string; readonly type: 'status_request'; readonly message?: string };
+
+export type MessageSubagentResult =
+  | { readonly ok: true; readonly status: LiveSubagentStatus }
+  | { readonly error: string };
+
+export type KillSubagentResult =
+  | { readonly ok: true }
+  | { readonly error: string };
+
+/** Shared subagent control contract implemented by `SubagentManager` and consumed by tools. */
+export interface SubagentControl {
+  readonly presets: ReadonlyArray<{ readonly name: string; readonly description?: string }>;
+  start: (input: StartSubagentInput) => Promise<StartSubagentResult>;
+  message: (input: MessageSubagentInput) => Promise<MessageSubagentResult>;
+  list: () => SubagentInfo[];
+  kill: (subagentId: string) => Promise<KillSubagentResult>;
 }

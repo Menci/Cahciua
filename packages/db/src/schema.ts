@@ -1,12 +1,15 @@
 import type {
-  AgentActivationAction,
+  AgentSessionRole,
+  AgentSessionTurnState,
   ChatEventPayload,
   ChatEventType,
+  ProbeDecisionKind,
+  SessionBackendKind,
   SubagentConfigSnapshot,
-  SubagentInboxMessageType,
+  SubagentEventPayload,
   SubagentStatus,
 } from '@cahciua/contracts';
-import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import { index, integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(),
@@ -34,6 +37,7 @@ export const messages = sqliteTable('messages', {
   uniqueIndex('messages_chat_message_idx').on(table.chatId, table.messageId),
 ]);
 
+/** Append-only chat timeline ordered strictly by monotonic `events.id`. */
 export const events = sqliteTable('events', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   chatId: text('chat_id').notNull(),
@@ -46,54 +50,62 @@ export const events = sqliteTable('events', {
   isSelfSent: integer('is_self_sent', { mode: 'boolean' }).notNull().default(false),
   payload: text('payload', { mode: 'json' }).notNull().$type<ChatEventPayload>(),
 }, table => [
-  index('events_chat_received_id_idx').on(table.chatId, table.receivedAtMs, table.id),
   index('events_chat_id_idx').on(table.chatId, table.id),
+  index('events_chat_type_id_idx').on(table.chatId, table.type, table.id),
   index('events_chat_message_idx').on(table.chatId, table.messageId),
 ]);
 
-/** Every compaction or cross-adapter switch archives the previous row (`active = false`) and opens a fresh session row. */
+/** Sole durable owner of each chat's active window epoch, compaction frontier, completion watermark, and offline flag. */
+export const chatWindows = sqliteTable('chat_windows', {
+  chatId: text('chat_id').primaryKey(),
+  windowEpochId: integer('window_epoch_id').notNull().default(1),
+  cursorEventId: integer('cursor_event_id').notNull().default(0),
+  summary: text('summary'),
+  lastProcessedEventId: integer('last_processed_event_id').notNull().default(0),
+  offline: integer('offline', { mode: 'boolean' }).notNull().default(false),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+/**
+ * Single live session generation per `(chat_id, role)`. Absence of a row means
+ * the next turn seeds fresh; deleting the row cascades `agent_session_chunks`.
+ */
 export const agentSessions = sqliteTable('agent_sessions', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   chatId: text('chat_id').notNull(),
-  role: text('role').notNull().default('primary'),
-  adapterKind: text('adapter_kind').notNull(),
+  role: text('role').notNull().default('primary').$type<AgentSessionRole>(),
+  backendKind: text('backend_kind').notNull().$type<SessionBackendKind>(),
   modelName: text('model_name').notNull().default(''),
   systemHash: text('system_hash').notNull().default(''),
-  providerSessionId: text('provider_session_id'),
-  cursorMs: integer('cursor_ms').notNull().default(0),
-  seedSummary: text('seed_summary'),
-  lastFedEventId: integer('last_fed_event_id').notNull().default(0),
+  backendState: text('backend_state'),
+  lastFedCursor: integer('last_fed_cursor').notNull().default(0),
   lastInputTokens: integer('last_input_tokens').notNull().default(0),
   activeImageCount: integer('active_image_count').notNull().default(0),
-  interrupted: integer('interrupted', { mode: 'boolean' }).notNull().default(false),
-  activationAction: text('activation_action').$type<AgentActivationAction>(),
-  needsSeed: integer('needs_seed', { mode: 'boolean' }).notNull().default(true),
-  active: integer('active', { mode: 'boolean' }).notNull().default(true),
+  stepCount: integer('step_count').notNull().default(0),
+  turnState: text('turn_state', { mode: 'json' }).notNull().$type<AgentSessionTurnState>(),
   createdAt: integer('created_at').notNull(),
   updatedAt: integer('updated_at').notNull(),
 }, table => [
-  index('agent_sessions_chat_role_active_idx').on(table.chatId, table.role, table.active),
+  uniqueIndex('agent_sessions_chat_role_idx').on(table.chatId, table.role),
 ]);
 
-/** Append-only provider-native JSON entry ledger for LLM agent sessions. */
-export const agentSessionEntries = sqliteTable('agent_session_entries', {
+/** Private append-only cache chunks for stateless replay LLM drivers ordered by autoincrement `id`. */
+export const agentSessionChunks = sqliteTable('agent_session_chunks', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   sessionId: integer('session_id').notNull().references(() => agentSessions.id, { onDelete: 'cascade' }),
-  seq: integer('seq').notNull(),
-  modelName: text('model_name').notNull().default(''),
-  entry: text('entry', { mode: 'json' }).notNull().$type<Record<string, unknown>>(),
+  payload: text('payload').notNull(),
   createdAt: integer('created_at').notNull(),
 }, table => [
-  index('agent_session_entries_session_seq_idx').on(table.sessionId, table.seq),
+  index('agent_session_chunks_session_id_idx').on(table.sessionId, table.id),
 ]);
 
+/** Audit log of real chat window compactions (written atomically by `ChatWindowStore.advanceWindow`). */
 export const compactions = sqliteTable('compactions', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   chatId: text('chat_id').notNull(),
-  fromSessionId: integer('from_session_id'),
-  toSessionId: integer('to_session_id'),
-  oldCursorMs: integer('old_cursor_ms').notNull(),
-  newCursorMs: integer('new_cursor_ms').notNull(),
+  windowEpochId: integer('window_epoch_id').notNull().default(1),
+  oldCursorEventId: integer('old_cursor_event_id').notNull(),
+  newCursorEventId: integer('new_cursor_event_id').notNull(),
   summary: text('summary').notNull(),
   inputTokens: integer('input_tokens').notNull().default(0),
   outputTokens: integer('output_tokens').notNull().default(0),
@@ -104,13 +116,14 @@ export const compactions = sqliteTable('compactions', {
   index('compactions_chat_id_idx').on(table.chatId),
 ]);
 
-/** Probe decision log; distinct `fed_up_to_event_id` values supply KV-cache checkpoints. */
+/** Stateless Probe decision log keyed by integer `window_epoch_id` for deterministic KV-cache checkpoints. */
 export const probeLogs = sqliteTable('probe_logs', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   chatId: text('chat_id').notNull(),
+  windowEpochId: integer('window_epoch_id').notNull().default(1),
   requestedAtMs: integer('requested_at').notNull(),
   fedUpToEventId: integer('fed_up_to_event_id').notNull(),
-  decision: text('decision').notNull().$type<'send_message' | 'any' | 'no_action' | 'invalid'>(),
+  decision: text('decision').notNull().$type<ProbeDecisionKind>(),
   reason: text('reason'),
   modelName: text('model_name').notNull().default(''),
   inputTokens: integer('input_tokens').notNull().default(0),
@@ -119,14 +132,13 @@ export const probeLogs = sqliteTable('probe_logs', {
   cacheWriteTokens: integer('cache_write_tokens').notNull().default(0),
   createdAt: integer('created_at').notNull(),
 }, table => [
-  index('probe_logs_chat_id_idx').on(table.chatId),
+  index('probe_logs_chat_epoch_idx').on(table.chatId, table.windowEpochId),
 ]);
 
-/** Cross-chat media-to-text cache keyed by SHA-256 content hash or `emojiCacheKey`. */
+/** Cross-chat image-to-text cache keyed by SHA-256 of image bytes + detail + intrinsic metadata. */
 export const mediaDescriptions = sqliteTable('media_descriptions', {
   hash: text('hash').primaryKey(),
   altText: text('alt_text').notNull(),
-  stickerSetName: text('sticker_set_name'),
   createdAt: integer('created_at').notNull(),
 });
 
@@ -139,19 +151,34 @@ export const avatars = sqliteTable('avatars', {
   createdAt: integer('created_at').notNull(),
 });
 
+/** Cross-chat custom emoji thumbnail / frame-strip cache (symmetric with `avatars`). */
+export const customEmojis = sqliteTable('custom_emojis', {
+  customEmojiId: text('custom_emoji_id').primaryKey(),
+  status: text('status').notNull().$type<'ready' | 'error'>(),
+  thumbnailWebp: text('thumbnail_webp'),
+  width: integer('width'),
+  height: integer('height'),
+  pack: text('pack'),
+  durationSec: real('duration_sec'),
+  frameTimestamps: text('frame_timestamps', { mode: 'json' }).$type<number[]>(),
+  error: text('error'),
+  createdAt: integer('created_at').notNull(),
+});
+
 export const subagents = sqliteTable('subagents', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   chatId: text('chat_id').notNull(),
   subagentId: text('subagent_id').notNull(),
   status: text('status').notNull().$type<SubagentStatus>(),
   preset: text('preset'),
-  backend: text('backend').notNull(),
   configSnapshot: text('config_snapshot', { mode: 'json' }).notNull().$type<SubagentConfigSnapshot>(),
   task: text('task').notNull(),
   context: text('context'),
   expectedOutput: text('expected_output'),
+  windowSummary: text('window_summary'),
   errorMessage: text('error_message'),
-  compactedUpToMessageId: integer('compacted_up_to_message_id'),
+  cursorEventId: integer('cursor_event_id').notNull().default(0),
+  lastProcessedEventId: integer('last_processed_event_id').notNull().default(0),
   createdAt: integer('created_at').notNull(),
   updatedAt: integer('updated_at').notNull(),
   finalizedAt: integer('finalized_at'),
@@ -160,18 +187,15 @@ export const subagents = sqliteTable('subagents', {
   index('subagents_chat_status_idx').on(table.chatId, table.status),
 ]);
 
-/** Durable main -> subagent inbox queue; subagent -> main reports live in `events` as `agent_message`. */
-export const subagentMessages = sqliteTable('subagent_messages', {
+/** Append-only, backend-independent timeline for each subagent ordered by `subagent_events.id`. */
+export const subagentEvents = sqliteTable('subagent_events', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   chatId: text('chat_id').notNull(),
   subagentId: text('subagent_id').notNull(),
-  messageType: text('message_type').notNull().$type<SubagentInboxMessageType>(),
-  content: text('content').notNull(),
+  payload: text('payload', { mode: 'json' }).notNull().$type<SubagentEventPayload>(),
   createdAt: integer('created_at').notNull(),
-  deliveredAt: integer('delivered_at'),
 }, table => [
-  index('subagent_messages_chat_subagent_id_idx').on(table.chatId, table.subagentId, table.id),
-  index('subagent_messages_chat_subagent_delivered_idx').on(table.chatId, table.subagentId, table.deliveredAt),
+  index('subagent_events_chat_subagent_id_idx').on(table.chatId, table.subagentId, table.id),
 ]);
 
 /** Full text of truncated tool outputs stored per chat for paginated `read_tool_output` access. */
@@ -185,10 +209,3 @@ export const toolOutputs = sqliteTable('tool_outputs', {
 }, table => [
   index('tool_outputs_chat_id_idx').on(table.chatId, table.id),
 ]);
-
-export const chatSettings = sqliteTable('chat_settings', {
-  chatId: text('chat_id').primaryKey(),
-  offline: integer('offline', { mode: 'boolean' }).notNull().default(false),
-  lastProcessedEventId: integer('last_processed_event_id').notNull().default(0),
-  updatedAt: integer('updated_at').notNull(),
-});

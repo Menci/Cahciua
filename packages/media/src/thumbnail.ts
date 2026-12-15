@@ -1,11 +1,14 @@
 import { NonRetriableEnrichmentError } from '@cahciua/contracts';
 import sharp from 'sharp';
 
-// Target ~100 tokens per image under Claude's formula: tokens = ceil(w*h / 750).
-// 100 * 750 = 75,000 max pixels. For a square that's ~274px per side.
-// We cap total pixels at 75,000 by limiting the long edge and relying on
-// aspect-ratio-preserving resize (`fit: 'inside'`).
-const THUMBNAIL_MAX_PIXELS = 75000;
+// Target ~100 tokens per static thumbnail under Claude's formula: tokens = ceil(w*h / 750).
+const THUMBNAIL_MAX_PIXELS = 75_000;
+const DEFAULT_STRIP_FRAME_EDGE = 200;
+const STRIP_BORDER_PX = 1;
+const STRIP_GAP_PX = 6;
+const STRIP_GAP_COLOR = { r: 217, g: 217, b: 217, alpha: 1 };
+const STRIP_BORDER_COLOR = { r: 136, g: 136, b: 136, alpha: 1 };
+const STRIP_FRAME_BG = { r: 255, g: 255, b: 255, alpha: 1 };
 const OOM_MESSAGE_PATTERN = /out of memory|cannot allocate memory/i;
 
 export const isFatalImageDecodeError = (error: unknown): boolean => {
@@ -18,6 +21,7 @@ export const isFatalImageDecodeError = (error: unknown): boolean => {
 
 export const generateThumbnail = async (
   buffer: Buffer,
+  options: { maxPixels?: number; maxEdge?: number } = {},
 ): Promise<{ thumbnailWebp: string; width: number; height: number }> => {
   let meta: sharp.Metadata;
   try {
@@ -32,14 +36,12 @@ export const generateThumbnail = async (
   const w = meta.width;
   const h = meta.height;
 
-  // Compute max long edge that keeps w*h ≤ THUMBNAIL_MAX_PIXELS.
-  // For aspect ratio r = longEdge/shortEdge:
-  //   shortEdge = longEdge / r, so longEdge * (longEdge / r) ≤ budget
-  //   → longEdge ≤ sqrt(budget * r)
+  const maxPixels = options.maxPixels ?? THUMBNAIL_MAX_PIXELS;
   const longEdge = Math.max(w, h);
   const shortEdge = Math.min(w, h);
   const ratio = longEdge / shortEdge;
-  const maxLongEdge = Math.floor(Math.sqrt(THUMBNAIL_MAX_PIXELS * ratio));
+  const pixelEdge = Math.floor(Math.sqrt(maxPixels * ratio));
+  const maxLongEdge = options.maxEdge !== undefined ? Math.min(options.maxEdge, pixelEdge) : pixelEdge;
 
   try {
     const webp = await sharp(buffer)
@@ -49,7 +51,80 @@ export const generateThumbnail = async (
     return { thumbnailWebp: webp.toString('base64'), width: w, height: h };
   } catch (error) {
     if (isFatalImageDecodeError(error)) throw error;
-    throw new NonRetriableEnrichmentError('Failed to decode thumbnail source', { cause: error });
+    throw new NonRetriableEnrichmentError('Failed to encode thumbnail WebP', { cause: error });
+  }
+};
+
+/**
+ * Stitches ordered animation frames left-to-right into a single horizontal WebP
+ * contact sheet with 1px frame borders and neutral gaps so light, dark, and
+ * transparent-background animations all exhibit clear frame boundaries.
+ * Single-frame inputs delegate directly to `generateThumbnail` without artificial gaps.
+ */
+export const stitchFrameStrip = async (
+  frames: readonly Buffer[],
+  options: { frameMaxEdge?: number } = {},
+): Promise<{ thumbnailWebp: string; width: number; height: number }> => {
+  if (frames.length === 0)
+    throw new NonRetriableEnrichmentError('Cannot stitch an empty frame list');
+
+  const frameMaxEdge = options.frameMaxEdge ?? DEFAULT_STRIP_FRAME_EDGE;
+  if (frames.length === 1)
+    return await generateThumbnail(frames[0]!, { maxEdge: frameMaxEdge });
+
+  try {
+    const firstMeta = await sharp(frames[0]!).metadata();
+    const origWidth = firstMeta.width ?? frameMaxEdge;
+    const origHeight = firstMeta.height ?? frameMaxEdge;
+
+    const prepared = await Promise.all(frames.map(async frame => {
+      const rendered = await sharp(frame)
+        .resize(frameMaxEdge, frameMaxEdge, { fit: 'inside', withoutEnlargement: true })
+        .flatten({ background: STRIP_FRAME_BG })
+        .extend({
+          top: STRIP_BORDER_PX,
+          bottom: STRIP_BORDER_PX,
+          left: STRIP_BORDER_PX,
+          right: STRIP_BORDER_PX,
+          background: STRIP_BORDER_COLOR,
+        })
+        .png()
+        .toBuffer({ resolveWithObject: true });
+      return rendered;
+    }));
+
+    const totalWidth = prepared.reduce((sum, item) => sum + item.info.width, 0)
+      + STRIP_GAP_PX * (prepared.length - 1);
+    const maxHeight = Math.max(...prepared.map(item => item.info.height));
+
+    let x = 0;
+    const composites: sharp.OverlayOptions[] = [];
+    for (const item of prepared) {
+      const top = Math.floor((maxHeight - item.info.height) / 2);
+      composites.push({ input: item.data, left: x, top });
+      x += item.info.width + STRIP_GAP_PX;
+    }
+
+    const webp = await sharp({
+      create: {
+        width: totalWidth,
+        height: maxHeight,
+        channels: 4,
+        background: STRIP_GAP_COLOR,
+      },
+    })
+      .composite(composites)
+      .webp({ quality: 80 })
+      .toBuffer();
+
+    return {
+      thumbnailWebp: webp.toString('base64'),
+      width: origWidth,
+      height: origHeight,
+    };
+  } catch (error) {
+    if (isFatalImageDecodeError(error)) throw error;
+    throw new NonRetriableEnrichmentError('Failed to stitch animation frame strip', { cause: error });
   }
 };
 

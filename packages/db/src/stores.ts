@@ -1,44 +1,25 @@
 import type {
-  AgentSessionRecord,
-  ChatAttachment,
-  ChatEvent,
-  ChatLinkPreview,
-  ChatProfile,
-  CompactionMeta,
-  MessageSnapshot,
-  ProbeLogRecord,
-  StoredChatEvent,
-  SubagentInboxMessage,
-  SubagentRecord,
+  AgentSessionRole,
+  AgentSessionStore,
+  CreateAgentSessionInput,
+  CustomEmojiAsset,
+  EventStore,
+  ProfileAvatar,
+  ToolOutputStore,
+  UpdateAgentSessionPatch,
 } from '@cahciua/contracts';
 
-import {
-  appendAgentSessionEntries,
-  createAgentSessionRecord,
-  loadActiveAgentSession,
-  loadAgentSessionEntries,
-  updateAgentSessionRecord,
-} from './agent-sessions';
-import type {
-  AgentSessionEntryRecord,
-  CreateAgentSessionInput,
-  UpdateAgentSessionPatch,
-} from './agent-sessions';
-import {
-  advanceChatLastProcessedEventId,
-  isChatOffline,
-  loadChatLastProcessedEventId,
-  setChatOffline,
-} from './chat-settings';
+import { createAgentSessionStore } from './agent-sessions';
+import { loadAvatar } from './avatars';
+import { createChatWindowStore } from './chat-windows';
+import type { ChatWindowStore } from './chat-windows';
 import { inTransaction } from './client';
 import type { DB } from './client';
-import { insertCompaction, loadLatestCompaction, loadLatestWindowAdvanceCompaction } from './compactions';
-import type { CompactionRecord } from './compactions';
+import { loadCustomEmoji } from './custom-emojis';
 import {
-  loadChatProfileBefore,
-  loadEvents,
-  loadEventsAfterId,
+  loadChatProfileBeforeEventId,
   loadEventsByMessageIds,
+  loadEventsFromId,
   loadLatestEventContent,
   loadLatestEventId,
   loadMessageLinkPreviews,
@@ -46,67 +27,35 @@ import {
   persistEvent,
 } from './events';
 import { messageExists } from './messages';
-import {
-  loadLatestProcessedEventId,
-  loadProbeCheckpoints,
-  persistProbeLog,
-} from './probe-logs';
-import {
-  createSubagentRecord,
-  insertSubagentMessage,
-  loadActiveSubagents,
-  loadLatestDeliveredSubagentMessageId,
-  loadPendingSubagentMessages,
-  loadRecentSubagents,
-  loadRunningSubagents,
-  loadSubagent,
-  loadSubagentIds,
-  loadSubagentMessages,
-  markSubagentMessagesDeliveredUpTo,
-  updateSubagentRecord,
-} from './subagents';
-import type {
-  ActiveSubagentRecord,
-  CreateSubagentInput,
-  InsertSubagentMessageInput,
-  UpdateSubagentPatch,
-} from './subagents';
+import { createProbeStore } from './probe-logs';
+import type { ProbeStore } from './probe-logs';
+import { createSubagentStore } from './subagents';
+import type { CreateSubagentInput, SubagentStore, UpdateSubagentPatch } from './subagents';
 import { readToolOutputSlice, saveToolOutput } from './tool-outputs';
-import type { SavedToolOutput, ToolOutputSlice } from './tool-outputs';
 
-export interface EventStore {
-  loadEvents: (sinceMs?: number) => StoredChatEvent[];
-  loadEventsAfterId: (afterId: number) => StoredChatEvent[];
-  loadLatestEventId: () => number;
-  loadEventsByMessageIds: (messageIds: string[]) => StoredChatEvent[];
-  persistEvent: (event: ChatEvent) => { id: number; deduplicatedEcho: boolean };
-  loadMessageSnapshot: (messageId: string, beforeEventId?: number) => MessageSnapshot | undefined;
-  loadMessageAttachments: (messageId: string) => ChatAttachment[] | undefined;
-  loadMessageLinkPreviews: (messageId: string) => ChatLinkPreview[] | undefined;
-  messageExists: (messageId: string) => boolean;
-  loadChatProfileBefore: (beforeMs: number) => ChatProfile | undefined;
-}
-
-export interface ToolOutputStore {
-  save: (toolName: string, content: string) => SavedToolOutput;
-  readSlice: (id: number, offsetChars: number, limitChars: number, maxBytes?: number) => ToolOutputSlice | null;
+/** Cohesive per-chat persistence facade sharing one SQLite `inTransaction` boundary. */
+export interface ChatStores {
+  readonly events: EventStore;
+  readonly window: ChatWindowStore;
+  readonly probe: ProbeStore;
+  readonly subagents: SubagentStore;
+  readonly toolOutputs: ToolOutputStore;
+  readonly session: (role?: AgentSessionRole) => AgentSessionStore;
+  readonly lookupAvatar: (photoId: string) => ProfileAvatar | null;
+  readonly lookupCustomEmoji: (customEmojiId: string) => CustomEmojiAsset | null;
+  readonly inTransaction: <T>(fn: () => T) => T;
 }
 
 export const createEventStore = (db: DB, chatId: string): EventStore => ({
-  loadEvents: sinceMs => loadEvents(db, chatId, sinceMs),
-  loadEventsAfterId: afterId => loadEventsAfterId(db, chatId, afterId),
+  loadEventsFromId: fromEventId => loadEventsFromId(db, chatId, fromEventId),
   loadLatestEventId: () => loadLatestEventId(db, chatId),
   loadEventsByMessageIds: messageIds => loadEventsByMessageIds(db, chatId, messageIds),
-  persistEvent: event => {
-    if (event.chatId !== chatId)
-      throw new Error(`Event chatId ${event.chatId} does not match EventStore chatId ${chatId}`);
-    return persistEvent(db, event);
-  },
+  persistEvent: event => persistEvent(db, { ...event, chatId }),
   loadMessageSnapshot: (messageId, beforeEventId) => loadMessageSnapshot(db, chatId, messageId, beforeEventId),
   loadMessageAttachments: messageId => loadLatestEventContent(db, chatId, messageId)?.attachments,
-  loadMessageLinkPreviews: messageId => loadMessageLinkPreviews(db, chatId, messageId),
+  loadMessageLinkPreviews: (messageId, beforeEventId) => loadMessageLinkPreviews(db, chatId, messageId, beforeEventId),
   messageExists: messageId => messageExists(db, chatId, messageId),
-  loadChatProfileBefore: beforeMs => loadChatProfileBefore(db, chatId, beforeMs),
+  loadChatProfileBeforeEventId: beforeEventId => loadChatProfileBeforeEventId(db, chatId, beforeEventId),
 });
 
 export const createToolOutputStore = (db: DB, chatId: string): ToolOutputStore => ({
@@ -114,93 +63,33 @@ export const createToolOutputStore = (db: DB, chatId: string): ToolOutputStore =
   readSlice: (id, offsetChars, limitChars, maxBytes) => readToolOutputSlice(db, chatId, id, offsetChars, limitChars, maxBytes),
 });
 
-export interface AgentSessionStore {
-  loadActive: () => AgentSessionRecord | null;
-  create: (input: Omit<CreateAgentSessionInput, 'chatId' | 'role'>) => AgentSessionRecord;
-  update: (sessionId: number, patch: UpdateAgentSessionPatch) => void;
-  loadEntries: (sessionId: number) => AgentSessionEntryRecord[];
-  appendEntries: (sessionId: number, entries: AgentSessionEntryRecord[]) => void;
-  inTransaction: <T>(fn: () => T) => T;
-}
-
-export const createAgentSessionStore = (
-  db: DB,
-  chatId: string,
-  role = 'primary',
-): AgentSessionStore => ({
-  loadActive: () => loadActiveAgentSession(db, chatId, role),
-  create: input => createAgentSessionRecord(db, { ...input, chatId, role }),
-  update: (sessionId, patch) => updateAgentSessionRecord(db, sessionId, patch),
-  loadEntries: sessionId => loadAgentSessionEntries(db, sessionId),
-  appendEntries: (sessionId, entries) => appendAgentSessionEntries(db, sessionId, entries),
+export const createChatStores = (db: DB, chatId: string): ChatStores => ({
+  events: createEventStore(db, chatId),
+  window: createChatWindowStore(db, chatId),
+  probe: createProbeStore(db, chatId),
+  subagents: createSubagentStore(db, chatId),
+  toolOutputs: createToolOutputStore(db, chatId),
+  session: (role = 'primary') => createAgentSessionStore(db, chatId, role),
+  lookupAvatar: photoId => loadAvatar(db, photoId),
+  lookupCustomEmoji: customEmojiId => loadCustomEmoji(db, customEmojiId),
   inTransaction: fn => inTransaction(db, fn),
 });
 
-export interface ProbeStore {
-  persistLog: (record: Omit<ProbeLogRecord, 'chatId'>) => void;
-  loadCheckpoints: (sinceMs: number) => number[];
-  loadLatestProcessedEventId: () => number;
-}
-
-export const createProbeStore = (db: DB, chatId: string): ProbeStore => ({
-  persistLog: record => persistProbeLog(db, { ...record, chatId }),
-  loadCheckpoints: sinceMs => loadProbeCheckpoints(db, chatId, sinceMs),
-  loadLatestProcessedEventId: () => loadLatestProcessedEventId(db, chatId),
-});
-
-export interface CompactionStore {
-  loadLatest: () => CompactionRecord | null;
-  loadLatestWindowAdvance: () => CompactionRecord | null;
-  persist: (meta: CompactionMeta) => number;
-}
-
-export const createCompactionStore = (db: DB, chatId: string): CompactionStore => ({
-  loadLatest: () => loadLatestCompaction(db, chatId),
-  loadLatestWindowAdvance: () => loadLatestWindowAdvanceCompaction(db, chatId),
-  persist: meta => insertCompaction(db, chatId, meta),
-});
-
-export interface SubagentStore {
-  create: (input: Omit<CreateSubagentInput, 'chatId'>) => SubagentRecord;
-  update: (subagentId: string, patch: UpdateSubagentPatch) => void;
-  load: (subagentId: string) => SubagentRecord | null;
-  loadRunning: () => SubagentRecord[];
-  loadActive: () => ActiveSubagentRecord[];
-  loadRecent: (limit?: number) => SubagentRecord[];
-  loadIds: () => string[];
-  insertMessage: (input: Omit<InsertSubagentMessageInput, 'chatId'>) => SubagentInboxMessage;
-  loadMessages: (subagentId: string, afterMessageId?: number) => SubagentInboxMessage[];
-  loadPendingMessages: (subagentId: string) => SubagentInboxMessage[];
-  loadLatestDeliveredMessageId: (subagentId: string) => number;
-  markMessagesDeliveredUpTo: (subagentId: string, upToMessageId: number) => void;
-}
-
-export const createSubagentStore = (db: DB, chatId: string): SubagentStore => ({
-  create: input => createSubagentRecord(db, { ...input, chatId }),
-  update: (subagentId, patch) => updateSubagentRecord(db, chatId, subagentId, patch),
-  load: subagentId => loadSubagent(db, chatId, subagentId),
-  loadRunning: () => loadRunningSubagents(db, chatId),
-  loadActive: () => loadActiveSubagents(db, chatId),
-  loadRecent: limit => loadRecentSubagents(db, chatId, limit),
-  loadIds: () => loadSubagentIds(db, chatId),
-  insertMessage: input => insertSubagentMessage(db, { ...input, chatId }),
-  loadMessages: (subagentId, afterMessageId) => loadSubagentMessages(db, chatId, subagentId, afterMessageId),
-  loadPendingMessages: subagentId => loadPendingSubagentMessages(db, chatId, subagentId),
-  loadLatestDeliveredMessageId: subagentId => loadLatestDeliveredSubagentMessageId(db, chatId, subagentId),
-  markMessagesDeliveredUpTo: (subagentId, upToMessageId) =>
-    markSubagentMessagesDeliveredUpTo(db, chatId, subagentId, upToMessageId),
-});
-
-export interface ChatSettingsStore {
-  isOffline: () => boolean;
-  setOffline: (offline: boolean) => void;
-  loadLastProcessedEventId: () => number;
-  advanceLastProcessedEventId: (eventId: number) => void;
-}
-
-export const createChatSettingsStore = (db: DB, chatId: string): ChatSettingsStore => ({
-  isOffline: () => isChatOffline(db, chatId),
-  setOffline: offline => setChatOffline(db, chatId, offline),
-  loadLastProcessedEventId: () => loadChatLastProcessedEventId(db, chatId),
-  advanceLastProcessedEventId: eventId => advanceChatLastProcessedEventId(db, chatId, eventId),
-});
+export {
+  createAgentSessionStore,
+  createChatWindowStore,
+  createProbeStore,
+  createSubagentStore,
+};
+export type {
+  AgentSessionStore,
+  ChatWindowStore,
+  CreateAgentSessionInput,
+  CreateSubagentInput,
+  EventStore,
+  ProbeStore,
+  SubagentStore,
+  ToolOutputStore,
+  UpdateAgentSessionPatch,
+  UpdateSubagentPatch,
+};

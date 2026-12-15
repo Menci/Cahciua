@@ -1,110 +1,122 @@
-import type { AgentActivationAction, AgentSessionRecord } from '@cahciua/contracts';
-import { and, desc, eq, sql } from 'drizzle-orm';
+import type {
+  AgentSessionRecord,
+  AgentSessionRole,
+  AgentSessionStore,
+  CreateAgentSessionInput,
+  UpdateAgentSessionPatch,
+} from '@cahciua/contracts';
+import { and, asc, eq } from 'drizzle-orm';
 
 import { inTransaction } from './client';
 import type { DB } from './client';
-import { agentSessionEntries, agentSessions } from './schema';
+import { agentSessionChunks, agentSessions } from './schema';
 
-export interface AgentSessionEntryRecord {
-  modelName: string;
-  entry: Record<string, unknown>;
-}
+export type { AgentSessionStore, CreateAgentSessionInput, UpdateAgentSessionPatch };
 
-export type CreateAgentSessionInput =
-  Omit<AgentSessionRecord, 'id' | 'active' | 'activationAction' | 'activeImageCount' | 'createdAt' | 'updatedAt'> & {
-    activationAction?: AgentActivationAction | null;
-    activeImageCount?: number;
-  };
-export type UpdateAgentSessionPatch = Partial<Omit<AgentSessionRecord, 'id' | 'chatId' | 'role' | 'createdAt' | 'updatedAt'>>;
+const toAgentSessionRecord = (row: typeof agentSessions.$inferSelect): AgentSessionRecord => ({
+  id: row.id,
+  chatId: row.chatId,
+  role: row.role,
+  backendKind: row.backendKind,
+  modelName: row.modelName,
+  systemHash: row.systemHash,
+  backendState: row.backendState,
+  lastFedCursor: row.lastFedCursor,
+  lastInputTokens: row.lastInputTokens,
+  activeImageCount: row.activeImageCount,
+  stepCount: row.stepCount,
+  turnState: row.turnState,
+  createdAt: row.createdAt,
+  updatedAt: row.updatedAt,
+});
 
-export const loadActiveAgentSession = (db: DB, chatId: string, role = 'primary'): AgentSessionRecord | null =>
-  db.select().from(agentSessions)
-    .where(and(
-      eq(agentSessions.chatId, chatId),
-      eq(agentSessions.role, role),
-      eq(agentSessions.active, true),
-    ))
-    .orderBy(desc(agentSessions.id))
-    .limit(1)
-    .get() ?? null;
-
-export const createAgentSessionRecord = (
+export const createAgentSessionStore = (
   db: DB,
-  init: CreateAgentSessionInput,
-): AgentSessionRecord =>
-  inTransaction(db, () => {
-    const now = Date.now();
+  chatId: string,
+  role: AgentSessionRole = 'primary',
+): AgentSessionStore => ({
+  load(): AgentSessionRecord | null {
+    const row = db.select().from(agentSessions)
+      .where(and(eq(agentSessions.chatId, chatId), eq(agentSessions.role, role)))
+      .limit(1)
+      .get();
+    return row ? toAgentSessionRecord(row) : null;
+  },
+
+  replace(input: CreateAgentSessionInput): AgentSessionRecord {
+    return inTransaction(db, () => {
+      db.delete(agentSessions)
+        .where(and(eq(agentSessions.chatId, chatId), eq(agentSessions.role, role)))
+        .run();
+      const now = Date.now();
+      const inserted = db.insert(agentSessions).values({
+        chatId,
+        role,
+        backendKind: input.backendKind,
+        modelName: input.modelName,
+        systemHash: input.systemHash,
+        backendState: input.backendState ?? null,
+        lastFedCursor: input.lastFedCursor ?? 0,
+        lastInputTokens: input.lastInputTokens ?? 0,
+        activeImageCount: input.activeImageCount ?? 0,
+        stepCount: input.stepCount ?? 0,
+        turnState: input.turnState ?? { status: 'idle' },
+        createdAt: now,
+        updatedAt: now,
+      }).returning().get();
+      return toAgentSessionRecord(inserted);
+    });
+  },
+
+  clear(): void {
+    db.delete(agentSessions)
+      .where(and(eq(agentSessions.chatId, chatId), eq(agentSessions.role, role)))
+      .run();
+  },
+
+  update(sessionId: number, patch: UpdateAgentSessionPatch): void {
+    const updates: Partial<typeof agentSessions.$inferInsert> = {
+      updatedAt: Date.now(),
+    };
+    if (patch.backendState !== undefined) updates.backendState = patch.backendState;
+    if (patch.lastFedCursor !== undefined) updates.lastFedCursor = patch.lastFedCursor;
+    if (patch.lastInputTokens !== undefined) updates.lastInputTokens = patch.lastInputTokens;
+    if (patch.activeImageCount !== undefined) updates.activeImageCount = patch.activeImageCount;
+    if (patch.stepCount !== undefined) updates.stepCount = patch.stepCount;
+    if (patch.turnState !== undefined) updates.turnState = patch.turnState;
+
     db.update(agentSessions)
-      .set({ active: false, updatedAt: now })
+      .set(updates)
       .where(and(
-        eq(agentSessions.chatId, init.chatId),
-        eq(agentSessions.role, init.role),
-        eq(agentSessions.active, true),
+        eq(agentSessions.id, sessionId),
+        eq(agentSessions.chatId, chatId),
+        eq(agentSessions.role, role),
       ))
       .run();
-    const activationAction = init.activationAction ?? null;
-    const activeImageCount = init.activeImageCount ?? 0;
-    const res = db.insert(agentSessions).values({
-      ...init,
-      activationAction,
-      activeImageCount,
-      active: true,
-      createdAt: now,
-      updatedAt: now,
-    }).run();
-    return {
-      ...init,
-      activationAction,
-      activeImageCount,
-      id: Number(res.lastInsertRowid),
-      active: true,
-      createdAt: now,
-      updatedAt: now,
-    };
-  });
+  },
 
-export const updateAgentSessionRecord = (
-  db: DB,
-  id: number,
-  patch: UpdateAgentSessionPatch,
-): void => {
-  db.update(agentSessions)
-    .set({ ...patch, updatedAt: Date.now() })
-    .where(eq(agentSessions.id, id))
-    .run();
-};
+  loadChunks(sessionId: number): string[] {
+    const rows = db.select({ payload: agentSessionChunks.payload })
+      .from(agentSessionChunks)
+      .where(eq(agentSessionChunks.sessionId, sessionId))
+      .orderBy(asc(agentSessionChunks.id))
+      .all();
+    return rows.map(row => row.payload);
+  },
 
-export const loadAgentSessionEntries = (db: DB, sessionId: number): AgentSessionEntryRecord[] =>
-  db.select({
-    modelName: agentSessionEntries.modelName,
-    entry: agentSessionEntries.entry,
-  }).from(agentSessionEntries)
-    .where(eq(agentSessionEntries.sessionId, sessionId))
-    .orderBy(agentSessionEntries.seq, agentSessionEntries.id)
-    .all();
+  appendChunks(sessionId: number, chunks: readonly string[]): void {
+    if (chunks.length === 0) return;
+    inTransaction(db, () => {
+      const now = Date.now();
+      for (const payload of chunks) {
+        db.insert(agentSessionChunks).values({
+          sessionId,
+          payload,
+          createdAt: now,
+        }).run();
+      }
+    });
+  },
 
-export const appendAgentSessionEntries = (
-  db: DB,
-  sessionId: number,
-  batch: AgentSessionEntryRecord[],
-): void => {
-  if (batch.length === 0) return;
-  const now = Date.now();
-  inTransaction(db, () => {
-    const row = db.select({ maxSeq: sql<number | null>`max(${agentSessionEntries.seq})` })
-      .from(agentSessionEntries)
-      .where(eq(agentSessionEntries.sessionId, sessionId))
-      .get();
-    const startSeq = row?.maxSeq != null ? row.maxSeq + 1 : 0;
-    for (let i = 0; i < batch.length; i++) {
-      const item = batch[i]!;
-      db.insert(agentSessionEntries).values({
-        sessionId,
-        seq: startSeq + i,
-        modelName: item.modelName,
-        entry: item.entry,
-        createdAt: now,
-      }).run();
-    }
-  });
-};
+  inTransaction: fn => inTransaction(db, fn),
+});

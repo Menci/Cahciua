@@ -58,14 +58,16 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     expect(loaded.contactsPath).toBeUndefined();
     expect([...loaded.chats.keys()]).toEqual(['-1001']);
     const chat = loaded.chats.get('-1001')!;
-    expect(chat.primary).toMatchObject({ kind: 'llm', model: { model: 'gpt-5', apiFormat: 'responses' } });
+    expect(chat.primary).toMatchObject({ kind: 'llm', key: 'primary', endpoint: { model: 'gpt-5', apiFormat: 'responses' } });
     expect(chat.probe.model.model).toBe('gpt-5');
     expect(chat.compaction).toEqual({
-      maxContextEstTokens: 200000,
-      workingWindowEstTokens: 8000,
+      maxContextTokens: 120_000,
+      keepMinMessages: 15,
+      keepMaxMessages: 45,
+      keepMaxChars: 64_000,
     });
     expect(chat.imageToText).toBeUndefined();
-    expect(chat.animationToText).toBeUndefined();
+    expect(chat.maxAnimationFrames).toBe(5);
     expect(chat.tools).toEqual({
       banSpammer: false,
       bash: { defaultWaitMs: 10000 },
@@ -130,7 +132,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       expect(loaded.telegram.apiId).toBe(98765);
       expect(loaded.chats.get('-1001')?.tools.webFetch).toEqual({
         provider: 'jina',
-        jina: { apiKey: 'fallback-jina' },
+        apiKey: 'fallback-jina',
       });
 
       expect(() => parseConfig({
@@ -153,9 +155,10 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
             apiKey: 'k-openai',
             apiFormat: 'responses',
             timeoutSec: 90,
-            disablePromptCacheKey: true,
+            enablePromptCacheKey: false,
+            stateful: true,
           },
-          reasoning: { reasoningEffort: 'high', extraBody: { reasoning: { summary: 'auto' } } },
+          reasoning: { reasoning: { effort: 'high', summary: 'auto' } },
         },
         entries: {
           primary: { use: ['openai', 'reasoning'], model: 'gpt-5' },
@@ -173,9 +176,9 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
           base: {
             sendTypingAction: false,
             debounce: { initialDelayMs: 2500, typingExtendMs: 9000, maxDelayMs: 45000 },
-            compaction: { maxContextEstTokens: 120000, workingWindowEstTokens: 12000 },
+            compaction: { maxContextTokens: 120000, keepMinMessages: 20, keepMaxMessages: 50, keepMaxChars: 80000 },
             imageToText: { model: 'vision', maxConcurrency: 6 },
-            animationToText: { model: 'vision', maxFrames: 8, maxConcurrency: 4 },
+            maxAnimationFrames: 8,
             tools: {
               bash: { defaultWaitMs: 25000 },
               web: { search: 'tavily', fetch: 'jina' },
@@ -189,9 +192,9 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
           '-1001': {
             use: ['base', 'moderated'],
             debounce: { initialDelayMs: 500 },
-            compaction: { workingWindowEstTokens: 4000 },
+            compaction: { keepMaxChars: 32000 },
             imageToText: null,
-            animationToText: { maxFrames: 3 },
+            maxAnimationFrames: 3,
             tools: {
               web: { search: null },
             },
@@ -205,22 +208,27 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       apiKey: 'k-openai',
       model: 'gpt-5',
       timeoutSec: 90,
-      disablePromptCacheKey: true,
-      reasoningEffort: 'high',
-      extraBody: { reasoning: { summary: 'auto' } },
+      enablePromptCacheKey: false,
+      stateful: true,
+      reasoning: { effort: 'high', summary: 'auto' },
     });
     expect(config.models.get('vision')?.timeoutSec).toBe(45);
 
     const chat = config.chats.get('-1001')!;
     expect(chat.sendTypingAction).toBe(false);
     expect(chat.debounce).toEqual({ initialDelayMs: 500, typingExtendMs: 9000, maxDelayMs: 45000 });
-    expect(chat.compaction).toMatchObject({ maxContextEstTokens: 120000, workingWindowEstTokens: 4000 });
+    expect(chat.compaction).toEqual({
+      maxContextTokens: 120000,
+      keepMinMessages: 20,
+      keepMaxMessages: 50,
+      keepMaxChars: 32000,
+    });
     expect(chat.imageToText).toBeUndefined();
-    expect(chat.animationToText).toMatchObject({ model: { model: 'gpt-5-vision' }, maxFrames: 3, maxConcurrency: 4 });
+    expect(chat.maxAnimationFrames).toBe(3);
     expect(chat.tools).toEqual({
       banSpammer: true,
       bash: { defaultWaitMs: 25000 },
-      webFetch: { provider: 'jina', jina: { apiKey: 'jina-key' } },
+      webFetch: { provider: 'jina', apiKey: 'jina-key' },
     });
   });
 
@@ -300,61 +308,42 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     ))).toThrow();
   });
 
-  it('rejects animationToText.model when maxImagesAllowed is below animationToText.maxFrames', () => {
-    const withAnimModel = (maxImagesAllowed: number, maxFrames?: number) => ({
-      ...baseConfig(),
-      models: {
-        ...baseConfig().models,
-        animModel: { ...baseConfig().models.vision, maxImagesAllowed },
-      },
-      chats: {
-        '-1001': {
-          animationToText: {
-            model: 'animModel',
-            ...(maxFrames !== undefined ? { maxFrames } : {}),
-          },
-        },
-      },
-    });
-
-    expect(() => parseConfig(withAnimModel(3))).toThrow();
-
-    const valid = parseConfig(withAnimModel(3, 3));
-    expect(valid.chats.get('-1001')?.animationToText).toMatchObject({
-      model: { model: 'gpt-5-vision', maxImagesAllowed: 3 },
-      maxFrames: 3,
-    });
-  });
-
   it('accepts optional contactsPath in root config and rejects empty string', () => {
     const contactsFile = join(directory, 'configured-contacts.json');
     expect(parseConfig({ ...baseConfig(), contactsPath: contactsFile }).contactsPath).toBe(contactsFile);
     expect(() => parseConfig({ ...baseConfig(), contactsPath: '' })).toThrow();
   });
 
-  it('rejects non-object extraBody.reasoning when reasoningEffort is set on apiFormat="responses"', () => {
-    const withPrimary = (extra: Record<string, unknown>) => ({
+  it('enforces per-SDK endpoint fields and rejects cross-SDK options', () => {
+    const withPrimary = (fields: Record<string, unknown>) => ({
       ...baseConfig(),
       models: {
         ...baseConfig().models,
         primary: {
           apiBaseUrl: 'https://llm.example/v1',
           apiKey: 'k1',
-          model: 'gpt-5',
-          apiFormat: 'responses',
-          reasoningEffort: 'high',
-          ...extra,
+          model: 'test-model',
+          ...fields,
         },
       },
     });
 
-    for (const invalidReasoning of ['high', null, ['high'], 42]) {
-      expect(() => parseConfig(withPrimary({ extraBody: { reasoning: invalidReasoning } })))
-        .toThrow('extraBody.reasoning must be an object when reasoningEffort is set on apiFormat="responses"');
-    }
+    expect(() => parseConfig(withPrimary({ apiFormat: 'responses', betas: ['beta-1'] }))).toThrow();
+    expect(() => parseConfig(withPrimary({ apiFormat: 'openai-chat', stateful: true }))).toThrow();
+    expect(() => parseConfig(withPrimary({ apiFormat: 'anthropic-messages', enablePromptCacheKey: false }))).toThrow();
+    expect(() => parseConfig(withPrimary({ apiFormat: 'anthropic-messages', betas: [''] }))).toThrow();
 
-    expect(parseConfig(withPrimary({ extraBody: { reasoning: { summary: 'auto' } } })).models.get('primary')?.extraBody)
-      .toEqual({ reasoning: { summary: 'auto' } });
+    expect(parseConfig(withPrimary({
+      apiFormat: 'anthropic-messages',
+      betas: ['feature-a-2026-01-01'],
+      thinking: { type: 'adaptive' },
+      effort: 'high',
+    })).models.get('primary')).toMatchObject({
+      apiFormat: 'anthropic-messages',
+      betas: ['feature-a-2026-01-01'],
+      thinking: { type: 'adaptive' },
+      effort: 'high',
+    });
   });
 
   it('defaults linkPreview enabled per chat, allows null to disable, and validates rewriteRules regexes', () => {

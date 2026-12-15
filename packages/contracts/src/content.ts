@@ -1,0 +1,103 @@
+export type ImageDetail = 'low' | 'high';
+
+export interface ImageFrameStrip {
+  readonly timestampsSec: readonly number[];
+  readonly durationSec?: number;
+}
+
+/**
+ * XML-free semantic metadata describing what an image depicts.
+ * Carried alongside `ImageContentPart` for unified image-to-text downgrade
+ * and cache keying; never serialized on provider wire formats.
+ */
+export type ImageMeta =
+  | { readonly kind: 'photo'; readonly caption?: string }
+  | { readonly kind: 'sticker'; readonly pack?: string; readonly emoji?: string; readonly strip?: ImageFrameStrip; readonly caption?: string }
+  | { readonly kind: 'animation'; readonly strip?: ImageFrameStrip; readonly caption?: string }
+  | { readonly kind: 'custom_emoji'; readonly pack?: string; readonly emoji?: string; readonly strip?: ImageFrameStrip }
+  | { readonly kind: 'avatar'; readonly subject?: string }
+  | { readonly kind: 'link_preview'; readonly title?: string; readonly description?: string };
+
+export interface ImageContentPart {
+  readonly kind: 'image';
+  readonly data: Buffer;
+  readonly mimeType: string;
+  readonly detail?: ImageDetail;
+  readonly meta?: ImageMeta;
+}
+
+export type ContentPart =
+  | { readonly kind: 'text'; readonly text: string }
+  | ImageContentPart;
+
+/**
+ * Structured user prompt separating KV-cache-stable groups from an optional
+ * volatile tail (current time, live runtime status, trailing instructions).
+ *
+ * Each provider maps `stableGroups` onto its own cache-boundary primitive
+ * (for example, Anthropic `cache_control` breakpoints) without exposing
+ * protocol limits to callers.
+ */
+export interface PromptEnvelope {
+  readonly stableGroups: readonly (readonly ContentPart[])[];
+  readonly volatileTail?: readonly ContentPart[];
+}
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+export interface ToolSchema {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface ToolCall {
+  readonly callId: string;
+  readonly name: string;
+  readonly args: string;
+}
+
+export const plainPrompt = (parts: readonly ContentPart[]): PromptEnvelope => ({
+  stableGroups: parts.length > 0 ? [parts] : [],
+});
+
+export const flattenPromptEnvelope = (envelope: PromptEnvelope): ContentPart[] => {
+  const out: ContentPart[] = [];
+  for (const group of envelope.stableGroups) out.push(...group);
+  if (envelope.volatileTail) out.push(...envelope.volatileTail);
+  return out;
+};
+
+export const countContentImages = (parts: readonly ContentPart[]): number => {
+  let count = 0;
+  for (const part of parts) {
+    if (part.kind === 'image') count++;
+  }
+  return count;
+};
+
+export const countPromptImages = (envelope: PromptEnvelope): number => {
+  let count = 0;
+  for (const group of envelope.stableGroups) count += countContentImages(group);
+  if (envelope.volatileTail) count += countContentImages(envelope.volatileTail);
+  return count;
+};
+
+export const emptyTokenUsage = (): TokenUsage => ({
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+});
+
+export const addTokenUsage = (a: TokenUsage, b: TokenUsage): TokenUsage => ({
+  inputTokens: a.inputTokens + b.inputTokens,
+  outputTokens: a.outputTokens + b.outputTokens,
+  cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
+  cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+});

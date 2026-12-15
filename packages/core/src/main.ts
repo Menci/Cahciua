@@ -1,5 +1,5 @@
-import { startApp } from './app';
 import { setupLogger, useLogger } from './config/logger';
+import { startApp } from './runtime';
 
 setupLogger();
 const logger = useLogger('cahciua');

@@ -279,7 +279,8 @@ const mergeAttachmentEnrichments = (
     return {
       ...att,
       ...(enrichment.thumbnailWebp !== undefined ? { thumbnailWebp: enrichment.thumbnailWebp } : {}),
-      ...(enrichment.animationHash !== undefined ? { animationHash: enrichment.animationHash } : {}),
+      ...(enrichment.frameTimestamps !== undefined ? { frameTimestamps: enrichment.frameTimestamps } : {}),
+      ...(enrichment.mediaError !== undefined ? { mediaError: enrichment.mediaError } : {}),
     };
   });
 };
@@ -1078,7 +1079,6 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       && JSON.stringify(latest.content) === JSON.stringify(event.payload.content)
       && JSON.stringify(latest.attachments) === JSON.stringify(event.payload.attachments)
     ) {
-      log.withFields({ chatId: edit.chatId, messageId: edit.messageId }).debug('Skipped phantom edit');
       return;
     }
 
@@ -1503,6 +1503,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     downloadWebPagePhoto,
     downloadUserAvatar,
     downloadChatAvatar,
+    getCustomEmojiInfo: ids => bot.getCustomEmojiInfo(ids),
     banSpammer: (chatId, messageId) => moderation.banSpammer(chatId, messageId),
   };
 };

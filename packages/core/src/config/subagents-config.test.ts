@@ -38,7 +38,7 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
       ...baseRaw(),
       chats: { '-1001': { subagents: {} } },
     }).chats.get('-1001')!;
-    expect(minimal.subagents?.backend).toMatchObject({ kind: 'llm', modelKey: 'primary', model: { model: 'gpt-5' } });
+    expect(minimal.subagents?.backend).toMatchObject({ kind: 'llm', key: 'primary', endpoint: { model: 'gpt-5' } });
   });
 
   it('resolves mixed LLM and ACP backends across default and presets, with profile inheritance and whole-backend replacement', () => {
@@ -90,30 +90,30 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
     });
 
     const chat1 = config.chats.get('-1001')!;
-    expect(chat1.subagents!.backend).toMatchObject({ kind: 'acp', acp: { name: 'agy', model: 'claude-sonnet-4-6' } });
+    expect(chat1.subagents!.backend).toMatchObject({ kind: 'acp', key: 'agy', endpoint: { name: 'agy', model: 'claude-sonnet-4-6' } });
     expect(chat1.subagents!.maxConcurrent).toBe(3);
     expect(chat1.subagents!.presets.get('research')).toEqual({
       name: 'research',
       backend: expect.objectContaining({
         kind: 'llm',
-        modelKey: 'fast',
-        model: expect.objectContaining({ model: 'gpt-5-mini' }),
+        key: 'fast',
+        endpoint: expect.objectContaining({ model: 'gpt-5-mini' }),
       }),
       tools: ['web_search', 'web_fetch'],
       description: 'Web research helper',
     });
     expect(chat1.subagents!.presets.get('coder')).toMatchObject({
       name: 'coder',
-      backend: { kind: 'acp', acp: { name: 'agy' } },
+      backend: { kind: 'acp', key: 'agy', endpoint: { name: 'agy' } },
       tools: ['bash', 'manage_task'],
     });
 
     const chat2 = config.chats.get('-1002')!;
-    expect(chat2.subagents!.backend).toMatchObject({ kind: 'llm', modelKey: 'fast', model: { model: 'gpt-5-mini' } });
+    expect(chat2.subagents!.backend).toMatchObject({ kind: 'llm', key: 'fast', endpoint: { model: 'gpt-5-mini' } });
     expect(chat2.subagents!.presets.has('research')).toBe(false);
     expect(chat2.subagents!.presets.get('coder')).toMatchObject({
       name: 'coder',
-      backend: { kind: 'llm', modelKey: 'primary', model: { model: 'gpt-5' } },
+      backend: { kind: 'llm', key: 'primary', endpoint: { model: 'gpt-5' } },
       tools: ['bash', 'manage_task'],
     });
 
@@ -166,15 +166,15 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
       name: 'backend',
       backend: expect.objectContaining({
         kind: 'llm',
-        modelKey: 'fast',
-        model: expect.objectContaining({ model: 'gpt-5-mini' }),
+        key: 'fast',
+        endpoint: expect.objectContaining({ model: 'gpt-5-mini' }),
       }),
       tools: ['bash'],
       description: 'Backend engineer',
     });
     expect(presets.get('primary')).toEqual({
       name: 'primary',
-      backend: expect.objectContaining({ kind: 'acp', acp: expect.objectContaining({ name: 'agy' }) }),
+      backend: expect.objectContaining({ kind: 'acp', key: 'agy', endpoint: expect.objectContaining({ name: 'agy' }) }),
       tools: ['web_search', 'read_old_messages'],
       description: 'Primary helper',
     });
@@ -245,8 +245,8 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
     });
     expect(valid.chats.get('-1001')?.subagents?.presets.get('research')?.backend).toMatchObject({
       kind: 'llm',
-      modelKey: 'fast',
-      model: { maxImagesAllowed: 2 },
+      key: 'fast',
+      endpoint: { maxImagesAllowed: 2 },
     });
   });
 });

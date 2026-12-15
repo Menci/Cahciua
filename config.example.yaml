@@ -11,10 +11,12 @@ models:
       apiFormat: "responses" # openai-chat | responses | anthropic-messages
       timeoutSec: 120
       maxImagesAllowed: 100
-      # Extra provider-native request fields are shallow-merged at the wire boundary.
-      # extraBody:
-      #   reasoning:
-      #     summary: "auto"
+      # OpenAI Responses SDK native options (`stateful` defaults to true using previous_response_id):
+      # stateful: true
+      # reasoning:
+      #   effort: "high"
+      #   summary: "auto"
+      # enablePromptCacheKey: true
 
     anthropic:
       apiBaseUrl: "https://api.anthropic.com/v1"
@@ -27,17 +29,14 @@ models:
     primary:
       use: [openai]
       model: "gpt-5.4"
-      # Optional reasoning level, rendered per protocol (adaptive thinking + effort
-      # on Anthropic, reasoning.effort on Responses, reasoning_effort on Chat).
-      # reasoningEffort: "high"
 
     probe:
       use: [anthropic]
       model: "claude-haiku-4-5"
-      # Optional exact beta names (only valid on apiFormat: "anthropic-messages").
-      # anthropicBetas: ["example-feature-2026-01-01"]
-      # How a forced tool call is requested: none | anyToolOnly | full.
-      # forceToolChoiceSupport: full
+      # Anthropic SDK native options (only valid on apiFormat: "anthropic-messages"):
+      # betas: ["example-feature-2026-01-01"]
+      # thinking: { type: "adaptive" }
+      # effort: "high"
 
 # Optional ACP backends (supported for primary and subagents; probe and media
 # description always use LLM endpoints from `models`).
@@ -78,8 +77,8 @@ runtime:
   readFileSizeLimit: 20971520
 
 backgroundTasks:
-  outputDir: "./data/task-outputs"
-  retentionCount: 20
+  maxOutputBytes: 1048576
+  maxTasksPerScope: 20
 
 # Every key in `chats.entries` (or flat `chats`) is a configured chat ID.
 # Unconfigured chats are archived but never projected.
@@ -105,23 +104,21 @@ chats:
         maxDelayMs: 30000
 
       compaction:
-        maxContextEstTokens: 200000
-        workingWindowEstTokens: 8000
+        maxContextTokens: 120000
+        keepMinMessages: 15
+        keepMaxMessages: 45
+        keepMaxChars: 64000
 
       # Fallback vision model used lazily when images exceed a referenced
-      # endpoint's `maxImagesAllowed` (including `0`) or when `read_old_messages`
-      # renders images. Required whenever an endpoint referenced by `primary`,
-      # `probe`, or `subagents` sets `maxImagesAllowed`.
+      # endpoint's `maxImagesAllowed` (including `0`). Required whenever an
+      # endpoint referenced by `primary`, `probe`, or `subagents` sets `maxImagesAllowed`.
       imageToText:
         model: "primary"
         maxConcurrency: 3
 
-      # Covers animations (GIFs), animated/video stickers, and custom emojis.
-      # Enabled when present and disabled when omitted or null.
-      # animationToText:
-      #   model: "primary"
-      #   maxFrames: 5
-      #   maxConcurrency: 3
+      # Maximum frames extracted and stitched into a horizontal strip for
+      # animations (GIFs), animated/video stickers, and animated custom emojis.
+      maxAnimationFrames: 5
 
       # Inbound link preview enrichment (enabled by default; set `null` to disable).
       # linkPreview:

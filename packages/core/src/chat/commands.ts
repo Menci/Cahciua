@@ -1,22 +1,26 @@
 import type { ChatUser } from '@cahciua/contracts';
 
-export type OperatorCommand = 'compact' | 'offline' | 'online';
+export type ChatSlashCommand = 'compact' | 'clear' | 'offline' | 'online' | 'status';
 
-const OPERATOR_COMMANDS = new Set<string>(['compact', 'offline', 'online']);
+const COMMAND_PATTERN = /^\/(compact|clear|offline|online|status)(?:@([A-Za-z0-9_]+))?(?:\s.*)?$/i;
 
-export const parseOperatorCommand = (
-  plainText: string,
+export const parseChatSlashCommand = (
+  text: string,
   botUsername?: string,
-): OperatorCommand | null => {
-  const match = /^\/([a-zA-Z]+)(?:@([a-zA-Z0-9_]+))?$/.exec(plainText.trim());
+): ChatSlashCommand | null => {
+  const trimmed = text.trim();
+  const match = COMMAND_PATTERN.exec(trimmed);
   if (!match) return null;
-  const cmd = match[1]!.toLowerCase();
-  if (!OPERATOR_COMMANDS.has(cmd)) return null;
-  const target = match[2];
-  if (target !== undefined && botUsername?.toLowerCase() !== target.toLowerCase())
-    return null;
-  return cmd as OperatorCommand;
+
+  const command = match[1]!.toLowerCase() as ChatSlashCommand;
+  const targetUsername = match[2];
+  if (targetUsername !== undefined) {
+    if (botUsername?.toLowerCase() !== targetUsername.toLowerCase())
+      return null;
+  }
+  return command;
 };
 
-export const isAuthorizedOperator = (sender: ChatUser | undefined): sender is ChatUser =>
+/** Admin/creator gate required before executing slash commands (including destructive `/clear`). */
+export const isAuthorizedOperator = (sender?: ChatUser): boolean =>
   sender?.role === 'creator' || sender?.role === 'admin';

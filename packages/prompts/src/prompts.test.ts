@@ -1,0 +1,43 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  renderPrimarySystemPrompt,
+  renderProbeSystemPrompt,
+} from './catalog';
+
+describe('prompts catalog spam moderation injection', () => {
+  const base = {
+    platform: 'telegram',
+    chatId: '-100123',
+    botUserId: '100',
+    botUsername: 'testbot',
+    systemFiles: [],
+  };
+
+  it('omits spam moderation instructions unless hasModeration is enabled', async () => {
+    const primary = await renderPrimarySystemPrompt({ ...base, modelName: 'gpt-test', hasSubagents: false });
+    const probe = await renderProbeSystemPrompt(base);
+    expect(primary).not.toContain('Group Spam Moderation');
+    expect(probe).not.toContain('Group Spam Moderation');
+  });
+
+  it('injects mode-specific, group-agnostic moderation instructions when hasModeration is true', async () => {
+    const primary = await renderPrimarySystemPrompt({
+      ...base,
+      modelName: 'gpt-test',
+      hasSubagents: false,
+      hasModeration: true,
+    });
+    const probe = await renderProbeSystemPrompt({ ...base, hasModeration: true });
+
+    expect(primary).toContain('## Group Spam Moderation');
+    expect(primary).toContain('### Executing `ban_spammer` And Silent Cleanup');
+    expect(primary).not.toContain('### Probe Evaluation For Spam Moderation');
+    expect(primary).toContain('<a href="tg://user?id=USER_ID">');
+
+    expect(probe).toContain('## Group Spam Moderation');
+    expect(probe).toContain('### Probe Evaluation For Spam Moderation');
+    expect(probe).not.toContain('### Executing `ban_spammer` And Silent Cleanup');
+    expect(probe).not.toContain('decide(should_act');
+  });
+});

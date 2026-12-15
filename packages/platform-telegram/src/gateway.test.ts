@@ -598,7 +598,7 @@ describe('createTelegramGateway', () => {
     const enricher: InboundEnrichmentPipeline = {
       enrichRequired: async target => {
         if (target.attachments.length > 0)
-          target.attachmentEnrichments = [{ thumbnailWebp: 'thumb-b64', animationHash: 'anim-hash' }];
+          target.attachmentEnrichments = [{ thumbnailWebp: 'thumb-b64', frameTimestamps: [0, 0.5, 1] }];
       },
       enrichBestEffort: async () => {},
       enrichAvatar: async () => true,
@@ -639,7 +639,7 @@ describe('createTelegramGateway', () => {
     expect(delivered).toHaveLength(1);
     expect(delivered[0]!.payload).toMatchObject({
       type: 'message',
-      attachments: [{ type: 'animation', mimeType: 'video/mp4', thumbnailWebp: 'thumb-b64', animationHash: 'anim-hash' }],
+      attachments: [{ type: 'animation', mimeType: 'video/mp4', thumbnailWebp: 'thumb-b64', frameTimestamps: [0, 0.5, 1] }],
     });
 
     fake.emitWebPageUpdate({
@@ -1476,7 +1476,7 @@ describe('createTelegramGateway', () => {
       width: 512,
       height: 512,
       thumbnailWebp: Buffer.from('thumb').toString('base64'),
-      animationHash: 'hash-cat',
+      frameTimestamps: [0, 0.5],
       stickerSetName: 'Cute Cats',
       stickerSetShortName: 'CuteCatsPack',
       documentId: '777001',

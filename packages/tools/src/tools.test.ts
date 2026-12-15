@@ -1,0 +1,343 @@
+import { createBackgroundTaskManager, createToolExecutor } from '@cahciua/agent';
+import type { ToolDefinition } from '@cahciua/agent';
+import type { BackgroundTaskCompletion, ChatPlatform } from '@cahciua/contracts';
+import { createChatStores, createDatabase, runMigrations } from '@cahciua/db';
+import { createLogg } from '@guiiai/logg';
+import sharp from 'sharp';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { createBashTool } from './bash';
+import { createPrimaryTools, createSubagentTools } from './catalog';
+
+const logger = createLogg('tools-test');
+
+const makeStubPlatform = (): ChatPlatform => ({
+  channelName: 'telegram',
+  botUserId: 'bot-1',
+  start: async () => {},
+  stop: async () => {},
+  sendMessage: vi.fn(async () => ({ messageId: '999', date: 1 })),
+  sendSticker: vi.fn(async () => ({ messageId: '1000', date: 1 })),
+  setMessageReaction: vi.fn(async () => {}),
+  sendTypingAction: async () => {},
+  setTypingPolling: () => {},
+  downloadMessageMedia: vi.fn(async () => undefined),
+  banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
+});
+
+describe('L4 tools and background tasks', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!();
+  });
+
+  it('enforces FIFO readers-writer gate and single DB-backed text + multimodal truncation in ToolExecutor', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+
+    const trace: string[] = [];
+    const delay = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
+    const emptySchema = (await import('valibot')).object({});
+
+    const tools: ToolDefinition[] = [
+      {
+        name: 'par_a',
+        description: 'parallel A',
+        schema: emptySchema,
+        meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: true },
+        execute: async () => {
+          trace.push('par_a:start');
+          await delay(30);
+          trace.push('par_a:end');
+          return { content: 'a' };
+        },
+      },
+      {
+        name: 'par_b',
+        description: 'parallel B',
+        schema: emptySchema,
+        meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: true },
+        execute: async () => {
+          trace.push('par_b:start');
+          await delay(10);
+          trace.push('par_b:end');
+          return { content: 'b' };
+        },
+      },
+      {
+        name: 'excl',
+        description: 'exclusive',
+        schema: emptySchema,
+        meta: { concurrency: 'exclusive', recordEvent: true, truncateOutput: true },
+        execute: async () => {
+          trace.push('excl:start');
+          await delay(10);
+          trace.push('excl:end');
+          return { content: 'x'.repeat(1_200) };
+        },
+      },
+      {
+        name: 'par_c',
+        description: 'parallel C queued behind exclusive',
+        schema: emptySchema,
+        meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: true },
+        execute: async () => {
+          trace.push('par_c:start');
+          return {
+            content: [
+              { kind: 'text', text: 'y'.repeat(1_200) },
+              { kind: 'image', data: Buffer.from('img'), mimeType: 'image/webp' },
+            ],
+          };
+        },
+      },
+    ];
+
+    const executor = createToolExecutor({
+      tools,
+      toolOutputStore: stores.toolOutputs,
+      maxToolTextBytes: 800,
+      logger,
+    });
+
+    const results = await executor.executeBatch([
+      { callId: '1', name: 'par_a', args: '{}' },
+      { callId: '2', name: 'par_b', args: '{}' },
+      { callId: '3', name: 'excl', args: '{}' },
+      { callId: '4', name: 'par_c', args: '{}' },
+    ]);
+
+    // par_a & par_b ran concurrently before excl; par_c waited strictly behind excl (FIFO fairness)
+    expect(trace.indexOf('par_b:start')).toBeLessThan(trace.indexOf('par_a:end'));
+    expect(trace.indexOf('excl:start')).toBeGreaterThan(trace.indexOf('par_a:end'));
+    expect(trace.indexOf('par_c:start')).toBeGreaterThan(trace.indexOf('excl:end'));
+
+    // Both oversized text and oversized multimodal output persisted to tool_outputs
+    const exclText = results[2]!.content[0]!;
+    expect(exclText.kind).toBe('text');
+    expect((exclText as { text: string }).text).toContain('output_id=1');
+    expect(stores.toolOutputs.readSlice(1, 0, 2000)?.content).toBe('x'.repeat(1_200));
+
+    expect(results[3]!.content).toHaveLength(1);
+    expect((results[3]!.content[0] as { text: string }).text).toContain('output_id=2');
+    expect(stores.toolOutputs.readSlice(2, 0, 2000)?.content).toBe(`${'y'.repeat(1_200)}[image]`);
+  });
+
+  it('runs bash via declarative ToolExecutor backgrounding, persists long completion outputs, and suppresses callbacks on killAll', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+
+    const manager = createBackgroundTaskManager(
+      { maxOutputBytes: 64_000, maxTasksPerScope: 5 },
+      logger,
+    );
+    cleanups.push(() => manager.disposeAll());
+
+    const completions: BackgroundTaskCompletion[] = [];
+    const scope = manager.createScope({
+      toolOutputStore: stores.toolOutputs,
+      onCompleted: ev => completions.push(ev),
+    });
+
+    const bashExec = createToolExecutor({
+      tools: [createBashTool({
+        runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+        toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+      })],
+      toolOutputStore: stores.toolOutputs,
+      maxToolTextBytes: 9_000,
+      backgroundTasks: scope,
+      logger,
+    });
+
+    // Synchronous completion within wait_ms
+    const syncRes = await bashExec.execute({
+      callId: 'b1',
+      name: 'bash',
+      args: { command: 'echo hello-sync', wait_ms: 5_000, timeout_sec: 10 },
+    });
+    expect((syncRes.content[0] as { text: string }).text).toContain('Exit code: 0');
+    expect((syncRes.content[0] as { text: string }).text).toContain('hello-sync');
+    expect(completions).toHaveLength(0);
+
+    // Backgrounded task emitting > 1500 bytes promotes transparently & saves outputId
+    const bgRes = await bashExec.execute({
+      callId: 'b2',
+      name: 'bash',
+      args: {
+        command: 'sleep 0.15 && python3 -c "print(\'Z\' * 2500)"',
+        intention: 'big output',
+        wait_ms: 30,
+        timeout_sec: 10,
+      },
+    });
+    const bgPayload = JSON.parse((bgRes.content[0] as { text: string }).text) as { status: string; task_id: number; tool: string };
+    expect(bgPayload).toMatchObject({ status: 'running_in_background', tool: 'bash' });
+
+    await vi.waitFor(() => expect(completions).toHaveLength(1), { timeout: 3_000 });
+    expect(completions[0]!.taskType).toBe('bash');
+    expect(completions[0]!.intention).toBe('big output');
+    expect(completions[0]!.outputId).toBeDefined();
+    expect(stores.toolOutputs.readSlice(completions[0]!.outputId!, 0, 3000)?.content).toContain('Z'.repeat(2500));
+
+    // killAll terminates running tasks and suppresses late completion callback
+    const killedBg = await bashExec.execute({
+      callId: 'b3',
+      name: 'bash',
+      args: { command: 'sleep 10', wait_ms: 20, timeout_sec: 20 },
+    });
+    expect(JSON.parse((killedBg.content[0] as { text: string }).text)).toMatchObject({ status: 'running_in_background' });
+    scope.killAll();
+    await new Promise(r => setTimeout(r, 120));
+    expect(completions).toHaveLength(1);
+  });
+
+  it('wires primary & subagent catalogs cleanly including read_image visual XML and unconditional read_tool_output', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+    const platform = makeStubPlatform();
+
+    const png = await sharp({ create: { width: 32, height: 32, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } } })
+      .png()
+      .toBuffer();
+    platform.getCustomEmojiInfo = vi.fn(async (ids: string[]) => ids.map(id => ({
+      customEmojiId: id,
+      format: 'static' as const,
+      download: async () => png,
+    })));
+
+    const manager = createBackgroundTaskManager(
+      { maxOutputBytes: 64_000, maxTasksPerScope: 5 },
+      logger,
+    );
+    cleanups.push(() => manager.disposeAll());
+    const scope = manager.createScope({ toolOutputStore: stores.toolOutputs, onCompleted: () => {} });
+
+    const shared = {
+      chatId: '-1001',
+      platform,
+      eventStore: stores.events,
+      toolOutputStore: stores.toolOutputs,
+      taskScope: scope,
+      runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+      toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+      maxToolTextBytes: 9_000,
+      blockedUserIds: new Set<string>(),
+      lookupCustomEmoji: () => ({ customEmojiId: 'ce-7', status: 'ready' as const, thumbnailWebp: '', width: 32, height: 32, pack: 'BlobCats' }),
+      logger,
+    };
+
+    const primaryTools = createPrimaryTools(shared);
+    expect(primaryTools.find(t => t.name === 'download_file')?.meta.background).toBeDefined();
+
+    const primaryExec = createToolExecutor({
+      tools: primaryTools,
+      toolOutputStore: stores.toolOutputs,
+      maxToolTextBytes: 9_000,
+      backgroundTasks: scope,
+      logger,
+    });
+
+    // send_message with still_working omitted -> yield + recordEvent: false
+    const sent = await primaryExec.execute({ callId: 'c1', name: 'send_message', args: { text: 'hello' } });
+    expect(sent.turnControl).toBe('yield');
+    expect(sent.recordEvent).toBe(false);
+
+    // read_image on custom-emoji file-id wraps in <custom-emoji pack="BlobCats"><image ... detail="high">
+    const readImg = await primaryExec.execute({ callId: 'c2', name: 'read_image', args: { file_id: 'custom-emoji:ce-7' } });
+    expect(readImg.content).toHaveLength(3);
+    expect(readImg.content[0]).toEqual({ kind: 'text', text: '<custom-emoji pack="BlobCats"><image file-id="custom-emoji:ce-7" size="32x32" detail="high">' });
+    expect(readImg.content[1]).toMatchObject({ kind: 'image', detail: 'high', meta: { kind: 'custom_emoji', pack: 'BlobCats' } });
+    expect(readImg.content[2]).toEqual({ kind: 'text', text: '</image></custom-emoji>' });
+
+    // read_image rejects cross-chat chat-avatar file-ids
+    const crossChat = await primaryExec.execute({
+      callId: 'c2b',
+      name: 'read_image',
+      args: { file_id: 'chat-avatar:-9999:photo1' },
+    });
+    expect((crossChat.content[0] as { text: string }).text).toContain('does not belong to this chat');
+
+    // read_tool_output stays strictly within maxToolTextBytes even on JSON-heavy saved content
+    const saved = stores.toolOutputs.save('bash', JSON.stringify({ lines: Array.from({ length: 400 }, () => '"quoted\\nline"') }));
+    const sliceRes = await primaryExec.execute({
+      callId: 'c2c',
+      name: 'read_tool_output',
+      args: { output_id: saved.id, offset_chars: 0, limit_chars: 20_000 },
+    });
+    expect(Buffer.byteLength((sliceRes.content[0] as { text: string }).text, 'utf8')).toBeLessThanOrEqual(9_000);
+
+    // Subagent catalog unconditionally includes read_tool_output and finalize_subagent -> terminate
+    const saTools = createSubagentTools({
+      ...shared,
+      allowedInternalTools: ['bash'],
+      messageMain: () => ({ ok: true }),
+      finalizeSubagent: () => ({ ok: true, status: 'finalized' }),
+    });
+    expect(saTools.map(t => t.name)).toEqual(['bash', 'read_tool_output', 'message_main', 'finalize_subagent']);
+
+    const saExec = createToolExecutor({
+      tools: saTools,
+      toolOutputStore: stores.toolOutputs,
+      maxToolTextBytes: 9_000,
+      logger,
+    });
+    const fin = await saExec.execute({ callId: 'c3', name: 'finalize_subagent', args: { message: 'done' } });
+    expect(fin.turnControl).toBe('terminate');
+  });
+
+  it('enforces ban_spammer confidentiality notices and separates settled removals from operational failures', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+    const platform = makeStubPlatform();
+    const banSpammer = vi.mocked(platform.banSpammer);
+
+    const manager = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
+    cleanups.push(() => manager.disposeAll());
+    const scope = manager.createScope({ toolOutputStore: stores.toolOutputs, onCompleted: () => {} });
+
+    const tools = createPrimaryTools({
+      chatId: '-1001',
+      platform,
+      eventStore: stores.events,
+      toolOutputStore: stores.toolOutputs,
+      taskScope: scope,
+      runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+      toolsConfig: { banSpammer: true, bash: { defaultWaitMs: 5_000 } },
+      maxToolTextBytes: 9_000,
+      blockedUserIds: new Set<string>(),
+      lookupCustomEmoji: () => null,
+      logger,
+    });
+    const exec = createToolExecutor({ tools, toolOutputStore: stores.toolOutputs, maxToolTextBytes: 9_000, logger });
+
+    // Settled removal with already-gone messages -> silent guidance, no account_link
+    banSpammer.mockResolvedValueOnce({
+      status: 'completed',
+      userId: '42',
+      ban: { status: 'unresolved' },
+      deletion: { deletedMessageIds: [], unavailableMessageIds: ['100'], notDeletableMessageIds: [], failedMessageIds: [] },
+    });
+    const settled = await exec.execute({ callId: 'm1', name: 'ban_spammer', args: { message_id: '100', reason: 'One-off crypto ad' } });
+    const settledBody = JSON.parse((settled.content[0] as { text: string }).text) as Record<string, unknown>;
+    expect(settledBody.account_link).toBeUndefined();
+    expect(String(settledBody.next_action)).toContain('stay silent');
+
+    // Operational failure -> account_link + confidentiality notice
+    banSpammer.mockResolvedValueOnce({
+      status: 'partial',
+      userId: '42',
+      ban: { status: 'missing_permissions' },
+      deletion: { deletedMessageIds: [], unavailableMessageIds: [], notDeletableMessageIds: ['101'], failedMessageIds: [] },
+    });
+    const failed = await exec.execute({ callId: 'm2', name: 'ban_spammer', args: { message_id: '101', reason: 'One-off crypto ad' } });
+    const failedBody = JSON.parse((failed.content[0] as { text: string }).text) as Record<string, unknown>;
+    expect(failedBody.account_link).toBe('<a href="tg://user?id=42">spam account</a>');
+    expect(String(failedBody.confidentiality)).toContain('Do not repeat the spam message text');
+  });
+});

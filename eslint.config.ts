@@ -193,6 +193,7 @@ const config: Linter.Config[] = [
   {
     ignores: [
       '**/node_modules/**',
+      '.worktrees/**',
       // Build output
       '**/dist/**',
       '**/build/**',

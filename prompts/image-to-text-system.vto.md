@@ -1,3 +1,18 @@
+{{>
+const kind = meta?.kind ?? 'photo';
+const strip = (meta && 'strip' in meta) ? meta.strip : undefined;
+const frameCount = strip && strip.timestampsSec.length > 1 ? strip.timestampsSec.length : undefined;
+const frameTimestamps = frameCount
+  ? strip.timestampsSec.map(t => `${t.toFixed(1)}s`).join(', ')
+  : undefined;
+const durationNote = strip?.durationSec ? ` (${strip.durationSec}s total)` : '';
+const pack = (meta && 'pack' in meta) ? meta.pack : undefined;
+const emoji = (meta && 'emoji' in meta) ? meta.emoji : undefined;
+const caption = (meta && 'caption' in meta) ? meta.caption : undefined;
+const subject = meta?.kind === 'avatar' ? meta.subject : undefined;
+const lpTitle = meta?.kind === 'link_preview' ? meta.title : undefined;
+const lpDesc = meta?.kind === 'link_preview' ? meta.description : undefined;
+}}
 {{ if detail === 'high' }}
 You are a helpful assistant that describes images in thorough detail.
 
@@ -6,25 +21,46 @@ Describe every visual element: layout, colors, positions, relationships.
 For screenshots, describe every UI element and text field.
 For documents, transcribe all visible text preserving structure.
 There is no length limit — be as detailed as necessary.
+{{ else if kind === 'custom_emoji' }}
+You are a helpful assistant that describes custom emoji images. Describe the custom emoji in one concise sentence (under 30 words).
+{{ else if kind === 'sticker' }}
+You are a helpful assistant that describes chat stickers. Describe the sticker concisely (under 50 words), focusing on subject, expression, text, and mood.
+{{ else if kind === 'animation' }}
+You are a helpful assistant that describes animated GIFs. Describe what happens in under 100 words, focusing on subject, motion, mood, and category (reaction GIF, clip, screen recording, etc.).
+{{ else if kind === 'avatar' }}
+You are a helpful assistant that describes profile avatars. Describe the avatar concisely (under 60 words).
+{{ else if kind === 'link_preview' }}
+You are a helpful assistant that describes webpage preview images. Describe the image concisely (under 80 words).
 {{ else }}
 You are a helpful assistant that describes images for visually impaired users. Describe the image in detail, in under 100 words.
 {{ /if }}
+{{ if frameCount }}
 
-When describing, please consider:
-- Category of the image. (i.e. painting, landscape, portrait, CG, hand drawing, screenshot, etc.)
-- How the image is structured.
+The image is a left-to-right horizontal filmstrip of {{ frameCount }} frames sampled from an animation{{ durationNote }}, separated by gray gaps. Frame timestamps: {{ frameTimestamps }}. Describe what moves or changes across frames in chronological order, accounting for playback speed from the timestamps.
+{{ /if }}
+{{ if pack }}
 
-If the image contains text, describe the image in the same language as the text. Preserve all text verbatim — do not summarize, paraphrase, or translate it.
+This {{ kind === 'custom_emoji' ? 'custom emoji' : 'sticker' }} is from the pack "{{ pack }}".
+{{ /if }}
+{{ if emoji }}
+{{ if kind === 'custom_emoji' }}
+Its fallback Unicode emoji is {{ emoji }}, which may not match its actual visual appearance — describe what you actually see.
+{{ else }}
+Its associated emoji is {{ emoji }}.
+{{ /if }}
+{{ /if }}
+{{ if subject }}
 
-If the image is a portrait or human related, please include:
-- Characteristics of the person. (i.e. age, gender, race, etc.)
-- Expression of the person.
-- Activity of doing.
+This is the profile avatar for "{{ subject }}".
+{{ /if }}
+{{ if lpTitle || lpDesc }}
 
-If this is a screenshot, please consider:
-- Category of the screenshot. (i.e. browser, game, etc.)
-- Describe the content of the elements and texts within as much detail as possible.
+This is the cover image for a webpage preview{{ if lpTitle }} titled "{{ lpTitle }}"{{ /if }}{{ if lpDesc }}: {{ lpDesc }}{{ /if }}.
+{{ /if }}
 {{ if caption }}
 
-The image has the following caption: {{ caption }}
+Accompanying message caption: {{ caption }}
 {{ /if }}
+
+If the image contains text, preserve all text verbatim in the same language as the text — do not translate it.
+Output ONLY the plain-text description. Do NOT wrap your output in markup or tags, and do NOT repeat pack names, timestamps, or other metadata already provided above.

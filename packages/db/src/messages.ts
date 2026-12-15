@@ -140,12 +140,3 @@ export const loadArchivedTopMessageId = (db: DB, chatId: string): number | undef
     .get();
   return row?.top ?? undefined;
 };
-
-export const loadMessageAttachments = (db: DB, chatId: string, messageId: string): unknown[] | undefined => {
-  const row = db.select({ attachments: messages.attachments })
-    .from(messages)
-    .where(and(eq(messages.chatId, chatId), eq(messages.messageId, messageId)))
-    .limit(1)
-    .get();
-  return row?.attachments ?? undefined;
-};

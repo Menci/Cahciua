@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 
+import type { ImageDetail, ImageMeta } from './content';
 import type { ChatAttachmentType, ChatCustomEmoji } from './events';
 
 export interface MediaDescription {
   hash: string;
   altText: string;
-  stickerSetName?: string;
 }
 
 export interface ProfileAvatar {
@@ -21,6 +21,24 @@ export interface CustomEmojiMedia {
   download: (signal?: AbortSignal) => Promise<Buffer>;
 }
 
+export type CustomEmojiAsset =
+  | {
+    readonly customEmojiId: string;
+    readonly status: 'ready';
+    readonly thumbnailWebp: string;
+    readonly width: number;
+    readonly height: number;
+    readonly pack?: string;
+    readonly durationSec?: number;
+    readonly frameTimestamps?: readonly number[];
+  }
+  | {
+    readonly customEmojiId: string;
+    readonly status: 'error';
+    readonly pack?: string;
+    readonly error: string;
+  };
+
 export interface InboundMediaAttachment {
   readonly type: ChatAttachmentType;
   readonly mimeType?: string;
@@ -30,18 +48,20 @@ export interface InboundMediaAttachment {
   readonly isVideoSticker?: boolean;
   readonly stickerSetName?: string;
   readonly thumbnailWebp?: string;
-  readonly animationHash?: string;
+  readonly frameTimestamps?: readonly number[];
+  readonly mediaError?: string;
 }
 
 export interface InboundAttachmentEnrichment {
   thumbnailWebp?: string;
-  animationHash?: string;
+  frameTimestamps?: number[];
+  mediaError?: string;
 }
 
 export type ImageDescriber = (params: {
   buffer: Buffer;
-  caption?: string;
-  detail?: 'low' | 'high';
+  detail?: ImageDetail;
+  meta?: ImageMeta;
   signal?: AbortSignal;
 }) => Promise<string>;
 
@@ -57,13 +77,11 @@ export interface MediaDescriber {
   describeImage: (params: {
     chatId: string;
     buffer: Buffer;
-    caption?: string;
-    detail?: 'low' | 'high';
+    detail?: ImageDetail;
+    meta?: ImageMeta;
     signal?: AbortSignal;
   }) => Promise<string>;
 }
-
-export const emojiCacheKey = (customEmojiId: string): string => `emoji:${customEmojiId}`;
 
 export const imageCacheKey = (image: string | Buffer): string =>
   createHash('sha256')

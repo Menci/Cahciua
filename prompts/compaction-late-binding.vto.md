@@ -1,4 +1,9 @@
-Summarize the conversation above. Write in the SAME LANGUAGE the participants used (e.g. Chinese conversation → Chinese summary). Use EXACTLY this plain text structure — no XML, no JSON, no code fences:
+{{ if anchor }}
+[CONTEXT COMPACTION MODE] Suspend normal chat roleplay and DO NOT call any tools. Summarize ONLY the conversation strictly BEFORE message id={{ anchor.messageId }} ({{ anchor.timestampIso }}{{ if anchor.senderName }}, {{ anchor.senderName }}{{ /if }}: "{{ anchor.snippet }}"). Do NOT include that message or anything after it — those recent messages will remain verbatim in the next context window.
+{{ else }}
+[CONTEXT COMPACTION MODE] Suspend normal chat roleplay and DO NOT call any tools. Summarize the conversation above.
+{{ /if }}
+Write in the SAME LANGUAGE the participants used (e.g. Chinese conversation → Chinese summary). Use EXACTLY this plain text structure — no XML, no JSON, no code fences:
 
 ## Topics
 

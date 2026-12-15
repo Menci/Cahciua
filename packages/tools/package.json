@@ -1,0 +1,25 @@
+{
+  "name": "@cahciua/tools",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": "./src/index.ts",
+      "types": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@cahciua/agent": "workspace:*",
+    "@cahciua/context": "workspace:*",
+    "@cahciua/contracts": "workspace:*",
+    "@cahciua/media": "workspace:*",
+    "@guiiai/logg": "^1.2.11",
+    "execa": "^10.2.1",
+    "sharp": "^0.34.5",
+    "valibot": "^1.6.0"
+  }
+}

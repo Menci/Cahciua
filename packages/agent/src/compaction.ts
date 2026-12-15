@@ -1,0 +1,216 @@
+import {
+  addTokenUsage,
+  emptyTokenUsage,
+  flattenPromptEnvelope,
+  isProviderError,
+} from '@cahciua/contracts';
+import type {
+  PromptEnvelope,
+  TokenUsage,
+  ToolSchema,
+} from '@cahciua/contracts';
+import type { Logger } from '@guiiai/logg';
+
+import type { SessionLedger } from './session-ledger';
+import type { AgentBackend, AgentCompactionConfig, AgentHistory } from './types';
+
+export type CompactionTrigger =
+  | { readonly mode: 'threshold'; readonly maxContextTokens: number; readonly observedInputTokens?: number }
+  | { readonly mode: 'manual' }
+  | { readonly mode: 'overflow'; readonly allowSessionOnlyReset?: boolean };
+
+export type CompactionMode = CompactionTrigger['mode'];
+
+const appendVolatileInstruction = (envelope: PromptEnvelope, instruction: string): PromptEnvelope => ({
+  stableGroups: envelope.stableGroups,
+  volatileTail: [
+    ...(envelope.volatileTail ?? []),
+    { kind: 'text', text: `\n\n${instruction}` },
+  ],
+});
+
+export interface CompactAgentWindowParams {
+  readonly label: string;
+  readonly trigger: CompactionTrigger;
+  readonly backend: AgentBackend;
+  readonly ledger: SessionLedger;
+  readonly systemPrompt: string;
+  readonly toolSchemas: readonly ToolSchema[];
+  readonly config: AgentCompactionConfig;
+  readonly history: AgentHistory;
+  readonly resetSession: () => Promise<void>;
+  readonly signal?: AbortSignal;
+  readonly logger: Logger;
+}
+
+/**
+ * Two-phase cache-friendly compaction engine shared identically by all agents.
+ * Phase 1 hits the warm session's KV cache with schemas-only tools; Phase 2
+ * runs cold summarization with binary-halving overflow fallback. Always resets
+ * the warm session BEFORE advancing the durable cursor for crash safety.
+ */
+export const compactAgentWindow = async (params: CompactAgentWindowParams): Promise<boolean> => {
+  const {
+    label,
+    trigger,
+    backend,
+    ledger,
+    systemPrompt,
+    toolSchemas,
+    config,
+    history,
+    resetSession,
+    signal,
+    logger,
+  } = params;
+  const log = logger.withContext(`compact:${label}`);
+  const existingRow = ledger.store.load();
+
+  if (trigger.mode === 'threshold') {
+    const observed = trigger.observedInputTokens ?? existingRow?.lastInputTokens ?? 0;
+    if (observed < trigger.maxContextTokens) return false;
+    log.withFields({ observed, maxContextTokens: trigger.maxContextTokens }).log('Context threshold exceeded; compacting window');
+  }
+
+  const selection = await history.selectCompaction({
+    mode: trigger.mode,
+    lastFedCursor: existingRow?.lastFedCursor ?? 0,
+  });
+
+  if (!selection) {
+    if (
+      trigger.mode === 'overflow'
+      && trigger.allowSessionOnlyReset !== false
+      && ledger.isRowCompatible(existingRow)
+      && existingRow.stepCount > 1
+    ) {
+      log.withFields({ stepCount: existingRow.stepCount }).warn('Nothing to evict on overflow; resetting bloated warm session');
+      await resetSession();
+      return true;
+    }
+    return false;
+  }
+
+  const startedAt = Date.now();
+  let summary: string | null = null;
+  let usage: TokenUsage = emptyTokenUsage();
+  let usedFallback = false;
+
+  // Phase 1: Cache-friendly live compaction against the warm idle session.
+  if (
+    trigger.mode !== 'overflow'
+    && selection.allowLive
+    && ledger.isRowCompatible(existingRow)
+    && existingRow.turnState.status === 'idle'
+  ) {
+    try {
+      const liveRes = await backend.compactLive({
+        row: existingRow,
+        systemPrompt,
+        prompt: selection.livePrompt,
+        toolSchemas,
+        sessionStore: ledger.store,
+        signal,
+      });
+      if (liveRes.ok) {
+        summary = liveRes.summary;
+        usage = liveRes.usage;
+      } else {
+        log.withFields({ reason: liveRes.reason }).warn('Live compaction unusable; falling back to cold compaction');
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (!isProviderError(error, 'context_overflow') && !isProviderError(error, 'session_not_found'))
+        throw error;
+      log.withError(error).warn('Live compaction hit overflow/expired session; falling back to cold compaction');
+    }
+  }
+
+  // Phase 2: Cold fallback compaction with binary-halving chunk support on overflow.
+  if (summary === null) {
+    usedFallback = true;
+    const coldUsage = emptyTokenUsage();
+    const compactRange = async (
+      range: { start: number; end: number } | undefined,
+      summaryOverride?: string,
+    ): Promise<string> => {
+      const built = selection.buildFallbackSlice({
+        ...(range ? { range } : {}),
+        ...(summaryOverride !== undefined ? { summaryOverride } : {}),
+      });
+      const fullPrompt = appendVolatileInstruction(built.prompt, config.fallbackInstruction);
+      const budgeted = await ledger.budgetPrompt(fullPrompt, 'exact', signal);
+      try {
+        const res = await backend.compactCold({
+          systemPrompt: config.fallbackSystemPrompt,
+          prompt: budgeted.prompt,
+          signal,
+        });
+        Object.assign(coldUsage, addTokenUsage(coldUsage, res.usage));
+        if (res.text.length === 0)
+          throw new Error('Cold compaction returned an empty summary');
+        return res.text;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        if (!isProviderError(error, 'context_overflow') || built.itemCount <= 1)
+          throw error;
+
+        const start = range?.start ?? 0;
+        const end = range?.end ?? built.itemCount;
+        if (end - start <= 1) throw error;
+        const mid = start + Math.floor((end - start) / 2);
+        log.withFields({ start, mid, end }).warn('Cold compaction overflowed; binary-halving range');
+        const firstHalfSummary = await compactRange({ start, end: mid }, summaryOverride);
+        return await compactRange({ start: mid, end }, firstHalfSummary);
+      }
+    };
+
+    const probe = selection.buildFallbackSlice();
+    summary = flattenPromptEnvelope(probe.prompt).length === 0
+      ? ''
+      : await compactRange(undefined);
+    usage = coldUsage;
+  }
+
+  // Crash-safe order: clear warm session BEFORE advancing durable window cursor.
+  await resetSession();
+  history.commitCompaction({
+    nextCursor: selection.nextCursor,
+    summary,
+    usage,
+  });
+
+  log.withFields({
+    mode: trigger.mode,
+    usedFallback,
+    cursor: selection.nextCursor,
+    summaryChars: summary.length,
+    ms: Date.now() - startedAt,
+    in: usage.inputTokens,
+    out: usage.outputTokens,
+  }).log('Compaction completed');
+  return true;
+};
+
+export interface RunWithOverflowRecoveryParams<TResult> {
+  readonly label: string;
+  readonly run: () => Promise<TResult>;
+  /** Triggered once on `ProviderError('context_overflow')`; returns `true` when space was reclaimed. */
+  readonly onOverflow: () => Promise<boolean>;
+  readonly logger: Logger;
+}
+
+/** Single `context_overflow -> emergency compaction -> retry once` loop shared by Agents and Probe. */
+export const runWithOverflowRecovery = async <TResult>(
+  params: RunWithOverflowRecoveryParams<TResult>,
+): Promise<TResult> => {
+  try {
+    return await params.run();
+  } catch (error) {
+    if (!isProviderError(error, 'context_overflow')) throw error;
+    params.logger.withContext(`overflow:${params.label}`).warn('Context overflow encountered; attempting emergency compaction');
+    const reclaimed = await params.onOverflow();
+    if (!reclaimed) throw error;
+    return await params.run();
+  }
+};

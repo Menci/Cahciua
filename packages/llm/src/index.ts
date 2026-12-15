@@ -1,19 +1,61 @@
-export { isContextOverflowError, LlmHttpError } from './http';
-export { callLlm, getLlmProtocol } from './protocols';
-export type {
-  ForceToolChoice,
-  ForceToolChoiceSupport,
-  InputPart,
+import { callAnthropic, createAnthropicConversation } from './anthropic';
+import { callOpenAiChat, createOpenAiChatConversation } from './openai-chat';
+import { callOpenAiResponses, createOpenAiResponsesConversation } from './openai-responses';
+import type {
+  CreateLlmConversationParams,
   LlmCallParams,
   LlmCallResult,
-  LlmCallUsage,
+  LlmConversation,
   LlmEndpoint,
-  LlmProtocol,
-  LlmProtocolCallParams,
-  NativeEntry,
+} from './types';
+
+/** Derives the opaque wire/session identity string for an LLM endpoint. */
+export const getLlmBackendKind = (endpoint: LlmEndpoint): `llm:${string}` => {
+  if (endpoint.apiFormat === 'responses')
+    return endpoint.stateful === false ? 'llm:responses:stateless' : 'llm:responses:stateful';
+  if (endpoint.apiFormat === 'anthropic-messages')
+    return 'llm:anthropic-messages';
+  return 'llm:openai-chat';
+};
+
+/** Stateless single-turn text/multimodal LLM call backed by 1st-party SDKs (media, Probe, fallback compaction). */
+export const callLlm = (params: LlmCallParams): Promise<LlmCallResult> => {
+  switch (params.endpoint.apiFormat) {
+  case 'anthropic-messages':
+    return callAnthropic(params.endpoint, params);
+  case 'responses':
+    return callOpenAiResponses(params.endpoint, params);
+  case 'openai-chat':
+    return callOpenAiChat(params.endpoint, params);
+  }
+};
+
+/** Opens or restores a stateful-first, storage-pure, protocol-opaque multi-turn LLM conversation. */
+export const createLlmConversation = (params: CreateLlmConversationParams): LlmConversation => {
+  switch (params.endpoint.apiFormat) {
+  case 'anthropic-messages':
+    return createAnthropicConversation(params.endpoint, params);
+  case 'responses':
+    return createOpenAiResponsesConversation(params.endpoint, params);
+  case 'openai-chat':
+    return createOpenAiChatConversation(params.endpoint, params);
+  }
+};
+
+export type {
+  AnthropicMessagesEndpoint,
+  AnthropicThinkingConfig,
+  CreateLlmConversationParams,
+  LlmCallParams,
+  LlmCallResult,
+  LlmConversation,
+  LlmEndpoint,
+  LlmStepParams,
+  LlmStepResult,
+  OpenAiChatEndpoint,
+  OpenAiResponsesEndpoint,
+  OpenAiResponsesReasoningConfig,
   ProviderFormat,
   ToolCall,
   ToolResult,
-  ToolSchema,
-  TranscriptItem,
 } from './types';

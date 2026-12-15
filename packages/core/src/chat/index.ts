@@ -1,4 +1,14 @@
-export { createChatSession } from './chat-session';
-export type { ChatSession, ChatSessionDeps } from './chat-session';
-export { computeDebounceDelayMs } from './phase';
-export type { ChatPhase } from './phase';
+export { isAuthorizedOperator, parseChatSlashCommand } from './commands';
+export type { ChatSlashCommand } from './commands';
+export { selectCompactionBreakpoint } from './compaction-breakpoint';
+export type { SelectedCompactionBreakpoint } from './compaction-breakpoint';
+export { createChatController } from './controller';
+export type { ChatController } from './controller';
+export { runProbe } from './probe';
+export type { ProbeOutcome, RunProbeParams } from './probe';
+export { createSubagentManager } from './subagent-manager';
+export type { CreateSubagentManagerParams, SubagentManager } from './subagent-manager';
+export { createChatTypingController } from './typing';
+export type { ChatTypingController, CreateTypingControllerParams } from './typing';
+export { classifyEventWakeup } from './wakeup';
+export type { WakeupPolicy, WakeupRoute } from './wakeup';

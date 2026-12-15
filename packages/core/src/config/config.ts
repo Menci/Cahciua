@@ -3,13 +3,19 @@ import { basename, dirname, resolve } from 'node:path';
 import { loadEnvFile } from 'node:process';
 
 import type { AcpEndpoint, AcpProviderKind } from '@cahciua/acp';
+import { SUBAGENT_INTERNAL_TOOL_NAMES } from '@cahciua/contracts';
+import type {
+  ChatToolsConfig,
+  RuntimeConfig,
+  SubagentInternalToolName,
+  WebFetchConfig,
+  WebSearchConfig,
+} from '@cahciua/contracts';
 import type { LlmEndpoint } from '@cahciua/llm';
 import * as v from 'valibot';
 import { parse as parseYaml } from 'yaml';
 
-import { SUBAGENT_INTERNAL_TOOL_NAMES } from '../tools';
-import type { SubagentInternalToolName } from '../tools';
-import type { WebFetchConfig, WebSearchConfig } from '../tools/web';
+export type { ChatToolsConfig, RuntimeConfig, WebFetchConfig, WebSearchConfig };
 
 export interface DebounceConfig {
   initialDelayMs: number;
@@ -18,18 +24,18 @@ export interface DebounceConfig {
 }
 
 export interface CompactionConfig {
-  maxContextEstTokens: number;
-  workingWindowEstTokens: number;
+  /** Real provider `usage.inputTokens` threshold that triggers compaction. */
+  maxContextTokens: number;
+  /** Minimum recent chat messages kept verbatim across primary compaction. */
+  keepMinMessages: number;
+  /** Maximum recent chat messages inspected when locating a natural silence-gap boundary. */
+  keepMaxMessages: number;
+  /** Hard character ceiling for the kept verbatim tail. */
+  keepMaxChars: number;
 }
 
 export interface ImageMediaConfig {
   model: LlmEndpoint;
-  maxConcurrency: number;
-}
-
-export interface FrameMediaConfig {
-  model: LlmEndpoint;
-  maxFrames: number;
   maxConcurrency: number;
 }
 
@@ -52,8 +58,8 @@ export const DEFAULT_LINK_PREVIEW_CONFIG: LinkPreviewConfig = {
 };
 
 export type AgentBackendConfig =
-  | { kind: 'llm'; modelKey: string; model: LlmEndpoint }
-  | { kind: 'acp'; acp: AcpEndpoint };
+  | { readonly kind: 'llm'; readonly key: string; readonly endpoint: LlmEndpoint }
+  | { readonly kind: 'acp'; readonly key: string; readonly endpoint: AcpEndpoint };
 
 export interface ResolvedSubagentPresetConfig {
   name: string;
@@ -202,33 +208,40 @@ const commonLlmEntries = {
   model: nonEmptyString,
   maxImagesAllowed: v.optional(nonNegativeInt),
   timeoutSec: v.optional(v.pipe(v.number(), v.minValue(1))),
-  extraBody: v.optional(v.record(v.string(), v.unknown())),
-  forceToolChoiceSupport: v.optional(v.picklist(['none', 'anyToolOnly', 'full'])),
-  reasoningEffort: v.optional(nonEmptyString),
-  disablePromptCacheKey: v.optional(v.boolean()),
 };
+
+const AnthropicThinkingSchema = v.variant('type', [
+  v.strictObject({ type: v.literal('adaptive') }),
+  v.strictObject({ type: v.literal('enabled'), budgetTokens: positiveInt }),
+  v.strictObject({ type: v.literal('disabled') }),
+]);
+
+const OpenAiResponsesReasoningSchema = v.strictObject({
+  effort: v.optional(nonEmptyString),
+  summary: v.optional(v.picklist(['auto', 'concise', 'detailed'])),
+});
 
 const LlmEndpointSchema = v.variant('apiFormat', [
   v.strictObject({
     ...commonLlmEntries,
-    apiFormat: v.literal('openai-chat'),
+    apiFormat: v.literal('responses'),
+    stateful: v.optional(v.boolean()),
+    reasoning: v.optional(OpenAiResponsesReasoningSchema),
+    enablePromptCacheKey: v.optional(v.boolean()),
   }),
-  v.pipe(
-    v.strictObject({
-      ...commonLlmEntries,
-      apiFormat: v.literal('responses'),
-    }),
-    v.check(
-      endpoint => endpoint.reasoningEffort === undefined
-        || endpoint.extraBody?.reasoning === undefined
-        || isPlainObject(endpoint.extraBody.reasoning),
-      'extraBody.reasoning must be an object when reasoningEffort is set on apiFormat="responses"',
-    ),
-  ),
   v.strictObject({
     ...commonLlmEntries,
     apiFormat: v.literal('anthropic-messages'),
-    anthropicBetas: v.optional(v.array(nonEmptyString)),
+    maxTokens: v.optional(positiveInt),
+    betas: v.optional(v.array(nonEmptyString)),
+    thinking: v.optional(AnthropicThinkingSchema),
+    effort: v.optional(nonEmptyString),
+  }),
+  v.strictObject({
+    ...commonLlmEntries,
+    apiFormat: v.literal('openai-chat'),
+    reasoningEffort: v.optional(nonEmptyString),
+    enablePromptCacheKey: v.optional(v.boolean()),
   }),
 ]);
 
@@ -267,9 +280,9 @@ const RuntimeSchema = v.strictObject({
 });
 
 const BackgroundTasksSchema = v.optional(v.strictObject({
-  outputDir: v.optional(nonEmptyString, './data/task-outputs'),
-  retentionCount: v.optional(nonNegativeInt, 20),
-}), () => ({ outputDir: './data/task-outputs', retentionCount: 20 }));
+  maxOutputBytes: v.optional(positiveInt, 1_048_576),
+  maxTasksPerScope: v.optional(positiveInt, 20),
+}), () => ({ maxOutputBytes: 1_048_576, maxTasksPerScope: 20 }));
 
 const AgentBackendTargetSchema = v.union([
   v.strictObject({ model: nonEmptyString }),
@@ -282,19 +295,21 @@ const DebounceSchema = v.strictObject({
   maxDelayMs: v.optional(nonNegativeInt, 30000),
 });
 
-const CompactionSchema = v.strictObject({
-  maxContextEstTokens: v.optional(positiveInt, 200000),
-  workingWindowEstTokens: v.optional(positiveInt, 8000),
-});
+const CompactionSchema = v.pipe(
+  v.strictObject({
+    maxContextTokens: v.optional(positiveInt, 120_000),
+    keepMinMessages: v.optional(positiveInt, 15),
+    keepMaxMessages: v.optional(positiveInt, 45),
+    keepMaxChars: v.optional(positiveInt, 64_000),
+  }),
+  v.check(
+    c => c.keepMinMessages <= c.keepMaxMessages,
+    'compaction.keepMinMessages cannot exceed compaction.keepMaxMessages',
+  ),
+);
 
 const ImageMediaSchema = v.nullish(v.strictObject({
   model: nonEmptyString,
-  maxConcurrency: v.optional(positiveInt, 3),
-}));
-
-const FrameMediaSchema = v.nullish(v.strictObject({
-  model: nonEmptyString,
-  maxFrames: v.optional(positiveInt, 5),
   maxConcurrency: v.optional(positiveInt, 3),
 }));
 
@@ -358,10 +373,16 @@ const ChatSchema = v.strictObject({
   sendTypingAction: v.optional(v.boolean(), true),
   blockedUserIds: v.optional(v.array(v.string()), () => []),
   debounce: v.optional(DebounceSchema, () => ({ initialDelayMs: 2500, typingExtendMs: 5000, maxDelayMs: 30000 })),
-  compaction: v.optional(CompactionSchema, () => ({ maxContextEstTokens: 200000, workingWindowEstTokens: 8000 })),
+  compaction: v.optional(CompactionSchema, () => ({
+    maxContextTokens: 120_000,
+    keepMinMessages: 15,
+    keepMaxMessages: 45,
+    keepMaxChars: 64_000,
+  })),
   probe: v.optional(v.strictObject({ model: v.optional(nonEmptyString) }), () => ({})),
   imageToText: ImageMediaSchema,
-  animationToText: FrameMediaSchema,
+  /** Maximum equidistant frames stitched into a horizontal strip for animations, animated stickers, and animated custom emojis. */
+  maxAnimationFrames: v.optional(positiveInt, 5),
   linkPreview: LinkPreviewSchema,
   subagents: SubagentsSchema,
   tools: v.optional(ChatToolsSchema, () => ({ banSpammer: false, bash: { defaultWaitMs: 10000 } })),
@@ -393,7 +414,6 @@ const RawConfigSchema = v.strictObject({
 type RawConfig = v.InferOutput<typeof RawConfigSchema>;
 type RawWebProviders = RawConfig['web'];
 
-export type RuntimeConfig = RawConfig['runtime'];
 export type BackgroundTasksConfig = RawConfig['backgroundTasks'];
 export type TelegramConfig = RawConfig['telegram'];
 
@@ -401,20 +421,15 @@ export interface ResolvedChatConfig {
   primary: AgentBackendConfig;
   systemFiles: { filename: string; content: string }[];
   sendTypingAction: boolean;
-  blockedUserIds: string[];
+  blockedUserIds: ReadonlySet<string>;
   debounce: DebounceConfig;
   compaction: CompactionConfig;
   probe: { model: LlmEndpoint };
   imageToText?: ImageMediaConfig;
-  animationToText?: FrameMediaConfig;
+  maxAnimationFrames: number;
   linkPreview?: LinkPreviewConfig;
   subagents?: ResolvedSubagentsConfig;
-  tools: {
-    banSpammer: boolean;
-    bash: { defaultWaitMs: number };
-    webSearch?: WebSearchConfig;
-    webFetch?: WebFetchConfig;
-  };
+  tools: ChatToolsConfig;
 }
 
 export interface AppConfig {
@@ -459,8 +474,8 @@ const resolveBackendTarget = (
   acp: ReadonlyMap<string, AcpEndpoint>,
 ): AgentBackendConfig =>
   'acp' in target
-    ? { kind: 'acp', acp: requireAcp(acp, target.acp) }
-    : { kind: 'llm', modelKey: target.model, model: requireModel(models, target.model) };
+    ? { kind: 'acp', key: target.acp, endpoint: requireAcp(acp, target.acp) }
+    : { kind: 'llm', key: target.model, endpoint: requireModel(models, target.model) };
 
 const resolveSubagentsConfig = (
   raw: RawConfig['chats'][string]['subagents'],
@@ -505,7 +520,7 @@ const resolveWebTools = (
 
   // Jina Reader supports an anonymous tier when apiKey is empty.
   const webFetch: WebFetchConfig | undefined = webTools.fetch === 'jina'
-    ? { provider: 'jina', jina: { apiKey: providers.jina?.apiKey ?? '' } }
+    ? { provider: 'jina', apiKey: providers.jina?.apiKey ?? '' }
     : undefined;
 
   return {
@@ -540,7 +555,7 @@ export const parseConfig = (
 
     const probeModel = (() => {
       if (chat.probe.model) return requireModel(models, chat.probe.model);
-      if (primary.kind === 'llm') return primary.model;
+      if (primary.kind === 'llm') return primary.endpoint;
       throw new Error(`Chat ${chatId}: probe.model is required when primary uses ACP`);
     })();
     const imageToText = chat.imageToText
@@ -553,37 +568,18 @@ export const parseConfig = (
       );
     }
 
-    const animationToText = chat.animationToText
-      ? {
-          model: requireModel(models, chat.animationToText.model),
-          maxFrames: chat.animationToText.maxFrames,
-          maxConcurrency: chat.animationToText.maxConcurrency,
-        }
-      : undefined;
-
-    if (
-      animationToText?.model.maxImagesAllowed !== undefined
-      && animationToText.model.maxImagesAllowed < animationToText.maxFrames
-    ) {
-      throw new Error(
-        `Chat ${chatId}: animationToText.model "${chat.animationToText!.model}" maxImagesAllowed=${animationToText.model.maxImagesAllowed} cannot be less than animationToText.maxFrames=${animationToText.maxFrames}`,
-      );
-    }
-
     const webTools = resolveWebTools(chatId, chat.tools.web, parsed.web);
     const subagents = resolveSubagentsConfig(chat.subagents, primary, models, acp);
 
     const cappedRoles: string[] = [];
-    const backendMaxImages = (backend: AgentBackendConfig): number | undefined =>
-      backend.kind === 'acp' ? backend.acp.maxImagesAllowed : backend.model.maxImagesAllowed;
-    const primaryMaxImages = backendMaxImages(primary);
+    const primaryMaxImages = primary.endpoint.maxImagesAllowed;
     if (primaryMaxImages !== undefined) cappedRoles.push(`primary (maxImagesAllowed=${primaryMaxImages})`);
     if (probeModel.maxImagesAllowed !== undefined) cappedRoles.push(`probe (maxImagesAllowed=${probeModel.maxImagesAllowed})`);
     if (subagents) {
-      const subagentMaxImages = backendMaxImages(subagents.backend);
+      const subagentMaxImages = subagents.backend.endpoint.maxImagesAllowed;
       if (subagentMaxImages !== undefined) cappedRoles.push(`subagents.backend (maxImagesAllowed=${subagentMaxImages})`);
       for (const preset of subagents.presets.values()) {
-        const presetMaxImages = backendMaxImages(preset.backend);
+        const presetMaxImages = preset.backend.endpoint.maxImagesAllowed;
         if (presetMaxImages !== undefined) cappedRoles.push(`subagents.presets.${preset.name} (maxImagesAllowed=${presetMaxImages})`);
       }
     }
@@ -600,12 +596,12 @@ export const parseConfig = (
         content: readFileSync(path, 'utf-8').trim(),
       })),
       sendTypingAction: chat.sendTypingAction,
-      blockedUserIds: chat.blockedUserIds,
+      blockedUserIds: new Set(chat.blockedUserIds),
       debounce: chat.debounce,
       compaction: chat.compaction,
       probe: { model: probeModel },
       ...(imageToText ? { imageToText } : {}),
-      ...(animationToText ? { animationToText } : {}),
+      maxAnimationFrames: chat.maxAnimationFrames,
       ...(chat.linkPreview ? { linkPreview: chat.linkPreview } : {}),
       ...(subagents ? { subagents } : {}),
       tools: {

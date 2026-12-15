@@ -1,69 +1,56 @@
 import { createHash } from 'node:crypto';
 
 import {
-  emojiCacheKey,
-  imageCacheKey,
   isNonRetriableEnrichmentError,
+  isProviderError,
   mergeCustomEmoji,
   NonRetriableEnrichmentError,
+  plainPrompt,
 } from '@cahciua/contracts';
 import type {
   ChatCustomEmoji,
+  CustomEmojiAsset,
   CustomEmojiMedia,
+  ImageDetail,
+  ImageMeta,
   InboundAttachmentEnrichment,
   MediaDescriber,
   MediaDescription,
 } from '@cahciua/contracts';
-import { callLlm, LlmHttpError } from '@cahciua/llm';
+import { callLlm } from '@cahciua/llm';
 import type { LlmEndpoint } from '@cahciua/llm';
+import { renderImageToTextSystemPrompt } from '@cahciua/prompts';
 import type { Logger } from '@guiiai/logg';
 import pLimit from 'p-limit';
-import type { LimitFunction } from 'p-limit';
 import sharp from 'sharp';
 
-import { canExtractFrames, deduplicateFrames, extractFrames } from './frame-extractor';
-import {
-  renderAnimationToTextSystemPrompt,
-  renderImageToTextSystemPrompt,
-} from './prompts';
-import { canGenerateThumbnail, generateThumbnail, isFatalImageDecodeError } from './thumbnail';
+import { canExtractFrames, deduplicateFramesWithTimestamps, extractFrames } from './frame-extractor';
+import { canGenerateThumbnail, generateThumbnail, isFatalImageDecodeError, stitchFrameStrip } from './thumbnail';
 
-const MEDIA_MAX_EDGE = 512;
-const HIGH_DETAIL_MAX_EDGE = 1024;
+const DEFAULT_MAX_ANIMATION_FRAMES = 5;
+const MEDIA_STRIP_FRAME_EDGE = 200;
+const CUSTOM_EMOJI_EDGE = 96;
+const IMAGE_TO_TEXT_LOW_EDGE = 512;
+const IMAGE_TO_TEXT_HIGH_EDGE = 1024;
+const STRIP_TO_TEXT_LOW_EDGE = 1200;
+const STRIP_TO_TEXT_HIGH_EDGE = 2048;
 const EMPTY_ALT_TEXT_MAX_ATTEMPTS = 2;
 const MAX_REJECTED_IMAGE_CACHE = 512;
-const IMAGE_DESCRIPTION_UNAVAILABLE = '(image description unavailable)';
-const PAYLOAD_REJECT_STATUSES = new Set([400, 413, 415, 422]);
-
-const isPermanent4xxStatus = (status: number): boolean =>
-  status >= 400 && status < 500 && status !== 408 && status !== 429;
 
 const isPermanentImageRejection = (error: unknown): boolean =>
   isNonRetriableEnrichmentError(error)
-  || (error instanceof LlmHttpError && PAYLOAD_REJECT_STATUSES.has(error.status));
+  || isProviderError(error, 'payload_rejected');
+
+const formatMediaError = (error: unknown): string => {
+  const msg = error instanceof Error ? error.message.trim() : String(error).trim();
+  return msg.length > 0 ? msg.slice(0, 160) : 'unknown media error';
+};
 
 const classifyMediaError = (error: unknown): unknown => {
   if (isNonRetriableEnrichmentError(error)) return error;
-  if (error instanceof LlmHttpError && isPermanent4xxStatus(error.status))
-    return new NonRetriableEnrichmentError(error.message, { cause: error });
+  if (isProviderError(error)) return error;
   return error;
 };
-
-export interface ChatMediaPolicy {
-  image?: { model: LlmEndpoint; maxConcurrency: number };
-  animation?: { model: LlmEndpoint; maxConcurrency: number; maxFrames: number };
-}
-
-export interface MediaDescriberDeps {
-  policies: ReadonlyMap<string, ChatMediaPolicy>;
-  logger: Logger;
-  lookupDescription: (hash: string) => MediaDescription | null;
-  persistDescription: (record: MediaDescription) => void;
-  getCustomEmojiInfo: (ids: string[], signal?: AbortSignal) => Promise<CustomEmojiMedia[]>;
-}
-
-const hashBuffer = (buffer: Buffer): string =>
-  createHash('sha256').update(buffer).digest('hex');
 
 const raceWithAbort = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
   if (!signal) return promise;
@@ -89,143 +76,170 @@ const raceWithAbort = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
   });
 };
 
-const toPng = async (buffer: Buffer, maxEdge = MEDIA_MAX_EDGE): Promise<Buffer> => {
+const toPng = async (buffer: Buffer, maxEdge = IMAGE_TO_TEXT_LOW_EDGE): Promise<Buffer> => {
   try {
     return await sharp(buffer)
       .resize(maxEdge, maxEdge, { fit: 'inside', withoutEnlargement: true })
-      .flatten({ background: '#ffffff' })
       .png()
       .toBuffer();
   } catch (error) {
     if (isFatalImageDecodeError(error)) throw error;
-    throw new NonRetriableEnrichmentError('Failed to decode image for vision input', { cause: error });
+    throw new NonRetriableEnrichmentError('Failed to decode image for vision model', { cause: error });
   }
 };
 
-const formatTimestamps = (times?: number[]): string | undefined =>
-  times ? times.map(t => `${t.toFixed(1)}s`).join(', ') : undefined;
+/**
+ * Computes a deterministic cross-chat cache key strictly from the image bytes,
+ * requested detail, and intrinsic media semantics (never message-specific
+ * captions, avatar owners, or link preview titles).
+ */
+export const computeDescriptionCacheKey = (
+  buffer: Buffer,
+  detail?: ImageDetail,
+  meta?: ImageMeta,
+): string => {
+  const hasher = createHash('sha256');
+  hasher.update(buffer);
+  hasher.update('\0');
+  hasher.update(detail ?? 'low');
+  if (meta) {
+    hasher.update('\0');
+    hasher.update(meta.kind);
+    if ('pack' in meta && meta.pack) {
+      hasher.update('\0pack:');
+      hasher.update(meta.pack);
+    }
+    if ('emoji' in meta && meta.emoji) {
+      hasher.update('\0emoji:');
+      hasher.update(meta.emoji);
+    }
+    if ('strip' in meta && meta.strip) {
+      hasher.update('\0strip:');
+      hasher.update(JSON.stringify({
+        durationSec: meta.strip.durationSec,
+        timestampsSec: meta.strip.timestampsSec.map(t => Number(t.toFixed(2))),
+      }));
+    }
+  }
+  return hasher.digest('hex');
+};
 
-interface CompiledPolicy {
-  image?: { model: LlmEndpoint; limit: LimitFunction };
-  animation?: { model: LlmEndpoint; maxFrames: number; limit: LimitFunction };
+export interface ChatMediaPolicy {
+  readonly maxAnimationFrames?: number;
+  readonly imageToText?: { readonly model: LlmEndpoint; readonly maxConcurrency: number };
 }
 
-interface InflightDescription {
-  readonly promise: Promise<MediaDescription>;
-  readonly controller: AbortController;
+export interface MediaDescriberDeps {
+  readonly policies: ReadonlyMap<string, ChatMediaPolicy>;
+  readonly lookupDescription: (hash: string) => MediaDescription | null;
+  readonly persistDescription: (record: MediaDescription) => void;
+  readonly lookupCustomEmoji: (customEmojiId: string) => CustomEmojiAsset | null;
+  readonly persistCustomEmoji: (record: CustomEmojiAsset) => void;
+  readonly getCustomEmojiInfo: (customEmojiIds: string[], signal?: AbortSignal) => Promise<CustomEmojiMedia[]>;
+  readonly logger: Logger;
+}
+
+interface CompiledPolicy {
+  readonly maxAnimationFrames: number;
+  readonly imageToText?: {
+    readonly model: LlmEndpoint;
+    readonly limit: ReturnType<typeof pLimit>;
+  };
+}
+
+interface InflightEntry {
+  promise: Promise<MediaDescription>;
+  controller: AbortController;
   waiters: number;
 }
 
-/**
- * Cross-chat media service sharing cached descriptions (by content hash or
- * emoji ID) and in-flight deduplication while applying per-chat model,
- * concurrency, and frame policies. Static images generate WebP thumbnails at
- * ingress and are described on demand via `describeImage`.
- */
 export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber => {
   const log = deps.logger.withContext('media');
-  const inflight = new Map<string, InflightDescription>();
   const compiled = new Map<string, CompiledPolicy>();
-  // In-memory LRU keyed by `${model}:${cacheKey}` so a safety-filtered or corrupt
-  // image degrades deterministically without bricking the chat or poisoning SQLite.
-  const rejectedImages = new Set<string>();
-
-  const hasRejectedImage = (key: string): boolean => {
-    if (!rejectedImages.has(key)) return false;
-    rejectedImages.delete(key);
-    rejectedImages.add(key);
-    return true;
-  };
-
-  const rememberRejectedImage = (key: string): void => {
-    rejectedImages.delete(key);
-    rejectedImages.add(key);
-    if (rejectedImages.size > MAX_REJECTED_IMAGE_CACHE) {
-      const oldest = rejectedImages.values().next().value;
-      if (oldest !== undefined) rejectedImages.delete(oldest);
-    }
-  };
 
   for (const [chatId, policy] of deps.policies) {
     compiled.set(chatId, {
-      ...(policy.image ? { image: { model: policy.image.model, limit: pLimit(policy.image.maxConcurrency) } } : {}),
-      ...(policy.animation ? { animation: { model: policy.animation.model, maxFrames: policy.animation.maxFrames, limit: pLimit(policy.animation.maxConcurrency) } } : {}),
+      maxAnimationFrames: policy.maxAnimationFrames ?? DEFAULT_MAX_ANIMATION_FRAMES,
+      ...(policy.imageToText
+        ? { imageToText: { model: policy.imageToText.model, limit: pLimit(policy.imageToText.maxConcurrency) } }
+        : {}),
     });
   }
 
-  /**
-   * Ref-counts live callers sharing an in-flight description: an individual
-   * abort detaches immediately without poisoning co-waiters, and the shared
-   * controller/cache slot is aborted and evicted only when the last waiter leaves.
-   */
+  const inflight = new Map<string, InflightEntry>();
+  const rejectedCache = new Map<string, string>();
+
+  const rememberRejected = (hash: string, reason: string): void => {
+    if (rejectedCache.size >= MAX_REJECTED_IMAGE_CACHE) {
+      const oldest = rejectedCache.keys().next().value;
+      if (oldest !== undefined) rejectedCache.delete(oldest);
+    }
+    rejectedCache.set(hash, reason);
+  };
+
   const describeWithCache = (
     hash: string,
-    limit: LimitFunction,
+    limit: ReturnType<typeof pLimit>,
     model: LlmEndpoint,
-    label: string,
-    userText: string,
-    prepare: (signal: AbortSignal) => Promise<{ system: string; images: Buffer[]; stickerSetName?: string }>,
+    system: string,
+    imageBuffer: Buffer,
+    detail: ImageDetail | undefined,
+    isStrip: boolean,
     signal?: AbortSignal,
   ): Promise<MediaDescription> => {
-    if (signal?.aborted) return Promise.reject(signal.reason);
-
+    signal?.throwIfAborted();
     const cached = deps.lookupDescription(hash);
     if (cached) return Promise.resolve(cached);
 
-    let entry = inflight.get(hash);
-    if (!entry) {
+    let shared = inflight.get(hash);
+    if (!shared) {
       const controller = new AbortController();
-      const taskSignal = controller.signal;
-      const promise = limit(async (): Promise<MediaDescription> => {
-        taskSignal.throwIfAborted();
+      const promise = limit(async () => {
         const recheck = deps.lookupDescription(hash);
         if (recheck) return recheck;
-        const { system, images, stickerSetName } = await prepare(taskSignal);
-        taskSignal.throwIfAborted();
+        controller.signal.throwIfAborted();
+
+        const maxEdge = isStrip
+          ? (detail === 'high' ? STRIP_TO_TEXT_HIGH_EDGE : STRIP_TO_TEXT_LOW_EDGE)
+          : (detail === 'high' ? IMAGE_TO_TEXT_HIGH_EDGE : IMAGE_TO_TEXT_LOW_EDGE);
+        const png = await toPng(imageBuffer, maxEdge);
+        controller.signal.throwIfAborted();
+
         let altText = '';
         for (let attempt = 1; attempt <= EMPTY_ALT_TEXT_MAX_ATTEMPTS; attempt++) {
           const result = await callLlm({
             endpoint: model,
             system,
-            userParts: [
-              { kind: 'text', text: userText },
-              ...images.map(data => ({ kind: 'image' as const, data, mimeType: 'image/png' })),
-            ],
-            signal: taskSignal,
-            log,
-            label,
+            prompt: plainPrompt([
+              { kind: 'image', data: png, mimeType: 'image/png', ...(detail ? { detail } : {}) },
+              { kind: 'text', text: 'Describe this image.' },
+            ]),
+            signal: controller.signal,
+            logger: deps.logger,
+            label: 'image-to-text',
           });
-          taskSignal.throwIfAborted();
           altText = result.text.trim();
-          if (altText) break;
-          if (attempt < EMPTY_ALT_TEXT_MAX_ATTEMPTS)
-            log.withFields({ label, hash, attempt }).warn('Media description model returned empty alt text; retrying');
+          if (altText.length > 0) break;
+          log.withFields({ hash: hash.slice(0, 12), attempt }).warn('image-to-text returned empty alt text');
         }
-        if (!altText)
-          throw new NonRetriableEnrichmentError(`${label} model returned empty alt text`);
-        const record: MediaDescription = {
-          hash,
-          altText,
-          ...(stickerSetName ? { stickerSetName } : {}),
-        };
+
+        if (altText.length === 0)
+          throw new NonRetriableEnrichmentError('image-to-text returned empty description');
+
+        const record: MediaDescription = { hash, altText };
         deps.persistDescription(record);
         return record;
       });
-      // Silence rejection if the shared task settles after its final waiter detached on abort.
-      void promise.catch(() => undefined);
 
-      const created: InflightDescription = { promise, controller, waiters: 0 };
-      inflight.set(hash, created);
+      shared = { promise, controller, waiters: 0 };
+      inflight.set(hash, shared);
       const cleanup = (): void => {
-        if (inflight.get(hash) === created) inflight.delete(hash);
+        if (inflight.get(hash) === shared) inflight.delete(hash);
       };
-      void promise.then(cleanup, cleanup);
-      entry = created;
+      promise.then(cleanup, cleanup);
     }
 
-    const shared = entry;
     shared.waiters++;
-
     if (!signal) {
       return shared.promise.finally(() => {
         shared.waiters--;
@@ -264,35 +278,16 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
     });
   };
 
-  const runDegradable = async <T>(
-    signal: AbortSignal | undefined,
-    fields: Record<string, unknown>,
-    warnMessage: string,
-    fn: () => Promise<T>,
-  ): Promise<T | undefined> => {
-    try {
-      return await fn();
-    } catch (error) {
-      if (signal?.aborted) throw signal.reason;
-      const classified = classifyMediaError(error);
-      if (isNonRetriableEnrichmentError(classified)) {
-        log.withError(classified).withFields(fields).warn(warnMessage);
-        return undefined;
-      }
-      throw classified;
-    }
-  };
-
   const enrichCustomEmojis = async (
     chatId: string,
     items: readonly ChatCustomEmoji[],
-    cfg: NonNullable<CompiledPolicy['animation']>,
+    maxFrames: number,
     signal?: AbortSignal,
   ): Promise<void> => {
     signal?.throwIfAborted();
     const uncachedById = new Map<string, ChatCustomEmoji>();
     for (const item of items) {
-      if (deps.lookupDescription(emojiCacheKey(item.id))) continue;
+      if (deps.lookupCustomEmoji(item.id)) continue;
       const existing = uncachedById.get(item.id);
       uncachedById.set(item.id, existing ? mergeCustomEmoji(existing, item) : item);
     }
@@ -300,72 +295,96 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
     if (uncached.length === 0) return;
 
     const ids = uncached.map(it => it.id);
-    log.withFields({ count: ids.length }).log('Resolving custom emoji stickers');
-    const infoList = await runDegradable(
-      signal,
-      { chatId, customEmojiIds: ids },
-      'Skipping custom emoji lookup after non-retriable failure',
-      () => raceWithAbort(deps.getCustomEmojiInfo(ids, signal), signal),
-    );
-    if (!infoList) return;
+    let infoList: CustomEmojiMedia[];
+    try {
+      infoList = await raceWithAbort(deps.getCustomEmojiInfo(ids, signal), signal);
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason;
+      const classified = classifyMediaError(error);
+      if (isNonRetriableEnrichmentError(classified)) {
+        const msg = formatMediaError(classified);
+        log.withError(classified).withFields({ chatId, customEmojiIds: ids }).warn('Custom emoji lookup permanently failed');
+        for (const item of uncached) {
+          deps.persistCustomEmoji({
+            customEmojiId: item.id,
+            status: 'error',
+            ...(item.pack ? { pack: item.pack } : {}),
+            error: msg,
+          });
+        }
+        return;
+      }
+      throw classified;
+    }
+
     const infoMap = new Map(infoList.map(info => [info.customEmojiId, info]));
     signal?.throwIfAborted();
 
     await Promise.all(uncached.map(async item => {
       signal?.throwIfAborted();
-      await runDegradable(
-        signal,
-        { chatId, customEmojiId: item.id },
-        'Skipping custom emoji enrichment after non-retriable failure',
-        async () => {
-          const info = infoMap.get(item.id);
-          if (!info)
-            throw new NonRetriableEnrichmentError(`Sticker not found for custom emoji ${item.id}`);
-          await describeWithCache(
-            emojiCacheKey(item.id),
-            cfg.limit,
-            cfg.model,
-            'animation-to-text',
-            'Describe this custom emoji.',
-            async taskSignal => {
-              taskSignal.throwIfAborted();
-              const buffer = await raceWithAbort(info.download(taskSignal), taskSignal);
-              taskSignal.throwIfAborted();
-              let isAnimated = info.format !== 'static';
-              let images: Buffer[];
-              let frameCount: number | undefined;
-              let frameTimestamps: string | undefined;
-              if (isAnimated) {
-                const extracted = await extractFrames(buffer, {
-                  type: 'sticker',
-                  isAnimatedSticker: info.format === 'animated',
-                  isVideoSticker: info.format === 'video',
-                }, cfg.maxFrames, taskSignal);
-                taskSignal.throwIfAborted();
-                const unique = deduplicateFrames(extracted.frames);
-                if (unique.length === 1) isAnimated = false;
-                images = unique;
-                frameCount = unique.length;
-                frameTimestamps = formatTimestamps(extracted.frameTimestamps);
-              } else {
-                images = [await toPng(buffer)];
-                taskSignal.throwIfAborted();
-              }
-              const system = await renderAnimationToTextSystemPrompt({
-                kind: 'custom_emoji',
-                fallbackEmoji: item.fallback,
-                stickerSetName: item.pack,
-                isAnimated,
-                frameCount,
-                frameTimestamps,
-              });
-              taskSignal.throwIfAborted();
-              return { system, images, stickerSetName: item.pack };
-            },
-            signal,
-          );
-        },
-      );
+      const info = infoMap.get(item.id);
+      if (!info) {
+        deps.persistCustomEmoji({
+          customEmojiId: item.id,
+          status: 'error',
+          ...(item.pack ? { pack: item.pack } : {}),
+          error: 'sticker not found',
+        });
+        return;
+      }
+      try {
+        const buffer = await raceWithAbort(info.download(signal), signal);
+        signal?.throwIfAborted();
+        if (info.format === 'static') {
+          const thumb = await generateThumbnail(buffer, { maxEdge: CUSTOM_EMOJI_EDGE });
+          deps.persistCustomEmoji({
+            customEmojiId: item.id,
+            status: 'ready',
+            thumbnailWebp: thumb.thumbnailWebp,
+            width: thumb.width,
+            height: thumb.height,
+            ...(item.pack ? { pack: item.pack } : {}),
+          });
+        } else {
+          const extracted = await extractFrames(buffer, {
+            type: 'sticker',
+            isAnimatedSticker: info.format === 'animated',
+            isVideoSticker: info.format === 'video',
+          }, maxFrames, signal);
+          signal?.throwIfAborted();
+          const unique = deduplicateFramesWithTimestamps(extracted.frames, extracted.frameTimestamps);
+          const strip = await stitchFrameStrip(unique.frames, { frameMaxEdge: CUSTOM_EMOJI_EDGE });
+          const timestamps = unique.frames.length > 1 ? unique.frameTimestamps : undefined;
+          const durationSec = timestamps && timestamps.length > 1
+            ? Number(timestamps.at(-1)!.toFixed(1))
+            : undefined;
+          deps.persistCustomEmoji({
+            customEmojiId: item.id,
+            status: 'ready',
+            thumbnailWebp: strip.thumbnailWebp,
+            width: strip.width,
+            height: strip.height,
+            ...(item.pack ? { pack: item.pack } : {}),
+            ...(durationSec !== undefined && durationSec > 0 ? { durationSec } : {}),
+            ...(timestamps && timestamps.length > 1 ? { frameTimestamps: timestamps } : {}),
+          });
+        }
+      } catch (error) {
+        if (signal?.aborted) throw signal.reason;
+        const classified = classifyMediaError(error);
+        if (isNonRetriableEnrichmentError(classified)) {
+          const msg = formatMediaError(classified);
+          log.withError(classified).withFields({ chatId, customEmojiId: item.id }).warn('Custom emoji thumbnailing failed permanently');
+          deps.persistCustomEmoji({
+            customEmojiId: item.id,
+            status: 'error',
+            ...(item.pack ? { pack: item.pack } : {}),
+            error: msg,
+          });
+          return;
+        }
+        throw classified;
+      }
     }));
   };
 
@@ -373,7 +392,6 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
     chatId,
     attachments,
     customEmojis,
-    caption,
     downloadMedia,
     signal,
   }) => {
@@ -384,83 +402,66 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
 
     const tasks: Promise<void>[] = [];
 
-    if (attachments.length > 0) {
-      tasks.push(...attachments.map(async (att, index) => {
-        if (att.thumbnailWebp || !canGenerateThumbnail(att)) return;
-        signal?.throwIfAborted();
-        await runDegradable(
-          signal,
-          { chatId, attachmentIndex: index, attachmentType: att.type },
-          'Skipping thumbnail enrichment after non-retriable failure',
-          async () => {
+    for (let index = 0; index < attachments.length; index++) {
+      const att = attachments[index]!;
+      if (att.thumbnailWebp) continue;
+
+      if (canGenerateThumbnail(att)) {
+        tasks.push((async () => {
+          signal?.throwIfAborted();
+          try {
             const buffer = await raceWithAbort(downloadMedia(signal), signal);
             signal?.throwIfAborted();
-            if (buffer) {
-              const { thumbnailWebp } = await generateThumbnail(buffer);
-              signal?.throwIfAborted();
-              enrichments[index]!.thumbnailWebp = thumbnailWebp;
+            if (!buffer)
+              throw new NonRetriableEnrichmentError('media unavailable or deleted');
+            const { thumbnailWebp } = await generateThumbnail(buffer);
+            signal?.throwIfAborted();
+            enrichments[index]!.thumbnailWebp = thumbnailWebp;
+          } catch (error) {
+            if (signal?.aborted) throw signal.reason;
+            const classified = classifyMediaError(error);
+            if (isNonRetriableEnrichmentError(classified)) {
+              const msg = formatMediaError(classified);
+              log.withError(classified).withFields({ chatId, attachmentIndex: index, attachmentType: att.type }).warn('Static thumbnail generation failed');
+              enrichments[index]!.mediaError = msg;
+              return;
             }
-          },
-        );
-      }));
-      if (policy.animation) {
-        signal?.throwIfAborted();
-        const cfg = policy.animation;
-        tasks.push(...attachments.map(async (att, index) => {
-          if (!canExtractFrames(att)) return;
+            throw classified;
+          }
+        })());
+      } else if (canExtractFrames(att)) {
+        tasks.push((async () => {
           signal?.throwIfAborted();
-          await runDegradable(
-            signal,
-            { chatId, attachmentIndex: index, attachmentType: att.type },
-            'Skipping animation enrichment after non-retriable failure',
-            async () => {
-              const buffer = await raceWithAbort(downloadMedia(signal), signal);
-              signal?.throwIfAborted();
-              if (!buffer) throw new NonRetriableEnrichmentError('Animation media unavailable or deleted');
-              const cacheKey = hashBuffer(buffer);
-              await describeWithCache(
-                cacheKey,
-                cfg.limit,
-                cfg.model,
-                'animation-to-text',
-                'Describe this animation.',
-                async taskSignal => {
-                  const { frames, frameTimestamps } = await extractFrames(buffer, att, cfg.maxFrames, taskSignal);
-                  taskSignal.throwIfAborted();
-                  const isSticker = att.type === 'sticker';
-                  const unique = isSticker ? deduplicateFrames(frames) : frames;
-                  const formattedTimestamps = formatTimestamps(frameTimestamps);
-                  const system = isSticker
-                    ? await renderAnimationToTextSystemPrompt({
-                      kind: 'sticker',
-                      caption,
-                      emoji: att.emoji,
-                      stickerSetName: att.stickerSetName,
-                      duration: att.duration,
-                      frameCount: unique.length,
-                      frameTimestamps: formattedTimestamps,
-                    })
-                    : await renderAnimationToTextSystemPrompt({
-                      kind: 'animation',
-                      caption,
-                      duration: att.duration,
-                      frameCount: unique.length,
-                      frameTimestamps: formattedTimestamps,
-                    });
-                  taskSignal.throwIfAborted();
-                  return { system, images: unique, stickerSetName: att.stickerSetName };
-                },
-                signal,
-              );
-              enrichments[index]!.animationHash = cacheKey;
-            },
-          );
-        }));
+          try {
+            const buffer = await raceWithAbort(downloadMedia(signal), signal);
+            signal?.throwIfAborted();
+            if (!buffer)
+              throw new NonRetriableEnrichmentError('animation media unavailable or deleted');
+            const extracted = await extractFrames(buffer, att, policy.maxAnimationFrames, signal);
+            signal?.throwIfAborted();
+            const unique = deduplicateFramesWithTimestamps(extracted.frames, extracted.frameTimestamps);
+            const strip = await stitchFrameStrip(unique.frames, { frameMaxEdge: MEDIA_STRIP_FRAME_EDGE });
+            signal?.throwIfAborted();
+            enrichments[index]!.thumbnailWebp = strip.thumbnailWebp;
+            if (unique.frames.length > 1 && unique.frameTimestamps && unique.frameTimestamps.length > 1)
+              enrichments[index]!.frameTimestamps = unique.frameTimestamps;
+          } catch (error) {
+            if (signal?.aborted) throw signal.reason;
+            const classified = classifyMediaError(error);
+            if (isNonRetriableEnrichmentError(classified)) {
+              const msg = formatMediaError(classified);
+              log.withError(classified).withFields({ chatId, attachmentIndex: index, attachmentType: att.type }).warn('Animation strip generation failed');
+              enrichments[index]!.mediaError = msg;
+              return;
+            }
+            throw classified;
+          }
+        })());
       }
     }
 
-    if (policy.animation && customEmojis.length > 0)
-      tasks.push(enrichCustomEmojis(chatId, customEmojis, policy.animation, signal));
+    if (customEmojis.length > 0)
+      tasks.push(enrichCustomEmojis(chatId, customEmojis, policy.maxAnimationFrames, signal));
 
     await Promise.all(tasks);
     return enrichments;
@@ -469,47 +470,40 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
   const describeImage: MediaDescriber['describeImage'] = async ({
     chatId,
     buffer,
-    caption,
     detail,
+    meta,
     signal,
   }) => {
-    signal?.throwIfAborted();
-    const cfg = compiled.get(chatId)?.image;
-    if (!cfg) throw new Error(`Chat ${chatId}: imageToText is not configured`);
-    const baseKey = imageCacheKey(buffer);
-    const cacheKey = detail === 'high' ? `${baseKey}:high` : baseKey;
-    const rejectionKey = `${cfg.model.model}:${cacheKey}`;
-    if (hasRejectedImage(rejectionKey)) return IMAGE_DESCRIPTION_UNAVAILABLE;
-    const maxEdge = detail === 'high' ? HIGH_DETAIL_MAX_EDGE : MEDIA_MAX_EDGE;
+    const cfg = compiled.get(chatId)?.imageToText;
+    if (!cfg)
+      throw new Error(`Chat ${chatId}: imageToText is not configured`);
+
+    const cacheKey = computeDescriptionCacheKey(buffer, detail, meta);
+    const cachedRejection = rejectedCache.get(cacheKey);
+    if (cachedRejection !== undefined)
+      return `[image description unavailable: ${cachedRejection}]`;
+
+    const isStrip = Boolean(meta && 'strip' in meta && meta.strip && meta.strip.timestampsSec.length > 1);
+    const system = await renderImageToTextSystemPrompt({ detail, meta });
+
     try {
-      const desc = await describeWithCache(
-        cacheKey,
-        cfg.limit,
-        cfg.model,
-        'image-to-text',
-        'Describe this image.',
-        async taskSignal => {
-          taskSignal.throwIfAborted();
-          const system = await renderImageToTextSystemPrompt({ caption, detail });
-          taskSignal.throwIfAborted();
-          const image = await toPng(buffer, maxEdge);
-          taskSignal.throwIfAborted();
-          return { system, images: [image] };
-        },
-        signal,
-      );
-      return desc.altText;
+      const record = await describeWithCache(cacheKey, cfg.limit, cfg.model, system, buffer, detail, isStrip, signal);
+      return record.altText;
     } catch (error) {
       if (signal?.aborted) throw signal.reason;
-      if (isPermanentImageRejection(error)) {
-        rememberRejectedImage(rejectionKey);
-        log.withError(error).withFields({ chatId, cacheKey, model: cfg.model.model })
-          .warn('Image description rejected permanently; using fallback placeholder');
-        return IMAGE_DESCRIPTION_UNAVAILABLE;
+      const classified = classifyMediaError(error);
+      if (isPermanentImageRejection(classified)) {
+        const reason = formatMediaError(classified);
+        log.withError(classified).withFields({ chatId, hash: cacheKey.slice(0, 12) }).warn('image-to-text permanently rejected');
+        rememberRejected(cacheKey, reason);
+        return `[image description unavailable: ${reason}]`;
       }
-      throw error;
+      throw classified;
     }
   };
 
-  return { enrichInboundMedia, describeImage };
+  return {
+    enrichInboundMedia,
+    describeImage,
+  };
 };

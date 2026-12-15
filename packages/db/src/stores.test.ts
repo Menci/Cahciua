@@ -1,0 +1,288 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { createLogg } from '@guiiai/logg';
+import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { describe, expect, it } from 'vitest';
+
+import { createDatabase, runMigrations } from './client';
+import { loadCustomEmoji, persistCustomEmoji } from './custom-emojis';
+import * as schema from './schema';
+import { createChatStores } from './stores';
+
+const logger = createLogg('db-test');
+
+const drizzleDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'drizzle');
+
+const runSqlFile = (sqlite: Database.Database, file: string): void => {
+  const sql = readFileSync(resolve(drizzleDir, file), 'utf8');
+  for (const stmt of sql.split('--> statement-breakpoint')) {
+    const trimmed = stmt.trim();
+    if (trimmed) sqlite.exec(trimmed);
+  }
+};
+
+describe('@cahciua/db stores and migrations', () => {
+  it('supports ChatWindowStore, AgentSessionStore cascade, ProbeStore, SubagentStore, and customEmojis', () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+
+    // ChatWindowStore lifecycle
+    expect(stores.window.load()).toMatchObject({
+      chatId: '-1001',
+      windowEpochId: 1,
+      cursorEventId: 0,
+      summary: null,
+      lastProcessedEventId: 0,
+      offline: false,
+    });
+
+    stores.window.advanceLastProcessedEventId(10);
+    stores.window.advanceLastProcessedEventId(5); // monotonic — must not move backward
+    expect(stores.window.load().lastProcessedEventId).toBe(10);
+
+    const afterCompact = stores.window.advanceWindow({
+      cursorEventId: 8,
+      summary: 'prior summary',
+      usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 800, cacheWriteTokens: 0 },
+    });
+    expect(afterCompact).toMatchObject({
+      windowEpochId: 2,
+      cursorEventId: 8,
+      summary: 'prior summary',
+      lastProcessedEventId: 10,
+    });
+
+    stores.window.setOffline();
+    expect(stores.window.load().offline).toBe(true);
+    stores.window.setOnline(25);
+    expect(stores.window.load()).toMatchObject({ offline: false, lastProcessedEventId: 25 });
+
+    const afterClear = stores.window.clearWindow(40);
+    expect(afterClear).toMatchObject({
+      windowEpochId: 3,
+      cursorEventId: 40,
+      summary: null,
+      lastProcessedEventId: 39,
+    });
+
+    // AgentSessionStore + chunk cascade delete
+    const primary = stores.session('primary');
+    const sess1 = primary.replace({
+      backendKind: 'llm:anthropic-messages',
+      modelName: 'claude-test',
+      systemHash: 'h1',
+      turnState: { status: 'running', pendingTools: [{ callId: 'c1', name: 'bash', args: '{}' }] },
+    });
+    primary.appendChunks(sess1.id, ['chunk-1', 'chunk-2']);
+    expect(primary.loadChunks(sess1.id)).toEqual(['chunk-1', 'chunk-2']);
+    expect(primary.load()?.turnState).toEqual({
+      status: 'running',
+      pendingTools: [{ callId: 'c1', name: 'bash', args: '{}' }],
+    });
+
+    primary.update(sess1.id, { lastFedCursor: 50, stepCount: 2, turnState: { status: 'idle' } });
+    expect(primary.load()).toMatchObject({ lastFedCursor: 50, stepCount: 2, turnState: { status: 'idle' } });
+
+    const sess2 = primary.replace({
+      backendKind: 'llm:responses:stateful',
+      modelName: 'gpt-test',
+      systemHash: 'h2',
+      backendState: '{"previousResponseId":"r1"}',
+    });
+    expect(primary.loadChunks(sess1.id)).toEqual([]);
+    expect(primary.load()?.id).toBe(sess2.id);
+
+    // ProbeStore + loadMaxFrozenEventId
+    stores.probe.persistLog({
+      windowEpochId: 3,
+      requestedAtMs: 1000,
+      fedUpToEventId: 42,
+      decision: 'no_action',
+      reason: 'quiet',
+      modelName: 'probe-m',
+      inputTokens: 10,
+      outputTokens: 5,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      createdAt: 1000,
+    });
+    stores.probe.persistLog({
+      windowEpochId: 3,
+      requestedAtMs: 2000,
+      fedUpToEventId: 60,
+      decision: 'act',
+      modelName: 'probe-m',
+      inputTokens: 12,
+      outputTokens: 6,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      createdAt: 2000,
+    });
+    expect(stores.probe.loadCheckpoints(3)).toEqual([42, 60]);
+
+    // SubagentStore atomic create + events
+    expect(stores.subagents.nextSubagentId()).toBe('sa-1');
+    const sa = stores.subagents.create({
+      subagentId: 'sa-1',
+      configSnapshot: { backendRef: { kind: 'llm', key: 'primary' }, toolNames: ['bash', 'read_tool_output'] },
+      task: 'investigate',
+    });
+    expect(sa.status).toBe('active');
+    expect(stores.subagents.nextSubagentId()).toBe('sa-2');
+
+    const initialEvents = stores.subagents.loadEventsFromId('sa-1');
+    expect(initialEvents).toHaveLength(1);
+    expect(initialEvents[0]!.payload).toEqual({ type: 'start' });
+
+    stores.subagents.appendEvent('sa-1', { type: 'instruction', message: 'check logs' });
+    expect(stores.subagents.loadEventsFromId('sa-1')).toHaveLength(2);
+
+    // Custom emoji ready & error cache
+    persistCustomEmoji(db, {
+      customEmojiId: 'ce-1',
+      status: 'ready',
+      thumbnailWebp: 'd2VicA==',
+      width: 100,
+      height: 100,
+      pack: 'CatPack',
+      durationSec: 1.5,
+      frameTimestamps: [0, 0.5, 1.0, 1.5],
+    });
+    expect(loadCustomEmoji(db, 'ce-1')).toEqual({
+      customEmojiId: 'ce-1',
+      status: 'ready',
+      thumbnailWebp: 'd2VicA==',
+      width: 100,
+      height: 100,
+      pack: 'CatPack',
+      durationSec: 1.5,
+      frameTimestamps: [0, 0.5, 1.0, 1.5],
+    });
+
+    persistCustomEmoji(db, {
+      customEmojiId: 'ce-missing',
+      status: 'error',
+      pack: 'GonePack',
+      error: 'sticker not found',
+    });
+    expect(loadCustomEmoji(db, 'ce-missing')).toEqual({
+      customEmojiId: 'ce-missing',
+      status: 'error',
+      pack: 'GonePack',
+      error: 'sticker not found',
+    });
+  });
+
+  it('migrates a populated 0005 database losslessly through 0006_clean_room_schema.sql', () => {
+    const sqlite = new Database(':memory:');
+    sqlite.pragma('foreign_keys = ON');
+    for (const file of [
+      '0000_init.sql',
+      '0001_avatars.sql',
+      '0002_add_subagents.sql',
+      '0003_reliability.sql',
+      '0004_chat_settings.sql',
+      '0005_tool_call_result_parts.sql',
+    ]) {
+      runSqlFile(sqlite, file);
+    }
+
+    // Populate legacy rows across every migrated table
+    sqlite.exec(`
+      INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, message_id, sender_id, is_self_sent, payload)
+      VALUES
+        (1, '-1001', 'message', 1000, 1, 0, 'm1', 'u1', 0, '{"type":"message","messageId":"m1","content":[],"plainText":"hi","attachments":[]}'),
+        (2, '-1001', 'message', 2000, 2, 0, 'm2', 'u1', 0, '{"type":"message","messageId":"m2","content":[],"plainText":"yo","attachments":[]}'),
+        (3, '-1001', 'message', 3200, 3, 0, 'm3', 'u1', 0, '{"type":"message","messageId":"m3","content":[],"plainText":"after","attachments":[]}'),
+        (4, '-2002', 'message', 1000, 1, 0, 'p1', 'u1', 0, '{"type":"message","messageId":"p1","content":[],"plainText":"probe only","attachments":[]}');
+
+      INSERT INTO chat_settings (chat_id, offline, last_processed_event_id, updated_at)
+      VALUES ('-1001', 1, 1, 5000);
+
+      INSERT INTO agent_sessions (id, chat_id, role, adapter_kind, model_name, system_hash, cursor_ms, seed_summary, last_fed_event_id, last_input_tokens, interrupted, needs_seed, active, created_at, updated_at)
+      VALUES
+        (1, '-1001', 'primary', 'llm', 'old-m', 'h', 0, NULL, 2, 500, 0, 0, 0, 1000, 2500),
+        (2, '-1001', 'primary', 'llm', 'old-m', 'h', 2000, 'older summary', 0, 0, 0, 1, 1, 3000, 4000),
+        (3, '-1001', 'subagent:sa-1', 'llm', 'old-m', 'h', 0, 'sa summary', 10, 100, 0, 0, 1, 1000, 1800);
+
+      INSERT INTO compactions (id, chat_id, from_session_id, to_session_id, old_cursor_ms, new_cursor_ms, summary, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
+      VALUES (1, '-1001', 1, 2, 0, 2000, 'older summary', 300, 50, 100, 0, 3000);
+
+      INSERT INTO probe_logs (id, chat_id, requested_at, fed_up_to_event_id, decision, reason, model_name, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
+      VALUES
+        (1, '-1001', 1500, 1, 'no_action', 'skip', 'p', 10, 2, 0, 0, 1500),
+        (2, '-1001', 2500, 2, 'send_message', 'reply', 'p', 12, 3, 0, 0, 2500),
+        (3, '-1001', 3500, 3, 'no_action', 'quiet', 'p', 11, 2, 0, 0, 3500),
+        (4, '-2002', 1200, 4, 'no_action', 'skip', 'p', 10, 2, 0, 0, 1200);
+
+      INSERT INTO subagents (id, chat_id, subagent_id, status, preset, backend, config_snapshot, task, error_message, compacted_up_to_message_id, created_at, updated_at)
+      VALUES
+        (1, '-1001', 'sa-1', 'running', NULL, 'primary', '{"backendRef":{"kind":"llm","modelKey":"primary"},"toolNames":["bash"]}', 'check', NULL, 10, 1000, 2000),
+        (2, '-1001', 'sa-failed', 'failed', NULL, 'primary', '{"backendRef":{"kind":"llm","modelKey":"primary"},"toolNames":["bash"]}', 'broken', NULL, NULL, 1000, 2000);
+
+      INSERT INTO subagent_messages (id, chat_id, subagent_id, message_type, content, created_at, delivered_at)
+      VALUES
+        (10, '-1001', 'sa-1', 'task', 'check', 1000, 1000),
+        (20, '-1001', 'sa-1', 'instruction', 'also check tests', 1500, NULL);
+
+      INSERT INTO media_descriptions (hash, alt_text, sticker_set_name, created_at)
+      VALUES ('abc', 'a cat', 'CatPack', 1000);
+    `);
+
+    runSqlFile(sqlite, '0006_clean_room_schema.sql');
+
+    const db = drizzle(sqlite, { schema });
+    const stores = createChatStores(db, '-1001');
+
+    expect(stores.window.load()).toMatchObject({
+      chatId: '-1001',
+      windowEpochId: 2,
+      cursorEventId: 2,
+      summary: 'older summary',
+      lastProcessedEventId: 3,
+      offline: true,
+    });
+    expect(createChatStores(db, '-2002').window.load()).toMatchObject({
+      chatId: '-2002',
+      windowEpochId: 1,
+      cursorEventId: 0,
+      lastProcessedEventId: 4,
+    });
+    expect(stores.session('primary').load()).toBeNull();
+    expect(stores.probe.loadCheckpoints(2)).toEqual([3]);
+
+    const migratedProbes = sqlite.prepare('SELECT id, decision, window_epoch_id FROM probe_logs WHERE chat_id = ? ORDER BY id ASC').all('-1001');
+    expect(migratedProbes).toEqual([
+      { id: 1, decision: 'no_action', window_epoch_id: 1 },
+      { id: 2, decision: 'act', window_epoch_id: 1 },
+      { id: 3, decision: 'no_action', window_epoch_id: 2 },
+    ]);
+
+    const sa = stores.subagents.load('sa-1');
+    expect(sa).toMatchObject({
+      status: 'active',
+      windowSummary: 'sa summary',
+      cursorEventId: 11,
+      lastProcessedEventId: 10,
+      configSnapshot: {
+        backendRef: { kind: 'llm', key: 'primary' },
+        toolNames: ['bash'],
+      },
+    });
+    const saFailed = stores.subagents.load('sa-failed');
+    expect(saFailed?.status).toBe('failed');
+    if (saFailed?.status === 'failed') expect(saFailed.errorMessage).toBe('unknown error');
+    const saEvents = stores.subagents.loadEventsFromId('sa-1');
+    expect(saEvents.map(e => ({ id: e.id, payload: e.payload }))).toEqual([
+      { id: 10, payload: { type: 'start' } },
+      { id: 20, payload: { type: 'instruction', message: 'also check tests' } },
+    ]);
+
+    const desc = sqlite.prepare('SELECT hash, alt_text FROM media_descriptions WHERE hash = ?').get('abc');
+    expect(desc).toEqual({ hash: 'abc', alt_text: 'a cat' });
+  });
+});

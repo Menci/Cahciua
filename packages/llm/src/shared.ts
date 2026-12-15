@@ -1,0 +1,272 @@
+import Anthropic from '@anthropic-ai/sdk';
+import { ProviderError } from '@cahciua/contracts';
+import type { ContentPart, ImageDetail, TokenUsage, ToolCall } from '@cahciua/contracts';
+import type { Logger } from '@guiiai/logg';
+import OpenAI from 'openai';
+
+import { dumpLlmPayload } from './request-dump';
+import type { ToolResult } from './types';
+
+export const DEFAULT_TIMEOUT_SEC = 120;
+
+const CONTEXT_OVERFLOW_PATTERNS = [
+  /context[_ -]?length/i,
+  /maximum context/i,
+  /prompt is too long/i,
+  /too many tokens/i,
+  /input[_ -]?too[_ -]?long/i,
+  /exceeds the model's maximum/i,
+  /tokens? > \d+/i,
+  /context window/i,
+];
+
+const SESSION_NOT_FOUND_PATTERNS = [
+  /previous_response_id/i,
+  /previous response\b.*\bnot found/i,
+  /response\b.*\bnot found/i,
+  /response[_ ]not[_ ]found/i,
+  /no such response/i,
+];
+
+const PAYLOAD_REJECTED_PATTERNS = [
+  /could not process image/i,
+  /invalid image/i,
+  /unsupported image/i,
+  /image.*too large/i,
+  /content[_ ]?policy/i,
+  /safety/i,
+  /moderation/i,
+  /blocked/i,
+];
+
+export const normalizeAnthropicBaseUrl = (apiBaseUrl: string): string => {
+  const trimmed = apiBaseUrl.replace(/\/+$/, '');
+  return trimmed.endsWith('/v1') ? trimmed.slice(0, -3) : trimmed;
+};
+
+export const normalizeOpenAiBaseUrl = (apiBaseUrl: string): string =>
+  apiBaseUrl.replace(/\/+$/, '');
+
+export const toDataUrl = (data: Buffer, mimeType: string): string =>
+  `data:${mimeType};base64,${data.toString('base64')}`;
+
+export interface DumpContext {
+  dumpId?: string;
+}
+
+const tryParseJson = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+};
+
+/**
+ * Injects transparent wire-level request/response dumping into 1st-party SDK
+ * clients via their `fetch` option without modifying `request-dump.ts`.
+ */
+export const createDumpingFetch = (dumpCtx: DumpContext): typeof fetch =>
+  async (input, init) => {
+    const dumpId = dumpCtx.dumpId;
+    if (dumpId && typeof init?.body === 'string')
+      dumpLlmPayload(dumpId, 'req', tryParseJson(init.body));
+
+    const response = await fetch(input, init);
+    if (!dumpId) return response;
+
+    const rawText = await response.text();
+    dumpLlmPayload(dumpId, 'res', tryParseJson(rawText));
+    const headers = new Headers(response.headers);
+    // `response.text()` already decoded the payload; strip transport encoding/length headers.
+    headers.delete('content-encoding');
+    headers.delete('content-length');
+    return new Response(rawText, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  };
+
+const matchesAny = (text: string, patterns: readonly RegExp[]): boolean =>
+  patterns.some(pattern => pattern.test(text));
+
+const extractErrorMetadata = (error: unknown): {
+  status?: number;
+  code?: string;
+  param?: string;
+  type?: string;
+  message: string;
+  isTimeout: boolean;
+  isConnection: boolean;
+} => {
+  if (error instanceof Anthropic.APIConnectionTimeoutError || error instanceof OpenAI.APIConnectionTimeoutError)
+    return { message: error.message, isTimeout: true, isConnection: true };
+  if (error instanceof Anthropic.APIConnectionError || error instanceof OpenAI.APIConnectionError)
+    return { message: error.message, isTimeout: false, isConnection: true };
+  if (error instanceof OpenAI.APIError) {
+    return {
+      status: error.status,
+      code: typeof error.code === 'string' ? error.code : undefined,
+      param: typeof error.param === 'string' ? error.param : undefined,
+      type: typeof error.type === 'string' ? error.type : undefined,
+      message: error.message,
+      isTimeout: false,
+      isConnection: false,
+    };
+  }
+  if (error instanceof Anthropic.APIError) {
+    const body = error.error as { error?: { type?: unknown; message?: unknown }; type?: unknown } | undefined;
+    const nestedType = typeof body?.error?.type === 'string'
+      ? body.error.type
+      : (typeof body?.type === 'string' ? body.type : undefined);
+    return {
+      status: error.status,
+      type: nestedType,
+      message: error.message,
+      isTimeout: false,
+      isConnection: false,
+    };
+  }
+  if (error instanceof Error) {
+    const isTimeout = error.name === 'TimeoutError' || /timed?\s*out/i.test(error.message);
+    return { message: error.message, isTimeout, isConnection: false };
+  }
+  return { message: String(error), isTimeout: false, isConnection: false };
+};
+
+export const classifyLlmError = (error: unknown, signal?: AbortSignal): never => {
+  if (signal?.aborted) throw signal.reason ?? error;
+  if (error instanceof ProviderError) throw error;
+
+  const { status, code, param, type, message, isTimeout, isConnection } = extractErrorMetadata(error);
+
+  if (isTimeout || status === 408 || status === 504)
+    throw new ProviderError('transient', message, { cause: error, status, retryable: true });
+
+  if (
+    code === 'previous_response_not_found'
+    || param === 'previous_response_id'
+    || matchesAny(message, SESSION_NOT_FOUND_PATTERNS)
+  ) {
+    throw new ProviderError('session_not_found', message, { cause: error, status });
+  }
+
+  if (
+    code === 'context_length_exceeded'
+    || type === 'request_too_large'
+    || status === 413
+    || matchesAny(message, CONTEXT_OVERFLOW_PATTERNS)
+  ) {
+    throw new ProviderError('context_overflow', message, { cause: error, status });
+  }
+
+  if (status === 401 || status === 403)
+    throw new ProviderError('auth', message, { cause: error, status });
+
+  if (status === 429)
+    throw new ProviderError('rate_limited', message, { cause: error, status });
+
+  if (status !== undefined && status >= 500)
+    throw new ProviderError('transient', message, { cause: error, status });
+
+  if (isConnection)
+    throw new ProviderError('transient', message, { cause: error, status });
+
+  if ((status === 400 || status === 422) && matchesAny(message, PAYLOAD_REJECTED_PATTERNS))
+    throw new ProviderError('payload_rejected', message, { cause: error, status });
+
+  throw new ProviderError('fatal', message, { cause: error, status });
+};
+
+export interface SerializedContentPartText {
+  readonly kind: 'text';
+  readonly text: string;
+}
+
+export interface SerializedContentPartImage {
+  readonly kind: 'image';
+  readonly dataBase64: string;
+  readonly mimeType: string;
+  readonly detail?: ImageDetail;
+}
+
+export type SerializedContentPart = SerializedContentPartText | SerializedContentPartImage;
+
+export interface SerializedToolResult {
+  readonly callId: string;
+  readonly content: readonly SerializedContentPart[];
+}
+
+export const serializeToolResult = (result: ToolResult): SerializedToolResult => ({
+  callId: result.callId,
+  content: result.content.map(part =>
+    part.kind === 'text'
+      ? { kind: 'text', text: part.text }
+      : {
+          kind: 'image',
+          dataBase64: part.data.toString('base64'),
+          mimeType: part.mimeType,
+          ...(part.detail ? { detail: part.detail } : {}),
+        }),
+});
+
+export const deserializeToolResult = (raw: SerializedToolResult): ToolResult => ({
+  callId: raw.callId,
+  content: raw.content.map((part): ContentPart =>
+    part.kind === 'text'
+      ? { kind: 'text', text: part.text }
+      : {
+          kind: 'image',
+          data: Buffer.from(part.dataBase64, 'base64'),
+          mimeType: part.mimeType,
+          ...(part.detail ? { detail: part.detail } : {}),
+        }),
+});
+
+export const makeTokenUsage = (
+  inputTokens: number,
+  outputTokens: number,
+  cacheReadTokens = 0,
+  cacheWriteTokens = 0,
+): TokenUsage => ({
+  inputTokens,
+  outputTokens,
+  cacheReadTokens,
+  cacheWriteTokens,
+});
+
+const previewLogText = (value: string, maxChars: number): string => {
+  const collapsed = value.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, maxChars)}… (${Buffer.byteLength(value, 'utf8')}B)`;
+};
+
+export const logLlmResponse = (
+  log: Logger,
+  info: {
+    readonly label: string;
+    readonly model: string;
+    readonly ms: number;
+    readonly usage: TokenUsage;
+    readonly text: string;
+    readonly reasoning?: string;
+    readonly toolCalls?: readonly ToolCall[];
+  },
+): void => {
+  const reasoning = info.reasoning?.trim();
+  const text = info.text.trim();
+  const tools = info.toolCalls?.map(c => c.name);
+  log.withFields({
+    label: info.label,
+    model: info.model,
+    ms: info.ms,
+    in: info.usage.inputTokens,
+    out: info.usage.outputTokens,
+    ...(info.usage.cacheReadTokens > 0 ? { cacheRead: info.usage.cacheReadTokens } : {}),
+    ...(info.usage.cacheWriteTokens > 0 ? { cacheWrite: info.usage.cacheWriteTokens } : {}),
+    ...(tools && tools.length > 0 ? { tools } : {}),
+    ...(reasoning ? { reasoning: previewLogText(reasoning, 200) } : {}),
+    ...(text ? { text: previewLogText(text, 240) } : {}),
+  }).log('LLM response');
+};

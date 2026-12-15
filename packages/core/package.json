@@ -14,19 +14,20 @@
   },
   "dependencies": {
     "@cahciua/acp": "workspace:*",
+    "@cahciua/agent": "workspace:*",
+    "@cahciua/context": "workspace:*",
     "@cahciua/contracts": "workspace:*",
     "@cahciua/db": "workspace:*",
     "@cahciua/llm": "workspace:*",
     "@cahciua/media": "workspace:*",
     "@cahciua/platform-telegram": "workspace:*",
+    "@cahciua/prompts": "workspace:*",
+    "@cahciua/tools": "workspace:*",
     "@guiiai/logg": "^1.2.11",
-    "@valibot/to-json-schema": "^1.8.1",
-    "execa": "^10.2.1",
     "htmlparser2": "^12.0.0",
     "p-limit": "^7.3.3",
     "sharp": "^0.34.5",
     "valibot": "^1.6.0",
-    "ventojs": "^2.4.2",
     "yaml": "^2.8.2"
   }
 }

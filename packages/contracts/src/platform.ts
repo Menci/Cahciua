@@ -6,6 +6,7 @@ import type {
   ChatProfile,
   RichTextNode,
 } from './events';
+import type { CustomEmojiMedia } from './media';
 
 export interface SendMessageAttachment {
   path: string;
@@ -82,6 +83,8 @@ export interface ChatPlatform {
   downloadWebPagePhoto?: (chatId: string, messageId: string) => Promise<Buffer | undefined>;
   downloadUserAvatar?: (userId: string, photoId: string) => Promise<Buffer | undefined>;
   downloadChatAvatar?: (chatId: string, photoId: string) => Promise<Buffer | undefined>;
+  getCustomEmojiInfo?: (customEmojiIds: string[]) => Promise<CustomEmojiMedia[]>;
+  getMessageLinkPrefix?: (chatId: string) => string | undefined;
   banSpammer: (chatId: string, messageId: string) => Promise<BanSpammerResult>;
 }
 

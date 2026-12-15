@@ -32,18 +32,32 @@ const toDecodeError = (message: string, error: unknown, signal?: AbortSignal): N
 const hashBuffer = (buffer: Buffer): string =>
   createHash('sha256').update(buffer).digest('hex');
 
-export const deduplicateFrames = (frames: Buffer[]): Buffer[] => {
+export const deduplicateFramesWithTimestamps = (
+  frames: readonly Buffer[],
+  frameTimestamps?: readonly number[],
+): { frames: Buffer[]; frameTimestamps?: number[] } => {
   const seen = new Set<string>();
-  const unique: Buffer[] = [];
-  for (const frame of frames) {
+  const uniqueFrames: Buffer[] = [];
+  const uniqueTimestamps: number[] = [];
+  const validTimestamps = frameTimestamps?.length === frames.length ? frameTimestamps : undefined;
+
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i]!;
     const hash = hashBuffer(frame);
     if (!seen.has(hash)) {
       seen.add(hash);
-      unique.push(frame);
+      uniqueFrames.push(frame);
+      if (validTimestamps) uniqueTimestamps.push(validTimestamps[i]!);
     }
   }
-  return unique;
+  return {
+    frames: uniqueFrames,
+    ...(validTimestamps ? { frameTimestamps: uniqueTimestamps } : {}),
+  };
 };
+
+export const deduplicateFrames = (frames: Buffer[]): Buffer[] =>
+  deduplicateFramesWithTimestamps(frames).frames;
 
 export interface FrameExtractionResult {
   frames: Buffer[];
@@ -104,8 +118,19 @@ const extractGifFrames = async (
       signal?.throwIfAborted();
       return await resizeFrame(raw);
     }));
-    // GIF: no reliable FPS source → omit timestamps
-    return { frames };
+    let frameTimestamps: number[] | undefined;
+    if (totalFrames > 1) {
+      const delays = meta.delay;
+      const cumulativeSec: number[] = [];
+      let accMs = 0;
+      for (let i = 0; i < totalFrames; i++) {
+        cumulativeSec.push(accMs / 1000);
+        const rawDelay = delays?.[i];
+        accMs += rawDelay !== undefined && rawDelay > 0 ? rawDelay : 100;
+      }
+      frameTimestamps = indices.map(idx => cumulativeSec[idx]!);
+    }
+    return { frames, ...(frameTimestamps ? { frameTimestamps } : {}) };
   } catch (error) {
     throw toDecodeError('Failed to decode GIF frames', error, signal);
   }

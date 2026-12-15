@@ -12,10 +12,10 @@ import type {
   RichTextNode,
   StoredChatEvent,
 } from '@cahciua/contracts';
-import { and, desc, eq, gt, gte, inArray, lt, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, lt, or, sql } from 'drizzle-orm';
 
 import type { DB } from './client';
-import { agentSessions, events, probeLogs } from './schema';
+import { agentSessions, chatWindows, events, probeLogs } from './schema';
 
 const toStoredChatEvent = (row: typeof events.$inferSelect): StoredChatEvent => ({
   id: row.id,
@@ -86,29 +86,27 @@ const loadOriginalMessageRow = (
 };
 
 const loadMaxFrozenEventId = (db: DB, chatId: string): number => {
-  const sessionRow = db.select({ maxId: sql<number | null>`max(${agentSessions.lastFedEventId})` })
+  const win = db.select({
+    lastProcessedEventId: chatWindows.lastProcessedEventId,
+    windowEpochId: chatWindows.windowEpochId,
+  })
+    .from(chatWindows)
+    .where(eq(chatWindows.chatId, chatId))
+    .get();
+  const primaryFed = db.select({ lastFedCursor: agentSessions.lastFedCursor })
     .from(agentSessions)
-    .where(and(
-      eq(agentSessions.chatId, chatId),
-      eq(agentSessions.role, 'primary'),
-      eq(agentSessions.active, true),
-    ))
+    .where(and(eq(agentSessions.chatId, chatId), eq(agentSessions.role, 'primary')))
     .get();
-  const probeRow = db.select({ maxId: sql<number | null>`max(${probeLogs.fedUpToEventId})` })
+  const windowEpochId = win?.windowEpochId ?? 1;
+  const probeFed = db.select({ maxId: sql<number | null>`max(${probeLogs.fedUpToEventId})` })
     .from(probeLogs)
-    .where(eq(probeLogs.chatId, chatId))
+    .where(and(eq(probeLogs.chatId, chatId), eq(probeLogs.windowEpochId, windowEpochId)))
     .get();
-  return Math.max(sessionRow?.maxId ?? 0, probeRow?.maxId ?? 0);
-};
-
-const loadLatestEventReceivedAtMs = (db: DB, chatId: string): number => {
-  const row = db.select({ receivedAtMs: events.receivedAtMs })
-    .from(events)
-    .where(eq(events.chatId, chatId))
-    .orderBy(desc(events.receivedAtMs), desc(events.id))
-    .limit(1)
-    .get();
-  return row?.receivedAtMs ?? 0;
+  return Math.max(
+    win?.lastProcessedEventId ?? 0,
+    primaryFed?.lastFedCursor ?? 0,
+    probeFed?.maxId ?? 0,
+  );
 };
 
 const extractIndexedFields = (
@@ -154,6 +152,7 @@ export const loadMessageLinkPreviews = (
   db: DB,
   chatId: string,
   messageId: string,
+  beforeEventId?: number,
 ): ChatLinkPreview[] | undefined => {
   const rows = db.select({ payload: events.payload })
     .from(events)
@@ -161,6 +160,7 @@ export const loadMessageLinkPreviews = (
       eq(events.chatId, chatId),
       eq(events.messageId, messageId),
       inArray(events.type, ['message', 'edit', 'message_enrich']),
+      ...(beforeEventId !== undefined ? [lt(events.id, beforeEventId)] : []),
     ))
     .orderBy(events.id)
     .all();
@@ -190,7 +190,7 @@ export const persistEvent = (
   //   - If already observed/frozen by Probe or an active primary AgentSession,
   //     keep the existing row byte-immutable for KV prompt caching and persist
   //     any new or enriched echo link previews as an append-only `message_enrich`
-  //     event ordered after all existing events in `(received_at, id)` order.
+  //     event ordered after all existing events in strict `events.id` order.
   //   - Otherwise, update the unfrozen row in place while keeping `isSelfSent = true`
   //     and the original `receivedAtMs`.
   // - Echo first, synthetic second: mark existing authoritative row `isSelfSent = true`
@@ -214,11 +214,10 @@ export const persistEvent = (
             const currentPreviews = loadMessageLinkPreviews(db, event.chatId, event.payload.messageId);
             const merged = mergeLinkPreviews(currentPreviews, event.payload.linkPreviews);
             if (merged.changed) {
-              const receivedAtMs = Math.max(event.receivedAtMs, loadLatestEventReceivedAtMs(db, event.chatId));
               db.insert(events).values({
                 chatId: event.chatId,
                 type: 'message_enrich',
-                receivedAtMs,
+                receivedAtMs: event.receivedAtMs,
                 timestampSec: event.timestampSec,
                 utcOffsetMin: event.utcOffsetMin,
                 messageId: event.payload.messageId,
@@ -258,6 +257,8 @@ export const persistEvent = (
         .limit(1)
         .get();
       if (existingEcho) {
+        if (existingEcho.id <= loadMaxFrozenEventId(db, event.chatId))
+          return { id: existingEcho.id, deduplicatedEcho: true };
         const existingPayload = expectPayloadType(existingEcho.payload, ['message'] as const);
         const mergedPayload = { ...existingPayload, isSelfSent: true };
         db.update(events)
@@ -287,13 +288,13 @@ export const persistEvent = (
   return { id: Number(res.lastInsertRowid), deduplicatedEcho: false };
 };
 
-export const loadEvents = (db: DB, chatId: string, sinceMs?: number): StoredChatEvent[] => {
-  const cond = sinceMs != null
-    ? and(eq(events.chatId, chatId), gte(events.receivedAtMs, sinceMs))
+export const loadEventsFromId = (db: DB, chatId: string, fromEventId = 0): StoredChatEvent[] => {
+  const cond = fromEventId > 0
+    ? and(eq(events.chatId, chatId), gte(events.id, fromEventId))
     : eq(events.chatId, chatId);
   return db.select().from(events)
     .where(cond)
-    .orderBy(events.receivedAtMs, events.id)
+    .orderBy(events.id)
     .all()
     .map(toStoredChatEvent);
 };
@@ -305,13 +306,6 @@ export const loadLatestEventId = (db: DB, chatId: string): number => {
     .get();
   return row?.latestId ?? 0;
 };
-
-export const loadEventsAfterId = (db: DB, chatId: string, afterId: number): StoredChatEvent[] =>
-  db.select().from(events)
-    .where(and(eq(events.chatId, chatId), gt(events.id, afterId)))
-    .orderBy(events.id)
-    .all()
-    .map(toStoredChatEvent);
 
 export const loadEventsByMessageIds = (db: DB, chatId: string, messageIds: string[]): StoredChatEvent[] => {
   if (messageIds.length === 0) return [];
@@ -327,7 +321,7 @@ export const loadEventsByMessageIds = (db: DB, chatId: string, messageIds: strin
         ),
       ),
     ))
-    .orderBy(events.receivedAtMs, events.id)
+    .orderBy(events.id)
     .all()
     .map(toStoredChatEvent);
 };
@@ -375,19 +369,20 @@ export const loadPinnedMessage = (
   };
 };
 
-export const loadChatProfileBefore = (
+export const loadChatProfileBeforeEventId = (
   db: DB,
   chatId: string,
-  beforeMs: number,
+  beforeEventId: number,
 ): ChatProfile | undefined => {
+  if (beforeEventId <= 0) return undefined;
   const row = db.select({ payload: events.payload })
     .from(events)
     .where(and(
       eq(events.chatId, chatId),
       eq(events.type, 'chat_profile'),
-      lt(events.receivedAtMs, beforeMs),
+      lt(events.id, beforeEventId),
     ))
-    .orderBy(desc(events.receivedAtMs), desc(events.id))
+    .orderBy(desc(events.id))
     .limit(1)
     .get();
   if (!row) return undefined;
@@ -404,7 +399,7 @@ export const loadLatestChatProfile = (
       eq(events.chatId, chatId),
       eq(events.type, 'chat_profile'),
     ))
-    .orderBy(desc(events.receivedAtMs), desc(events.id))
+    .orderBy(desc(events.id))
     .limit(1)
     .get();
   if (!row) return undefined;

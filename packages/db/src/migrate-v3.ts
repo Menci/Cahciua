@@ -16,7 +16,7 @@ import Database from 'better-sqlite3';
 
 import { createDatabase, runMigrations } from './client';
 import {
-  agentSessions,
+  chatWindows,
   compactions,
   events,
   mediaDescriptions,
@@ -61,7 +61,6 @@ interface LegacyContentNode {
 interface LegacyInlineDescription {
   hash: string;
   altText: string;
-  stickerSetName: string | null;
   createdAt: number;
 }
 
@@ -134,15 +133,13 @@ const sanitizeAttachments = (
     if (typeof type !== 'string' || !VALID_ATTACHMENT_TYPES.has(type as ChatAttachmentType))
       throw new Error(`Unknown legacy attachment type: ${String(type)}`);
     const thumbnailWebp = typeof att.thumbnailWebp === 'string' ? att.thumbnailWebp : undefined;
-    const animationHash = typeof att.animationHash === 'string' ? att.animationHash : undefined;
     const stickerSetName = typeof att.stickerSetName === 'string' ? att.stickerSetName : undefined;
     if (typeof att.altText === 'string' && att.altText.trim().length > 0) {
-      const hash = animationHash ?? (thumbnailWebp ? imageCacheKey(thumbnailWebp) : undefined);
+      const hash = thumbnailWebp ? imageCacheKey(thumbnailWebp) : undefined;
       if (hash && !inlineDescriptions.has(hash)) {
         inlineDescriptions.set(hash, {
           hash,
           altText: att.altText,
-          stickerSetName: stickerSetName ?? null,
           createdAt: eventReceivedAtMs,
         });
       }
@@ -155,7 +152,6 @@ const sanitizeAttachments = (
       ...(typeof att.height === 'number' ? { height: att.height } : {}),
       ...(typeof att.duration === 'number' ? { duration: att.duration } : {}),
       ...(thumbnailWebp ? { thumbnailWebp } : {}),
-      ...(animationHash ? { animationHash } : {}),
       ...(stickerSetName ? { stickerSetName } : {}),
     };
   });
@@ -552,7 +548,6 @@ export const migrateV2ToV3 = (
             taskType: rt.taskType,
             ...(rt.intention ? { intention: rt.intention } : {}),
             finalSummary: rt.finalSummary,
-            hasFullOutput: rt.hasFullOutput,
           };
         } else {
           throw new Error(`Unknown legacy event type "${type}" on event ${oldId}`);
@@ -575,21 +570,18 @@ export const migrateV2ToV3 = (
       }
     }
 
-    const lastTurnStatsByChat = new Map<string, { requestedAt: number; inputTokens: number }>();
     if (tableExists(src, 'turn_responses_v2')) {
       const rows = src.prepare('SELECT * FROM turn_responses_v2 ORDER BY requested_at ASC, id ASC').iterate() as Iterable<Record<string, unknown>>;
       let toolSeq = 0;
       for (const r of rows) {
         const chatId = String(r.chat_id);
         const requestedAt = requireNumber(r.requested_at, 'turn_responses_v2.requested_at');
-        const inputTokens = requireNumber(r.input_tokens, 'turn_responses_v2.input_tokens');
         const parsed = parseLegacyEntries(String(r.entries));
 
         const results = new Map<string, LegacyToolResult>();
         for (const e of parsed) {
           if (e.kind === 'toolResult') results.set(e.callId, e);
         }
-        lastTurnStatsByChat.set(chatId, { requestedAt, inputTokens });
 
         const utcOffsetMin = -new Date(requestedAt).getTimezoneOffset();
         for (const e of parsed) {
@@ -660,6 +652,7 @@ export const migrateV2ToV3 = (
     })();
 
     const latestCompactionByChat = new Map<string, { cursorMs: number; summary: string; createdAt: number }>();
+    const compactionTimesByChat = new Map<string, number[]>();
     if (tableExists(src, 'compactions')) {
       const rows = src.prepare('SELECT * FROM compactions ORDER BY id ASC').all() as Array<Record<string, unknown>>;
       dst.$client.transaction(() => {
@@ -668,13 +661,26 @@ export const migrateV2ToV3 = (
           const newCursorMs = requireNumber(r.new_cursor_ms, 'compactions.new_cursor_ms');
           const summary = String(r.summary);
           const createdAt = requireNumber(r.created_at, 'compactions.created_at');
+          const oldCursorMs = requireNumber(r.old_cursor_ms, 'compactions.old_cursor_ms');
+          const oldCursorEventId = oldCursorMs > 0
+            ? findMaxEventIdAtOrBefore(chatEventTimeline.get(chatId), oldCursorMs - 1) + 1
+            : 0;
+          const newCursorEventId = newCursorMs > 0
+            ? findMaxEventIdAtOrBefore(chatEventTimeline.get(chatId), newCursorMs - 1) + 1
+            : 0;
+          let times = compactionTimesByChat.get(chatId);
+          if (!times) {
+            times = [];
+            compactionTimesByChat.set(chatId, times);
+          }
+          times.push(createdAt);
+          const windowEpochId = 1 + times.length;
           latestCompactionByChat.set(chatId, { cursorMs: newCursorMs, summary, createdAt });
           dst.insert(compactions).values({
             chatId,
-            fromSessionId: null,
-            toSessionId: null,
-            oldCursorMs: requireNumber(r.old_cursor_ms, 'compactions.old_cursor_ms'),
-            newCursorMs,
+            windowEpochId,
+            oldCursorEventId,
+            newCursorEventId,
             summary,
             inputTokens: requireNumber(r.input_tokens ?? 0, 'compactions.input_tokens'),
             outputTokens: requireNumber(r.output_tokens ?? 0, 'compactions.output_tokens'),
@@ -687,13 +693,15 @@ export const migrateV2ToV3 = (
       })();
     }
 
+    const maxProbeByChat = new Map<string, { fedUpToEventId: number; createdAt: number }>();
     if (tableExists(src, 'probe_responses_v2')) {
       const rows = src.prepare('SELECT * FROM probe_responses_v2 ORDER BY id ASC').iterate() as Iterable<Record<string, unknown>>;
       dst.$client.transaction(() => {
         for (const r of rows) {
           const chatId = String(r.chat_id);
           const requestedAtMs = requireNumber(r.requested_at, 'probe_responses_v2.requested_at');
-          let decision: 'send_message' | 'any' | 'no_action' | 'invalid' = r.is_activated ? 'send_message' : 'no_action';
+          const createdAt = requireNumber(r.created_at, 'probe_responses_v2.created_at');
+          let decision: 'act' | 'no_action' | 'invalid' = r.is_activated ? 'act' : 'no_action';
           let reason: string | null = null;
           const entries = parseLegacyEntries(String(r.entries));
           for (const e of entries) {
@@ -702,8 +710,10 @@ export const migrateV2ToV3 = (
               if (p.kind !== 'toolCall' || p.name !== 'decide') continue;
               try {
                 const args = JSON.parse(p.args) as { should_act?: string; reason?: string };
-                if (args.should_act === 'send_message' || args.should_act === 'any' || args.should_act === 'no_action')
-                  decision = args.should_act;
+                if (args.should_act === 'send_message' || args.should_act === 'any')
+                  decision = 'act';
+                else if (args.should_act === 'no_action')
+                  decision = 'no_action';
                 if (typeof args.reason === 'string') reason = args.reason;
               } catch (error) {
                 // Historical model tool args may be malformed JSON; keep fallback from is_activated column.
@@ -711,10 +721,22 @@ export const migrateV2ToV3 = (
               }
             }
           }
+          const compTimes = compactionTimesByChat.get(chatId) ?? [];
+          let compCount = 0;
+          for (const t of compTimes) {
+            if (t <= requestedAtMs) compCount++;
+          }
+          const fedUpToEventId = findMaxEventIdAtOrBefore(chatEventTimeline.get(chatId), requestedAtMs);
+          const prevProbe = maxProbeByChat.get(chatId);
+          maxProbeByChat.set(chatId, {
+            fedUpToEventId: Math.max(prevProbe?.fedUpToEventId ?? 0, fedUpToEventId),
+            createdAt: Math.max(prevProbe?.createdAt ?? 0, createdAt),
+          });
           dst.insert(probeLogs).values({
             chatId,
+            windowEpochId: 1 + compCount,
             requestedAtMs,
-            fedUpToEventId: findMaxEventIdAtOrBefore(chatEventTimeline.get(chatId), requestedAtMs),
+            fedUpToEventId,
             decision,
             reason,
             modelName: String(r.model_name ?? ''),
@@ -722,7 +744,7 @@ export const migrateV2ToV3 = (
             outputTokens: requireNumber(r.output_tokens, 'probe_responses_v2.output_tokens'),
             cacheReadTokens: requireNumber(r.cache_read_tokens ?? 0, 'probe_responses_v2.cache_read_tokens'),
             cacheWriteTokens: requireNumber(r.cache_write_tokens ?? 0, 'probe_responses_v2.cache_write_tokens'),
-            createdAt: requireNumber(r.created_at, 'probe_responses_v2.created_at'),
+            createdAt,
           }).run();
           stats.probeLogs++;
         }
@@ -734,15 +756,13 @@ export const migrateV2ToV3 = (
         const rows = src.prepare('SELECT * FROM image_alt_texts ORDER BY id ASC').all() as Array<Record<string, unknown>>;
         for (const r of rows) {
           const altText = String(r.alt_text);
-          const stickerSetName = r.sticker_set_name != null ? String(r.sticker_set_name) : null;
           const res = dst.insert(mediaDescriptions).values({
             hash: String(r.image_hash),
             altText,
-            stickerSetName,
             createdAt: requireNumber(r.created_at, 'image_alt_texts.created_at'),
           }).onConflictDoUpdate({
             target: mediaDescriptions.hash,
-            set: { altText, stickerSetName },
+            set: { altText },
           }).run();
           stats.mediaDescriptions += res.changes;
         }
@@ -753,53 +773,65 @@ export const migrateV2ToV3 = (
       }
     })();
 
+    // Legacy v2 agent_sessions use incompatible wire/state formats; persist lossless
+    // chat_windows frontiers/watermarks so every chat re-seeds cleanly on first v3 turn.
+    const primaryByChat = new Map<string, { cursorMs: number; remappedFedId: number; updatedAt: number }>();
     if (tableExists(src, 'primary_sessions')) {
       const rows = src.prepare('SELECT * FROM primary_sessions').all() as Array<Record<string, unknown>>;
-      dst.$client.transaction(() => {
-        for (const r of rows) {
-          const chatId = String(r.chat_id);
-          const adapterKind = String(r.adapter_kind);
-          // v2 'llm' primary_session_entries use a legacy format incompatible with v3's
-          // protocol-specific raw provider JSON ('llm:<format>'); force re-seed from events/compactions.
-          const isLegacyLlm = adapterKind === 'llm';
-          const needsSeed = isLegacyLlm || Boolean(r.needs_seed);
-          const comp = latestCompactionByChat.get(chatId);
-          const turnStats = lastTurnStatsByChat.get(chatId);
-          const afterComp = turnStats && (!comp || turnStats.requestedAt >= comp.createdAt) ? turnStats : undefined;
-          const oldFedId = requireNumber(r.last_fed_event_id, 'primary_sessions.last_fed_event_id');
-          let remappedFedId = 0;
-          if (!needsSeed && oldFedId > 0) {
-            const mapped = eventIdMap.get(oldFedId);
-            if (mapped == null)
-              throw new Error(`primary_sessions(${chatId}) references unknown legacy event id ${oldFedId}`);
-            remappedFedId = mapped;
-          }
-          const updatedAt = requireNumber(r.updated_at, 'primary_sessions.updated_at');
-          dst.insert(agentSessions).values({
-            chatId,
-            role: 'primary',
-            adapterKind,
-            modelName: String(r.model_name ?? ''),
-            systemHash: String(r.system_hash ?? ''),
-            providerSessionId: r.provider_session_id != null ? String(r.provider_session_id) : null,
-            cursorMs: r.compaction_cursor_ms != null
-              ? requireNumber(r.compaction_cursor_ms, 'primary_sessions.compaction_cursor_ms')
-              : (comp?.cursorMs ?? 0),
-            seedSummary: comp?.summary ?? null,
-            lastFedEventId: needsSeed ? 0 : remappedFedId,
-            lastInputTokens: needsSeed ? 0 : (afterComp?.inputTokens ?? 0),
-            activeImageCount: 0,
-            interrupted: false,
-            activationAction: null,
-            needsSeed,
-            active: true,
-            createdAt: updatedAt,
-            updatedAt,
-          }).run();
-          stats.agentSessions++;
+      for (const r of rows) {
+        const chatId = String(r.chat_id);
+        const comp = latestCompactionByChat.get(chatId);
+        const oldFedId = requireNumber(r.last_fed_event_id, 'primary_sessions.last_fed_event_id');
+        let remappedFedId = 0;
+        if (oldFedId > 0) {
+          const mapped = eventIdMap.get(oldFedId);
+          if (mapped == null)
+            throw new Error(`primary_sessions(${chatId}) references unknown legacy event id ${oldFedId}`);
+          remappedFedId = mapped;
         }
-      })();
+        const updatedAt = requireNumber(r.updated_at, 'primary_sessions.updated_at');
+        const cursorMs = r.compaction_cursor_ms != null
+          ? requireNumber(r.compaction_cursor_ms, 'primary_sessions.compaction_cursor_ms')
+          : (comp?.cursorMs ?? 0);
+        primaryByChat.set(chatId, { cursorMs, remappedFedId, updatedAt });
+      }
     }
+
+    const windowChatIds = new Set<string>([
+      ...primaryByChat.keys(),
+      ...latestCompactionByChat.keys(),
+      ...maxProbeByChat.keys(),
+    ]);
+    dst.$client.transaction(() => {
+      for (const chatId of windowChatIds) {
+        const primary = primaryByChat.get(chatId);
+        const comp = latestCompactionByChat.get(chatId);
+        const probe = maxProbeByChat.get(chatId);
+        const cursorMs = primary?.cursorMs ?? comp?.cursorMs ?? 0;
+        const cursorEventId = cursorMs > 0
+          ? findMaxEventIdAtOrBefore(chatEventTimeline.get(chatId), cursorMs - 1) + 1
+          : 0;
+        const windowEpochId = 1 + (compactionTimesByChat.get(chatId)?.length ?? 0);
+        const lastProcessedEventId = Math.max(
+          primary?.remappedFedId ?? 0,
+          probe?.fedUpToEventId ?? 0,
+        );
+        const updatedAt = Math.max(
+          primary?.updatedAt ?? 0,
+          comp?.createdAt ?? 0,
+          probe?.createdAt ?? 0,
+        );
+        dst.insert(chatWindows).values({
+          chatId,
+          windowEpochId,
+          cursorEventId,
+          summary: comp?.summary ?? null,
+          lastProcessedEventId,
+          offline: false,
+          updatedAt,
+        }).onConflictDoNothing().run();
+      }
+    })();
 
     return stats;
   } finally {

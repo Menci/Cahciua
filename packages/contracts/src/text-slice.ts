@@ -50,3 +50,9 @@ export const truncateUtf8HeadTail = (text: string, maxBytes: number): string => 
   const omitted = Math.max(1, totalBytes - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(tail, 'utf8'));
   return `${head}${markerTemplate(omitted)}${tail}`;
 };
+
+export const previewForLog = (value: string, maxChars = 160): string => {
+  const normalized = value.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, maxChars)}… (${normalized.length} chars)`;
+};

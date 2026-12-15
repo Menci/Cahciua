@@ -1,112 +1,129 @@
+import type {
+  ContentPart,
+  PromptEnvelope,
+  TokenUsage,
+  ToolCall,
+  ToolSchema,
+} from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
-export type ProviderFormat = 'openai-chat' | 'responses' | 'anthropic-messages';
-
-/**
- * How a model supports forcing a tool call.
- *
- * - `none`: forcing is unavailable; omit `tool_choice`.
- * - `anyToolOnly`: `tool_choice` may ask for "any" call but cannot name one, so
- *   a named request narrows the offered tool list to that single tool instead.
- * - `full`: `tool_choice` may name the tool directly.
- */
-export type ForceToolChoiceSupport = 'none' | 'anyToolOnly' | 'full';
-
-/** Force the model to call a tool. `'any'` allows any offered tool (including parallel calls); `{ name }` pins a specific tool. */
-export type ForceToolChoice = 'any' | { name: string };
-
-export interface LlmEndpoint {
+interface BaseLlmEndpoint {
   apiBaseUrl: string;
   apiKey: string;
   model: string;
-  apiFormat: ProviderFormat;
   maxImagesAllowed?: number;
   timeoutSec?: number;
-  extraBody?: Record<string, unknown>;
-  anthropicBetas?: string[];
-  /** Defaults to `full`. */
-  forceToolChoiceSupport?: ForceToolChoiceSupport;
+}
+
+export type AnthropicThinkingConfig =
+  | { type: 'adaptive' }
+  | { type: 'enabled'; budgetTokens: number }
+  | { type: 'disabled' };
+
+/** Native `@anthropic-ai/sdk` Messages endpoint configuration. */
+export interface AnthropicMessagesEndpoint extends BaseLlmEndpoint {
+  apiFormat: 'anthropic-messages';
+  maxTokens?: number;
+  betas?: string[];
+  thinking?: AnthropicThinkingConfig;
+  effort?: string;
+}
+
+export interface OpenAiResponsesReasoningConfig {
+  effort?: string;
+  summary?: 'auto' | 'concise' | 'detailed';
+}
+
+/**
+ * Native `openai` Responses API endpoint configuration.
+ * Defaults to `stateful: true` (`previous_response_id` + `store: true`) for
+ * `createLlmConversation`; stateless `callLlm` always forces `store: false`.
+ */
+export interface OpenAiResponsesEndpoint extends BaseLlmEndpoint {
+  apiFormat: 'responses';
+  stateful?: boolean;
+  reasoning?: OpenAiResponsesReasoningConfig;
+  enablePromptCacheKey?: boolean;
+}
+
+/** Native `openai` Chat Completions API endpoint configuration. */
+export interface OpenAiChatEndpoint extends BaseLlmEndpoint {
+  apiFormat: 'openai-chat';
   reasoningEffort?: string;
-  /** Omit `prompt_cache_key` on OpenAI Responses / Chat Completions requests for proxies that reject it. */
-  disablePromptCacheKey?: boolean;
+  enablePromptCacheKey?: boolean;
 }
 
-export interface ToolSchema {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-}
+export type LlmEndpoint =
+  | AnthropicMessagesEndpoint
+  | OpenAiResponsesEndpoint
+  | OpenAiChatEndpoint;
 
-export type InputPart =
-  | { kind: 'text'; text: string }
-  | { kind: 'image'; data: Buffer; mimeType: string; detail?: 'low' | 'high' };
-
-export interface ToolCall {
-  callId: string;
-  name: string;
-  args: string;
-}
+export type ProviderFormat = LlmEndpoint['apiFormat'];
 
 export interface ToolResult {
-  callId: string;
-  payload: string | InputPart[];
-}
-
-export interface LlmCallUsage {
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-}
-
-export type NativeEntry = Record<string, unknown>;
-
-export type TranscriptItem =
-  | { kind: 'message'; role: 'user' | 'assistant'; parts: InputPart[] }
-  | { kind: 'tool_call'; callId: string; name: string; args: string }
-  | { kind: 'tool_result'; callId: string; parts: InputPart[] };
-
-export interface LlmProtocolCallParams {
-  endpoint: LlmEndpoint;
-  entries: NativeEntry[];
-  system: string;
-  tools?: ToolSchema[];
-  forceToolChoice?: ForceToolChoice;
-  signal?: AbortSignal;
-  log: Logger;
-  label: string;
-  dumpId?: string;
-  promptCacheKey?: string;
-}
-
-export interface LlmCallResult {
-  entries: NativeEntry[];
-  text: string;
-  toolCalls: ToolCall[];
-  usage: LlmCallUsage;
-  forceApplied: boolean;
-}
-
-export interface LlmProtocol {
-  makeUserMessage: (parts: InputPart[]) => NativeEntry;
-  makeToolResultEntries: (results: ToolResult[]) => NativeEntry[];
-  appendUserMessage: (entries: NativeEntry[], msg: NativeEntry) => NativeEntry[];
-  findPendingToolCalls: (entries: NativeEntry[]) => ToolCall[];
-  stripReasoning: (entry: NativeEntry) => NativeEntry | null;
-  countEntryImages: (entries: readonly NativeEntry[]) => number;
-  extractTranscript: (entries: readonly NativeEntry[]) => TranscriptItem[];
-  call: (params: LlmProtocolCallParams) => Promise<LlmCallResult>;
+  readonly callId: string;
+  readonly content: readonly ContentPart[];
 }
 
 export interface LlmCallParams {
-  endpoint: LlmEndpoint;
-  system: string;
-  userParts: InputPart[];
-  tools?: ToolSchema[];
-  forceToolChoice?: ForceToolChoice;
-  signal?: AbortSignal;
-  log: Logger;
-  label: string;
-  dumpId?: string;
-  promptCacheKey?: string;
+  readonly endpoint: LlmEndpoint;
+  readonly system: string;
+  readonly prompt: PromptEnvelope;
+  readonly signal?: AbortSignal;
+  readonly logger: Logger;
+  readonly label: string;
+  readonly dumpId?: string;
+  readonly promptCacheKey?: string;
 }
+
+export interface LlmCallResult {
+  readonly text: string;
+  readonly usage: TokenUsage;
+}
+
+export interface CreateLlmConversationParams {
+  readonly endpoint: LlmEndpoint;
+  /** Immutable system prompt pinned for KV-cache stability across turns in this conversation. */
+  readonly system: string;
+  /** Opaque state previously returned by `getState()` for the same `(backendKind, model)`. */
+  readonly state?: string | null;
+  /** Read-only snapshot of persisted chunks for stateless replay drivers; never mutated by `@cahciua/llm`. */
+  readonly initialChunks?: readonly string[];
+  readonly logger: Logger;
+  readonly promptCacheKey?: string;
+}
+
+export interface LlmStepParams {
+  /** Optional new user input (seed, delta, mid-turn steer, or live compaction instruction). */
+  readonly userPrompt?: PromptEnvelope;
+  readonly tools?: readonly ToolSchema[];
+  readonly signal?: AbortSignal;
+  readonly label: string;
+  readonly dumpId?: string;
+}
+
+export interface LlmStepResult {
+  readonly text: string;
+  readonly toolCalls: readonly ToolCall[];
+  readonly usage: TokenUsage;
+}
+
+/**
+ * Stateful-first, storage-pure, protocol-opaque conversation backed by 1st-party
+ * SDKs (`@anthropic-ai/sdk` and `openai`).
+ *
+ * - `recordToolResults` may be called once per step or incrementally per tool;
+ *   stateless Anthropic coalesces consecutive tool-result chunks on replay, and
+ *   stateful `previous_response_id` buffers results in `state` until the next
+ *   `step({ userPrompt })` so early-stopped turns cost zero extra round-trips.
+ * - `drainPendingChunks` hands newly produced stateless replay chunks back to
+ *   the caller so `(agent_sessions + agent_session_chunks)` commit atomically.
+ */
+export interface LlmConversation {
+  recordToolResults: (results: readonly ToolResult[]) => void;
+  step: (params: LlmStepParams) => Promise<LlmStepResult>;
+  getState: () => string | null;
+  drainPendingChunks: () => string[];
+}
+
+export type { ToolCall };

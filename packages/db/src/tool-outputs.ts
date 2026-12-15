@@ -1,24 +1,10 @@
+import type { SavedToolOutput, ToolOutputSlice } from '@cahciua/contracts';
 import { and, eq } from 'drizzle-orm';
 
 import type { DB } from './client';
 import { toolOutputs } from './schema';
 
-export interface SavedToolOutput {
-  id: number;
-  byteLength: number;
-  totalLines: number;
-}
-
-export interface ToolOutputSlice {
-  id: number;
-  toolName: string;
-  content: string;
-  totalChars: number;
-  byteLength: number;
-  offset: number;
-  nextOffset: number;
-  hasMore: boolean;
-}
+export type { SavedToolOutput, ToolOutputSlice };
 
 const graphemeSegmenter = new Intl.Segmenter('und', { granularity: 'grapheme' });
 

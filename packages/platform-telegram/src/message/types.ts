@@ -95,8 +95,9 @@ export interface Attachment {
   isVideoSticker?: boolean;
   customEmojiId?: string;
 
-  // Populated by MediaDescriber.enrichInboundMedia as the animation-to-text cache key.
-  animationHash?: string;
+  // Populated by MediaDescriber.enrichInboundMedia for animated horizontal strips or media errors.
+  frameTimestamps?: number[];
+  mediaError?: string;
 }
 
 // --- Telegram message types ---
