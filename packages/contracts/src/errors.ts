@@ -11,6 +11,8 @@ export type ProviderErrorCategory =
 export interface ProviderErrorOptions {
   status?: number;
   retryable?: boolean;
+  /** Optional server-suggested retry delay in milliseconds (e.g. from `Retry-After`). */
+  retryAfterMs?: number;
   cause?: unknown;
 }
 
@@ -23,6 +25,7 @@ export class ProviderError extends Error {
   readonly category: ProviderErrorCategory;
   readonly status?: number;
   readonly retryable: boolean;
+  readonly retryAfterMs?: number;
 
   constructor(
     category: ProviderErrorCategory,
@@ -34,6 +37,8 @@ export class ProviderError extends Error {
     this.category = category;
     if (options.status !== undefined) this.status = options.status;
     this.retryable = options.retryable ?? (category === 'rate_limited' || category === 'transient');
+    if (options.retryAfterMs !== undefined && Number.isFinite(options.retryAfterMs) && options.retryAfterMs >= 0)
+      this.retryAfterMs = options.retryAfterMs;
   }
 }
 

@@ -102,11 +102,29 @@ export const createDumpingFetch = (dumpCtx: DumpContext): typeof fetch =>
 const matchesAny = (text: string, patterns: readonly RegExp[]): boolean =>
   patterns.some(pattern => pattern.test(text));
 
+const parseRetryAfterMs = (headers?: Headers): number | undefined => {
+  if (!headers) return undefined;
+  const msHeader = headers.get('retry-after-ms');
+  if (msHeader !== null) {
+    const parsedMs = Number(msHeader.trim());
+    if (Number.isFinite(parsedMs) && parsedMs >= 0) return parsedMs;
+  }
+  const secHeader = headers.get('retry-after');
+  if (secHeader === null) return undefined;
+  const trimmed = secHeader.trim();
+  const parsedSec = Number(trimmed);
+  if (Number.isFinite(parsedSec) && parsedSec >= 0) return Math.round(parsedSec * 1000);
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) return Math.max(0, dateMs - Date.now());
+  return undefined;
+};
+
 const extractErrorMetadata = (error: unknown): {
   status?: number;
   code?: string;
   param?: string;
   type?: string;
+  retryAfterMs?: number;
   message: string;
   isTimeout: boolean;
   isConnection: boolean;
@@ -121,6 +139,7 @@ const extractErrorMetadata = (error: unknown): {
       code: typeof error.code === 'string' ? error.code : undefined,
       param: typeof error.param === 'string' ? error.param : undefined,
       type: typeof error.type === 'string' ? error.type : undefined,
+      retryAfterMs: parseRetryAfterMs(error.headers),
       message: error.message,
       isTimeout: false,
       isConnection: false,
@@ -134,6 +153,7 @@ const extractErrorMetadata = (error: unknown): {
     return {
       status: error.status,
       type: nestedType,
+      retryAfterMs: parseRetryAfterMs(error.headers),
       message: error.message,
       isTimeout: false,
       isConnection: false,
@@ -150,10 +170,11 @@ export const classifyLlmError = (error: unknown, signal?: AbortSignal): never =>
   if (signal?.aborted) throw signal.reason ?? error;
   if (error instanceof ProviderError) throw error;
 
-  const { status, code, param, type, message, isTimeout, isConnection } = extractErrorMetadata(error);
+  const { status, code, param, type, retryAfterMs, message, isTimeout, isConnection } = extractErrorMetadata(error);
+  const retryOpts = retryAfterMs !== undefined ? { retryAfterMs } : {};
 
   if (isTimeout || status === 408 || status === 504)
-    throw new ProviderError('transient', message, { cause: error, status, retryable: true });
+    throw new ProviderError('transient', message, { cause: error, status, retryable: true, ...retryOpts });
 
   if (
     code === 'previous_response_not_found'
@@ -176,13 +197,13 @@ export const classifyLlmError = (error: unknown, signal?: AbortSignal): never =>
     throw new ProviderError('auth', message, { cause: error, status });
 
   if (status === 429)
-    throw new ProviderError('rate_limited', message, { cause: error, status });
+    throw new ProviderError('rate_limited', message, { cause: error, status, ...retryOpts });
 
   if (status !== undefined && status >= 500)
-    throw new ProviderError('transient', message, { cause: error, status });
+    throw new ProviderError('transient', message, { cause: error, status, ...retryOpts });
 
   if (isConnection)
-    throw new ProviderError('transient', message, { cause: error, status });
+    throw new ProviderError('transient', message, { cause: error, status, ...retryOpts });
 
   if ((status === 400 || status === 422) && matchesAny(message, PAYLOAD_REJECTED_PATTERNS))
     throw new ProviderError('payload_rejected', message, { cause: error, status });

@@ -1,3 +1,4 @@
+import { retryProviderCall } from '@cahciua/agent';
 import { applyPromptMediaBudget } from '@cahciua/context';
 import { countPromptImages } from '@cahciua/contracts';
 import type {
@@ -111,16 +112,19 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
   }
 
   signal?.throwIfAborted();
-  const res = await callLlm({
-    endpoint: probeModel,
-    system: systemPrompt,
-    prompt,
-    signal,
-    logger: env.logger,
-    label: 'probe',
-    dumpId: `${env.chatId}-probe-${requestedAtMs}`,
-    promptCacheKey: `${env.chatId}:probe`,
-  });
+  const res = await retryProviderCall(
+    () => callLlm({
+      endpoint: probeModel,
+      system: systemPrompt,
+      prompt,
+      signal,
+      logger: env.logger,
+      label: 'probe',
+      dumpId: `${env.chatId}-probe-${requestedAtMs}`,
+      promptCacheKey: `${env.chatId}:probe`,
+    }),
+    { signal, logger: log, label: 'probe' },
+  );
   signal?.throwIfAborted();
 
   const parsed = parseProbeResponse(res.text);

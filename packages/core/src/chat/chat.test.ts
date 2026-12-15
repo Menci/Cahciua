@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { createBackgroundTaskManager, createLlmBackend } from '@cahciua/agent';
+import { createBackgroundTaskManager, createLlmDriver } from '@cahciua/agent';
 import type { ChatEvent, ChatPlatform, ChatUser, StoredChatEvent } from '@cahciua/contracts';
 import { createChatStores, createDatabase, runMigrations } from '@cahciua/db';
 import type { OpenAiResponsesEndpoint } from '@cahciua/llm';
@@ -265,7 +265,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         platform,
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
         tasks,
-        createBackend: (_ref, scope) => createLlmBackend({ endpoint, ...scope }),
+        createDriver: (_ref, scope) => createLlmDriver({ endpoint, ...scope }),
         logger,
       },
       stores,
@@ -336,18 +336,39 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     await vi.waitFor(() => expect(stores.window.load().offline).toBe(false), { timeout: 2_000 });
   });
 
-  it('latches failure watermark on provider error so Primary/Probe do not spin-loop', async () => {
+  it('latches failure watermark strictly to evaluated frontier without swallowing concurrent new events', async () => {
     const db = createDatabase(':memory:', logger);
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
 
     let requestCount = 0;
+    let failFirstTurn = true;
+    let releaseFirstRequest!: () => void;
+    let firstRequestEntered!: () => void;
+    const enteredPromise = new Promise<void>(resolve => { firstRequestEntered = resolve; });
+
     const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
       req.resume();
       req.on('end', () => {
-        requestCount++;
-        res.writeHead(500, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { message: 'provider down', type: 'server_error' } }));
+        void (async () => {
+          requestCount++;
+          if (failFirstTurn) {
+            firstRequestEntered();
+            await new Promise<void>(resolve => { releaseFirstRequest = resolve; });
+            // Return non-retryable 400 so retry backoff does not inflate timing.
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'bad request', type: 'invalid_request_error' } }));
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            id: 'resp_recovered',
+            object: 'response',
+            status: 'completed',
+            output: [{ type: 'message', id: 'm1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok', annotations: [] }] }],
+            usage: { input_tokens: 100, output_tokens: 5, total_tokens: 105 },
+          }));
+        })();
       });
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -399,7 +420,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         },
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
         tasks,
-        createBackend: (_ref, scope) => createLlmBackend({ endpoint, ...scope }),
+        createDriver: (_ref, scope) => createLlmDriver({ endpoint, ...scope }),
         logger,
       },
       stores,
@@ -408,12 +429,25 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     cleanups.push(() => controller.dispose());
     await controller.rehydrateOnStart();
 
-    const directEv = makeEvent({ type: 'task_completed', taskId: 1, taskType: 'bash', finalSummary: 'done' });
-    const { id } = stores.events.persistEvent(directEv);
-    controller.handleEvent(id, directEv);
+    // Event 1 triggers a Primary turn that will fail while Event 2 arrives concurrently.
+    const ev1Payload = makeEvent({ type: 'task_completed', taskId: 1, taskType: 'bash', finalSummary: 'first' });
+    const { id: ev1 } = stores.events.persistEvent(ev1Payload);
+    controller.handleEvent(ev1, ev1Payload);
 
-    await vi.waitFor(() => expect(requestCount).toBe(1), { timeout: 2_000 });
-    await new Promise(r => setTimeout(r, 150));
-    expect(requestCount).toBe(1);
+    await enteredPromise;
+
+    // Event 2 arrives in DB BEFORE Event 1's failure settles.
+    const ev2Payload = makeEvent({ type: 'task_completed', taskId: 2, taskType: 'bash', finalSummary: 'second' });
+    const { id: ev2 } = stores.events.persistEvent(ev2Payload);
+    controller.handleEvent(ev2, ev2Payload);
+
+    failFirstTurn = false;
+    releaseFirstRequest();
+
+    // Event 2 MUST NOT be swallowed by Event 1's failure latch: controller processes Event 2 once and stops.
+    await vi.waitFor(() => expect(requestCount).toBe(2), { timeout: 2_000 });
+    await vi.waitFor(() => expect(stores.window.load().lastProcessedEventId).toBe(ev2), { timeout: 2_000 });
+    await new Promise(r => setTimeout(r, 120));
+    expect(requestCount).toBe(2);
   });
 });

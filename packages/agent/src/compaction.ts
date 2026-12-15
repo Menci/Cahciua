@@ -11,8 +11,10 @@ import type {
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
+import { retryProviderCall } from './retry';
+import type { RetryPolicy } from './retry';
 import type { SessionLedger } from './session-ledger';
-import type { AgentBackend, AgentCompactionConfig, AgentHistory } from './types';
+import type { AgentCompactionConfig, AgentDriver, AgentHistory } from './types';
 
 export type CompactionTrigger =
   | { readonly mode: 'threshold'; readonly maxContextTokens: number; readonly observedInputTokens?: number }
@@ -32,11 +34,12 @@ const appendVolatileInstruction = (envelope: PromptEnvelope, instruction: string
 export interface CompactAgentWindowParams {
   readonly label: string;
   readonly trigger: CompactionTrigger;
-  readonly backend: AgentBackend;
+  readonly driver: AgentDriver;
   readonly ledger: SessionLedger;
   readonly systemPrompt: string;
   readonly toolSchemas: readonly ToolSchema[];
   readonly config: AgentCompactionConfig;
+  readonly retry?: RetryPolicy;
   readonly history: AgentHistory;
   readonly resetSession: () => Promise<void>;
   readonly signal?: AbortSignal;
@@ -46,18 +49,21 @@ export interface CompactAgentWindowParams {
 /**
  * Two-phase cache-friendly compaction engine shared identically by all agents.
  * Phase 1 hits the warm session's KV cache with schemas-only tools; Phase 2
- * runs cold summarization with binary-halving overflow fallback. Always resets
- * the warm session BEFORE advancing the durable cursor for crash safety.
+ * runs cold summarization with binary-halving overflow fallback. Threshold
+ * checks rely strictly on real provider-reported `inputTokens`. Commits session
+ * clear and cursor advance atomically in one SQLite transaction after re-checking
+ * abort and window epoch.
  */
 export const compactAgentWindow = async (params: CompactAgentWindowParams): Promise<boolean> => {
   const {
     label,
     trigger,
-    backend,
+    driver,
     ledger,
     systemPrompt,
     toolSchemas,
     config,
+    retry,
     history,
     resetSession,
     signal,
@@ -72,6 +78,7 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
     log.withFields({ observed, maxContextTokens: trigger.maxContextTokens }).log('Context threshold exceeded; compacting window');
   }
 
+  const startEpoch = history.getEpoch?.();
   const selection = await history.selectCompaction({
     mode: trigger.mode,
     lastFedCursor: existingRow?.lastFedCursor ?? 0,
@@ -104,14 +111,25 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
     && existingRow.turnState.status === 'idle'
   ) {
     try {
-      const liveRes = await backend.compactLive({
-        row: existingRow,
-        systemPrompt,
-        prompt: selection.livePrompt,
-        toolSchemas,
-        sessionStore: ledger.store,
-        signal,
-      });
+      const initialChunks = driver.mode === 'host_step' ? ledger.store.loadChunks(existingRow.id) : [];
+      const liveRes = await retryProviderCall(
+        () => driver.compactLive({
+          systemPrompt,
+          prompt: selection.livePrompt,
+          state: existingRow.backendState,
+          initialChunks,
+          toolSchemas,
+          signal,
+        }),
+        {
+          ...retry,
+          signal,
+          logger: log,
+          label: `${label}:compact-live`,
+          // Live ACP compaction may have already entered wire send before failing; fall back to cold instead of blindly resending.
+          canRetry: () => driver.mode === 'host_step',
+        },
+      );
       if (liveRes.ok) {
         summary = liveRes.summary;
         usage = liveRes.usage;
@@ -120,9 +138,14 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
       }
     } catch (error) {
       if (signal?.aborted) throw error;
-      if (!isProviderError(error, 'context_overflow') && !isProviderError(error, 'session_not_found'))
+      if (
+        !isProviderError(error, 'context_overflow')
+        && !isProviderError(error, 'session_not_found')
+        && !(driver.mode === 'remote_turn' && isProviderError(error) && error.retryable)
+      ) {
         throw error;
-      log.withError(error).warn('Live compaction hit overflow/expired session; falling back to cold compaction');
+      }
+      log.withError(error).warn('Live compaction failed; falling back to cold compaction');
     }
   }
 
@@ -134,6 +157,7 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
       range: { start: number; end: number } | undefined,
       summaryOverride?: string,
     ): Promise<string> => {
+      signal?.throwIfAborted();
       const built = selection.buildFallbackSlice({
         ...(range ? { range } : {}),
         ...(summaryOverride !== undefined ? { summaryOverride } : {}),
@@ -141,11 +165,14 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
       const fullPrompt = appendVolatileInstruction(built.prompt, config.fallbackInstruction);
       const budgeted = await ledger.budgetPrompt(fullPrompt, 'exact', signal);
       try {
-        const res = await backend.compactCold({
-          systemPrompt: config.fallbackSystemPrompt,
-          prompt: budgeted.prompt,
-          signal,
-        });
+        const res = await retryProviderCall(
+          () => driver.compactCold({
+            systemPrompt: config.fallbackSystemPrompt,
+            prompt: budgeted.prompt,
+            signal,
+          }),
+          { ...retry, signal, logger: log, label: `${label}:compact-cold` },
+        );
         Object.assign(coldUsage, addTokenUsage(coldUsage, res.usage));
         if (res.text.length === 0)
           throw new Error('Cold compaction returned an empty summary');
@@ -172,13 +199,23 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
     usage = coldUsage;
   }
 
-  // Crash-safe order: clear warm session BEFORE advancing durable window cursor.
-  await resetSession();
-  history.commitCompaction({
-    nextCursor: selection.nextCursor,
-    summary,
-    usage,
+  signal?.throwIfAborted();
+  if (startEpoch !== undefined && history.getEpoch?.() !== startEpoch) {
+    log.withFields({ startEpoch, currentEpoch: history.getEpoch?.() })
+      .warn('Window epoch advanced during compaction; discarding stale summary');
+    return false;
+  }
+
+  const oldRemoteState = ledger.store.load()?.backendState ?? null;
+  ledger.store.inTransaction(() => {
+    ledger.store.clear();
+    history.commitCompaction({
+      nextCursor: selection.nextCursor,
+      summary,
+      usage,
+    });
   });
+  await driver.terminateContinuation?.(oldRemoteState);
 
   log.withFields({
     mode: trigger.mode,

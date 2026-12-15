@@ -117,6 +117,8 @@ export const createChatController = (env: ChatEnv): ChatController => {
     : undefined;
 
   const primaryHistory: AgentHistory = {
+    getEpoch: () => stores.window.load().windowEpochId,
+
     advanceCursor: eventId => stores.window.advanceLastProcessedEventId(eventId),
 
     appendToolCall: call => {
@@ -277,20 +279,24 @@ export const createChatController = (env: ChatEnv): ChatController => {
     }
   };
 
-  const evaluateUnprocessedRoute = (): 'none' | 'probe' | 'direct_primary' | 'restart' => {
+  const evaluateUnprocessedRoute = (): {
+    readonly route: 'none' | 'probe' | 'direct_primary' | 'restart';
+    readonly maxEventId: number;
+  } => {
     const window = stores.window.load();
-    if (window.offline) return 'none';
-    if (primary?.hasUnfinishedTurn()) return 'restart';
+    if (window.offline) return { route: 'none', maxEventId: 0 };
     const watermark = Math.max(window.lastProcessedEventId, failedAtEventId);
     const events = stores.events.loadEventsFromId(Math.max(window.cursorEventId, watermark + 1));
+    const maxEventId = events.at(-1)?.id ?? watermark;
+    if (primary?.hasUnfinishedTurn()) return { route: 'restart', maxEventId };
     let route: 'none' | 'probe' | 'direct_primary' = 'none';
     for (const stored of events) {
       if (isSlashCommandEvent(stored.event)) continue;
       const r = classifyEventWakeup(stored.event, wakeupPolicy);
-      if (r === 'direct_primary') return 'direct_primary';
+      if (r === 'direct_primary') return { route: 'direct_primary', maxEventId };
       if (r === 'probe') route = 'probe';
     }
-    return route;
+    return { route, maxEventId };
   };
 
   const executeSlashCommand = async (item: QueuedCommand, signal: AbortSignal): Promise<void> => {
@@ -375,7 +381,10 @@ export const createChatController = (env: ChatEnv): ChatController => {
         context: buildPrimaryContext(trigger),
         triggerLabel: trigger.kind,
         signal,
-        onWorkingChange: working => (working ? typing.start() : typing.stop()),
+        onPhaseChange: phase => {
+          if (phase === 'thinking' || phase === 'running_tools') typing.start();
+          else typing.stop();
+        },
       });
     } finally {
       typing.stop();
@@ -387,8 +396,9 @@ export const createChatController = (env: ChatEnv): ChatController => {
       const agent = primary;
       if (!agent || disposed || stores.window.load().offline) return;
 
-      const route = evaluateUnprocessedRoute();
-      if (route === 'none') return;
+      const evaluated = evaluateUnprocessedRoute();
+      if (evaluated.route === 'none') return;
+      const { route, maxEventId } = evaluated;
 
       try {
         if (route === 'probe') {
@@ -440,16 +450,21 @@ export const createChatController = (env: ChatEnv): ChatController => {
         failedAtEventId = 0;
       } catch (error) {
         if (disposed || signal.aborted) return;
-        failedAtEventId = Math.max(failedAtEventId, stores.events.loadLatestEventId());
+        // Latch strictly against the evaluated frontier so events arriving in-flight are never swallowed.
+        failedAtEventId = Math.max(failedAtEventId, maxEventId);
         log.withError(error).error(route === 'probe' ? 'Probe/Primary cycle failed' : 'Primary turn failed');
       }
     },
 
     onIdle: () => {
       if (!started || disposed || debounce !== null) return;
-      const trailing = evaluateUnprocessedRoute();
+      const { route: trailing } = evaluateUnprocessedRoute();
       if (trailing === 'restart' || trailing === 'direct_primary') lane.wake();
       else if (trailing === 'probe') scheduleProbeDebounce();
+    },
+
+    onError: error => {
+      if (!disposed) log.withError(error).error('Unexpected chat lane error');
     },
   });
 
@@ -497,7 +512,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
     if (eventId > failedAtEventId) failedAtEventId = 0;
 
     if (lane.isBusy()) {
-      primary?.notifyNewEvents();
+      if (primary?.getActivity().running) primary.notifyNewEvents();
       if (route === 'direct_primary') lane.wake();
       return;
     }
@@ -529,11 +544,11 @@ export const createChatController = (env: ChatEnv): ChatController => {
   const rehydrateOnStart = async (): Promise<void> => {
     if (started || disposed) return;
 
-    const primaryBackend = services.createBackend(
+    const primaryDriver = services.createDriver(
       { kind: config.primary.kind, key: config.primary.key },
       { chatId, role: 'primary', logger: env.logger },
     );
-    if (!primaryBackend) {
+    if (!primaryDriver) {
       throw new Error(
         `Chat ${chatId}: primary backend "${config.primary.kind}:${config.primary.key}" is unavailable`,
       );
@@ -544,7 +559,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
       renderPrimarySystemPrompt({
         platform: services.platform.channelName,
         chatId,
-        modelName: primaryBackend.model,
+        modelName: primaryDriver.model,
         botUserId: services.platform.botUserId,
         botUsername: services.platform.botUsername,
         systemFiles: config.systemFiles,
@@ -564,7 +579,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
     ]);
 
     if (disposed) {
-      await primaryBackend.dispose({ closeRemote: false });
+      await primaryDriver.dispose({ closeRemote: false });
       return;
     }
 
@@ -597,7 +612,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
         },
       },
       {
-        backend: primaryBackend,
+        driver: primaryDriver,
         sessionStore: stores.session('primary'),
         toolOutputStore: stores.toolOutputs,
         history: primaryHistory,
@@ -615,7 +630,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
     const hasInterruptingCommand = queuedDuringBoot.some(c => c.command === 'clear' || c.command === 'offline');
     for (const cmd of queuedDuringBoot) enqueueCommand(cmd);
 
-    if (!hasInterruptingCommand && evaluateUnprocessedRoute() !== 'none')
+    if (!hasInterruptingCommand && evaluateUnprocessedRoute().route !== 'none')
       lane.wake();
   };
 

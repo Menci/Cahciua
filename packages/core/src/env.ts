@@ -1,4 +1,4 @@
-import type { AgentBackend, BackgroundTaskManager } from '@cahciua/agent';
+import type { AgentDriver, BackgroundTaskManager } from '@cahciua/agent';
 import type {
   AgentSessionRole,
   BackendRef,
@@ -12,7 +12,7 @@ import type { Logger } from '@guiiai/logg';
 
 import type { ResolvedChatConfig } from './config/config';
 
-export interface BackendScope {
+export interface DriverScope {
   readonly chatId: string;
   readonly role: AgentSessionRole;
   readonly logger: Logger;
@@ -23,7 +23,7 @@ export interface RuntimeServices {
   readonly platform: ChatPlatform;
   readonly runtime: RuntimeConfig;
   readonly tasks: BackgroundTaskManager;
-  readonly createBackend: (ref: BackendRef, scope: BackendScope) => AgentBackend | null;
+  readonly createDriver: (ref: BackendRef, scope: DriverScope) => AgentDriver | null;
   readonly downloadPreviewImage?: PreviewImageDownloader;
   readonly contactNames?: ReadonlyMap<string, string>;
   readonly logger: Logger;

@@ -1,7 +1,7 @@
 import { createAgent, createSerialExecutor } from '@cahciua/agent';
 import type {
   Agent,
-  AgentBackend,
+  AgentDriver,
   AgentHistory,
   ContextSource,
   FallbackSliceOptions,
@@ -105,15 +105,15 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
     onSubagentReport(id, event);
   };
 
-  const createBackendForRecord = (record: SubagentRecord): AgentBackend => {
+  const createDriverForRecord = (record: SubagentRecord): AgentDriver => {
     const role = `subagent:${record.subagentId}` as const;
     const scope = { chatId: env.chatId, role, logger: env.logger };
-    const resolved = env.services.createBackend(record.configSnapshot.backendRef, scope);
+    const resolved = env.services.createDriver(record.configSnapshot.backendRef, scope);
     if (resolved) return resolved;
 
     log.withFields({ subagentId: record.subagentId, ref: record.configSnapshot.backendRef })
       .warn('Subagent configSnapshot backend no longer in config; using default subagent backend');
-    const fallback = env.services.createBackend(
+    const fallback = env.services.createDriver(
       { kind: config.backend.kind, key: config.backend.key },
       scope,
     );
@@ -125,6 +125,13 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
     return fallback;
   };
 
+  const MAX_COMPLETION_REMINDERS = 2;
+  const SUBAGENT_COMPLETION_REMINDER = [
+    '[SYSTEM REMINDER] You ended your turn with plain text without calling `message_main` or `finalize_subagent`, and you have no running background tasks.',
+    'The main agent cannot see your plain-text output.',
+    'Call `finalize_subagent` if your task is complete, `message_main` if you need to report progress or ask a question, or continue using tools to finish the task.',
+  ].join(' ');
+
   const mountRunner = async (record: SubagentRecord): Promise<MountedSubagent> => {
     const existing = runners.get(record.subagentId);
     if (existing) return existing;
@@ -133,17 +140,25 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
 
     const promise = (async (): Promise<MountedSubagent> => {
       const role = `subagent:${record.subagentId}` as const;
-      const backend = createBackendForRecord(record);
+      const driver = createDriverForRecord(record);
       // Immutable for the lifetime of this subagent.
       const missionHeader = renderMissionHeader(record);
       const systemPrompt = await renderSubagentSystemPrompt({
         subagentId: record.subagentId,
-        modelName: backend.model,
+        modelName: driver.model,
         ...(record.preset ? { preset: record.preset } : {}),
       });
 
+      const liveAfterRender = env.stores.subagents.load(record.subagentId);
+      if (disposed || !liveAfterRender || liveAfterRender.status !== 'active') {
+        await driver.dispose({ closeRemote: !disposed });
+        throw new Error(`Subagent ${record.subagentId} was stopped during startup`);
+      }
+
       let runnerClosed = false;
       let cleanupPromise: Promise<void> | null = null;
+      let reportCounter = 0;
+      let reportsBeforeTurn = 0;
 
       const taskScope = env.services.tasks.createScope({
         toolOutputStore: env.stores.toolOutputs,
@@ -185,6 +200,7 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
           const current = env.stores.subagents.load(record.subagentId);
           if (!current || current.status !== 'active')
             return { error: `Subagent ${record.subagentId} is no longer active.` };
+          reportCounter += 1;
           emitReportToMain(record.subagentId, type, message, false);
           return { ok: true };
         },
@@ -192,6 +208,7 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
           const current = env.stores.subagents.load(record.subagentId);
           if (!current || current.status !== 'active')
             return { error: `Subagent ${record.subagentId} is already ${current?.status ?? 'missing'}.` };
+          reportCounter += 1;
           env.stores.subagents.update(record.subagentId, {
             status: 'finalized',
             errorMessage: null,
@@ -293,9 +310,19 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
             fallbackSystemPrompt: SUBAGENT_COMPACTION_PROMPTS.systemPrompt,
             fallbackInstruction: SUBAGENT_COMPACTION_PROMPTS.fallbackPrompt,
           },
+          completionGuard: {
+            check: ({ remindersSent }) => {
+              if (remindersSent >= MAX_COMPLETION_REMINDERS) return null;
+              const current = env.stores.subagents.load(record.subagentId);
+              if (!current || current.status !== 'active') return null;
+              if (reportCounter > reportsBeforeTurn) return null;
+              if (getRunningTasks().length > 0) return null;
+              return SUBAGENT_COMPLETION_REMINDER;
+            },
+          },
         },
         {
-          backend,
+          driver,
           sessionStore: env.stores.session(role),
           toolOutputStore: env.stores.toolOutputs,
           history,
@@ -373,6 +400,7 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
           if (!agent.hasUnfinishedTurn() && !hasPendingExternal) return;
 
           try {
+            reportsBeforeTurn = reportCounter;
             const outcome = await agent.runTurn({ context: subagentContext, signal });
             if (outcome.status !== 'completed') return;
             if (env.stores.subagents.load(record.subagentId)?.status !== 'active') {
@@ -392,6 +420,10 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
             lane.halt();
             await cleanupResources(true);
           }
+        },
+        onError: error => {
+          if (!runnerClosed && !disposed)
+            log.withError(error).withFields({ subagentId: record.subagentId }).error('Unexpected subagent lane error');
         },
       });
 
@@ -507,7 +539,19 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
         expectedOutput: input.expectedOutput ?? null,
       });
 
-      const runner = await mountRunner(record);
+      let runner: MountedSubagent;
+      try {
+        runner = await mountRunner(record);
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        env.stores.subagents.update(subagentId, {
+          status: 'failed',
+          errorMessage: errMsg,
+          finalizedAt: Date.now(),
+        });
+        env.stores.session(`subagent:${subagentId}`).clear();
+        throw error;
+      }
       log.withFields({
         subagentId,
         ...(presetCfg ? { preset: presetCfg.name } : {}),
@@ -566,6 +610,8 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
         finalizedAt: Date.now(),
       });
       log.withFields({ subagentId }).log('Subagent killed');
+      const inflight = mounting.get(subagentId);
+      if (inflight) await inflight.catch(() => undefined);
       const runner = runners.get(subagentId);
       if (runner) await runner.stopAndDispose(true);
       else env.stores.session(`subagent:${subagentId}`).clear();
@@ -573,6 +619,13 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
     },
 
     async rehydrateOnStart(): Promise<void> {
+      // Sweep any orphaned `agent_sessions` left behind by a crash between finalize/kill and cleanup.
+      for (const recent of env.stores.subagents.loadRecent(50)) {
+        if (recent.status === 'active') continue;
+        const staleSession = env.stores.session(`subagent:${recent.subagentId}`);
+        if (staleSession.load()) staleSession.clear();
+      }
+
       const active = env.stores.subagents.loadByStatuses(['active']);
       if (active.length === 0) return;
       log.withFields({ count: active.length, ids: active.map(r => r.subagentId) }).log('Rehydrating active subagents');
@@ -595,6 +648,8 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
           errorMessage: null,
           finalizedAt: Date.now(),
         });
+        const inflight = mounting.get(record.subagentId);
+        if (inflight) await inflight.catch(() => undefined);
         const runner = runners.get(record.subagentId);
         if (runner) await runner.stopAndDispose(true);
         else env.stores.session(`subagent:${record.subagentId}`).clear();

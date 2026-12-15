@@ -9,7 +9,6 @@ import type {
   ImageDescriber,
   PromptEnvelope,
   SessionBackendKind,
-  ToolCall,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
@@ -19,33 +18,37 @@ export interface SessionLedgerDeps {
   readonly model: string;
   readonly systemHash: string;
   readonly maxImagesAllowed?: number;
+  readonly isContinuationValid?: (state: string | null) => boolean;
   readonly sessionStore: AgentSessionStore;
   readonly describeImage?: ImageDescriber;
   readonly logger: Logger;
 }
 
-export interface PendingToolsTracker {
-  readonly add: (call: ToolCall) => void;
-  readonly remove: (callId: string) => void;
-  readonly replace: (calls: readonly ToolCall[]) => void;
-  readonly list: () => ToolCall[];
-}
-
 /**
- * Shared durable session-row, image-watermark, and crash-recovery tracker used
- * identically by all `AgentBackend` implementations. All session invariants
- * (`backendKind`, `model`, `systemHash`, `maxImagesAllowed`) are bound once at
- * construction time.
+ * Pure session compatibility & image-watermark budget policy bound to a single
+ * `Agent`'s immutable invariants (`backendKind`, `model`, `systemHash`,
+ * `maxImagesAllowed`).
  */
 export const createSessionLedger = (deps: SessionLedgerDeps) => {
-  const { role, backendKind, model, systemHash, maxImagesAllowed, sessionStore, describeImage, logger } = deps;
+  const {
+    role,
+    backendKind,
+    model,
+    systemHash,
+    maxImagesAllowed,
+    isContinuationValid,
+    sessionStore,
+    describeImage,
+    logger,
+  } = deps;
 
   const isRowCompatible = (row: AgentSessionRecord | null): row is AgentSessionRecord =>
     row !== null
     && row.stepCount > 0
     && row.backendKind === backendKind
     && row.modelName === model
-    && row.systemHash === systemHash;
+    && row.systemHash === systemHash
+    && (isContinuationValid ? isContinuationValid(row.backendState) : true);
 
   const requireDescriber = (): ImageDescriber => {
     if (!describeImage)
@@ -101,36 +104,6 @@ export const createSessionLedger = (deps: SessionLedgerDeps) => {
     });
   };
 
-  const createPendingTracker = (
-    rowId: number,
-    getSnapshot: () => { activeImageCount: number; stepCount: number },
-  ): PendingToolsTracker => {
-    const map = new Map<string, ToolCall>();
-    const sync = (): void => {
-      const snap = getSnapshot();
-      sessionStore.update(rowId, {
-        activeImageCount: snap.activeImageCount,
-        stepCount: snap.stepCount,
-        turnState: { status: 'running', pendingTools: [...map.values()] },
-      });
-    };
-    return {
-      add(call) {
-        map.set(call.callId, call);
-        sync();
-      },
-      remove(callId) {
-        map.delete(callId);
-        sync();
-      },
-      replace(calls) {
-        map.clear();
-        for (const call of calls) map.set(call.callId, call);
-      },
-      list: () => [...map.values()],
-    };
-  };
-
   const logReseed = (reason: string, activeImages: number, incomingImages: number): void => {
     logger.withFields({
       reason,
@@ -152,7 +125,6 @@ export const createSessionLedger = (deps: SessionLedgerDeps) => {
     budgetSeedPrompt,
     budgetDeltaPrompt,
     budgetPartsZeroCap,
-    createPendingTracker,
     logReseed,
   };
 };

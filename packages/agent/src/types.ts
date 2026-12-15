@@ -1,7 +1,7 @@
 import type {
-  AgentSessionRecord,
   AgentSessionRole,
   AgentSessionStore,
+  ContentPart,
   ImageDescriber,
   PromptEnvelope,
   SessionBackendKind,
@@ -10,13 +10,13 @@ import type {
   ToolOutputStore,
   ToolSchema,
 } from '@cahciua/contracts';
+import type { LlmStepResult, ToolResult } from '@cahciua/llm';
 import type { Logger } from '@guiiai/logg';
 
 import type { BackgroundTaskScope } from './background-task';
 import type { CompactionMode, CompactionTrigger } from './compaction';
-import type { SessionLedger } from './session-ledger';
-import type { ToolExecutor } from './tool-executor';
-import type { ExecutedToolCall, ToolDefinition } from './tool-types';
+import type { RetryPolicy } from './retry';
+import type { ToolDefinition } from './tool-types';
 
 export interface ContextWindowSnapshot {
   readonly cursor: number;
@@ -51,57 +51,101 @@ export type AgentTurnOutcome =
   }
   | { readonly status: 'aborted' };
 
-export interface BackendTurnHooks {
-  readonly onToolStart?: (callId: string, name: string) => void;
-  readonly onToolEnd?: (executed: ExecutedToolCall) => Promise<void> | void;
-  readonly onAssistantText?: (text: string) => Promise<void> | void;
-}
+/** Role-agnostic execution phase exposed for external observers (e.g. typing indicator, status views). */
+export type AgentPhase = 'idle' | 'compacting' | 'thinking' | 'running_tools' | 'yielding';
 
-export interface BackendTurnParams {
-  readonly systemPrompt: string;
-  readonly ledger: SessionLedger;
-  readonly toolExecutor: ToolExecutor;
-  readonly context: ContextSource;
-  readonly resetSession: () => Promise<void>;
-  readonly signal?: AbortSignal;
-  readonly hooks?: BackendTurnHooks;
-}
-
-export interface BackendLiveCompactionParams {
-  readonly row: AgentSessionRecord;
+export interface DriverLiveCompactionParams {
   readonly systemPrompt: string;
   readonly prompt: string;
+  readonly state: string | null;
+  readonly initialChunks: readonly string[];
   readonly toolSchemas: readonly ToolSchema[];
-  readonly sessionStore: AgentSessionStore;
   readonly signal?: AbortSignal;
 }
 
-export type BackendLiveCompactionResult =
+export type DriverLiveCompactionResult =
   | { readonly ok: true; readonly summary: string; readonly usage: TokenUsage }
   | { readonly ok: false; readonly reason: string };
 
-export interface BackendColdCompactionParams {
+export interface DriverColdCompactionParams {
   readonly systemPrompt: string;
   readonly prompt: PromptEnvelope;
   readonly signal?: AbortSignal;
 }
 
-/**
- * Polymorphic backend driver encapsulating either native LLM protocols or ACP
- * remote sessions. Keeps transport/protocol specifics and runtime handles
- * (`AcpRuntime`, SDK conversations) completely outside `Agent`.
- */
-export interface AgentBackend {
+export interface HostStepSession {
+  readonly step: (params: {
+    readonly userPrompt?: PromptEnvelope;
+    readonly tools: readonly ToolSchema[];
+    readonly signal?: AbortSignal;
+  }) => Promise<LlmStepResult>;
+  readonly recordToolResults: (results: readonly ToolResult[]) => void;
+  readonly getState: () => string | null;
+  readonly drainPendingChunks: () => string[];
+}
+
+export interface RemoteToolCallRequest {
+  readonly name: string;
+  readonly args: Record<string, unknown>;
+  readonly signal?: AbortSignal;
+}
+
+export interface RemoteTurnRunOptions {
+  readonly onToolCall: (req: RemoteToolCallRequest) => Promise<readonly ContentPart[]>;
+  /** Fires strictly right before the remote prompt enters transport (send fence). */
+  readonly onSendEntered?: () => void;
+  readonly signal?: AbortSignal;
+}
+
+export interface RemoteTurnResult {
+  readonly stopReason: string;
+  readonly text: string;
+  readonly usage: TokenUsage;
+}
+
+export interface RemoteTurnSession {
+  readonly runTurn: (prompt: PromptEnvelope, options: RemoteTurnRunOptions) => Promise<RemoteTurnResult>;
+  readonly steer: (prompt: PromptEnvelope) => Promise<boolean>;
+  readonly getState: () => string | null;
+  /** False once closed, quarantined on unfenced cancel/timeout, or disconnected. */
+  readonly isHealthy: () => boolean;
+}
+
+interface BaseAgentDriver {
   readonly kind: SessionBackendKind;
   readonly model: string;
   readonly maxImagesAllowed?: number;
-  readonly runTurn: (params: BackendTurnParams) => Promise<AgentTurnOutcome>;
-  readonly compactLive: (params: BackendLiveCompactionParams) => Promise<BackendLiveCompactionResult>;
-  readonly compactCold: (params: BackendColdCompactionParams) => Promise<{ readonly text: string; readonly usage: TokenUsage }>;
-  readonly notifyNewEvents: () => void;
-  readonly reset: (persistedState: string | null) => Promise<void>;
+  /** Optional protocol-specific check verifying persisted `backendState` can resume cleanly. */
+  readonly isContinuationValid?: (state: string | null) => boolean;
+  readonly compactLive: (params: DriverLiveCompactionParams) => Promise<DriverLiveCompactionResult>;
+  readonly compactCold: (params: DriverColdCompactionParams) => Promise<{ readonly text: string; readonly usage: TokenUsage }>;
+  /** Best-effort remote session teardown invoked when resetting/quarantining a continuation. */
+  readonly terminateContinuation?: (state: string | null) => Promise<void>;
   readonly dispose: (options?: { readonly closeRemote?: boolean }) => Promise<void>;
 }
+
+/** Thin LLM driver: executes individual model steps while `Agent` owns the full turn state machine. */
+export interface LlmStepDriver extends BaseAgentDriver {
+  readonly mode: 'host_step';
+  readonly openSession: (params: {
+    readonly systemPrompt: string;
+    readonly state: string | null;
+    readonly initialChunks: readonly string[];
+  }) => HostStepSession;
+}
+
+/** Thin ACP driver: hosts a reusable remote session while `Agent` owns tools, budgeting, steering, and durability. */
+export interface AcpTurnDriver extends BaseAgentDriver {
+  readonly mode: 'remote_turn';
+  readonly acquireSession: (params: {
+    readonly systemPrompt: string;
+    readonly state: string | null;
+    readonly tools: readonly ToolSchema[];
+  }) => Promise<RemoteTurnSession>;
+}
+
+/** Thin protocol-only driver union keeping transport details outside `Agent` and control flow outside drivers. */
+export type AgentDriver = LlmStepDriver | AcpTurnDriver;
 
 export interface AgentToolCallRecord {
   readonly callId: string;
@@ -127,6 +171,8 @@ export interface CompactionSelection {
  * by `chat_windows` + `events`; Subagent backed by `subagents` + `subagent_events`).
  */
 export interface AgentHistory {
+  /** Optional monotonic window epoch (e.g. `chat_windows.windowEpochId`) fencing stale compaction commits. */
+  readonly getEpoch?: () => number;
   readonly advanceCursor: (cursor: number) => void;
   readonly appendToolCall: (record: AgentToolCallRecord) => void;
   readonly appendAssistantText?: (text: string) => void;
@@ -149,6 +195,18 @@ export interface AgentCompactionConfig {
   readonly fallbackInstruction: string;
 }
 
+/**
+ * Optional policy evaluated when a turn finishes without terminating.
+ * Returning a non-empty reminder string injects a follow-up prompt within the
+ * same turn; returning `null` accepts completion.
+ */
+export interface AgentCompletionGuard {
+  readonly check: (ctx: {
+    readonly remindersSent: number;
+    readonly toolCallsInTurn: number;
+  }) => string | null;
+}
+
 /** Immutable static specification and policy for an `Agent`. */
 export interface AgentConfig {
   readonly role: AgentSessionRole;
@@ -156,11 +214,13 @@ export interface AgentConfig {
   readonly tools: readonly ToolDefinition[];
   readonly compaction: AgentCompactionConfig;
   readonly maxToolTextBytes?: number;
+  readonly retry?: RetryPolicy;
+  readonly completionGuard?: AgentCompletionGuard;
 }
 
 /** Scoped runtime collaborators injected into `createAgent`. */
 export interface AgentDeps {
-  readonly backend: AgentBackend;
+  readonly driver: AgentDriver;
   readonly sessionStore: AgentSessionStore;
   readonly toolOutputStore: ToolOutputStore;
   readonly history: AgentHistory;
@@ -179,7 +239,11 @@ export interface AgentStats {
 
 export interface AgentActivity {
   readonly running: boolean;
+  readonly phase: AgentPhase;
   readonly startedAt?: number;
+  /** Snapshot of all concurrently executing tool names. */
+  readonly activeTools: readonly string[];
+  /** First active tool name (convenience projection for single-field status displays). */
   readonly currentTool?: string;
   readonly lastTool?: string;
   readonly toolCallCount: number;
@@ -189,15 +253,16 @@ export interface RunAgentTurnOptions {
   readonly context: ContextSource;
   readonly triggerLabel?: string;
   readonly signal?: AbortSignal;
-  /** Fires `true` when the agent is actively working/thinking and `false` when yielding or done. */
-  readonly onWorkingChange?: (working: boolean) => void;
+  /** Invoked whenever the agent transitions between `idle`, `compacting`, `thinking`, `running_tools`, and `yielding`. */
+  readonly onPhaseChange?: (phase: AgentPhase) => void;
 }
 
 /**
  * Unified role-agnostic agent runtime shared identically by Primary and
- * Subagents. Owns `SessionLedger`, `ToolExecutor`, crash-interrupted tool
- * recovery, overflow recovery, pre-turn (+ optional eager post-turn)
- * compaction, live activity state, and structured lifecycle logging.
+ * Subagents across LLM and ACP drivers. Owns the single turn state machine,
+ * `SessionLedger`, `ToolExecutor`, atomic SQLite crash-recovery and completion
+ * commits, bounded retry, dirty-failure quarantine, two-phase compaction,
+ * overflow recovery, and live phase/activity tracking.
  */
 export interface Agent {
   readonly role: AgentSessionRole;

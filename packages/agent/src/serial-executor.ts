@@ -25,16 +25,19 @@ export interface SerialExecutor {
 export interface CreateSerialExecutorParams {
   readonly onWake?: (signal: AbortSignal) => Promise<void>;
   readonly onIdle?: () => void;
+  /** Invoked when `onWake` or `onIdle` throws unexpectedly so `runLoop` never leaks unhandled rejections. */
+  readonly onError?: (error: unknown) => void;
 }
 
 interface QueuedTask {
+  readonly preempt: boolean;
   readonly run: (signal: AbortSignal) => Promise<unknown>;
   readonly resolve: (value: unknown) => void;
   readonly reject: (reason: unknown) => void;
 }
 
 export const createSerialExecutor = (params: CreateSerialExecutorParams = {}): SerialExecutor => {
-  const { onWake, onIdle } = params;
+  const { onWake, onIdle, onError } = params;
 
   const queue: QueuedTask[] = [];
   let wakeQueued = false;
@@ -45,6 +48,17 @@ export const createSerialExecutor = (params: CreateSerialExecutorParams = {}): S
 
   const rejectQueued = (reason: Error): void => {
     while (queue.length > 0) queue.shift()!.reject(reason);
+  };
+
+  const insertTask = (task: QueuedTask): void => {
+    if (!task.preempt) {
+      queue.push(task);
+      return;
+    }
+    // Place preempting tasks ahead of normal tasks while preserving FIFO order among preempting tasks.
+    const firstNormalIdx = queue.findIndex(item => !item.preempt);
+    if (firstNormalIdx === -1) queue.push(task);
+    else queue.splice(firstNormalIdx, 0, task);
   };
 
   const runLoop = async (): Promise<void> => {
@@ -73,13 +87,21 @@ export const createSerialExecutor = (params: CreateSerialExecutorParams = {}): S
         activeAbort = abort;
         try {
           await onWake(abort.signal);
+        } catch (error) {
+          if (!abort.signal.aborted && !closed) onError?.(error);
         } finally {
           activeAbort = null;
         }
       }
     } finally {
       activeLoop = null;
-      if (!closed && queue.length === 0 && !wakeQueued) onIdle?.();
+      if (!closed && queue.length === 0 && !wakeQueued) {
+        try {
+          onIdle?.();
+        } catch (error) {
+          onError?.(error);
+        }
+      }
     }
   };
 
@@ -96,12 +118,14 @@ export const createSerialExecutor = (params: CreateSerialExecutorParams = {}): S
       options?: { readonly preempt?: boolean },
     ): Promise<T> {
       if (closed) return Promise.reject(new Error('SerialExecutor is closed'));
-      if (options?.preempt) {
+      const preempt = options?.preempt === true;
+      if (preempt) {
         wakeQueued = false;
         activeAbort?.abort(new Error('Preempted by higher-priority task'));
       }
       return new Promise<T>((resolve, reject) => {
-        queue.push({
+        insertTask({
+          preempt,
           run: task,
           resolve: value => resolve(value as T),
           reject,

@@ -1,5 +1,5 @@
-export { createAcpBackend } from './acp-backend';
-export type { CreateAcpBackendParams } from './acp-backend';
+export { createAcpDriver } from './acp-driver';
+export type { CreateAcpDriverParams } from './acp-driver';
 export { createAgent } from './agent';
 export { createBackgroundTaskManager } from './background-task';
 export type {
@@ -24,8 +24,15 @@ export type {
   CompactionTrigger,
   RunWithOverflowRecoveryParams,
 } from './compaction';
-export { createLlmBackend } from './llm-backend';
-export type { CreateLlmBackendParams } from './llm-backend';
+export { createLlmDriver } from './llm-driver';
+export type { CreateLlmDriverParams } from './llm-driver';
+export {
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_RETRY_BASE_DELAY_MS,
+  DEFAULT_RETRY_MAX_DELAY_MS,
+  retryProviderCall,
+} from './retry';
+export type { RetryPolicy, RetryProviderCallOptions } from './retry';
 export { createSerialExecutor } from './serial-executor';
 export type { CreateSerialExecutorParams, SerialExecutor } from './serial-executor';
 export { createToolExecutor, DEFAULT_MAX_TOOL_TEXT_BYTES } from './tool-executor';
@@ -48,25 +55,32 @@ export type {
   ToolTurnControl,
 } from './tool-types';
 export type {
+  AcpTurnDriver,
   Agent,
   AgentActivity,
-  AgentBackend,
   AgentCompactionConfig,
+  AgentCompletionGuard,
   AgentConfig,
   AgentDeps,
+  AgentDriver,
   AgentHistory,
+  AgentPhase,
   AgentStats,
   AgentToolCallRecord,
   AgentTurnOutcome,
-  BackendColdCompactionParams,
-  BackendLiveCompactionParams,
-  BackendLiveCompactionResult,
-  BackendTurnHooks,
-  BackendTurnParams,
   CompactionSelection,
   ContextDeltaSnapshot,
   ContextSource,
   ContextWindowSnapshot,
+  DriverColdCompactionParams,
+  DriverLiveCompactionParams,
+  DriverLiveCompactionResult,
   FallbackSliceOptions,
+  HostStepSession,
+  LlmStepDriver,
+  RemoteToolCallRequest,
+  RemoteTurnResult,
+  RemoteTurnRunOptions,
+  RemoteTurnSession,
   RunAgentTurnOptions,
 } from './types';

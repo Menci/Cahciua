@@ -1,6 +1,6 @@
 import { createAcpRuntime } from '@cahciua/acp';
-import { createAcpBackend, createBackgroundTaskManager, createLlmBackend } from '@cahciua/agent';
-import type { AgentBackend } from '@cahciua/agent';
+import { createAcpDriver, createBackgroundTaskManager, createLlmDriver } from '@cahciua/agent';
+import type { AgentDriver } from '@cahciua/agent';
 import type { BackendRef } from '@cahciua/contracts';
 import {
   createChatStores,
@@ -31,7 +31,7 @@ import { loadConfig } from './config/config';
 import type { AppConfig, LinkPreviewConfig } from './config/config';
 import { createScopedFieldLogger, formatChatLabel, useLogger } from './config/logger';
 import { loadContacts } from './contacts';
-import type { BackendScope, ChatEnv, RuntimeServices } from './env';
+import type { ChatEnv, DriverScope, RuntimeServices } from './env';
 import { createAvatarEnricher } from './inbound/avatar-stage';
 import {
   createInboundEnrichmentPipeline,
@@ -133,20 +133,20 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
     logger,
   });
 
-  const createBackend = (ref: BackendRef, scope: BackendScope): AgentBackend | null => {
+  const createDriver = (ref: BackendRef, scope: DriverScope): AgentDriver | null => {
     if (ref.kind === 'llm') {
       const endpoint = config.models.get(ref.key);
-      return endpoint ? createLlmBackend({ endpoint, ...scope }) : null;
+      return endpoint ? createLlmDriver({ endpoint, ...scope }) : null;
     }
     const endpoint = config.acp.get(ref.key);
-    return endpoint ? createAcpBackend({ endpoint, acp, role: scope.role, logger: scope.logger }) : null;
+    return endpoint ? createAcpDriver({ endpoint, acp }) : null;
   };
 
   const services: RuntimeServices = {
     platform,
     runtime: config.runtime,
     tasks,
-    createBackend,
+    createDriver,
     ...(linkPreviewer ? { downloadPreviewImage: linkPreviewer.downloadPreviewImage } : {}),
     contactNames,
     logger,
