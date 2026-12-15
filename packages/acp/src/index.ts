@@ -35,7 +35,7 @@ export interface AcpPromptResult {
   readonly text: string;
   readonly thoughts: string;
   readonly usage: TokenUsage;
-  /** Non-empty when the model attempted tool calls under `refuse_all` or `refuseAllTools: true`. */
+  /** Non-empty when the model attempted tool calls while `refuseAllTools: true`. */
   readonly refusedToolCalls: readonly string[];
 }
 
@@ -48,7 +48,6 @@ export type AcpToolHandler = (
 /** Discriminated tool configuration preventing invalid `(tools, callTool)` combinations. */
 export type AcpToolMode =
   | { readonly kind: 'interactive'; readonly tools: readonly ToolSchema[]; readonly callTool: AcpToolHandler }
-  | { readonly kind: 'refuse_all'; readonly tools: readonly ToolSchema[] }
   | { readonly kind: 'none' };
 
 export interface OpenAcpConversationParams {
@@ -160,7 +159,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
     });
     let registeredMcp: RegisteredMcpEndpoint | null = null;
     let activeTurnAbort: AbortController | null = null;
-    let activeRefuseAllTools = openParams.toolMode.kind === 'refuse_all';
+    let activeRefuseAllTools = false;
     let activeRefusedTools: string[] = [];
     const inFlightTools = new Set<Promise<void>>();
     let closed = false;
@@ -202,7 +201,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
             if (closed || !activeTurnAbort)
               throw new Error(`ACP conversation is not accepting tool calls ("${name}")`);
             if (remoteSessionId) client.touchTurnActivity(remoteSessionId);
-            if (mode.kind === 'refuse_all' || activeRefuseAllTools) {
+            if (activeRefuseAllTools) {
               activeRefusedTools.push(name);
               return [{ kind: 'text', text: REFUSE_ALL_MESSAGE }];
             }
@@ -280,7 +279,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
 
         const turnAbort = new AbortController();
         activeTurnAbort = turnAbort;
-        activeRefuseAllTools = openParams.toolMode.kind === 'refuse_all' || options?.refuseAllTools === true;
+        activeRefuseAllTools = options?.refuseAllTools === true;
         activeRefusedTools = [];
 
         const onExternalAbort = (): void => {
@@ -316,7 +315,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
           }
           options?.signal?.removeEventListener('abort', onExternalAbort);
           if (activeTurnAbort === turnAbort) activeTurnAbort = null;
-          activeRefuseAllTools = openParams.toolMode.kind === 'refuse_all';
+          activeRefuseAllTools = false;
           if (inFlightTools.size > 0)
             await Promise.allSettled([...inFlightTools]);
         }

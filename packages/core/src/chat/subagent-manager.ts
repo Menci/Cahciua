@@ -1,7 +1,6 @@
 import { createAgent, createSerialExecutor } from '@cahciua/agent';
 import type {
   Agent,
-  AgentDriver,
   AgentHistory,
   ContextSource,
   FallbackSliceOptions,
@@ -105,26 +104,6 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
     onSubagentReport(id, event);
   };
 
-  const createDriverForRecord = (record: SubagentRecord): AgentDriver => {
-    const role = `subagent:${record.subagentId}` as const;
-    const scope = { chatId: env.chatId, role, logger: env.logger };
-    const resolved = env.services.createDriver(record.configSnapshot.backendRef, scope);
-    if (resolved) return resolved;
-
-    log.withFields({ subagentId: record.subagentId, ref: record.configSnapshot.backendRef })
-      .warn('Subagent configSnapshot backend no longer in config; using default subagent backend');
-    const fallback = env.services.createDriver(
-      { kind: config.backend.kind, key: config.backend.key },
-      scope,
-    );
-    if (!fallback) {
-      throw new Error(
-        `Subagent ${record.subagentId}: default backend "${config.backend.kind}:${config.backend.key}" is unavailable`,
-      );
-    }
-    return fallback;
-  };
-
   const MAX_COMPLETION_REMINDERS = 2;
   const SUBAGENT_COMPLETION_REMINDER = [
     '[SYSTEM REMINDER] You ended your turn with plain text without calling `message_main` or `finalize_subagent`, and you have no running background tasks.',
@@ -140,7 +119,11 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
 
     const promise = (async (): Promise<MountedSubagent> => {
       const role = `subagent:${record.subagentId}` as const;
-      const driver = createDriverForRecord(record);
+      const driver = env.services.createDriver(record.configSnapshot.backendRef, {
+        chatId: env.chatId,
+        role,
+        logger: env.logger,
+      });
       // Immutable for the lifetime of this subagent.
       const missionHeader = renderMissionHeader(record);
       const systemPrompt = await renderSubagentSystemPrompt({
@@ -151,7 +134,7 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
 
       const liveAfterRender = env.stores.subagents.load(record.subagentId);
       if (disposed || !liveAfterRender || liveAfterRender.status !== 'active') {
-        await driver.dispose({ closeRemote: !disposed });
+        await driver.dispose();
         throw new Error(`Subagent ${record.subagentId} was stopped during startup`);
       }
 
@@ -266,19 +249,24 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
           const unseenExternal = evictedEvents.some(
             e => e.id > lastFedCursor && isExternalSubagentEvent(e.payload.type),
           );
-          const evictedTimeline = reduceSubagentEvents(evictedEvents, { subagentId: record.subagentId });
+          let evictedTimeline: ReturnType<typeof reduceSubagentEvents> | null = null;
+          const getEvictedTimeline = () => {
+            evictedTimeline ??= reduceSubagentEvents(evictedEvents, { subagentId: record.subagentId });
+            return evictedTimeline;
+          };
 
           return {
             nextCursor,
             allowLive: !unseenExternal,
             livePrompt: SUBAGENT_COMPACTION_PROMPTS.livePrompt,
             buildFallbackSlice: (sliceOpts?: FallbackSliceOptions) => {
+              const timeline = getEvictedTimeline();
               const sliceItems = sliceOpts?.range
-                ? evictedTimeline.items.slice(sliceOpts.range.start, sliceOpts.range.end)
-                : evictedTimeline.items;
+                ? timeline.items.slice(sliceOpts.range.start, sliceOpts.range.end)
+                : timeline.items;
               const summary = sliceOpts?.summaryOverride ?? current.windowSummary ?? undefined;
               const prompt = renderTimelinePrompt(
-                { items: sliceItems, lastCursor: evictedTimeline.lastCursor, hasExternalContent: true },
+                { items: sliceItems, lastCursor: timeline.lastCursor, hasExternalContent: true },
                 {
                   chatId: env.chatId,
                   lookupCustomEmoji: env.stores.lookupCustomEmoji,
@@ -308,17 +296,15 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
             maxContextTokens: env.config.compaction.maxContextTokens,
             eager: false,
             fallbackSystemPrompt: SUBAGENT_COMPACTION_PROMPTS.systemPrompt,
-            fallbackInstruction: SUBAGENT_COMPACTION_PROMPTS.fallbackPrompt,
+            fallbackInstruction: SUBAGENT_COMPACTION_PROMPTS.coldPrompt,
           },
-          completionGuard: {
-            check: ({ remindersSent }) => {
-              if (remindersSent >= MAX_COMPLETION_REMINDERS) return null;
-              const current = env.stores.subagents.load(record.subagentId);
-              if (!current || current.status !== 'active') return null;
-              if (reportCounter > reportsBeforeTurn) return null;
-              if (getRunningTasks().length > 0) return null;
-              return SUBAGENT_COMPLETION_REMINDER;
-            },
+          completionGuard: remindersSent => {
+            if (remindersSent >= MAX_COMPLETION_REMINDERS) return null;
+            const current = env.stores.subagents.load(record.subagentId);
+            if (!current || current.status !== 'active') return null;
+            if (reportCounter > reportsBeforeTurn) return null;
+            if (getRunningTasks().length > 0) return null;
+            return SUBAGENT_COMPLETION_REMINDER;
           },
         },
         {
@@ -630,7 +616,21 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
       if (active.length === 0) return;
       log.withFields({ count: active.length, ids: active.map(r => r.subagentId) }).log('Rehydrating active subagents');
       await Promise.all(active.map(async record => {
-        const runner = await mountRunner(record);
+        let runner: MountedSubagent;
+        try {
+          runner = await mountRunner(record);
+        } catch (error) {
+          const errMsg = error instanceof Error ? error.message : String(error);
+          log.withError(error).withFields({ subagentId: record.subagentId }).error('Failed to rehydrate active subagent');
+          env.stores.subagents.update(record.subagentId, {
+            status: 'failed',
+            errorMessage: errMsg,
+            finalizedAt: Date.now(),
+          });
+          env.stores.session(`subagent:${record.subagentId}`).clear();
+          emitReportToMain(record.subagentId, 'error', `Subagent ${record.subagentId} failed on restart: ${errMsg}`, true);
+          return;
+        }
         const events = env.stores.subagents.loadEventsFromId(record.subagentId, record.cursorEventId);
         const hasPendingExternal = events.some(
           e => e.id > record.lastProcessedEventId && isExternalSubagentEvent(e.payload.type),

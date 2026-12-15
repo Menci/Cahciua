@@ -19,7 +19,7 @@ import type { AgentCompactionConfig, AgentDriver, AgentHistory } from './types';
 export type CompactionTrigger =
   | { readonly mode: 'threshold'; readonly maxContextTokens: number; readonly observedInputTokens?: number }
   | { readonly mode: 'manual' }
-  | { readonly mode: 'overflow'; readonly allowSessionOnlyReset?: boolean };
+  | { readonly mode: 'overflow' };
 
 export type CompactionMode = CompactionTrigger['mode'];
 
@@ -41,7 +41,6 @@ export interface CompactAgentWindowParams {
   readonly config: AgentCompactionConfig;
   readonly retry?: RetryPolicy;
   readonly history: AgentHistory;
-  readonly resetSession: () => Promise<void>;
   readonly signal?: AbortSignal;
   readonly logger: Logger;
 }
@@ -65,7 +64,6 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
     config,
     retry,
     history,
-    resetSession,
     signal,
     logger,
   } = params;
@@ -84,19 +82,7 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
     lastFedCursor: existingRow?.lastFedCursor ?? 0,
   });
 
-  if (!selection) {
-    if (
-      trigger.mode === 'overflow'
-      && trigger.allowSessionOnlyReset !== false
-      && ledger.isRowCompatible(existingRow)
-      && existingRow.stepCount > 1
-    ) {
-      log.withFields({ stepCount: existingRow.stepCount }).warn('Nothing to evict on overflow; resetting bloated warm session');
-      await resetSession();
-      return true;
-    }
-    return false;
-  }
+  if (!selection) return false;
 
   const startedAt = Date.now();
   let summary: string | null = null;
@@ -110,15 +96,16 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
     && ledger.isRowCompatible(existingRow)
     && existingRow.turnState.status === 'idle'
   ) {
+    let liveSendEntered = false;
     try {
-      const initialChunks = driver.mode === 'host_step' ? ledger.store.loadChunks(existingRow.id) : [];
       const liveRes = await retryProviderCall(
         () => driver.compactLive({
           systemPrompt,
           prompt: selection.livePrompt,
           state: existingRow.backendState,
-          initialChunks,
+          loadChunks: () => ledger.store.loadChunks(existingRow.id),
           toolSchemas,
+          onSendEntered: () => { liveSendEntered = true; },
           signal,
         }),
         {
@@ -126,8 +113,7 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
           signal,
           logger: log,
           label: `${label}:compact-live`,
-          // Live ACP compaction may have already entered wire send before failing; fall back to cold instead of blindly resending.
-          canRetry: () => driver.mode === 'host_step',
+          canRetry: () => !liveSendEntered,
         },
       );
       if (liveRes.ok) {
@@ -138,13 +124,8 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
       }
     } catch (error) {
       if (signal?.aborted) throw error;
-      if (
-        !isProviderError(error, 'context_overflow')
-        && !isProviderError(error, 'session_not_found')
-        && !(driver.mode === 'remote_turn' && isProviderError(error) && error.retryable)
-      ) {
+      if (!isProviderError(error, 'context_overflow') && !isProviderError(error, 'session_not_found'))
         throw error;
-      }
       log.withError(error).warn('Live compaction failed; falling back to cold compaction');
     }
   }

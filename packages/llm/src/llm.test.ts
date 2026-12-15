@@ -559,7 +559,7 @@ describe('@cahciua/llm', () => {
       systemPrompt: 'sys',
       prompt: 'summarize',
       state: null,
-      initialChunks: [],
+      loadChunks: () => [],
       toolSchemas: [{ name: 'reply', description: 'reply', parameters: { type: 'object', properties: {} } }],
     });
     expect(liveRes).toEqual({ ok: false, reason: 'attempted 1 tool call(s)' });
@@ -570,6 +570,7 @@ describe('@cahciua/llm', () => {
     });
     expect(coldRes.text).toBe('Cold summary.');
     expect(mock.requests[1]!.body.store).toBe(false);
+    expect(mock.requests[1]!.body.prompt_cache_key).toBeUndefined();
 
     const session = driver.openSession({ systemPrompt: 'sys', state: null, initialChunks: [] });
     await expect(session.step({

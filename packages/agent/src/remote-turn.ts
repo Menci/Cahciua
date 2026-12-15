@@ -1,109 +1,45 @@
+import { randomUUID } from 'node:crypto';
+
 import {
   countContentImages,
   countPromptImages,
   isProviderError,
   plainPrompt,
 } from '@cahciua/contracts';
-import type {
-  AcpTurnDriver,
-  AgentSessionRecord,
-  AgentSessionRole,
-  AgentSessionStore,
-  PromptEnvelope,
-  TokenUsage,
-  ToolCall,
-  UpdateAgentSessionPatch,
-} from '@cahciua/contracts';
-import type { Logger } from '@guiiai/logg';
+import type { AcpTurnDriver, ToolCall } from '@cahciua/contracts';
 
 import { retryProviderCall } from './retry';
-import type { RetryPolicy } from './retry';
-import type { SessionLedger } from './session-ledger';
-import type { ToolExecutor } from './tool-executor';
-import type { ExecutedToolCall } from './tool-types';
-import type { AgentHistory, AgentPhase, ContextSource } from './types';
+import type { TurnAttemptInput, TurnAttemptOutcome, TurnRuntime } from './turn-context';
 
-export interface RemoteTurnAttemptParams {
-  readonly role: AgentSessionRole;
-  readonly driver: AcpTurnDriver;
-  readonly systemPrompt: string;
-  readonly retry?: RetryPolicy;
-  readonly ledger: SessionLedger;
-  readonly sessionStore: AgentSessionStore;
-  readonly toolExecutor: ToolExecutor;
-  readonly history: AgentHistory;
-  readonly context: ContextSource;
-  readonly log: Logger;
-  readonly signal?: AbortSignal;
-  readonly row: AgentSessionRecord;
-  readonly initialPrompt: PromptEnvelope;
-  readonly initialNextCursor: number;
-  readonly initialNextImages: number;
-  readonly seenEventVersion: number;
+export interface RemoteTurnAttemptInput extends TurnAttemptInput {
   readonly canRetrySessionNotFound: boolean;
-  readonly getEventVersion: () => number;
-  readonly registerRemoteSteerTrigger: (trigger: () => void) => () => void;
-  readonly setPhase: (next: AgentPhase) => void;
-  readonly recordToolStart: (callId: string, name: string) => void;
-  readonly recordToolEnd: (executed: ExecutedToolCall) => void;
-  readonly addUsage: (usage: TokenUsage) => void;
-  readonly onProgress: () => void;
-  readonly consumeCompletionReminder: () => string | null;
-  readonly resetSession: () => Promise<void>;
-  readonly clearAndAdvanceCursor: (fedCursor: number) => Promise<void>;
-  readonly commitIdleAndCursor: (rowId: number, patch: UpdateAgentSessionPatch, fedCursor: number) => void;
 }
 
-export type RemoteTurnAttemptOutcome =
-  | { readonly status: 'completed'; readonly lastFedCursor: number; readonly terminated: boolean }
-  | { readonly status: 'aborted' }
-  | { readonly status: 'reseed'; readonly progressed: boolean; readonly sessionNotFound?: true };
+const isAbortLike = (error: unknown): boolean =>
+  isProviderError(error, 'aborted')
+  || (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError'));
 
 /** Executes one remote-turn ACP session attempt with send fencing, structured steer draining, and health quarantine. */
-export const runRemoteTurnAttempt = async (params: RemoteTurnAttemptParams): Promise<RemoteTurnAttemptOutcome> => {
-  const {
-    role,
-    driver,
-    systemPrompt,
-    retry,
-    ledger,
-    sessionStore,
-    toolExecutor,
-    history,
-    context,
-    log,
-    signal,
-    row,
-    initialPrompt,
-    initialNextCursor,
-    initialNextImages,
-    canRetrySessionNotFound,
-    getEventVersion,
-    registerRemoteSteerTrigger,
-    setPhase,
-    recordToolStart,
-    recordToolEnd,
-    addUsage,
-    onProgress,
-    consumeCompletionReminder,
-    resetSession,
-    clearAndAdvanceCursor,
-    commitIdleAndCursor,
-  } = params;
+export const runRemoteTurnAttempt = async (
+  rt: TurnRuntime,
+  driver: AcpTurnDriver,
+  attempt: RemoteTurnAttemptInput,
+): Promise<TurnAttemptOutcome> => {
+  const { row, initialNextCursor, initialNextImages, canRetrySessionNotFound } = attempt;
+  const { ledger, sessionStore, toolExecutor, history, context, log, signal } = rt;
 
   const session = await driver.acquireSession({
-    systemPrompt,
+    systemPrompt: rt.systemPrompt,
     state: row.backendState,
     tools: toolExecutor.schemas,
   });
   if (signal?.aborted) return { status: 'aborted' };
 
-  let seenEventVersion = params.seenEventVersion;
+  let seenEventVersion = attempt.seenEventVersion;
   let currentFedCursor = row.lastFedCursor;
   let currentImages = row.activeImageCount;
   let currentSteps = row.stepCount;
-  let attemptProgressed = false;
-  let remotePrompt = initialPrompt;
+  let remotePrompt = attempt.initialPrompt;
   let isReminderPrompt = false;
 
   while (true) {
@@ -118,7 +54,7 @@ export const runRemoteTurnAttempt = async (params: RemoteTurnAttemptParams): Pro
     let reseedRequested = false;
     const pendingTools = new Map<string, ToolCall>();
 
-    // Structured steer runner: always aborted and awaited before any turn teardown or commit.
+    // Structured steer runner: always stopped and awaited before any turn commit or teardown.
     let steerActive = true;
     let steerQueued = false;
     let steerPromise: Promise<void> | null = null;
@@ -128,7 +64,7 @@ export const runRemoteTurnAttempt = async (params: RemoteTurnAttemptParams): Pro
       do {
         steerQueued = false;
         if (!steerActive || turnAbort.signal.aborted) return;
-        seenEventVersion = getEventVersion();
+        seenEventVersion = rt.getEventVersion();
         const delta = await context.loadDelta(currentFedCursor, 'steer');
         if (!steerActive || turnAbort.signal.aborted || !delta.hasExternalContent) continue;
 
@@ -141,12 +77,6 @@ export const runRemoteTurnAttempt = async (params: RemoteTurnAttemptParams): Pro
         }
         const budgeted = await ledger.budgetDeltaPrompt(delta.prompt, turnAbort.signal);
         if (!steerActive || turnAbort.signal.aborted) return;
-        if (ledger.exceedsWatermark(currentImages, budgeted.images)) {
-          ledger.logReseed('steer', currentImages, budgeted.images);
-          reseedRequested = true;
-          turnAbort.abort(new Error('Image watermark exceeded during steer; re-seeding'));
-          return;
-        }
 
         const steered = await session.steer(budgeted.prompt);
         if (steered && steerActive) {
@@ -168,17 +98,21 @@ export const runRemoteTurnAttempt = async (params: RemoteTurnAttemptParams): Pro
         return;
       }
       steerPromise = drainSteer()
-        .catch(err => log.withError(err).debug('Remote mid-turn steer skipped'))
+        .catch(err => {
+          if (!turnAbort.signal.aborted && !isAbortLike(err))
+            log.withError(err).warn('Remote mid-turn steer failed');
+        })
         .finally(() => {
           steerPromise = null;
         });
     };
 
     const stopAndDrainSteer = async (): Promise<void> => {
+      if (!steerActive && !steerPromise) return;
       steerActive = false;
       unregisterSteer?.();
       unregisterSteer = null;
-      if (steerPromise) await steerPromise.catch(() => undefined);
+      if (steerPromise) await steerPromise;
     };
 
     // Mark turn as running BEFORE wire send, but NEVER advance `lastFedCursor` or `activeImageCount`
@@ -186,14 +120,14 @@ export const runRemoteTurnAttempt = async (params: RemoteTurnAttemptParams): Pro
     sessionStore.update(row.id, {
       turnState: { status: 'running', pendingTools: [] },
     });
-    setPhase('thinking');
+    rt.setPhase('thinking');
 
-    const finalizeRemoteIdle = async (inputTokens?: number): Promise<RemoteTurnAttemptOutcome> => {
+    const finalizeRemoteIdle = async (inputTokens?: number): Promise<TurnAttemptOutcome> => {
       if (!session.isHealthy()) {
-        await clearAndAdvanceCursor(currentFedCursor);
+        await rt.clearAndAdvanceCursor(currentFedCursor);
         return { status: 'completed', lastFedCursor: currentFedCursor, terminated: terminatedByTool };
       }
-      commitIdleAndCursor(row.id, {
+      rt.commitIdleAndCursor(row.id, {
         backendState: session.getState(),
         lastFedCursor: currentFedCursor,
         ...(inputTokens !== undefined ? { lastInputTokens: inputTokens } : {}),
@@ -220,14 +154,12 @@ export const runRemoteTurnAttempt = async (params: RemoteTurnAttemptParams): Pro
               activeImageCount: currentImages,
               turnState: { status: 'running', pendingTools: [] },
             });
-            unregisterSteer = registerRemoteSteerTrigger(triggerSteer);
-            if (getEventVersion() !== seenEventVersion) triggerSteer();
+            unregisterSteer = rt.registerRemoteSteerTrigger(triggerSteer);
+            if (rt.getEventVersion() !== seenEventVersion) triggerSteer();
           },
           onToolCall: async ({ name, args, signal: callSignal }) => {
-            const callId = `acp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+            const callId = `acp-${randomUUID()}`;
             currentSteps += 1;
-            attemptProgressed = true;
-            onProgress();
             pendingTools.set(callId, { callId, name, args: JSON.stringify(args) });
             sessionStore.update(row.id, {
               stepCount: currentSteps,
@@ -239,10 +171,10 @@ export const runRemoteTurnAttempt = async (params: RemoteTurnAttemptParams): Pro
               { callId, name, args },
               {
                 signal: effectiveSignal,
-                onToolStart: recordToolStart,
+                onToolStart: rt.recordToolStart,
                 onToolEnd: item => {
                   sessionStore.inTransaction(() => {
-                    recordToolEnd(item);
+                    rt.recordToolEnd(item);
                     pendingTools.delete(callId);
                     sessionStore.update(row.id, {
                       activeImageCount: currentImages,
@@ -273,30 +205,28 @@ export const runRemoteTurnAttempt = async (params: RemoteTurnAttemptParams): Pro
           },
         }),
         {
-          ...retry,
+          ...rt.retry,
           signal: turnAbort.signal,
           logger: log,
-          label: role,
+          label: rt.role,
           canRetry: () => !sendEntered && !terminatedByTool && !reseedRequested,
         },
       );
 
       await stopAndDrainSteer();
-      attemptProgressed = true;
-      onProgress();
-      addUsage(res.usage);
+      rt.addUsage(res.usage);
 
       if (terminatedByTool) return await finalizeRemoteIdle(res.usage.inputTokens);
-      if (reseedRequested) return { status: 'reseed', progressed: attemptProgressed };
+      if (reseedRequested) return { status: 'reseed' };
       if (signal?.aborted) {
-        if (!session.isHealthy()) await resetSession();
+        if (!session.isHealthy()) await rt.resetSession();
         return { status: 'aborted' };
       }
 
       if (res.text.trim().length > 0)
         history.appendAssistantText?.(res.text);
 
-      const reminder = session.isHealthy() ? consumeCompletionReminder() : null;
+      const reminder = session.isHealthy() ? rt.consumeCompletionReminder() : null;
       if (reminder) {
         currentSteps += 1;
         sessionStore.update(row.id, {
@@ -315,14 +245,14 @@ export const runRemoteTurnAttempt = async (params: RemoteTurnAttemptParams): Pro
     } catch (error) {
       await stopAndDrainSteer();
       if (terminatedByTool) return await finalizeRemoteIdle();
-      if (reseedRequested) return { status: 'reseed', progressed: attemptProgressed };
+      if (reseedRequested) return { status: 'reseed' };
       if (signal?.aborted) {
-        if (!session.isHealthy()) await resetSession();
+        if (!session.isHealthy()) await rt.resetSession();
         return { status: 'aborted' };
       }
       if (isProviderError(error, 'session_not_found') && canRetrySessionNotFound) {
         log.withError(error).warn('Remote ACP session missing; re-seeding cleanly');
-        return { status: 'reseed', progressed: attemptProgressed, sessionNotFound: true };
+        return { status: 'reseed', sessionNotFound: true };
       }
 
       // Quarantine whenever the prompt entered the wire, the remote session became unhealthy,
@@ -330,7 +260,7 @@ export const runRemoteTurnAttempt = async (params: RemoteTurnAttemptParams): Pro
       if (!sendEntered && currentSteps > 0 && session.isHealthy())
         sessionStore.update(row.id, { turnState: { status: 'idle' } });
       else
-        await resetSession();
+        await rt.resetSession();
       throw error;
     } finally {
       await stopAndDrainSteer();

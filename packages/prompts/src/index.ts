@@ -1,6 +1,7 @@
 export {
-  PRIMARY_COMPACTION_PROMPTS,
+  PRIMARY_COMPACTION_SYSTEM_PROMPT,
   renderImageToTextSystemPrompt,
+  renderPrimaryColdCompactionPrompt,
   renderPrimaryLiveCompactionPrompt,
   renderPrimarySystemPrompt,
   renderPrimaryVolatileTail,
@@ -13,7 +14,6 @@ export {
 } from './catalog';
 export type {
   CompactionAnchor,
-  CompactionPrompts,
   ImageToTextSystemPromptParams,
   PrimarySystemPromptParams,
   PrimaryTurnTrigger,

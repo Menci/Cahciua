@@ -193,7 +193,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     expect(agent.getStats().activeImageCount).toBe(1);
     expect(agent.hasWarmSession()).toBe(true);
     expect(phases).toEqual(['compacting', 'idle', 'thinking', 'running_tools', 'yielding', 'idle']);
-    expect(agent.getActivity()).toMatchObject({ running: false, phase: 'idle', activeTools: [], lastTool: 'reply', toolCallCount: 1 });
+    expect(agent.getActivity()).toMatchObject({ running: false, phase: 'idle', lastTool: 'reply', toolCallCount: 1 });
 
     // Compaction: Phase 1 live fails because model attempted tool call -> falls back to Phase 2 cold.
     const compacted = await agent.compact({ mode: 'threshold', maxContextTokens: 400 });
@@ -314,9 +314,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
         tools: [],
         compaction: { maxContextTokens: 100_000, fallbackSystemPrompt: 's', fallbackInstruction: 'i' },
         retry: { maxRetries: 2, baseDelayMs: 5, maxDelayMs: 10 },
-        completionGuard: {
-          check: ({ remindersSent }) => (remindersSent === 0 ? 'Please finalize your task.' : null),
-        },
+        completionGuard: remindersSent => (remindersSent === 0 ? 'Please finalize your task.' : null),
       },
       {
         driver: fake.driver,
@@ -356,7 +354,6 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
       mode: 'remote_turn',
       kind: 'acp:test',
       model: 'agy-test',
-      isContinuationValid: state => Boolean(state),
       acquireSession: async () => ({
         async runTurn(_prompt, options) {
           turnCallIdx += 1;
@@ -595,5 +592,131 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
       intention: 'transfer',
       finalSummary: '{"ok":true,"label":"big.bin"}',
     });
+  });
+
+  it('binary-halves oversized cold compaction slices on context_overflow and honors onSendEntered fencing in compactLive', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+
+    const items = ['m1', 'm2', 'm3', 'm4'];
+    const coldSeenPrompts: string[] = [];
+    const committed: string[] = [];
+    const fake = createFakeLlmDriver({
+      onStep: () => ({ text: 'ok', toolCalls: [], usage: usageOf(500) }),
+      onCompactCold: () => {
+        const text = coldSeenPrompts.at(-1)!;
+        if (text.includes('m1') && text.includes('m4'))
+          throw new ProviderError('context_overflow', 'evicted slice exceeds prompt limit');
+        if (text.includes('m1')) return { text: 'Half 1 summary', usage: usageOf(100) };
+        expect(text).toContain('Half 1 summary');
+        return { text: 'Merged 1+2 summary', usage: usageOf(120) };
+      },
+    });
+
+    const halvingAgent = createAgent(
+      {
+        role: 'primary',
+        systemPrompt: 'sys',
+        tools: [],
+        compaction: {
+          maxContextTokens: 100_000,
+          fallbackSystemPrompt: 'compact sys',
+          fallbackInstruction: 'summarize cold',
+        },
+        retry: { maxRetries: 0 },
+      },
+      {
+        driver: fake.driver,
+        sessionStore: stores.session('primary'),
+        toolOutputStore: stores.toolOutputs,
+        history: {
+          advanceCursor: () => {},
+          appendToolCall: () => {},
+          selectCompaction: () => ({
+            nextCursor: 5,
+            allowLive: false,
+            livePrompt: 'unused',
+            buildFallbackSlice: opts => {
+              const slice = opts?.range ? items.slice(opts.range.start, opts.range.end) : items;
+              const body = `${opts?.summaryOverride ? `<summary>${opts.summaryOverride}</summary>\n` : ''}${slice.join(',')}`;
+              coldSeenPrompts.push(body);
+              return { prompt: plainPrompt([{ kind: 'text', text: body }]), itemCount: slice.length };
+            },
+          }),
+          commitCompaction: ({ summary }) => { committed.push(summary); },
+        },
+        logger,
+      },
+    );
+
+    const compacted = await halvingAgent.compact({ mode: 'manual' });
+    expect(compacted).toBe(true);
+    expect(committed).toEqual(['Merged 1+2 summary']);
+
+    // Verify compactLive send fence: post-send transient error must NOT retry or silently fall back to compactCold.
+    let liveCalls = 0;
+    let coldCalls = 0;
+    const fencedDriver: AcpTurnDriver = {
+      mode: 'remote_turn',
+      kind: 'acp:test',
+      model: 'agy-test',
+      acquireSession: async () => ({
+        runTurn: async (_p, opts) => {
+          opts.onSendEntered?.();
+          return { stopReason: 'end_turn', text: 'warm', usage: usageOf(500) };
+        },
+        steer: async () => false,
+        getState: () => JSON.stringify({ sessionId: 's1' }),
+        isHealthy: () => true,
+      }),
+      compactLive: async req => {
+        liveCalls += 1;
+        req.onSendEntered?.();
+        throw new ProviderError('transient', 'post-send disconnect');
+      },
+      compactCold: async () => {
+        coldCalls += 1;
+        return { text: 'unexpected', usage: usageOf(1) };
+      },
+      dispose: async () => {},
+    };
+
+    const fencedAgent = createAgent(
+      {
+        role: 'subagent:sa-fence',
+        systemPrompt: 'sys',
+        tools: [],
+        compaction: { maxContextTokens: 100_000, fallbackSystemPrompt: 's', fallbackInstruction: 'i' },
+        retry: { maxRetries: 2, baseDelayMs: 5, maxDelayMs: 10 },
+      },
+      {
+        driver: fencedDriver,
+        sessionStore: stores.session('subagent:sa-fence'),
+        toolOutputStore: stores.toolOutputs,
+        history: {
+          advanceCursor: () => {},
+          appendToolCall: () => {},
+          selectCompaction: () => ({
+            nextCursor: 2,
+            allowLive: true,
+            livePrompt: 'summarize live',
+            buildFallbackSlice: () => ({ prompt: plainPrompt([{ kind: 'text', text: 'log' }]), itemCount: 1 }),
+          }),
+          commitCompaction: () => {},
+        },
+        logger,
+      },
+    );
+
+    await fencedAgent.runTurn({
+      context: {
+        loadFullWindow: () => ({ cursor: 2, prompt: plainPrompt([{ kind: 'text', text: 'hello' }]) }),
+        loadDelta: () => ({ cursor: 2, prompt: plainPrompt([]), hasExternalContent: false }),
+      },
+    });
+    await expect(fencedAgent.compact({ mode: 'manual' })).rejects.toThrow('post-send disconnect');
+    expect(liveCalls).toBe(1);
+    expect(coldCalls).toBe(0);
   });
 });

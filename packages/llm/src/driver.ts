@@ -62,7 +62,7 @@ export const createLlmDriver = (params: CreateLlmDriverParams): LlmStepDriver =>
         endpoint,
         system: req.systemPrompt,
         state: req.state,
-        initialChunks: req.initialChunks,
+        initialChunks: req.loadChunks(),
         logger,
         promptCacheKey,
       });
@@ -93,7 +93,6 @@ export const createLlmDriver = (params: CreateLlmDriverParams): LlmStepDriver =>
         signal: req.signal,
         logger,
         label: `${role}:compact-cold`,
-        promptCacheKey,
       });
       req.signal?.throwIfAborted();
       return { text: res.text.trim(), usage: res.usage };

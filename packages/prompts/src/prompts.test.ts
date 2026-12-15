@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  renderPrimaryColdCompactionPrompt,
+  renderPrimaryLiveCompactionPrompt,
   renderPrimarySystemPrompt,
   renderProbeSystemPrompt,
 } from './catalog';
@@ -39,5 +41,21 @@ describe('prompts catalog spam moderation injection', () => {
     expect(probe).toContain('### Probe Evaluation For Spam Moderation');
     expect(probe).not.toContain('### Executing `ban_spammer` And Silent Cleanup');
     expect(probe).not.toContain('decide(should_act');
+  });
+
+  it('renders cold and live primary compaction instructions distinctly via template', async () => {
+    const cold = await renderPrimaryColdCompactionPrompt();
+    expect(cold).toContain('Summarize the conversation above.');
+    expect(cold).not.toContain('Suspend normal chat roleplay');
+    expect(cold).not.toContain('DO NOT call any tools');
+
+    const liveAnchored = await renderPrimaryLiveCompactionPrompt({
+      messageId: '42',
+      timestampIso: '2026-12-16 00:00:00+08:00',
+      senderName: 'Alice',
+      snippet: 'next topic',
+    });
+    expect(liveAnchored).toContain('Suspend normal chat roleplay and DO NOT call any tools.');
+    expect(liveAnchored).toContain('strictly BEFORE message id=42');
   });
 });

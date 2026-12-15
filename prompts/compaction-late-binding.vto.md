@@ -1,4 +1,6 @@
-{{ if anchor }}
+{{ if mode === 'cold' }}
+Summarize the conversation above.
+{{ else if anchor }}
 [CONTEXT COMPACTION MODE] Suspend normal chat roleplay and DO NOT call any tools. Summarize ONLY the conversation strictly BEFORE message id={{ anchor.messageId }} ({{ anchor.timestampIso }}{{ if anchor.senderName }}, {{ anchor.senderName }}{{ /if }}: "{{ anchor.snippet }}"). Do NOT include that message or anything after it — those recent messages will remain verbatim in the next context window.
 {{ else }}
 [CONTEXT COMPACTION MODE] Suspend normal chat roleplay and DO NOT call any tools. Summarize the conversation above.

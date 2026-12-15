@@ -24,7 +24,7 @@ export interface RuntimeServices {
   readonly platform: ChatPlatform;
   readonly runtime: RuntimeConfig;
   readonly tasks: BackgroundTaskManager;
-  readonly createDriver: (ref: BackendRef, scope: DriverScope) => AgentDriver | null;
+  readonly createDriver: (ref: BackendRef, scope: DriverScope) => AgentDriver;
   readonly downloadPreviewImage?: PreviewImageDownloader;
   readonly contactNames?: ReadonlyMap<string, string>;
   readonly logger: Logger;

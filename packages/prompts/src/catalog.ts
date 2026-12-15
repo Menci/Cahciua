@@ -85,13 +85,10 @@ export interface CompactionAnchor {
   readonly snippet: string;
 }
 
-export interface CompactionPrompts {
+export interface SubagentCompactionPrompts {
   readonly systemPrompt: string;
-  readonly fallbackPrompt: string;
-}
-
-export interface SubagentCompactionPrompts extends CompactionPrompts {
   readonly livePrompt: string;
+  readonly coldPrompt: string;
 }
 
 const findPromptsDir = (): string => {
@@ -122,18 +119,10 @@ const compactionLateBindingTemplate = compileTemplate('compaction-late-binding.v
 const imageToTextSystemTemplate = compileTemplate('image-to-text-system.vto.md');
 const spamModerationTemplate = compileTemplate('spam-moderation.vto.md');
 
-const compactionSystemStatic = readFileSync(
+export const PRIMARY_COMPACTION_SYSTEM_PROMPT = readFileSync(
   resolve(promptsDir, 'compaction-system.vto.md'),
   'utf-8',
 ).trim();
-
-const compactionFallbackStatic = readFileSync(
-  resolve(promptsDir, 'compaction-late-binding.vto.md'),
-  'utf-8',
-)
-  .replace(/\{\{ if anchor \}\}[\s\S]*?\{\{ else \}\}\s*/m, '')
-  .replace(/\{\{ \/if \}\}\s*/m, '')
-  .trim();
 
 export const renderSpamModerationPrompt = (mode: 'primary' | 'probe'): Promise<string> =>
   spamModerationTemplate({ mode });
@@ -166,7 +155,10 @@ export const renderPrimaryVolatileTail = (params: PrimaryVolatileTailParams): Pr
   });
 
 export const renderPrimaryLiveCompactionPrompt = (anchor?: CompactionAnchor): Promise<string> =>
-  compactionLateBindingTemplate({ anchor });
+  compactionLateBindingTemplate({ mode: 'live', anchor });
+
+export const renderPrimaryColdCompactionPrompt = (): Promise<string> =>
+  compactionLateBindingTemplate({ mode: 'cold' });
 
 export const renderProbeSystemPrompt = async (params: ProbeSystemPromptParams): Promise<string> => {
   const moderationPrompt = params.hasModeration ? await renderSpamModerationPrompt('probe') : undefined;
@@ -214,13 +206,7 @@ export const renderImageToTextSystemPrompt = (params: ImageToTextSystemPromptPar
     meta: params.meta,
   });
 
-export const PRIMARY_COMPACTION_PROMPTS: CompactionPrompts = {
-  systemPrompt: compactionSystemStatic,
-  fallbackPrompt: compactionFallbackStatic,
-};
-
-const SUBAGENT_COMPACTION_INSTRUCTION = [
-  '[CONTEXT COMPACTION MODE] Suspend normal task execution and DO NOT call any tools.',
+const SUBAGENT_COMPACTION_BODY = [
   'Output ONLY a concise, high-detail plain-text progress summary preserving:',
   '1. Original mission, constraints, and all instructions from main.',
   '2. Concrete findings, file paths, commands run, tool outputs, and decisions already made.',
@@ -234,6 +220,6 @@ export const SUBAGENT_COMPACTION_PROMPTS: SubagentCompactionPrompts = {
     'Produce a thorough, factual plain-text progress summary of the subagent timeline so work can continue cleanly in a fresh session.',
     'Output plain text only (no XML tags, no JSON, no code fences).',
   ].join('\n'),
-  livePrompt: SUBAGENT_COMPACTION_INSTRUCTION,
-  fallbackPrompt: SUBAGENT_COMPACTION_INSTRUCTION,
+  livePrompt: `[CONTEXT COMPACTION MODE] Suspend normal task execution and DO NOT call any tools.\n${SUBAGENT_COMPACTION_BODY}`,
+  coldPrompt: `Summarize the subagent timeline above.\n${SUBAGENT_COMPACTION_BODY}`,
 };

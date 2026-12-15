@@ -87,7 +87,6 @@ export const createAcpDriver = (params: CreateAcpDriverParams): AcpTurnDriver =>
     kind,
     model,
     ...(maxImagesAllowed !== undefined ? { maxImagesAllowed } : {}),
-    isContinuationValid: state => state !== null && state.length > 0,
 
     async acquireSession({ systemPrompt, state, tools }): Promise<RemoteTurnSession> {
       const toolsKey = buildToolsKey(tools);
@@ -119,34 +118,27 @@ export const createAcpDriver = (params: CreateAcpDriverParams): AcpTurnDriver =>
         return { ok: false, reason: 'missing ACP backend state' };
 
       const toolsKey = buildToolsKey(req.toolSchemas);
-      if (canReuseHeld(req.systemPrompt, req.state, toolsKey)) {
-        const res = await held!.conv.runTurn(
-          plainPrompt([{ kind: 'text', text: req.prompt }]),
-          { signal: req.signal, refuseAllTools: true },
-        );
-        req.signal?.throwIfAborted();
-        const summary = res.text.trim();
-        if (res.refusedToolCalls.length === 0 && summary.length > 0)
-          return { ok: true, summary, usage: res.usage };
-        return {
-          ok: false,
-          reason: res.refusedToolCalls.length > 0
-            ? `attempted refused tools (${res.refusedToolCalls.join(', ')})`
-            : 'returned empty text',
-        };
-      }
+      const reusingHeld = canReuseHeld(req.systemPrompt, req.state, toolsKey);
+      if (!reusingHeld) await closeHeld(false);
+      const conv = reusingHeld
+        ? held!.conv
+        : acp.openConversation({
+            endpoint,
+            state: req.state,
+            systemPrompt: req.systemPrompt,
+            toolMode: {
+              kind: 'interactive',
+              tools: req.toolSchemas,
+              callTool: async name => {
+                throw new Error(`ACP live compaction rejected tool call "${name}"`);
+              },
+            },
+          });
 
-      await closeHeld(false);
-      const conv = acp.openConversation({
-        endpoint,
-        state: req.state,
-        systemPrompt: req.systemPrompt,
-        toolMode: { kind: 'refuse_all', tools: req.toolSchemas },
-      });
       try {
         const res = await conv.runTurn(
           plainPrompt([{ kind: 'text', text: req.prompt }]),
-          { signal: req.signal },
+          { signal: req.signal, onSendEntered: req.onSendEntered, refuseAllTools: true },
         );
         req.signal?.throwIfAborted();
         const summary = res.text.trim();
@@ -159,7 +151,7 @@ export const createAcpDriver = (params: CreateAcpDriverParams): AcpTurnDriver =>
             : 'returned empty text',
         };
       } finally {
-        await conv.close({ closeRemote: false });
+        if (!reusingHeld) await conv.close({ closeRemote: false });
       }
     },
 
@@ -184,8 +176,8 @@ export const createAcpDriver = (params: CreateAcpDriverParams): AcpTurnDriver =>
         await acp.terminateSession(endpoint, persistedState);
     },
 
-    async dispose(options?: { readonly closeRemote?: boolean }): Promise<void> {
-      await closeHeld(options?.closeRemote ?? false);
+    async dispose(): Promise<void> {
+      await closeHeld(false);
     },
   };
 };

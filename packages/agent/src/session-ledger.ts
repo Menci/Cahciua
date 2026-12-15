@@ -18,7 +18,6 @@ export interface SessionLedgerDeps {
   readonly model: string;
   readonly systemHash: string;
   readonly maxImagesAllowed?: number;
-  readonly isContinuationValid?: (state: string | null) => boolean;
   readonly sessionStore: AgentSessionStore;
   readonly describeImage?: ImageDescriber;
   readonly logger: Logger;
@@ -36,7 +35,6 @@ export const createSessionLedger = (deps: SessionLedgerDeps) => {
     model,
     systemHash,
     maxImagesAllowed,
-    isContinuationValid,
     sessionStore,
     describeImage,
     logger,
@@ -47,8 +45,7 @@ export const createSessionLedger = (deps: SessionLedgerDeps) => {
     && row.stepCount > 0
     && row.backendKind === backendKind
     && row.modelName === model
-    && row.systemHash === systemHash
-    && (isContinuationValid ? isContinuationValid(row.backendState) : true);
+    && row.systemHash === systemHash;
 
   const requireDescriber = (): ImageDescriber => {
     if (!describeImage)

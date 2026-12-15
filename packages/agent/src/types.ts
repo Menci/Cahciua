@@ -42,7 +42,7 @@ export interface ContextDeltaSnapshot {
 
 /** Per-turn prompt provider passed to `Agent.runTurn`. */
 export interface ContextSource {
-  readonly loadFullWindow: (reason: 'turn_start' | 'reseed') => Promise<ContextWindowSnapshot> | ContextWindowSnapshot;
+  readonly loadFullWindow: () => Promise<ContextWindowSnapshot> | ContextWindowSnapshot;
   readonly loadDelta: (afterCursor: number, reason: 'turn_start' | 'steer') => Promise<ContextDeltaSnapshot> | ContextDeltaSnapshot;
 }
 
@@ -133,12 +133,7 @@ export interface AgentCompactionConfig {
  * Returning a non-empty reminder string injects a follow-up prompt within the
  * same turn; returning `null` accepts completion.
  */
-export interface AgentCompletionGuard {
-  readonly check: (ctx: {
-    readonly remindersSent: number;
-    readonly toolCallsInTurn: number;
-  }) => string | null;
-}
+export type AgentCompletionGuard = (remindersSent: number) => string | null;
 
 /** Immutable static specification and policy for an `Agent`. */
 export interface AgentConfig {
@@ -174,9 +169,7 @@ export interface AgentActivity {
   readonly running: boolean;
   readonly phase: AgentPhase;
   readonly startedAt?: number;
-  /** Snapshot of all concurrently executing tool names. */
-  readonly activeTools: readonly string[];
-  /** First active tool name (convenience projection for single-field status displays). */
+  /** First active tool name when one or more tools are executing concurrently. */
   readonly currentTool?: string;
   readonly lastTool?: string;
   readonly toolCallCount: number;

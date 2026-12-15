@@ -11,8 +11,11 @@ export interface DriverLiveCompactionParams {
   readonly systemPrompt: string;
   readonly prompt: string;
   readonly state: string | null;
-  readonly initialChunks: readonly string[];
+  /** Lazily loads persisted protocol chunks for replay-based drivers; remote drivers skip reading SQLite. */
+  readonly loadChunks: () => readonly string[];
   readonly toolSchemas: readonly ToolSchema[];
+  /** Fires strictly right before a non-idempotent remote compaction prompt enters transport (send fence). */
+  readonly onSendEntered?: () => void;
   readonly signal?: AbortSignal;
 }
 
@@ -79,13 +82,12 @@ interface BaseAgentDriver {
   readonly kind: SessionBackendKind;
   readonly model: string;
   readonly maxImagesAllowed?: number;
-  /** Optional protocol-specific check verifying persisted `backendState` can resume cleanly. */
-  readonly isContinuationValid?: (state: string | null) => boolean;
   readonly compactLive: (params: DriverLiveCompactionParams) => Promise<DriverLiveCompactionResult>;
   readonly compactCold: (params: DriverColdCompactionParams) => Promise<{ readonly text: string; readonly usage: TokenUsage }>;
   /** Best-effort remote session teardown invoked when resetting/quarantining a continuation. */
   readonly terminateContinuation?: (state: string | null) => Promise<void>;
-  readonly dispose: (options?: { readonly closeRemote?: boolean }) => Promise<void>;
+  /** Releases local driver resources without closing persisted remote continuations. */
+  readonly dispose: () => Promise<void>;
 }
 
 /** Thin LLM driver: executes individual model steps while `@cahciua/agent` owns the turn state machine. */

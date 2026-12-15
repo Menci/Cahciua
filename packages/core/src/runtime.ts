@@ -134,13 +134,17 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
     logger,
   });
 
-  const createDriver = (ref: BackendRef, scope: DriverScope): AgentDriver | null => {
+  const createDriver = (ref: BackendRef, scope: DriverScope): AgentDriver => {
     if (ref.kind === 'llm') {
       const endpoint = config.models.get(ref.key);
-      return endpoint ? createLlmDriver({ endpoint, ...scope }) : null;
+      if (!endpoint)
+        throw new Error(`Chat ${scope.chatId} (${scope.role}): unknown LLM model "${ref.key}"`);
+      return createLlmDriver({ endpoint, ...scope });
     }
     const endpoint = config.acp.get(ref.key);
-    return endpoint ? createAcpDriver({ endpoint, acp }) : null;
+    if (!endpoint)
+      throw new Error(`Chat ${scope.chatId} (${scope.role}): unknown ACP backend "${ref.key}"`);
+    return createAcpDriver({ endpoint, acp });
   };
 
   const services: RuntimeServices = {

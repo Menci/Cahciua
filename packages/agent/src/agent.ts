@@ -21,6 +21,7 @@ import { runRemoteTurnAttempt } from './remote-turn';
 import { createSessionLedger } from './session-ledger';
 import { createToolExecutor, DEFAULT_MAX_TOOL_TEXT_BYTES } from './tool-executor';
 import type { ExecutedToolCall } from './tool-types';
+import type { TurnRuntime } from './turn-context';
 import type {
   Agent,
   AgentActivity,
@@ -58,7 +59,6 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
     model: driver.model,
     systemHash,
     maxImagesAllowed: driver.maxImagesAllowed,
-    isContinuationValid: driver.isContinuationValid,
     sessionStore,
     describeImage,
     logger: log,
@@ -137,7 +137,6 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
         config: compaction,
         retry,
         history,
-        resetSession,
         signal,
         logger,
       });
@@ -158,13 +157,12 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
   };
 
   const getActivity = (): AgentActivity => {
-    const snapshot = [...activeTools.values()];
+    const currentTool = activeTools.values().next().value;
     return {
       running,
       phase,
       ...(startedAt !== undefined ? { startedAt } : {}),
-      activeTools: snapshot,
-      ...(snapshot[0] !== undefined ? { currentTool: snapshot[0] } : {}),
+      ...(currentTool !== undefined ? { currentTool } : {}),
       ...(lastTool !== undefined ? { lastTool } : {}),
       toolCallCount,
     };
@@ -179,46 +177,6 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
     let sessionNotFoundRetried = false;
     let consecutiveZeroStepReseeds = 0;
     let remindersSent = 0;
-    let turnToolCalls = 0;
-
-    const addUsage = (usage: TokenUsage): void => {
-      Object.assign(totalUsage, addTokenUsage(totalUsage, usage));
-    };
-
-    const recordToolStart = (callId: string, name: string): void => {
-      activeTools.set(callId, name);
-      toolCallCount += 1;
-      turnToolCalls += 1;
-      setPhase('running_tools');
-    };
-
-    const recordToolEnd = (executed: ExecutedToolCall): void => {
-      lastTool = executed.name;
-      activeTools.delete(executed.callId);
-      if (executed.recordEvent) {
-        history.appendToolCall({
-          callId: executed.callId,
-          name: executed.name,
-          args: executed.args,
-          requestedAtMs: executed.requestedAtMs,
-          result: contentToToolResultParts(executed.content),
-        });
-      }
-      if (activeTools.size > 0) setPhase('running_tools');
-      else if (executed.turnControl !== 'continue') setPhase('yielding');
-      else setPhase('thinking');
-    };
-
-    const consumeCompletionReminder = (): string | null => {
-      const reminder = completionGuard?.check({
-        remindersSent,
-        toolCallsInTurn: turnToolCalls,
-      }) ?? null;
-      if (!reminder) return null;
-      remindersSent += 1;
-      log.withFields({ remindersSent, mode: driver.mode }).log('Completion guard triggered follow-up step');
-      return reminder;
-    };
 
     const noteZeroStepReseed = (progressed: boolean): void => {
       if (progressed) {
@@ -232,6 +190,56 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
           `Agent ${role} exceeded ${MAX_CONSECUTIVE_ZERO_STEP_RESEEDS} consecutive zero-progress reseeds`,
         );
       }
+    };
+
+    const rt: TurnRuntime = {
+      role,
+      systemPrompt,
+      retry,
+      ledger,
+      sessionStore,
+      toolExecutor,
+      history,
+      context,
+      log,
+      signal,
+      getEventVersion: () => eventVersion,
+      registerRemoteSteerTrigger,
+      setPhase,
+      recordToolStart: (callId, name) => {
+        activeTools.set(callId, name);
+        toolCallCount += 1;
+        setPhase('running_tools');
+      },
+      recordToolEnd: (executed: ExecutedToolCall) => {
+        lastTool = executed.name;
+        activeTools.delete(executed.callId);
+        if (executed.recordEvent) {
+          history.appendToolCall({
+            callId: executed.callId,
+            name: executed.name,
+            args: executed.args,
+            requestedAtMs: executed.requestedAtMs,
+            result: contentToToolResultParts(executed.content),
+          });
+        }
+        if (activeTools.size > 0) setPhase('running_tools');
+        else if (executed.turnControl !== 'continue') setPhase('yielding');
+        else setPhase('thinking');
+      },
+      addUsage: (usage: TokenUsage) => {
+        Object.assign(totalUsage, addTokenUsage(totalUsage, usage));
+      },
+      consumeCompletionReminder: () => {
+        const reminder = completionGuard?.(remindersSent) ?? null;
+        if (!reminder) return null;
+        remindersSent += 1;
+        log.withFields({ remindersSent, mode: driver.mode }).log('Completion guard triggered follow-up step');
+        return reminder;
+      },
+      resetSession,
+      clearAndAdvanceCursor,
+      commitIdleAndCursor,
     };
 
     while (true) {
@@ -266,7 +274,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
       } else {
         forceReseed = false;
         if (existing) await resetSession();
-        const full = await context.loadFullWindow(existing ? 'reseed' : 'turn_start');
+        const full = await context.loadFullWindow();
         const budgeted = await ledger.budgetSeedPrompt(full.prompt, signal);
         row = sessionStore.replace({
           backendKind: ledger.backendKind,
@@ -282,48 +290,26 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
 
       if (signal?.aborted) return { status: 'aborted' };
 
-      const sharedAttempt = {
-        role,
-        systemPrompt,
-        retry,
-        ledger,
-        sessionStore,
-        toolExecutor,
-        history,
-        context,
-        log,
-        signal,
+      const stepsBeforeAttempt = row.stepCount;
+      const attemptInput = {
         row,
         initialPrompt,
         initialNextCursor: nextCursor,
         initialNextImages: nextImages,
         seenEventVersion,
-        getEventVersion: () => eventVersion,
-        setPhase,
-        recordToolStart,
-        recordToolEnd,
-        addUsage,
-        onProgress: () => { consecutiveZeroStepReseeds = 0; },
-        consumeCompletionReminder,
-        resetSession,
-        clearAndAdvanceCursor,
-        commitIdleAndCursor,
       };
-
       const attempt = driver.mode === 'host_step'
-        ? await runHostStepAttempt({ ...sharedAttempt, driver, isWarmStart })
-        : await runRemoteTurnAttempt({
-          ...sharedAttempt,
-          driver,
+        ? await runHostStepAttempt(rt, driver, { ...attemptInput, isWarmStart })
+        : await runRemoteTurnAttempt(rt, driver, {
+          ...attemptInput,
           canRetrySessionNotFound: !sessionNotFoundRetried,
-          registerRemoteSteerTrigger,
         });
 
       if (attempt.status === 'reseed') {
-        if ('sessionNotFound' in attempt && attempt.sessionNotFound)
-          sessionNotFoundRetried = true;
+        const progressed = (sessionStore.load()?.stepCount ?? 0) > stepsBeforeAttempt;
+        if (attempt.sessionNotFound) sessionNotFoundRetried = true;
         await resetSession();
-        noteZeroStepReseed(attempt.progressed);
+        noteZeroStepReseed(progressed);
         forceReseed = true;
         continue;
       }
@@ -447,7 +433,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
 
     async dispose(options?: { readonly closeRemote?: boolean }): Promise<void> {
       if (options?.closeRemote) await resetSession();
-      await driver.dispose({ closeRemote: false });
+      await driver.dispose();
     },
   };
 };

@@ -11,7 +11,8 @@ import type {
 } from '@cahciua/agent';
 import type { ChatEvent, RunningBackgroundTaskSummary } from '@cahciua/contracts';
 import {
-  PRIMARY_COMPACTION_PROMPTS,
+  PRIMARY_COMPACTION_SYSTEM_PROMPT,
+  renderPrimaryColdCompactionPrompt,
   renderPrimaryLiveCompactionPrompt,
   renderPrimarySystemPrompt,
   renderPrimaryVolatileTail,
@@ -156,11 +157,15 @@ export const createChatController = (env: ChatEnv): ChatController => {
         e => e.id > lastFedCursor && classifyEventWakeup(e.event, wakeupPolicy) !== 'silent',
       );
       const anchor = bp.nextCursorEventId <= lastFedCursor ? bp.anchor : undefined;
-      const evictedTimeline = reduceChatWindow({
-        env,
-        cursorEventId: window.cursorEventId,
-        events: evictedEvents,
-      });
+      let evictedTimeline: ReturnType<typeof reduceChatWindow> | null = null;
+      const getEvictedTimeline = () => {
+        evictedTimeline ??= reduceChatWindow({
+          env,
+          cursorEventId: window.cursorEventId,
+          events: evictedEvents,
+        });
+        return evictedTimeline;
+      };
 
       return {
         nextCursor: bp.nextCursorEventId,
@@ -168,13 +173,14 @@ export const createChatController = (env: ChatEnv): ChatController => {
         allowLive: !hasUnseenExternal && (bp.nextCursorEventId > lastFedCursor || anchor !== undefined),
         livePrompt: await renderPrimaryLiveCompactionPrompt(anchor),
         buildFallbackSlice: (sliceOpts?: FallbackSliceOptions) => {
+          const timeline = getEvictedTimeline();
           const sliceItems = sliceOpts?.range
-            ? evictedTimeline.items.slice(sliceOpts.range.start, sliceOpts.range.end)
-            : evictedTimeline.items;
+            ? timeline.items.slice(sliceOpts.range.start, sliceOpts.range.end)
+            : timeline.items;
           const summary = sliceOpts?.summaryOverride ?? window.summary ?? undefined;
           const prompt = renderChatWindowPrompt(
             env,
-            { items: sliceItems, lastCursor: evictedTimeline.lastCursor, hasExternalContent: true },
+            { items: sliceItems, lastCursor: timeline.lastCursor, hasExternalContent: true },
             summary ? { summary } : undefined,
           );
           return { prompt, itemCount: sliceItems.length };
@@ -413,10 +419,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
               activeSubagents: subagents?.listActiveInfo() ?? [],
               signal,
             }),
-            onOverflow: () => agent.compact(
-              { mode: 'overflow', allowSessionOnlyReset: false },
-              signal,
-            ),
+            onOverflow: () => agent.compact({ mode: 'overflow' }, signal),
           });
 
           if (disposed || signal.aborted || stores.window.load().offline) return;
@@ -548,14 +551,9 @@ export const createChatController = (env: ChatEnv): ChatController => {
       { kind: config.primary.kind, key: config.primary.key },
       { chatId, role: 'primary', logger: env.logger },
     );
-    if (!primaryDriver) {
-      throw new Error(
-        `Chat ${chatId}: primary backend "${config.primary.kind}:${config.primary.key}" is unavailable`,
-      );
-    }
 
     // All static prompt invariants (model, botUsername, messageLinkPrefix) are now finalized.
-    const [primarySystemPrompt, renderedProbeSystemPrompt] = await Promise.all([
+    const [primarySystemPrompt, renderedProbeSystemPrompt, primaryColdCompactionPrompt] = await Promise.all([
       renderPrimarySystemPrompt({
         platform: services.platform.channelName,
         chatId,
@@ -576,10 +574,11 @@ export const createChatController = (env: ChatEnv): ChatController => {
         systemFiles: config.systemFiles,
         hasModeration: config.tools.banSpammer,
       }),
+      renderPrimaryColdCompactionPrompt(),
     ]);
 
     if (disposed) {
-      await primaryDriver.dispose({ closeRemote: false });
+      await primaryDriver.dispose();
       return;
     }
 
@@ -607,8 +606,8 @@ export const createChatController = (env: ChatEnv): ChatController => {
         compaction: {
           maxContextTokens: config.compaction.maxContextTokens,
           eager: true,
-          fallbackSystemPrompt: PRIMARY_COMPACTION_PROMPTS.systemPrompt,
-          fallbackInstruction: PRIMARY_COMPACTION_PROMPTS.fallbackPrompt,
+          fallbackSystemPrompt: PRIMARY_COMPACTION_SYSTEM_PROMPT,
+          fallbackInstruction: primaryColdCompactionPrompt,
         },
       },
       {

@@ -4,108 +4,44 @@ import {
   plainPrompt,
 } from '@cahciua/contracts';
 import type {
-  AgentSessionRecord,
-  AgentSessionRole,
-  AgentSessionStore,
   LlmStepDriver,
   PromptEnvelope,
-  TokenUsage,
   ToolCall,
-  UpdateAgentSessionPatch,
 } from '@cahciua/contracts';
-import type { Logger } from '@guiiai/logg';
 
 import { retryProviderCall } from './retry';
-import type { RetryPolicy } from './retry';
-import type { SessionLedger } from './session-ledger';
-import type { ToolExecutor } from './tool-executor';
-import type { ExecutedToolCall } from './tool-types';
-import type { AgentHistory, AgentPhase, ContextSource } from './types';
+import type { TurnAttemptInput, TurnAttemptOutcome, TurnRuntime } from './turn-context';
 
-export interface HostStepAttemptParams {
-  readonly role: AgentSessionRole;
-  readonly driver: LlmStepDriver;
-  readonly systemPrompt: string;
-  readonly retry?: RetryPolicy;
-  readonly ledger: SessionLedger;
-  readonly sessionStore: AgentSessionStore;
-  readonly toolExecutor: ToolExecutor;
-  readonly history: AgentHistory;
-  readonly context: ContextSource;
-  readonly log: Logger;
-  readonly signal?: AbortSignal;
-  readonly row: AgentSessionRecord;
-  readonly initialPrompt: PromptEnvelope;
-  readonly initialNextCursor: number;
-  readonly initialNextImages: number;
+export interface HostStepAttemptInput extends TurnAttemptInput {
   readonly isWarmStart: boolean;
-  readonly seenEventVersion: number;
-  readonly getEventVersion: () => number;
-  readonly setPhase: (next: AgentPhase) => void;
-  readonly recordToolStart: (callId: string, name: string) => void;
-  readonly recordToolEnd: (executed: ExecutedToolCall) => void;
-  readonly addUsage: (usage: TokenUsage) => void;
-  readonly onProgress: () => void;
-  readonly consumeCompletionReminder: () => string | null;
-  readonly resetSession: () => Promise<void>;
-  readonly clearAndAdvanceCursor: (fedCursor: number) => Promise<void>;
-  readonly commitIdleAndCursor: (rowId: number, patch: UpdateAgentSessionPatch, fedCursor: number) => void;
 }
 
-export type HostStepAttemptOutcome =
-  | { readonly status: 'completed'; readonly lastFedCursor: number; readonly terminated: boolean }
-  | { readonly status: 'aborted' }
-  | { readonly status: 'reseed'; readonly progressed: boolean };
-
 /** Executes one host-driven LLM session attempt with step retries, mid-turn steering, watermarking, and tool-use quarantine. */
-export const runHostStepAttempt = async (params: HostStepAttemptParams): Promise<HostStepAttemptOutcome> => {
-  const {
-    role,
-    driver,
-    systemPrompt,
-    retry,
-    ledger,
-    sessionStore,
-    toolExecutor,
-    history,
-    context,
-    log,
-    signal,
-    row,
-    initialPrompt,
-    initialNextCursor,
-    initialNextImages,
-    isWarmStart,
-    getEventVersion,
-    setPhase,
-    recordToolStart,
-    recordToolEnd,
-    addUsage,
-    onProgress,
-    consumeCompletionReminder,
-    resetSession,
-    clearAndAdvanceCursor,
-    commitIdleAndCursor,
-  } = params;
+export const runHostStepAttempt = async (
+  rt: TurnRuntime,
+  driver: LlmStepDriver,
+  attempt: HostStepAttemptInput,
+): Promise<TurnAttemptOutcome> => {
+  const { row, isWarmStart } = attempt;
+  const { ledger, sessionStore, toolExecutor, history, context, log, signal } = rt;
 
   const session = driver.openSession({
-    systemPrompt,
+    systemPrompt: rt.systemPrompt,
     state: row.backendState,
     initialChunks: isWarmStart ? sessionStore.loadChunks(row.id) : [],
   });
 
-  let seenEventVersion = params.seenEventVersion;
+  let seenEventVersion = attempt.seenEventVersion;
   let currentFedCursor = row.lastFedCursor;
   let currentImages = row.activeImageCount;
   let currentSteps = row.stepCount;
-  let nextCursor = initialNextCursor;
-  let nextImages = initialNextImages;
-  let attemptProgressed = false;
-  let pendingUserPrompt: PromptEnvelope | undefined = initialPrompt;
+  let nextCursor = attempt.initialNextCursor;
+  let nextImages = attempt.initialNextImages;
+  let pendingUserPrompt: PromptEnvelope | undefined = attempt.initialPrompt;
   let hasUnansweredToolCalls = false;
 
   const tryQueueSteer = async (): Promise<'none' | 'steered' | 'reseed'> => {
-    const latestEventVersion = getEventVersion();
+    const latestEventVersion = rt.getEventVersion();
     if (latestEventVersion === seenEventVersion) return 'none';
     seenEventVersion = latestEventVersion;
     const steerDelta = await context.loadDelta(currentFedCursor, 'steer');
@@ -125,7 +61,7 @@ export const runHostStepAttempt = async (params: HostStepAttemptParams): Promise
   try {
     while (true) {
       if (signal?.aborted) return { status: 'aborted' };
-      setPhase('thinking');
+      rt.setPhase('thinking');
 
       const promptToSend = pendingUserPrompt;
       const stepRes = await retryProviderCall(
@@ -134,16 +70,14 @@ export const runHostStepAttempt = async (params: HostStepAttemptParams): Promise
           tools: toolExecutor.schemas,
           signal,
         }),
-        { ...retry, signal, logger: log, label: role },
+        { ...rt.retry, signal, logger: log, label: rt.role },
       );
 
       pendingUserPrompt = undefined;
       currentFedCursor = Math.max(currentFedCursor, nextCursor);
       currentImages = nextImages;
       currentSteps += 1;
-      attemptProgressed = true;
-      onProgress();
-      addUsage(stepRes.usage);
+      rt.addUsage(stepRes.usage);
 
       const pendingMap = new Map<string, ToolCall>(stepRes.toolCalls.map(c => [c.callId, c]));
       const newChunks = session.drainPendingChunks();
@@ -166,9 +100,9 @@ export const runHostStepAttempt = async (params: HostStepAttemptParams): Promise
       if (stepRes.toolCalls.length === 0) {
         const steer = await tryQueueSteer();
         if (steer === 'steered') continue;
-        if (steer === 'reseed') return { status: 'reseed', progressed: attemptProgressed };
+        if (steer === 'reseed') return { status: 'reseed' };
 
-        const reminder = consumeCompletionReminder();
+        const reminder = rt.consumeCompletionReminder();
         if (reminder) {
           pendingUserPrompt = plainPrompt([{ kind: 'text', text: reminder }]);
           nextCursor = currentFedCursor;
@@ -176,16 +110,16 @@ export const runHostStepAttempt = async (params: HostStepAttemptParams): Promise
           continue;
         }
 
-        commitIdleAndCursor(row.id, {}, currentFedCursor);
+        rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
         return { status: 'completed', lastFedCursor: currentFedCursor, terminated: false };
       }
 
       const executed = await toolExecutor.executeBatch(stepRes.toolCalls, {
         signal,
-        onToolStart: recordToolStart,
+        onToolStart: rt.recordToolStart,
         onToolEnd: item => {
           sessionStore.inTransaction(() => {
-            recordToolEnd(item);
+            rt.recordToolEnd(item);
             pendingMap.delete(item.callId);
             sessionStore.update(row.id, {
               activeImageCount: currentImages,
@@ -209,10 +143,10 @@ export const runHostStepAttempt = async (params: HostStepAttemptParams): Promise
       if (ledger.exceedsWatermark(currentImages, toolImages)) {
         ledger.logReseed('tool_result', currentImages, toolImages);
         if (shouldTerminate || shouldYield) {
-          await clearAndAdvanceCursor(currentFedCursor);
+          await rt.clearAndAdvanceCursor(currentFedCursor);
           return { status: 'completed', lastFedCursor: currentFedCursor, terminated: shouldTerminate };
         }
-        return { status: 'reseed', progressed: attemptProgressed };
+        return { status: 'reseed' };
       }
 
       session.recordToolResults(budgetedResults);
@@ -230,16 +164,16 @@ export const runHostStepAttempt = async (params: HostStepAttemptParams): Promise
       });
 
       if (shouldTerminate) {
-        commitIdleAndCursor(row.id, {}, currentFedCursor);
+        rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
         return { status: 'completed', lastFedCursor: currentFedCursor, terminated: true };
       }
 
       const steer = await tryQueueSteer();
       if (steer === 'steered') continue;
-      if (steer === 'reseed') return { status: 'reseed', progressed: attemptProgressed };
+      if (steer === 'reseed') return { status: 'reseed' };
 
       if (shouldYield) {
-        commitIdleAndCursor(row.id, {}, currentFedCursor);
+        rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
         return { status: 'completed', lastFedCursor: currentFedCursor, terminated: false };
       }
     }
@@ -247,7 +181,7 @@ export const runHostStepAttempt = async (params: HostStepAttemptParams): Promise
     if (signal?.aborted) return { status: 'aborted' };
     // Never leave unanswered `tool_use` chunks in an idle warm session; quarantine by resetting cleanly.
     if (currentSteps === 0 || hasUnansweredToolCalls)
-      await resetSession();
+      await rt.resetSession();
     else
       sessionStore.update(row.id, { turnState: { status: 'idle' } });
     throw error;
