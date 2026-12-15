@@ -7,13 +7,25 @@ const frameTimestamps = frameCount
   : undefined;
 const durationNote = strip?.durationSec ? ` (${strip.durationSec}s total)` : '';
 const pack = (meta && 'pack' in meta) ? meta.pack : undefined;
+const packId = (meta && 'packId' in meta) ? meta.packId : undefined;
 const emoji = (meta && 'emoji' in meta) ? meta.emoji : undefined;
 const caption = (meta && 'caption' in meta) ? meta.caption : undefined;
 const subject = meta?.kind === 'avatar' ? meta.subject : undefined;
 const lpTitle = meta?.kind === 'link_preview' ? meta.title : undefined;
 const lpDesc = meta?.kind === 'link_preview' ? meta.description : undefined;
+const sheetTitle = meta?.kind === 'sticker_pack' ? meta.title : undefined;
+const sheetPage = meta?.kind === 'sticker_pack' ? meta.page : undefined;
+const sheetPageCount = meta?.kind === 'sticker_pack' ? meta.pageCount : undefined;
+const sheetNumbers = meta?.kind === 'sticker_pack' ? meta.stickerNumbers.map(n => `#${n}`).join(', ') : undefined;
 }}
-{{ if detail === 'high' }}
+{{ if kind === 'sticker_pack' }}
+You are describing a contact-sheet image (page {{ sheetPage }}/{{ sheetPageCount }}) of the Telegram sticker pack "{{ sheetTitle }}" (`pack-id: {{ packId }}`) for a text-only model that cannot see the image directly.
+
+Each sticker is drawn in a bordered box labeled with its `#N` number and associated emoji; animated stickers span a full row as left-to-right frame strips with frame timestamps.
+Stickers on this page: {{ sheetNumbers }}.
+
+List EVERY sticker visible on this page in order by its exact `#N` number (one line per sticker, e.g. `#1: ...`), describing the subject, expression/pose (or motion progression across frames for animated rows), mood, and any visible text verbatim.
+{{ else if detail === 'high' }}
 You are a helpful assistant that describes images in thorough detail.
 
 Transcribe ALL visible text verbatim — do not summarize, paraphrase, or translate.
@@ -40,7 +52,7 @@ The image is a left-to-right horizontal filmstrip of {{ frameCount }} frames sam
 {{ /if }}
 {{ if pack }}
 
-This {{ kind === 'custom_emoji' ? 'custom emoji' : 'sticker' }} is from the pack "{{ pack }}".
+This {{ kind === 'custom_emoji' ? 'custom emoji' : 'sticker' }} is from the pack "{{ pack }}"{{ if packId }} (`pack-id: {{ packId }}`){{ /if }}.
 {{ /if }}
 {{ if emoji }}
 {{ if kind === 'custom_emoji' }}

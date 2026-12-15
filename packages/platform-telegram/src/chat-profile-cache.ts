@@ -9,12 +9,14 @@ export const chatProfilesEqual = (
   if (!a || !b) return false;
   return a.title === b.title
     && a.avatarPhotoId === b.avatarPhotoId
+    && a.groupStickerPackId === b.groupStickerPackId
     && chatPinnedMessagesEqual(a.pinnedMessage, b.pinnedMessage);
 };
 
 export const isChatProfileEmpty = (profile: ChatProfile): boolean =>
   profile.title === undefined
   && profile.avatarPhotoId === undefined
+  && profile.groupStickerPackId === undefined
   && profile.pinnedMessage === undefined;
 
 export const withChatTitle = (prev: ChatProfile | undefined, title: string): ChatProfile => {
@@ -47,6 +49,18 @@ export const withChatPinnedMessage = (
     next.pinnedMessage = pinnedMessage;
   else
     delete next.pinnedMessage;
+  return next;
+};
+
+export const withChatGroupStickerPack = (
+  prev: ChatProfile | undefined,
+  groupStickerPackId: string | undefined,
+): ChatProfile => {
+  const next: ChatProfile = { ...prev };
+  if (groupStickerPackId !== undefined)
+    next.groupStickerPackId = groupStickerPackId;
+  else
+    delete next.groupStickerPackId;
   return next;
 };
 

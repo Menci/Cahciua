@@ -17,6 +17,15 @@ export { migrateV2ToV3 } from './migrate-v3';
 export type { MigrationStats } from './migrate-v3';
 export { createPlatformStore } from './platform-store';
 export {
+  createStickerPackStore,
+  toStickerPackSummaryEntry,
+} from './sticker-packs';
+export type {
+  SaveSyncedStickerPackInput,
+  StickerPackStore,
+  StoredStickerPack,
+} from './sticker-packs';
+export {
   createAgentSessionStore,
   createChatStores,
   createChatWindowStore,

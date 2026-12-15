@@ -12,11 +12,32 @@ export interface ImageFrameStrip {
  */
 export type ImageMeta =
   | { readonly kind: 'photo'; readonly caption?: string }
-  | { readonly kind: 'sticker'; readonly pack?: string; readonly emoji?: string; readonly strip?: ImageFrameStrip; readonly caption?: string }
+  | {
+    readonly kind: 'sticker';
+    readonly pack?: string;
+    readonly packId?: string;
+    readonly emoji?: string;
+    readonly strip?: ImageFrameStrip;
+    readonly caption?: string;
+  }
   | { readonly kind: 'animation'; readonly strip?: ImageFrameStrip; readonly caption?: string }
-  | { readonly kind: 'custom_emoji'; readonly pack?: string; readonly emoji?: string; readonly strip?: ImageFrameStrip }
+  | {
+    readonly kind: 'custom_emoji';
+    readonly pack?: string;
+    readonly packId?: string;
+    readonly emoji?: string;
+    readonly strip?: ImageFrameStrip;
+  }
   | { readonly kind: 'avatar'; readonly subject?: string }
-  | { readonly kind: 'link_preview'; readonly title?: string; readonly description?: string };
+  | { readonly kind: 'link_preview'; readonly title?: string; readonly description?: string }
+  | {
+    readonly kind: 'sticker_pack';
+    readonly packId: string;
+    readonly title: string;
+    readonly page: number;
+    readonly pageCount: number;
+    readonly stickerNumbers: readonly number[];
+  };
 
 export interface ImageContentPart {
   readonly kind: 'image';

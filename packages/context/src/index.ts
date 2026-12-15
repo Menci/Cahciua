@@ -21,6 +21,7 @@ export type {
   VisualMedia,
   VisualRef,
 } from './render';
+export { renderStickerPackListXml } from './sticker-packs';
 export {
   reduceChatEvents,
   reduceSubagentEvents,

@@ -129,6 +129,7 @@ const extractIndexedFields = (
   case 'task_completed':
   case 'tool_call':
   case 'agent_message':
+  case 'sticker_pack_updated':
     return { messageId: null, senderId: null, isSelfSent: false };
   }
 };

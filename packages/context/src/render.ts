@@ -8,6 +8,7 @@ import type {
   PromptEnvelope,
   StoredChatEvent,
   ToolCallResultPart,
+  WindowStickerPacksSnapshot,
 } from '@cahciua/contracts';
 
 import {
@@ -19,6 +20,7 @@ import {
   richTextToXml,
   truncateXmlPreview,
 } from './rich-text';
+import { renderWindowStickerPacksXml } from './sticker-packs';
 import { reduceChatEvents } from './timeline';
 import type {
   ReactionGroup,
@@ -416,6 +418,19 @@ const renderTimelineItem = (
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
     }, item.content, { block: true }));
 
+  case 'sticker_pack_updated':
+    return renderXmlParts(el('sticker-pack-updated', {
+      id: item.packId,
+      title: item.title,
+      stickers: item.deleted ? undefined : item.stickerCount,
+      animated: item.deleted ? undefined : item.animatedCount,
+      pages: item.deleted ? undefined : item.pageCount,
+      changes: nonEmpty(item.changes),
+      group: item.group ? true : undefined,
+      deleted: item.deleted ? true : undefined,
+      t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
+    }, item.deleted ? null : item.summary, { block: !item.deleted }));
+
   case 'tool_call':
     return renderToolCallParts(
       item.name,
@@ -445,6 +460,7 @@ export interface RenderPromptOptions {
   readonly memoryLimits?: MemoryLimits;
   readonly summary?: string;
   readonly header?: string;
+  readonly stickerPacks?: WindowStickerPacksSnapshot;
   readonly volatileTail?: string;
 }
 
@@ -485,6 +501,14 @@ export const renderTimelinePrompt = (
     const g0 = ensureGroup(0);
     if (g0.length > 0) appendSeparator(g0, '\n\n');
     appendParts(g0, [{ kind: 'text', text: `[Conversation summary]\n${options.summary.trim()}` }]);
+  }
+  if (options.stickerPacks) {
+    const packsNode = renderWindowStickerPacksXml(options.stickerPacks);
+    if (packsNode) {
+      const g0 = ensureGroup(0);
+      if (g0.length > 0) appendSeparator(g0, '\n\n');
+      appendParts(g0, renderXmlParts(packsNode));
+    }
   }
 
   for (const item of timeline.items) {

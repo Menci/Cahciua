@@ -17,8 +17,27 @@ import { createChatController } from './controller';
 import { classifyEventWakeup } from './wakeup';
 import { reduceChatWindow, renderChatWindowPrompt } from './window-prompt';
 import type { ChatEnv } from '../env';
+import type { StickerPackService } from '../sticker-packs';
 
 const logger = createLogg('chat-test');
+
+const makeStubStickerPackService = (): StickerPackService => ({
+  control: {
+    addFavorite: async () => { throw new Error('unused'); },
+    removeFavorite: () => ({ removed: false }),
+    listFavorites: () => ({ packs: [], total: 0, skipped: 0, shown: 0, omitted: 0 }),
+    viewPack: async () => { throw new Error('unused'); },
+    resolvePackSticker: async () => { throw new Error('unused'); },
+    recordPackUsed: () => {},
+  },
+  buildWindowSnapshot: () => ({
+    favorites: { packs: [], total: 0, skipped: 0, shown: 0, omitted: 0 },
+  }),
+  onChatProfile: () => {},
+  syncTracked: async () => {},
+  startPolling: () => {},
+  stop: () => {},
+});
 
 const alice: ChatUser = { id: 'u1', displayName: 'Alice', username: 'alice', isBot: false };
 const admin: ChatUser = { id: 'u-admin', displayName: 'Admin', username: 'admin', isBot: false, role: 'admin' };
@@ -269,6 +288,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
         tasks,
         memoryLimits: DEFAULT_MEMORY_LIMITS,
+        stickerPacks: makeStubStickerPackService(),
         createDriver: (_ref, scope) => createLlmDriver({ endpoint, ...scope }),
         logger,
       },
@@ -425,6 +445,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
         tasks,
         memoryLimits: DEFAULT_MEMORY_LIMITS,
+        stickerPacks: makeStubStickerPackService(),
         createDriver: (_ref, scope) => createLlmDriver({ endpoint, ...scope }),
         logger,
       },
@@ -501,6 +522,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
         tasks,
         memoryLimits: DEFAULT_MEMORY_LIMITS,
+        stickerPacks: makeStubStickerPackService(),
         createDriver: (_ref, scope) => createLlmDriver({ endpoint: stubEndpoint, ...scope }),
         logger,
       },

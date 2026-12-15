@@ -5,9 +5,11 @@ import type {
   ChatEventType,
   ProbeDecisionKind,
   SessionBackendKind,
+  StickerPackSticker,
   SubagentConfigSnapshot,
   SubagentEventPayload,
   SubagentStatus,
+  WindowStickerPacksSnapshot,
 } from '@cahciua/contracts';
 import { index, integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
@@ -62,6 +64,7 @@ export const chatWindows = sqliteTable('chat_windows', {
   cursorEventId: integer('cursor_event_id').notNull().default(0),
   summary: text('summary'),
   lastProcessedEventId: integer('last_processed_event_id').notNull().default(0),
+  stickerPacksSnapshot: text('sticker_packs_snapshot', { mode: 'json' }).$type<WindowStickerPacksSnapshot>(),
   offline: integer('offline', { mode: 'boolean' }).notNull().default(false),
   updatedAt: integer('updated_at').notNull(),
 });
@@ -159,6 +162,7 @@ export const customEmojis = sqliteTable('custom_emojis', {
   width: integer('width'),
   height: integer('height'),
   pack: text('pack'),
+  packId: text('pack_id'),
   durationSec: real('duration_sec'),
   frameTimestamps: text('frame_timestamps', { mode: 'json' }).$type<number[]>(),
   error: text('error'),
@@ -229,4 +233,35 @@ export const chatMemoryRevisions = sqliteTable('chat_memory_revisions', {
   createdAt: integer('created_at').notNull(),
 }, table => [
   index('chat_memory_revisions_chat_event_idx').on(table.chatId, table.afterEventId, table.id),
+]);
+
+/** Synced sticker pack catalog (favorites, group sticker packs, and viewed packs) keyed by Telegram short name. */
+export const stickerPacks = sqliteTable('sticker_packs', {
+  packId: text('pack_id').primaryKey(),
+  title: text('title').notNull(),
+  remoteHash: integer('remote_hash').notNull(),
+  thumbVersion: integer('thumb_version'),
+  stickers: text('stickers', { mode: 'json' }).notNull().$type<StickerPackSticker[]>(),
+  animatedCount: integer('animated_count').notNull().default(0),
+  pageCount: integer('page_count').notNull().default(1),
+  summary: text('summary').notNull(),
+  favorite: integer('favorite', { mode: 'boolean' }).notNull().default(false),
+  favoritedAt: integer('favorited_at'),
+  lastUsedAt: integer('last_used_at'),
+  syncedAt: integer('synced_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, table => [
+  index('sticker_packs_favorite_recency_idx').on(table.favorite, table.lastUsedAt),
+]);
+
+export const stickerPackSheets = sqliteTable('sticker_pack_sheets', {
+  packId: text('pack_id').notNull().references(() => stickerPacks.packId, { onDelete: 'cascade' }),
+  page: integer('page').notNull(),
+  width: integer('width').notNull(),
+  height: integer('height').notNull(),
+  stickerNumbers: text('sticker_numbers', { mode: 'json' }).notNull().$type<number[]>(),
+  imageWebp: text('image_webp').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, table => [
+  uniqueIndex('sticker_pack_sheets_pack_page_idx').on(table.packId, table.page),
 ]);

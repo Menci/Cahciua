@@ -52,6 +52,7 @@ export interface ChatForwardInfo {
 export interface ChatCustomEmoji {
   id: string;
   pack?: string;
+  packId?: string;
   fallback?: string;
 }
 
@@ -60,13 +61,15 @@ const nonEmpty = (value?: string): string | undefined =>
 
 export const mergeCustomEmoji = (
   base: ChatCustomEmoji,
-  patch: Pick<ChatCustomEmoji, 'pack' | 'fallback'>,
+  patch: Pick<ChatCustomEmoji, 'pack' | 'packId' | 'fallback'>,
 ): ChatCustomEmoji => {
   const pack = nonEmpty(base.pack) ?? nonEmpty(patch.pack);
+  const packId = nonEmpty(base.packId) ?? nonEmpty(patch.packId);
   const fallback = nonEmpty(base.fallback) ?? nonEmpty(patch.fallback);
   return {
     id: base.id,
     ...(pack ? { pack } : {}),
+    ...(packId ? { packId } : {}),
     ...(fallback ? { fallback } : {}),
   };
 };
@@ -247,6 +250,7 @@ export interface ChatProfile {
   title?: string;
   avatarPhotoId?: string;
   pinnedMessage?: ChatPinnedMessage;
+  groupStickerPackId?: string;
 }
 
 export interface ChatProfilePayload {
@@ -358,6 +362,28 @@ export interface AgentMessagePayload {
   final: boolean;
 }
 
+export type StickerPackUpdatedPayload =
+  | {
+    type: 'sticker_pack_updated';
+    packId: string;
+    title: string;
+    changes: string;
+    group?: true;
+    deleted: true;
+  }
+  | {
+    type: 'sticker_pack_updated';
+    packId: string;
+    title: string;
+    stickerCount: number;
+    animatedCount: number;
+    pageCount: number;
+    summary: string;
+    changes: string;
+    group?: true;
+    deleted?: false;
+  };
+
 export type ChatEventPayload =
   | ChatMessagePayload
   | ChatEditPayload
@@ -368,7 +394,8 @@ export type ChatEventPayload =
   | ChatProfilePayload
   | TaskCompletedPayload
   | ToolCallPayload
-  | AgentMessagePayload;
+  | AgentMessagePayload
+  | StickerPackUpdatedPayload;
 
 export type ChatEventType = ChatEventPayload['type'];
 

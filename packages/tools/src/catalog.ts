@@ -15,6 +15,7 @@ import type {
   RuntimeConfig,
   SendMessageAttachment,
   StickerOrAnimationAttachment,
+  StickerPackControl,
   SubagentControl,
   SubagentInternalToolName,
   ToolOutputStore,
@@ -25,6 +26,7 @@ import * as v from 'valibot';
 import { createBashTool } from './bash';
 import { createDownloadFileTool, createReadImageTool } from './media-tools';
 import { createEditMemoryTool } from './memory';
+import { createStickerPackTools } from './sticker-packs';
 import { createWebFetchTool, createWebSearchTool } from './web';
 
 export { DEFAULT_MAX_TOOL_TEXT_BYTES };
@@ -48,6 +50,7 @@ export interface SharedToolsDeps {
 export interface PrimaryToolsDeps extends SharedToolsDeps {
   readonly memories: MemoryStore;
   readonly memoryLimits?: MemoryLimits;
+  readonly stickerPacks: StickerPackControl;
   readonly subagents?: SubagentControl;
 }
 
@@ -176,15 +179,18 @@ const SendMessageSchema = v.object({
     path: v.pipe(v.string(), v.minLength(1)),
     file_name: v.optional(v.string()),
   }))),
-  sticker_file_id: v.optional(v.pipe(v.string(), v.description('`file-id` (`<messageId>:<index>`) of an in-context sticker or animation to send.'))),
+  sticker_file_id: v.optional(v.pipe(
+    v.string(),
+    v.description('In-context sticker/animation `file-id` (`<messageId>:<index>`) or sticker pack item (`sticker:<pack_id>:<index>` where `<index>` is the 1-based `#index` from `view_sticker_pack`).'),
+  )),
 });
 
 const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => ({
   name: 'send_message',
-  description: 'Send a message to the current chat, optionally with file attachments or an in-context sticker/animation via `sticker_file_id`.',
+  description: 'Send a message to the current chat, optionally with file attachments or a sticker/animation via `sticker_file_id` (`<messageId>:<index>` or `sticker:<pack_id>:<index>`).',
   schema: SendMessageSchema,
   meta: { concurrency: 'exclusive', recordEvent: false, truncateOutput: false },
-  execute: async input => {
+  execute: async (input, ctx) => {
     const { text, reply_to, still_working, attachments, sticker_file_id } = input as v.InferOutput<typeof SendMessageSchema>;
     const replyTo = reply_to !== undefined && reply_to !== '' ? reply_to : undefined;
     if (replyTo !== undefined && !deps.eventStore.messageExists(replyTo)) {
@@ -203,8 +209,24 @@ const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => ({
       if (hasAttachments)
         return { content: JSON.stringify({ error: 'Cannot combine `sticker_file_id` with `attachments`.' }), turnControl: 'continue' };
       const ref = parseFileRef(stickerFileId);
+      if (ref?.kind === 'sticker_pack_item') {
+        if (hasText)
+          return { content: JSON.stringify({ error: 'Stickers do not support captions; send text separately.' }), turnControl: 'continue' };
+
+        const resolved = await deps.stickerPacks.resolvePackSticker(ref.packId, ref.index, ctx.signal);
+        const sent = await deps.platform.sendSticker(
+          deps.chatId,
+          { kind: 'pack', ...resolved },
+          replyTo,
+        );
+        deps.stickerPacks.recordPackUsed(resolved.packId);
+        return {
+          content: JSON.stringify({ ok: true, message_id: sent.messageId }),
+          turnControl: still_working ? 'continue' : 'yield',
+        };
+      }
       if (ref?.kind !== 'attachment')
-        return { content: JSON.stringify({ error: `Invalid sticker_file_id "${stickerFileId}". Expected "<messageId>:<index>".` }), turnControl: 'continue' };
+        return { content: JSON.stringify({ error: `Invalid sticker_file_id "${stickerFileId}". Expected "<messageId>:<index>" or "sticker:<pack_id>:<index>".` }), turnControl: 'continue' };
       const att = deps.eventStore.loadMessageAttachments(ref.messageId)?.[ref.index];
       if (!att)
         return { content: JSON.stringify({ error: `No attachment found for sticker_file_id "${stickerFileId}".` }), turnControl: 'continue' };
@@ -215,10 +237,12 @@ const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => ({
 
       const sent = await deps.platform.sendSticker(
         deps.chatId,
-        { sourceMessageId: ref.messageId, attachment: att },
+        { kind: 'message', sourceMessageId: ref.messageId, attachment: att },
         replyTo,
         hasText ? messageText : undefined,
       );
+      if (att.type === 'sticker' && att.stickerSetShortName)
+        deps.stickerPacks.recordPackUsed(att.stickerSetShortName);
       return {
         content: JSON.stringify({ ok: true, message_id: sent.messageId }),
         turnControl: still_working ? 'continue' : 'yield',
@@ -450,6 +474,7 @@ export const createPrimaryTools = (deps: PrimaryToolsDeps): ToolDefinition[] => 
     createSendMessageTool(deps),
     createReactTool(deps),
     createEditMemoryTool(deps),
+    ...createStickerPackTools(deps.stickerPacks),
   ];
   if (deps.toolsConfig.banSpammer)
     tools.push(createBanSpammerTool(deps));

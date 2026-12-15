@@ -139,6 +139,7 @@ export interface TelegramChatProfile {
   avatarPhotoId?: string;
   pinnedMessageId?: number;
   pinnedMessage?: TelegramMessage;
+  groupStickerPackId?: string;
 }
 
 const PERMANENT_TELEGRAM_RPC_CODES = new Set(['MESSAGE_NOT_FOUND']);
@@ -204,7 +205,7 @@ const fromTeleprotoPinnedUpdate = (
 
 const extractChatProfile = (
   result: Api.messages.ChatFull,
-): { title?: string; avatarPhotoId?: string; pinnedMessageId?: number } | null => {
+): { title?: string; avatarPhotoId?: string; pinnedMessageId?: number; groupStickerPackId?: string } | null => {
   const fullChat = result.fullChat;
   if (!(fullChat instanceof Api.ChannelFull) && !(fullChat instanceof Api.ChatFull))
     return null;
@@ -220,11 +221,17 @@ const extractChatProfile = (
   const pinnedMessageId = fullChat.pinnedMsgId != null && fullChat.pinnedMsgId > 0
     ? fullChat.pinnedMsgId
     : undefined;
+  const groupStickerPackId = fullChat instanceof Api.ChannelFull
+    && fullChat.stickerset instanceof Api.StickerSet
+    && fullChat.stickerset.shortName !== ''
+    ? fullChat.stickerset.shortName
+    : undefined;
 
   return {
     ...(title !== undefined ? { title } : {}),
     ...(avatarPhotoId !== undefined ? { avatarPhotoId } : {}),
     ...(pinnedMessageId !== undefined ? { pinnedMessageId } : {}),
+    ...(groupStickerPackId !== undefined ? { groupStickerPackId } : {}),
   };
 };
 
@@ -284,6 +291,7 @@ export interface UserbotClient {
   onWebPageUpdate: (handler: (webPage: TelegramWebPage) => void) => void;
   onParticipantUpdate: (handler: (event: ParticipantUpdateEvent) => void) => void;
   onPinnedUpdate: (handler: (event: PinnedUpdateEvent) => void) => void;
+  onChannelUpdate: (handler: (chatId: string) => void) => void;
   /** Messages with `afterId < id <= throughId`, oldest first, without metadata resolution. */
   fetchMessageRange(chatId: string, afterId: number, throughId: number): Promise<TelegramMessage[]>;
   fetchMessage: (chatId: string, messageId: number) => Promise<TelegramMessage | undefined>;
@@ -327,6 +335,7 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
   const webPageBus = createChannel<TelegramWebPage>('userbot:webpage');
   const participantBus = createChannel<ParticipantUpdateEvent>('userbot:participant');
   const pinnedBus = createChannel<PinnedUpdateEvent>('userbot:pinned');
+  const channelUpdateBus = createChannel<string>('userbot:channel');
 
   const reactionTracker = createReactionTracker();
   const ONLINE_STATUS_INTERVAL_MS = 50_000;
@@ -490,6 +499,11 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
       const converted = fromTeleprotoPinnedUpdate(update);
       if (converted) pinnedBus.emit(converted);
     }, new Raw({ types: [Api.UpdatePinnedChannelMessages, Api.UpdatePinnedMessages] }));
+
+    client.addEventHandler((update: Api.TypeUpdate) => {
+      if (update instanceof Api.UpdateChannel)
+        channelUpdateBus.emit(`-100${update.channelId.toString()}`);
+    }, new Raw({ types: [Api.UpdateChannel] }));
   };
 
   const topMessageIds = new Map<string, number>();
@@ -825,6 +839,7 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     onWebPageUpdate: webPageBus.on,
     onParticipantUpdate: participantBus.on,
     onPinnedUpdate: pinnedBus.on,
+    onChannelUpdate: channelUpdateBus.on,
     fetchMessageRange,
     fetchMessage,
     fetchRichMessageContent,

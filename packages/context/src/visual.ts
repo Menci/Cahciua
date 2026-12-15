@@ -99,13 +99,29 @@ export const renderVisualXml = (media: VisualMedia): XmlElement => {
   case 'link_preview':
     return imgElement;
   case 'sticker':
-    return el('sticker', { pack: nonEmpty(media.meta.pack), emoji: nonEmpty(media.meta.emoji) }, imgElement);
+    return el('sticker', {
+      pack: nonEmpty(media.meta.pack),
+      'pack-id': nonEmpty(media.meta.packId),
+      emoji: nonEmpty(media.meta.emoji),
+    }, imgElement);
   case 'animation':
     return el('animation', null, imgElement);
   case 'custom_emoji':
-    return el('custom-emoji', { pack: nonEmpty(media.meta.pack), emoji: nonEmpty(media.meta.emoji) }, imgElement);
+    return el('custom-emoji', {
+      pack: nonEmpty(media.meta.pack),
+      'pack-id': nonEmpty(media.meta.packId),
+      emoji: nonEmpty(media.meta.emoji),
+    }, imgElement);
   case 'avatar':
     return el('avatar', null, imgElement);
+  case 'sticker_pack':
+    return el('sticker-pack', {
+      id: media.meta.packId,
+      title: media.meta.title,
+      page: media.meta.page,
+      pages: media.meta.pageCount,
+      stickers: media.meta.stickerNumbers.map(n => `#${n}`).join(', '),
+    }, imgElement, { block: true });
   }
 };
 
@@ -116,6 +132,7 @@ export const renderCustomEmojiXml = (
   const fileId = formatFileRef({ kind: 'custom_emoji', customEmojiId: emoji.id });
   const asset = lookupCustomEmoji(emoji.id);
   const pack = nonEmpty(emoji.pack) ?? (asset ? nonEmpty(asset.pack) : undefined);
+  const packId = nonEmpty(emoji.packId) ?? (asset ? nonEmpty(asset.packId) : undefined);
 
   if (asset?.status === 'ready') {
     const strip: ImageFrameStrip | undefined = asset.frameTimestamps && asset.frameTimestamps.length > 1
@@ -132,6 +149,7 @@ export const renderCustomEmojiXml = (
       meta: {
         kind: 'custom_emoji',
         ...(pack ? { pack } : {}),
+        ...(packId ? { packId } : {}),
         ...(nonEmpty(emoji.fallback) ? { emoji: emoji.fallback } : {}),
         ...(strip ? { strip } : {}),
       },
@@ -145,6 +163,7 @@ export const renderCustomEmojiXml = (
     meta: {
       kind: 'custom_emoji',
       ...(pack ? { pack } : {}),
+      ...(packId ? { packId } : {}),
       ...(nonEmpty(emoji.fallback) ? { emoji: emoji.fallback } : {}),
     },
   });
@@ -174,6 +193,7 @@ export const renderAttachmentXml = (
         ? {
             kind: 'sticker',
             ...(nonEmpty(att.stickerSetName) ? { pack: att.stickerSetName } : {}),
+            ...(nonEmpty(att.stickerSetShortName) ? { packId: att.stickerSetShortName } : {}),
             ...(nonEmpty(att.emoji) ? { emoji: att.emoji } : {}),
             ...(strip ? { strip } : {}),
             ...(caption ? { caption } : {}),

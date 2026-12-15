@@ -76,6 +76,7 @@ const downloadByFileId = async (
       ? {
           kind: 'sticker',
           ...(att.stickerSetName ? { pack: att.stickerSetName } : {}),
+          ...(att.stickerSetShortName ? { packId: att.stickerSetShortName } : {}),
           ...(att.emoji ? { emoji: att.emoji } : {}),
         }
       : att?.type === 'animation'
@@ -150,6 +151,7 @@ const downloadByFileId = async (
       meta: {
         kind: 'custom_emoji',
         ...(cached?.pack ? { pack: cached.pack } : {}),
+        ...(cached?.packId ? { packId: cached.packId } : {}),
       },
       ...(info.format !== 'static'
         ? {
@@ -162,6 +164,12 @@ const downloadByFileId = async (
         : {}),
     };
   }
+
+  case 'sticker_pack_sheet':
+    throw new Error(`Use \`view_sticker_pack(pack_id="${ref.packId}", page=${ref.page})\` to inspect sticker pack contact sheets.`);
+
+  case 'sticker_pack_item':
+    throw new Error(`Use \`view_sticker_pack(pack_id="${ref.packId}")\` to inspect pack stickers or \`send_message(sticker_file_id="${fileId}")\` to send.`);
   }
 };
 

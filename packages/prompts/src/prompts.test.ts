@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  renderImageToTextSystemPrompt,
   renderPrimaryColdCompactionPrompt,
   renderPrimaryLiveCompactionPrompt,
   renderPrimarySystemPrompt,
   renderProbeSystemPrompt,
+  renderStickerPackSummarySystemPrompt,
 } from './catalog';
 
 describe('prompts catalog spam moderation injection', () => {
@@ -70,5 +72,33 @@ describe('prompts catalog spam moderation injection', () => {
 
     expect(probe).toContain('<memory chars=');
     expect(probe).not.toContain('## Memory');
+  });
+
+  it('interpolates sticker pack metadata into eager summary and contact-sheet image-to-text prompts', async () => {
+    const summaryPrompt = await renderStickerPackSummarySystemPrompt({
+      packId: 'cat_pack',
+      title: 'Cute Cats',
+      stickerCount: 26,
+      animatedCount: 2,
+    });
+    expect(summaryPrompt).toContain('Cute Cats');
+
+    const probe = await renderProbeSystemPrompt(base);
+    expect(probe).toContain('<sticker-packs ');
+    expect(probe).toContain('<sticker-pack-updated ');
+    expect(probe).not.toContain('view_sticker_pack');
+
+    const sheetPrompt = await renderImageToTextSystemPrompt({
+      meta: {
+        kind: 'sticker_pack',
+        packId: 'cat_pack',
+        title: 'Cute Cats',
+        page: 1,
+        pageCount: 2,
+        stickerNumbers: [1, 2, 3],
+      },
+    });
+    expect(sheetPrompt).toContain('page 1/2');
+    expect(sheetPrompt).toContain('#1, #2, #3');
   });
 });

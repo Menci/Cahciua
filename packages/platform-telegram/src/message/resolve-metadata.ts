@@ -27,6 +27,7 @@ export interface MetadataResolver {
 
 interface ResolvedCustomEmoji {
   readonly pack: string;
+  readonly packId?: string;
   readonly fallback?: string;
 }
 
@@ -84,7 +85,10 @@ const collectPendingReactionEmojiIds = (reactions: readonly TelegramReactionChan
   if (!reactions) return [];
   const ids: string[] = [];
   for (const item of reactions) {
-    if (item.reaction.kind === 'custom_emoji' && (!item.reaction.customEmoji.pack || !item.reaction.customEmoji.fallback))
+    if (
+      item.reaction.kind === 'custom_emoji'
+      && (!item.reaction.customEmoji.pack || !item.reaction.customEmoji.fallback)
+    )
       ids.push(item.reaction.customEmoji.id);
   }
   return ids;
@@ -171,9 +175,10 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
           const fallback = (custom?.alt !== undefined && custom.alt !== '' ? custom.alt : undefined)
             ?? (sticker?.alt !== undefined && sticker.alt !== '' ? sticker.alt : undefined);
           const inputSet = custom?.stickerset ?? sticker?.stickerset;
-          const pack = inputSet ? (await resolveStickerSetInfo(inputSet)).title : 'unknown';
+          const setInfo = inputSet ? await resolveStickerSetInfo(inputSet) : UNKNOWN_STICKER_SET;
           return {
-            pack,
+            pack: setInfo.title,
+            ...(setInfo.shortName ? { packId: setInfo.shortName } : {}),
             ...(fallback ? { fallback } : {}),
           };
         })
@@ -281,7 +286,11 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
       if (entity.type !== 'custom_emoji' || !entity.customEmojiId || entity.customEmojiSetName)
         return { ...entity };
       const resolved = await resolveCustomEmojiMeta(entity.customEmojiId, signal);
-      return { ...entity, customEmojiSetName: resolved.pack };
+      return {
+        ...entity,
+        customEmojiSetName: resolved.pack,
+        ...(resolved.packId ? { customEmojiSetShortName: resolved.packId } : {}),
+      };
     }));
   };
 

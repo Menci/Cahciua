@@ -47,6 +47,7 @@ export const classifyEventWakeup = (
   case 'reaction':
   case 'message_enrich':
   case 'tool_call':
+  case 'sticker_pack_updated':
     return 'silent';
   }
 };

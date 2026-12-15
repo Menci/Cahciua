@@ -1,6 +1,6 @@
 import { reduceChatEvents, renderTimelinePrompt } from '@cahciua/context';
 import type { TimelineResult, TimelineSliceOptions } from '@cahciua/context';
-import type { PromptEnvelope, StoredChatEvent } from '@cahciua/contracts';
+import type { PromptEnvelope, StoredChatEvent, WindowStickerPacksSnapshot } from '@cahciua/contracts';
 
 import type { ChatEnv } from '../env';
 
@@ -45,6 +45,7 @@ export const renderChatWindowPrompt = (
   timeline: TimelineResult,
   options?: {
     readonly summary?: string;
+    readonly stickerPacks?: WindowStickerPacksSnapshot;
     readonly volatileTail?: string;
   },
 ): PromptEnvelope =>
@@ -54,5 +55,6 @@ export const renderChatWindowPrompt = (
     contactNames: env.services.contactNames,
     memoryLimits: env.services.memoryLimits,
     ...(options?.summary ? { summary: options.summary } : {}),
+    ...(options?.stickerPacks ? { stickerPacks: options.stickerPacks } : {}),
     ...(options?.volatileTail ? { volatileTail: options.volatileTail } : {}),
   });

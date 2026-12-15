@@ -87,6 +87,7 @@ export type {
   RichTextNode,
   RichTextTableCell,
   RichTextTableRow,
+  StickerPackUpdatedPayload,
   StoredChatEvent,
   TaskCompletedPayload,
   ToolCallPayload,
@@ -117,6 +118,9 @@ export type {
   PlatformArchiveMessageEdit,
   PlatformArchiveUser,
   PlatformStore,
+  RemoteStickerPack,
+  RemoteStickerPackFetchResult,
+  RemoteStickerPackItem,
   SendMessageAttachment,
   SendStickerTarget,
   StickerOrAnimationAttachment,
@@ -140,6 +144,17 @@ export type {
   SubagentStatus,
   SubagentToMainMessageType,
 } from './records';
+export type {
+  ResolvedPackSticker,
+  StickerMediaFormat,
+  StickerPackControl,
+  StickerPackListPage,
+  StickerPackSheet,
+  StickerPackSticker,
+  StickerPackSummaryEntry,
+  StickerPackViewPage,
+  WindowStickerPacksSnapshot,
+} from './sticker-packs';
 export { DEFAULT_MEMORY_LIMITS } from './stores';
 export type {
   AgentSessionStore,

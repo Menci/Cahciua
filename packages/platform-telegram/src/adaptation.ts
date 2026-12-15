@@ -138,6 +138,7 @@ const wrapEntityNodes = (
       type: 'custom_emoji',
       id: requireField(entity.customEmojiId, 'customEmojiId'),
       ...(entity.customEmojiSetName ? { pack: entity.customEmojiSetName } : {}),
+      ...(entity.customEmojiSetShortName ? { packId: entity.customEmojiSetShortName } : {}),
       fallback: rawText,
     }];
   default:

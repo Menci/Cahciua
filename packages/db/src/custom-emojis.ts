@@ -18,6 +18,7 @@ export const loadCustomEmoji = (db: DB, customEmojiId: string): CustomEmojiAsset
       customEmojiId: row.customEmojiId,
       status: 'error',
       ...(row.pack ? { pack: row.pack } : {}),
+      ...(row.packId ? { packId: row.packId } : {}),
       error: row.error,
     };
   }
@@ -32,6 +33,7 @@ export const loadCustomEmoji = (db: DB, customEmojiId: string): CustomEmojiAsset
     width: row.width,
     height: row.height,
     ...(row.pack ? { pack: row.pack } : {}),
+    ...(row.packId ? { packId: row.packId } : {}),
     ...(row.durationSec != null ? { durationSec: row.durationSec } : {}),
     ...(row.frameTimestamps && row.frameTimestamps.length > 0 ? { frameTimestamps: row.frameTimestamps } : {}),
   };
@@ -46,6 +48,7 @@ export const persistCustomEmoji = (db: DB, record: CustomEmojiAsset): void => {
         width: record.width,
         height: record.height,
         pack: record.pack ?? null,
+        packId: record.packId ?? null,
         durationSec: record.durationSec ?? null,
         frameTimestamps: record.frameTimestamps ? [...record.frameTimestamps] : null,
         error: null,
@@ -58,6 +61,7 @@ export const persistCustomEmoji = (db: DB, record: CustomEmojiAsset): void => {
         width: null,
         height: null,
         pack: record.pack ?? null,
+        packId: record.packId ?? null,
         durationSec: null,
         frameTimestamps: null,
         error: record.error,
@@ -74,6 +78,7 @@ export const persistCustomEmoji = (db: DB, record: CustomEmojiAsset): void => {
         width: values.width,
         height: values.height,
         pack: values.pack,
+        packId: values.packId,
         durationSec: values.durationSec,
         frameTimestamps: values.frameTimestamps,
         error: values.error,

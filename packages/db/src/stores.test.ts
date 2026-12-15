@@ -5,11 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { createLogg } from '@guiiai/logg';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { createDatabase, runMigrations } from './client';
 import { loadCustomEmoji, persistCustomEmoji } from './custom-emojis';
 import * as schema from './schema';
+import { createStickerPackStore } from './sticker-packs';
 import { createChatStores } from './stores';
 
 const logger = createLogg('db-test');
@@ -234,6 +235,8 @@ describe('@cahciua/db stores and migrations', () => {
     `);
 
     runSqlFile(sqlite, '0006_clean_room_schema.sql');
+    runSqlFile(sqlite, '0007_memories.sql');
+    runSqlFile(sqlite, '0008_sticker_packs.sql');
 
     const db = drizzle(sqlite, { schema });
     const stores = createChatStores(db, '-1001');
@@ -341,5 +344,86 @@ describe('@cahciua/db stores and migrations', () => {
     expect(chatA.memories.loadChatBeforeEventId(aTool + 1)).toBe('[2026-12-16] Friday game night');
     // Chat B remains isolated from Chat A's group memory.
     expect(chatB.memories.readChat()).toBe('');
+  });
+
+  it('persists sticker packs and paginated sheets with recency ordering and frozen window snapshots', () => {
+    vi.useFakeTimers();
+    try {
+      const db = createDatabase(':memory:', logger);
+      runMigrations(db, logger);
+      const packStore = createStickerPackStore(db);
+      const chat = createChatStores(db, '-1001');
+
+      const savePack = (packId: string, nowMs: number, favorite = true) => {
+        vi.setSystemTime(nowMs);
+        return packStore.saveSynced({
+          packId,
+          title: `Title ${packId}`,
+          remoteHash: 100,
+          thumbVersion: 1,
+          stickers: [{ index: 1, documentId: `doc-${packId}`, format: 'static', emoji: '🐱' }],
+          animatedCount: 0,
+          summary: `Summary for ${packId}`,
+          sheets: [{ page: 1, width: 1132, height: 360, stickerNumbers: [1], imageWebp: 'AQID' }],
+          favorite,
+        });
+      };
+
+      savePack('pack_a', 1_000);
+      savePack('pack_b', 2_000);
+      savePack('pack_c', 3_000);
+      savePack('group_only', 4_000, false);
+
+      const p1 = packStore.listFavoritesPage({ offset: 0, limit: 2 });
+      expect(p1).toMatchObject({ total: 3, skipped: 0, shown: 2, omitted: 1 });
+      expect(p1.packs.map(p => p.packId)).toEqual(['pack_c', 'pack_b']);
+
+      const p2 = packStore.listFavoritesPage({ offset: 2, limit: 2 });
+      expect(p2).toMatchObject({ total: 3, skipped: 2, shown: 1, omitted: 0 });
+      expect(p2.packs.map(p => p.packId)).toEqual(['pack_a']);
+
+      const frozen = chat.window.ensureStickerPacksSnapshot(() => ({
+        favorites: p1,
+      }));
+      expect(frozen.favorites.packs.map(p => p.packId)).toEqual(['pack_c', 'pack_b']);
+
+      vi.setSystemTime(9_000);
+      expect(packStore.markUsed('pack_a')).toBe(true);
+      vi.setSystemTime(9_500);
+      expect(packStore.markUsed('group_only')).toBe(false);
+      expect(packStore.listFavoritesPage({ offset: 0, limit: 3 }).packs.map(p => p.packId))
+        .toEqual(['pack_a', 'pack_c', 'pack_b']);
+
+      const stillFrozen = chat.window.ensureStickerPacksSnapshot(() => ({
+        favorites: { packs: [], total: 0, skipped: 0, shown: 0, omitted: 0 },
+      }));
+      expect(stillFrozen.favorites.packs.map(p => p.packId)).toEqual(['pack_c', 'pack_b']);
+
+      chat.window.advanceWindow({
+        cursorEventId: 10,
+        summary: 'compacted',
+        usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      });
+      expect(chat.window.load().stickerPacksSnapshot).toBeNull();
+      expect(packStore.loadSheet('pack_a', 1)).toEqual({
+        page: 1,
+        width: 1132,
+        height: 360,
+        stickerNumbers: [1],
+        imageWebp: 'AQID',
+      });
+      expect(() => packStore.saveSynced({
+        packId: 'empty_pack',
+        title: 'Empty',
+        remoteHash: 1,
+        stickers: [],
+        animatedCount: 0,
+        summary: 'none',
+        sheets: [],
+      })).toThrow();
+      expect(() => packStore.listFavoritesPage({ offset: -1, limit: 5 })).toThrow(RangeError);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

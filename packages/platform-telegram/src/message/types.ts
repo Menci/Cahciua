@@ -35,9 +35,10 @@ export interface MessageEntity {
   userId?: string;
 
   // Resolved at ingress for custom_emoji entities. MTProto only returns the
-  // document, so the pack title is looked up alongside the message and stored
-  // here; downstream code never re-resolves.
+  // document, so the pack title and short name are looked up alongside the
+  // message and stored here; downstream code never re-resolves.
   customEmojiSetName?: string;
+  customEmojiSetShortName?: string;
 }
 
 export interface ForwardInfo {

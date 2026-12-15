@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 
 import type { ImageDetail, ImageMeta } from './content';
 import type { ChatAttachmentType, ChatCustomEmoji } from './events';
+import type { StickerMediaFormat } from './sticker-packs';
 
 export interface MediaDescription {
   hash: string;
@@ -17,7 +18,7 @@ export interface ProfileAvatar {
 
 export interface CustomEmojiMedia {
   customEmojiId: string;
-  format: 'static' | 'animated' | 'video';
+  format: StickerMediaFormat;
   download: (signal?: AbortSignal) => Promise<Buffer>;
 }
 
@@ -29,6 +30,7 @@ export type CustomEmojiAsset =
     readonly width: number;
     readonly height: number;
     readonly pack?: string;
+    readonly packId?: string;
     readonly durationSec?: number;
     readonly frameTimestamps?: readonly number[];
   }
@@ -36,6 +38,7 @@ export type CustomEmojiAsset =
     readonly customEmojiId: string;
     readonly status: 'error';
     readonly pack?: string;
+    readonly packId?: string;
     readonly error: string;
   };
 

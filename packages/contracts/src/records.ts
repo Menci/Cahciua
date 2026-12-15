@@ -1,5 +1,6 @@
 import type { ToolCall } from './content';
 import type { TaskCompletedPayload, ToolCallPayload } from './events';
+import type { WindowStickerPacksSnapshot } from './sticker-packs';
 
 /** Sole durable owner of a chat's active window epoch, compaction frontier, completion watermark, and offline flag. */
 export interface ChatWindowRecord {
@@ -10,6 +11,8 @@ export interface ChatWindowRecord {
   summary: string | null;
   /** Monotonic completion watermark (advances only when Probe returns `no_action`, Primary finishes a turn, or `/clear`/`/online` skips past events). */
   lastProcessedEventId: number;
+  /** Lazily pinned once per window epoch on first prompt build; reset to `null` on compaction or `/clear`. */
+  stickerPacksSnapshot: WindowStickerPacksSnapshot | null;
   offline: boolean;
   updatedAt: number;
 }

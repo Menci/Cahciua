@@ -21,6 +21,17 @@ import { parse as parseYaml } from 'yaml';
 export { DEFAULT_LINK_PREVIEW_CONFIG };
 export type { ChatToolsConfig, LinkPreviewConfig, RuntimeConfig, WebFetchConfig, WebSearchConfig };
 
+export const DEFAULT_STICKER_PACK_WINDOW_LIMIT = 8;
+export const DEFAULT_STICKER_PACK_SYNC_INTERVAL_MS = 30 * 60 * 1_000;
+export const DEFAULT_STICKER_PACK_MAX_ANIM_FRAMES = 5;
+
+export interface StickerPackServiceConfig {
+  readonly summaryModel?: LlmEndpoint;
+  readonly windowLimit: number;
+  readonly syncIntervalMs: number;
+  readonly maxAnimationFrames: number;
+}
+
 export interface DebounceConfig {
   initialDelayMs: number;
   typingExtendMs: number;
@@ -382,6 +393,20 @@ const MemorySchema = v.optional(
   () => ({ ...DEFAULT_MEMORY_LIMITS }),
 );
 
+const StickerPacksSchema = v.optional(
+  v.strictObject({
+    summaryModel: v.optional(nonEmptyString),
+    windowLimit: v.optional(positiveInt, DEFAULT_STICKER_PACK_WINDOW_LIMIT),
+    syncIntervalMs: v.optional(positiveInt, DEFAULT_STICKER_PACK_SYNC_INTERVAL_MS),
+    maxAnimationFrames: v.optional(positiveInt, DEFAULT_STICKER_PACK_MAX_ANIM_FRAMES),
+  }),
+  () => ({
+    windowLimit: DEFAULT_STICKER_PACK_WINDOW_LIMIT,
+    syncIntervalMs: DEFAULT_STICKER_PACK_SYNC_INTERVAL_MS,
+    maxAnimationFrames: DEFAULT_STICKER_PACK_MAX_ANIM_FRAMES,
+  }),
+);
+
 const RawConfigSchema = v.strictObject({
   models: v.record(nonEmptyString, LlmEndpointSchema),
   acp: v.optional(v.record(nonEmptyString, AcpEndpointSchema), () => ({})),
@@ -403,6 +428,7 @@ const RawConfigSchema = v.strictObject({
   runtime: RuntimeSchema,
   backgroundTasks: BackgroundTasksSchema,
   memory: MemorySchema,
+  stickerPacks: StickerPacksSchema,
   chats: v.optional(v.record(nonEmptyString, ChatSchema), () => ({})),
 });
 
@@ -436,6 +462,7 @@ export interface AppConfig {
   runtime: RuntimeConfig;
   backgroundTasks: BackgroundTasksConfig;
   memory: MemoryLimits;
+  stickerPacks: StickerPackServiceConfig;
   chats: ReadonlyMap<string, ResolvedChatConfig>;
 }
 
@@ -608,6 +635,20 @@ export const parseConfig = (
     });
   }
 
+  let resolvedStickerSummaryModel = parsed.stickerPacks.summaryModel
+    ? requireModel(models, parsed.stickerPacks.summaryModel)
+    : undefined;
+  if (!resolvedStickerSummaryModel) {
+    for (const chatCfg of chats.values()) {
+      if (chatCfg.imageToText) {
+        resolvedStickerSummaryModel = chatCfg.imageToText.model;
+        break;
+      }
+    }
+  }
+  if (resolvedStickerSummaryModel?.maxImagesAllowed === 0)
+    throw new Error('stickerPacks.summaryModel cannot have maxImagesAllowed=0');
+
   return {
     models,
     acp,
@@ -617,6 +658,12 @@ export const parseConfig = (
     runtime: parsed.runtime,
     backgroundTasks: parsed.backgroundTasks,
     memory: parsed.memory,
+    stickerPacks: {
+      ...(resolvedStickerSummaryModel ? { summaryModel: resolvedStickerSummaryModel } : {}),
+      windowLimit: parsed.stickerPacks.windowLimit,
+      syncIntervalMs: parsed.stickerPacks.syncIntervalMs,
+      maxAnimationFrames: parsed.stickerPacks.maxAnimationFrames,
+    },
     chats,
   };
 };

@@ -1,18 +1,22 @@
 /**
- * Unified `file-id` grammar shared by `context/` rendering and media/download tools:
+ * Unified `file-id` grammar shared across `@cahciua/context` rendering and `@cahciua/tools`:
  *
  * - `<messageId>:<index>`
  * - `<messageId>:lp:<index>`
  * - `user-avatar:<userId>:<photoId>`
  * - `chat-avatar:<chatId>:<photoId>`
  * - `custom-emoji:<customEmojiId>`
+ * - `sticker:<packId>:<index>` (1-based sticker index within pack)
+ * - `sticker-pack:<packId>:p<page>` (1-based contact-sheet page)
  */
 export type FileRef =
   | { readonly kind: 'attachment'; readonly messageId: string; readonly index: number }
   | { readonly kind: 'link_preview'; readonly messageId: string; readonly index: number }
   | { readonly kind: 'user_avatar'; readonly userId: string; readonly photoId: string }
   | { readonly kind: 'chat_avatar'; readonly chatId: string; readonly photoId: string }
-  | { readonly kind: 'custom_emoji'; readonly customEmojiId: string };
+  | { readonly kind: 'custom_emoji'; readonly customEmojiId: string }
+  | { readonly kind: 'sticker_pack_item'; readonly packId: string; readonly index: number }
+  | { readonly kind: 'sticker_pack_sheet'; readonly packId: string; readonly page: number };
 
 const NON_NEGATIVE_INT_PATTERN = /^\d+$/;
 
@@ -20,6 +24,11 @@ const parseIndex = (raw: string): number | null => {
   if (!NON_NEGATIVE_INT_PATTERN.test(raw)) return null;
   const parsed = Number(raw);
   return Number.isSafeInteger(parsed) ? parsed : null;
+};
+
+const parsePositiveIndex = (raw: string): number | null => {
+  const parsed = parseIndex(raw);
+  return parsed !== null && parsed >= 1 ? parsed : null;
 };
 
 export const formatFileRef = (ref: FileRef): string => {
@@ -34,6 +43,10 @@ export const formatFileRef = (ref: FileRef): string => {
     return `chat-avatar:${ref.chatId}:${ref.photoId}`;
   case 'custom_emoji':
     return `custom-emoji:${ref.customEmojiId}`;
+  case 'sticker_pack_item':
+    return `sticker:${ref.packId}:${ref.index}`;
+  case 'sticker_pack_sheet':
+    return `sticker-pack:${ref.packId}:p${ref.page}`;
   }
 };
 
@@ -62,6 +75,27 @@ export const parseFileRef = (raw: string): FileRef | null => {
     const customEmojiId = raw.slice('custom-emoji:'.length);
     if (customEmojiId.length === 0 || customEmojiId.includes(':')) return null;
     return { kind: 'custom_emoji', customEmojiId };
+  }
+
+  if (raw.startsWith('sticker:')) {
+    const rest = raw.slice('sticker:'.length);
+    const sep = rest.indexOf(':');
+    if (sep <= 0) return null;
+    const packId = rest.slice(0, sep);
+    const index = parsePositiveIndex(rest.slice(sep + 1));
+    if (index === null) return null;
+    return { kind: 'sticker_pack_item', packId, index };
+  }
+
+  if (raw.startsWith('sticker-pack:')) {
+    const rest = raw.slice('sticker-pack:'.length);
+    const sep = rest.indexOf(':p');
+    if (sep <= 0) return null;
+    const packId = rest.slice(0, sep);
+    if (packId.includes(':')) return null;
+    const page = parsePositiveIndex(rest.slice(sep + 2));
+    if (page === null) return null;
+    return { kind: 'sticker_pack_sheet', packId, page };
   }
 
   const parts = raw.split(':');

@@ -354,4 +354,100 @@ describe('L3 context engine', () => {
     expect(text).toContain('<memory removed="true"/>');
     expect(text).not.toContain('<user-updated uid="u2"');
   });
+
+  it('renders pack-id on stickers/custom emojis, window-start <sticker-packs> with group pack first, and <sticker-pack-updated> events', () => {
+    const alice = { id: 'u1', displayName: 'Alice', isBot: false };
+    const events: StoredChatEvent[] = [
+      makeEvent(1, {
+        type: 'message',
+        messageId: 'm1',
+        sender: alice,
+        plainText: 'hi',
+        content: [
+          { type: 'custom_emoji', id: 'ce1', pack: 'EmojiPack', packId: 'emoji_pack', fallback: '😀' },
+        ],
+        attachments: [{
+          type: 'sticker',
+          stickerSetName: 'Cat Pack',
+          stickerSetShortName: 'cat_pack',
+          emoji: '🐱',
+          width: 512,
+          height: 512,
+          thumbnailWebp: Buffer.from('webp').toString('base64'),
+        }],
+      }),
+      makeEvent(2, {
+        type: 'sticker_pack_updated',
+        packId: 'cat_pack',
+        title: 'Cat Pack v2',
+        stickerCount: 28,
+        animatedCount: 2,
+        pageCount: 2,
+        summary: 'Updated cute cat drawings.',
+        changes: 'added 2 stickers, renamed',
+        group: true,
+      }),
+      makeEvent(3, {
+        type: 'sticker_pack_updated',
+        packId: 'old_pack',
+        title: 'Old Pack',
+        changes: 'pack deleted or no longer available',
+        deleted: true,
+      }),
+    ];
+
+    const timeline = reduceChatEvents(events, {
+      botUserId: 'bot',
+      lookupMessageSnapshot: () => undefined,
+      lookupMessageLinkPreviews: () => undefined,
+    });
+    const prompt = renderTimelinePrompt(timeline, {
+      chatId: '-1001',
+      lookupCustomEmoji: () => ({
+        customEmojiId: 'ce1',
+        status: 'ready',
+        thumbnailWebp: Buffer.from('ce').toString('base64'),
+        width: 96,
+        height: 96,
+        pack: 'EmojiPack',
+        packId: 'emoji_pack',
+      }),
+      stickerPacks: {
+        groupPack: {
+          packId: 'grp_pack',
+          title: 'Group Pack',
+          stickerCount: 20,
+          animatedCount: 0,
+          pageCount: 1,
+          summary: 'Group inside jokes.',
+        },
+        favorites: {
+          packs: [
+            {
+              packId: 'cat_pack',
+              title: 'Cat Pack',
+              stickerCount: 26,
+              animatedCount: 0,
+              pageCount: 1,
+              summary: 'Cute cats.',
+            },
+          ],
+          total: 5,
+          skipped: 0,
+          shown: 1,
+          omitted: 4,
+        },
+      },
+    });
+    const text = flattenPromptEnvelope(prompt).map(p => (p.kind === 'text' ? p.text : '[IMG]')).join('');
+
+    expect(text).toContain('<sticker-packs total="5" skipped="0" shown="1" omitted="4">');
+    expect(text.indexOf('id="grp_pack"')).toBeLessThan(text.indexOf('id="cat_pack"'));
+    expect(text).toContain('<pack id="grp_pack" title="Group Pack" stickers="20" animated="0" pages="1" group="true">Group inside jokes.</pack>');
+    expect(text).toContain('<sticker pack="Cat Pack" pack-id="cat_pack" emoji="🐱">');
+    expect(text).toContain('<custom-emoji pack="EmojiPack" pack-id="emoji_pack" emoji="😀">');
+    expect(text).toContain('<sticker-pack-updated id="cat_pack" title="Cat Pack v2" stickers="28" animated="2" pages="2" changes="added 2 stickers, renamed" group="true"');
+    expect(text).toContain('Updated cute cat drawings.');
+    expect(text).toContain('<sticker-pack-updated id="old_pack" title="Old Pack" changes="pack deleted or no longer available" deleted="true"');
+  });
 });

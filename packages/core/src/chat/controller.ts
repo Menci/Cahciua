@@ -197,6 +197,9 @@ export const createChatController = (env: ChatEnv): ChatController => {
     loadFullWindow: async () => {
       const window = stores.window.load();
       const timeline = reduceChatWindow({ env, cursorEventId: window.cursorEventId });
+      const stickerPacks = stores.window.ensureStickerPacksSnapshot(
+        () => services.stickerPacks.buildWindowSnapshot(chatId),
+      );
       const nowMs = Date.now();
       const volatileTail = await renderPrimaryVolatileTail({
         nowMs,
@@ -209,6 +212,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
         cursor: timeline.lastCursor,
         prompt: renderChatWindowPrompt(env, timeline, {
           ...(window.summary ? { summary: window.summary } : {}),
+          stickerPacks,
           volatileTail,
         }),
       };
@@ -594,6 +598,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
           toolOutputStore: stores.toolOutputs,
           memories: stores.memories,
           memoryLimits: services.memoryLimits,
+          stickerPacks: services.stickerPacks.control,
           taskScope,
           runtime: services.runtime,
           toolsConfig: config.tools,

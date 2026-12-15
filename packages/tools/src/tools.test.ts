@@ -1,6 +1,6 @@
 import { createBackgroundTaskManager, createToolExecutor } from '@cahciua/agent';
 import type { ToolDefinition } from '@cahciua/agent';
-import type { BackgroundTaskCompletion, ChatPlatform } from '@cahciua/contracts';
+import type { BackgroundTaskCompletion, ChatPlatform, StickerPackControl } from '@cahciua/contracts';
 import { createChatStores, createDatabase, runMigrations } from '@cahciua/db';
 import { createLogg } from '@guiiai/logg';
 import sharp from 'sharp';
@@ -23,6 +23,15 @@ const makeStubPlatform = (): ChatPlatform => ({
   setTypingPolling: () => {},
   downloadMessageMedia: vi.fn(async () => undefined),
   banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
+});
+
+const makeStubStickerPacks = (): StickerPackControl => ({
+  addFavorite: async () => { throw new Error('unused'); },
+  removeFavorite: () => ({ removed: false }),
+  listFavorites: () => ({ packs: [], total: 0, skipped: 0, shown: 0, omitted: 0 }),
+  viewPack: async () => { throw new Error('unused'); },
+  resolvePackSticker: async () => { throw new Error('unused'); },
+  recordPackUsed: () => {},
 });
 
 describe('L4 tools and background tasks', () => {
@@ -223,6 +232,7 @@ describe('L4 tools and background tasks', () => {
       eventStore: stores.events,
       toolOutputStore: stores.toolOutputs,
       memories: stores.memories,
+      stickerPacks: makeStubStickerPacks(),
       taskScope: scope,
       runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
       toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
@@ -232,7 +242,11 @@ describe('L4 tools and background tasks', () => {
       logger,
     };
 
-    const primaryTools = createPrimaryTools({ ...shared, memories: stores.memories });
+    const primaryTools = createPrimaryTools({
+      ...shared,
+      memories: stores.memories,
+      stickerPacks: makeStubStickerPacks(),
+    });
     expect(primaryTools.find(t => t.name === 'download_file')?.meta.background).toBeDefined();
 
     const primaryExec = createToolExecutor({
@@ -308,6 +322,7 @@ describe('L4 tools and background tasks', () => {
       eventStore: stores.events,
       toolOutputStore: stores.toolOutputs,
       memories: stores.memories,
+      stickerPacks: makeStubStickerPacks(),
       taskScope: scope,
       runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
       toolsConfig: { banSpammer: true, bash: { defaultWaitMs: 5_000 } },
@@ -359,6 +374,7 @@ describe('L4 tools and background tasks', () => {
       toolOutputStore: stores.toolOutputs,
       memories: stores.memories,
       memoryLimits: { maxUserChars: 60, maxChatChars: 120 },
+      stickerPacks: makeStubStickerPacks(),
       taskScope: scope,
       runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
       toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
@@ -419,5 +435,174 @@ describe('L4 tools and background tasks', () => {
     // Chat memory uses its own larger limit
     expect(await run({ target: 'chat', action: 'append', text: '[2026-12-16] Group note exceeding 60 chars: aaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }))
       .toMatchObject({ ok: true, target: 'chat', max_chars: 120 });
+  });
+
+  it('supports manage_sticker_pack, list_sticker_packs, view_sticker_pack, and send_message pack stickers with recency tracking', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+    const tasks = createBackgroundTaskManager({ maxOutputBytes: 4096, maxTasksPerScope: 4 }, logger);
+    const scope = tasks.createScope({ toolOutputStore: stores.toolOutputs, onCompleted: () => {}, logger });
+
+    const sentTargets: unknown[] = [];
+    const usedPacks: string[] = [];
+    const platform: ChatPlatform = {
+      ...makeStubPlatform(),
+      sendSticker: async (_chatId, target) => {
+        sentTargets.push(target);
+        return { messageId: '501', date: 100 };
+      },
+    };
+
+    const stickerPacks = {
+      addFavorite: async (packId: string) => ({
+        packId,
+        title: 'Cat Pack',
+        stickerCount: 20,
+        animatedCount: 2,
+        pageCount: 2,
+        summary: 'Cute cats.',
+        alreadyFavorited: false,
+      }),
+      removeFavorite: (packId: string) => ({ removed: packId === 'cat_pack' }),
+      listFavorites: (offset: number, limit: number) => ({
+        packs: [{
+          packId: 'cat_pack',
+          title: 'Cat Pack',
+          stickerCount: 20,
+          animatedCount: 2,
+          pageCount: 2,
+          summary: 'Cute cats.',
+        }],
+        total: 4,
+        skipped: offset,
+        shown: Math.min(limit, 1),
+        omitted: Math.max(0, 4 - offset - 1),
+      }),
+      viewPack: async (packId: string, page: number) => ({
+        packId,
+        title: 'Cat Pack',
+        page,
+        pageCount: 2,
+        stickerNumbers: [1, 2, 3],
+        width: 1132,
+        height: 400,
+        imageWebp: Buffer.from('fake-webp').toString('base64'),
+      }),
+      resolvePackSticker: async (packId: string, index: number) => ({
+        packId,
+        title: 'Cat Pack',
+        sticker: { index, documentId: `doc-${index}`, format: 'static' as const, emoji: '🐱' },
+      }),
+      recordPackUsed: (packId: string) => { usedPacks.push(packId); },
+    };
+
+    const tools = createPrimaryTools({
+      chatId: '-1001',
+      platform,
+      eventStore: stores.events,
+      toolOutputStore: stores.toolOutputs,
+      memories: stores.memories,
+      stickerPacks,
+      taskScope: scope,
+      runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+      toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+      maxToolTextBytes: 9_000,
+      blockedUserIds: new Set<string>(),
+      lookupCustomEmoji: () => null,
+      logger,
+    });
+    const exec = createToolExecutor({ tools, toolOutputStore: stores.toolOutputs, maxToolTextBytes: 9_000, logger });
+
+    const added = JSON.parse(((await exec.execute({
+      callId: 'sp1',
+      name: 'manage_sticker_pack',
+      args: { action: 'add', pack_id: 'cat_pack' },
+    })).content[0] as { text: string }).text) as Record<string, unknown>;
+    expect(added).toMatchObject({ ok: true, pack_id: 'cat_pack', pages: 2, summary: 'Cute cats.' });
+
+    const listed = ((await exec.execute({
+      callId: 'sp2',
+      name: 'list_sticker_packs',
+      args: { offset: 1, limit: 5 },
+    })).content[0] as { text: string }).text;
+    expect(listed).toContain('<sticker-packs total="4" skipped="1" shown="1" omitted="2">');
+
+    const viewed = await exec.execute({
+      callId: 'sp3',
+      name: 'view_sticker_pack',
+      args: { pack_id: 'cat_pack', page: 2 },
+    });
+    const viewedText = viewed.content.filter(p => p.kind === 'text').map(p => p.text).join('');
+    const viewedImg = viewed.content.find(p => p.kind === 'image');
+    expect(viewedText).toContain('<sticker-pack id="cat_pack" title="Cat Pack" page="2" pages="2" stickers="#1, #2, #3">');
+    expect(viewedText).toContain('file-id="sticker-pack:cat_pack:p2"');
+    expect(viewedImg?.kind === 'image' ? viewedImg.meta : undefined).toMatchObject({
+      kind: 'sticker_pack',
+      packId: 'cat_pack',
+      page: 2,
+      pageCount: 2,
+      stickerNumbers: [1, 2, 3],
+    });
+
+    const sentPack = await exec.execute({
+      callId: 'sp4',
+      name: 'send_message',
+      args: { sticker_file_id: 'sticker:cat_pack:7' },
+    });
+    expect(JSON.parse((sentPack.content[0] as { text: string }).text)).toMatchObject({ ok: true, message_id: '501' });
+    expect(sentTargets[0]).toMatchObject({
+      kind: 'pack',
+      packId: 'cat_pack',
+      sticker: { index: 7, documentId: 'doc-7' },
+    });
+    expect(usedPacks).toEqual(['cat_pack']);
+
+    stores.events.persistEvent({
+      receivedAtMs: 1_000,
+      timestampSec: 1,
+      utcOffsetMin: 0,
+      payload: {
+        type: 'message',
+        messageId: 'm50',
+        plainText: '',
+        content: [],
+        attachments: [{ type: 'sticker', stickerSetName: 'Cat Pack', stickerSetShortName: 'cat_pack', documentId: 'doc-7' }],
+      },
+    });
+    await exec.execute({
+      callId: 'sp5',
+      name: 'send_message',
+      args: { sticker_file_id: 'm50:0' },
+    });
+    expect(usedPacks).toEqual(['cat_pack', 'cat_pack']);
+
+    const pngBuf = await sharp({
+      create: { width: 32, height: 32, channels: 4, background: { r: 20, g: 120, b: 200, alpha: 1 } },
+    }).png().toBuffer();
+    vi.mocked(platform.downloadMessageMedia).mockResolvedValueOnce(pngBuf);
+    const readSticker = await exec.execute({
+      callId: 'sp5b',
+      name: 'read_image',
+      args: { file_id: 'm50:0' },
+    });
+    expect(readSticker.content[0]).toEqual({
+      kind: 'text',
+      text: '<sticker pack="Cat Pack" pack-id="cat_pack"><image file-id="m50:0" size="32x32" detail="high">',
+    });
+    expect(readSticker.content[1]).toMatchObject({
+      kind: 'image',
+      meta: { kind: 'sticker', pack: 'Cat Pack', packId: 'cat_pack' },
+    });
+
+    const badCaptionRes = await exec.execute({
+      callId: 'sp6',
+      name: 'send_message',
+      args: { sticker_file_id: 'sticker:cat_pack:7', text: 'nope' },
+    });
+    expect(badCaptionRes.turnControl).toBe('continue');
+    expect((JSON.parse((badCaptionRes.content[0] as { text: string }).text) as { error?: string }).error)
+      .toEqual(expect.any(String));
+    expect(sentTargets).toHaveLength(2);
   });
 });

@@ -5,6 +5,7 @@ import {
   createChatStores,
   createDatabase,
   createPlatformStore,
+  createStickerPackStore,
   loadAvatar,
   loadCustomEmoji,
   loadMediaDescription,
@@ -40,6 +41,7 @@ import {
   createLinkPreviewEnrichStage,
   createMediaEnrichStage,
 } from './inbound/enrichment-pipeline';
+import { createStickerPackService } from './sticker-packs';
 
 /**
  * Top-level composition root wiring SQLite stores, media/link enrichment,
@@ -147,11 +149,30 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
     return createAcpDriver({ endpoint, acp });
   };
 
+  const chatStoresByChatId = new Map<string, ReturnType<typeof createChatStores>>();
+  for (const chatId of config.chats.keys())
+    chatStoresByChatId.set(chatId, createChatStores(db, chatId));
+
+  const stickerPackStore = createStickerPackStore(db);
+  const stickerPacks = createStickerPackService({
+    store: stickerPackStore,
+    platform,
+    config: config.stickerPacks,
+    chatIds: [...config.chats.keys()],
+    loadLatestGroupPackId: chatId =>
+      chatStoresByChatId.get(chatId)?.events.loadChatProfileBeforeEventId(Number.MAX_SAFE_INTEGER)?.groupStickerPackId,
+    persistChatEvent: (chatId, event) => {
+      chatStoresByChatId.get(chatId)?.events.persistEvent(event);
+    },
+    logger,
+  });
+
   const services: RuntimeServices = {
     platform,
     runtime: config.runtime,
     tasks,
     memoryLimits: config.memory,
+    stickerPacks,
     createDriver,
     ...(linkPreviewer ? { downloadPreviewImage: linkPreviewer.downloadPreviewImage } : {}),
     contactNames,
@@ -161,7 +182,7 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
   const controllers = new Map<string, ChatController>();
   const chatTitles = new Map<string, string>();
   for (const [chatId, chatCfg] of config.chats) {
-    const stores = createChatStores(db, chatId);
+    const stores = chatStoresByChatId.get(chatId)!;
     const initialTitle = stores.events.loadChatProfileBeforeEventId(Number.MAX_SAFE_INTEGER)?.title;
     if (initialTitle) chatTitles.set(chatId, initialTitle);
     const chatLogger = createScopedFieldLogger(logger, () => ({
@@ -192,6 +213,7 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
         if (event.payload.type === 'chat_profile') {
           if (event.payload.profile.title) chatTitles.set(chatId, event.payload.profile.title);
           else chatTitles.delete(chatId);
+          stickerPacks.onChatProfile(chatId, event.payload);
         }
         controllers.get(chatId)?.handleEvent(eventId, event);
       },
@@ -201,6 +223,10 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
     });
 
     if (stopped) return;
+
+    await stickerPacks.syncTracked();
+    if (stopped) return;
+    stickerPacks.startPolling();
 
     await Promise.all([...controllers.values()].map(controller => controller.rehydrateOnStart()));
 
@@ -222,6 +248,7 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
       }
     };
 
+    await runStep('stickerPacks.stop', () => { stickerPacks.stop(); });
     await runStep('platform.stop', () => platform.stop());
     await runStep('controllers.dispose', async () => {
       const results = await Promise.allSettled([...controllers.values()].map(c => c.dispose()));

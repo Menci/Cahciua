@@ -7,6 +7,7 @@ import type {
   RichTextNode,
 } from './events';
 import type { CustomEmojiMedia } from './media';
+import type { ResolvedPackSticker, StickerMediaFormat, StickerPackSticker } from './sticker-packs';
 
 export interface SendMessageAttachment {
   path: string;
@@ -16,10 +17,33 @@ export interface SendMessageAttachment {
 
 export type StickerOrAnimationAttachment = ChatAttachment & { type: 'sticker' | 'animation' };
 
-export interface SendStickerTarget {
-  sourceMessageId: string;
-  attachment: StickerOrAnimationAttachment;
+export type SendStickerTarget =
+  | {
+    readonly kind: 'message';
+    readonly sourceMessageId: string;
+    readonly attachment: StickerOrAnimationAttachment;
+  }
+  | ({ readonly kind: 'pack' } & ResolvedPackSticker);
+
+export interface RemoteStickerPackItem extends StickerPackSticker {
+  readonly download: (signal?: AbortSignal) => Promise<Buffer>;
 }
+
+export interface RemoteStickerPack {
+  readonly packId: string;
+  readonly title: string;
+  readonly hash: number;
+  readonly thumbVersion?: number;
+  readonly downloadThumb?: (
+    signal?: AbortSignal,
+  ) => Promise<{ readonly buffer: Buffer; readonly format: StickerMediaFormat } | undefined>;
+  readonly stickers: readonly RemoteStickerPackItem[];
+}
+
+export type RemoteStickerPackFetchResult =
+  | { readonly status: 'not_modified' }
+  | { readonly status: 'not_found' }
+  | { readonly status: 'ok'; readonly pack: RemoteStickerPack };
 
 export type ModerationRejection =
   | 'disabled_chat'
@@ -84,6 +108,7 @@ export interface ChatPlatform {
   downloadUserAvatar?: (userId: string, photoId: string) => Promise<Buffer | undefined>;
   downloadChatAvatar?: (chatId: string, photoId: string) => Promise<Buffer | undefined>;
   getCustomEmojiInfo?: (customEmojiIds: string[]) => Promise<CustomEmojiMedia[]>;
+  fetchStickerPack?: (packId: string, knownHash?: number) => Promise<RemoteStickerPackFetchResult>;
   getMessageLinkPrefix?: (chatId: string) => string | undefined;
   banSpammer: (chatId: string, messageId: string) => Promise<BanSpammerResult>;
 }

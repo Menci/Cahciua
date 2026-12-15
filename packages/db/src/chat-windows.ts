@@ -1,4 +1,4 @@
-import type { ChatWindowRecord, TokenUsage } from '@cahciua/contracts';
+import type { ChatWindowRecord, TokenUsage, WindowStickerPacksSnapshot } from '@cahciua/contracts';
 import { eq } from 'drizzle-orm';
 
 import { inTransaction } from './client';
@@ -20,6 +20,8 @@ export interface ChatWindowStore {
   }) => ChatWindowRecord;
   /** Advances `windowEpochId`, sets `cursorEventId = nextCursorEventId`, advances `lastProcessedEventId >= nextCursorEventId - 1`, clears `summary`, and preserves `offline`. */
   clearWindow: (nextCursorEventId: number) => ChatWindowRecord;
+  /** Freezes the window-start sticker packs snapshot once per window epoch if not already frozen. */
+  ensureStickerPacksSnapshot: (build: () => WindowStickerPacksSnapshot) => WindowStickerPacksSnapshot;
   setOffline: () => void;
   /** Resumes online mode and atomically advances `lastProcessedEventId` past offline backlog. */
   setOnline: (skipUpToEventId: number) => void;
@@ -31,6 +33,7 @@ const defaultChatWindow = (chatId: string): ChatWindowRecord => ({
   cursorEventId: 0,
   summary: null,
   lastProcessedEventId: 0,
+  stickerPacksSnapshot: null,
   offline: false,
   updatedAt: 0,
 });
@@ -41,6 +44,7 @@ const toChatWindowRecord = (row: typeof chatWindows.$inferSelect): ChatWindowRec
   cursorEventId: row.cursorEventId,
   summary: row.summary,
   lastProcessedEventId: row.lastProcessedEventId,
+  stickerPacksSnapshot: row.stickerPacksSnapshot,
   offline: row.offline,
   updatedAt: row.updatedAt,
 });
@@ -62,6 +66,7 @@ export const createChatWindowStore = (db: DB, chatId: string): ChatWindowStore =
         cursorEventId: next.cursorEventId,
         summary: next.summary,
         lastProcessedEventId: next.lastProcessedEventId,
+        stickerPacksSnapshot: next.stickerPacksSnapshot,
         offline: next.offline,
         updatedAt: next.updatedAt,
       })
@@ -72,6 +77,7 @@ export const createChatWindowStore = (db: DB, chatId: string): ChatWindowStore =
           cursorEventId: next.cursorEventId,
           summary: next.summary,
           lastProcessedEventId: next.lastProcessedEventId,
+          stickerPacksSnapshot: next.stickerPacksSnapshot,
           offline: next.offline,
           updatedAt: next.updatedAt,
         },
@@ -105,6 +111,7 @@ export const createChatWindowStore = (db: DB, chatId: string): ChatWindowStore =
           windowEpochId: nextEpoch,
           cursorEventId,
           summary,
+          stickerPacksSnapshot: null,
           updatedAt: now,
         });
         db.insert(compactions).values({
@@ -134,8 +141,23 @@ export const createChatWindowStore = (db: DB, chatId: string): ChatWindowStore =
           cursorEventId: nextCursorEventId,
           summary: null,
           lastProcessedEventId: Math.max(current.lastProcessedEventId, minProcessed),
+          stickerPacksSnapshot: null,
           updatedAt: now,
         });
+      });
+    },
+
+    ensureStickerPacksSnapshot(build: () => WindowStickerPacksSnapshot): WindowStickerPacksSnapshot {
+      return inTransaction(db, () => {
+        const current = load();
+        if (current.stickerPacksSnapshot !== null) return current.stickerPacksSnapshot;
+        const snapshot = build();
+        upsertWindow({
+          ...current,
+          stickerPacksSnapshot: snapshot,
+          updatedAt: Date.now(),
+        });
+        return snapshot;
       });
     },
 

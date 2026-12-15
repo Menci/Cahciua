@@ -172,6 +172,7 @@ const createFakeClients = (opts: {
   let onUserbotWebPage: ((w: TelegramWebPage) => void) | undefined;
   let onUserbotParticipant: ((u: ParticipantUpdateEvent) => void) | undefined;
   let onUserbotPinned: ((u: PinnedUpdateEvent) => void) | undefined;
+  let onUserbotChannelUpdate: ((chatId: string) => void) | undefined;
   let fetchGate: { promise: Promise<void>; release: () => void } | undefined;
 
   const bot = {
@@ -205,6 +206,7 @@ const createFakeClients = (opts: {
     onWebPageUpdate: (fn: (w: TelegramWebPage) => void) => { onUserbotWebPage = fn; },
     onParticipantUpdate: (fn: (u: ParticipantUpdateEvent) => void) => { onUserbotParticipant = fn; },
     onPinnedUpdate: (fn: (u: PinnedUpdateEvent) => void) => { onUserbotPinned = fn; },
+    onChannelUpdate: (fn: (chatId: string) => void) => { onUserbotChannelUpdate = fn; },
     dialogTopMessageIds: () => opts.dialogTopIds ?? new Map(),
     fetchChannelAdmins: async (chatId: string) => opts.channelAdmins?.get(chatId) ?? null,
     fetchChatProfile: opts.fetchChatProfile ?? (async (chatId: string) => opts.chatProfiles?.get(chatId) ?? null),
@@ -232,6 +234,7 @@ const createFakeClients = (opts: {
     emitWebPageUpdate: (w: TelegramWebPage) => onUserbotWebPage?.(w),
     emitParticipantUpdate: (u: ParticipantUpdateEvent) => onUserbotParticipant?.(u),
     emitPinnedUpdate: (u: PinnedUpdateEvent) => onUserbotPinned?.(u),
+    emitChannelUpdate: (chatId: string) => onUserbotChannelUpdate?.(chatId),
     holdFetch: () => {
       let release!: () => void;
       const promise = new Promise<void>(resolve => { release = resolve; });
@@ -1484,6 +1487,7 @@ describe('createTelegramGateway', () => {
     };
 
     const sent = await gateway.sendSticker(chatId, {
+      kind: 'message',
       sourceMessageId: '123',
       attachment: stickerAttachment,
     }, '55');
@@ -1512,6 +1516,7 @@ describe('createTelegramGateway', () => {
       documentId: '888001',
     };
     const sentAnim = await gateway.sendSticker(chatId, {
+      kind: 'message',
       sourceMessageId: '124',
       attachment: animationAttachment,
     }, '55', '<b>look!</b>');
@@ -1914,14 +1919,14 @@ describe('createTelegramGateway', () => {
     await new Promise(resolve => setTimeout(resolve, 25));
 
     expect(seenCustomEmojis).toEqual([
-      { id: '7777', pack: 'CatPack', fallback: '🐱' },
+      { id: '7777', pack: 'CatPack', packId: 'catpack', fallback: '🐱' },
     ]);
     const reactionEvent = delivered.find(e => e.payload.type === 'reaction');
     expect(reactionEvent?.payload).toEqual({
       type: 'reaction',
       messageId: '1',
       added: [{
-        reaction: { kind: 'custom_emoji', customEmoji: { id: '7777', pack: 'CatPack', fallback: '🐱' } },
+        reaction: { kind: 'custom_emoji', customEmoji: { id: '7777', pack: 'CatPack', packId: 'catpack', fallback: '🐱' } },
         actor: { id: 'u2', displayName: 'Bob', username: 'bob', isBot: false, role: 'admin', rank: 'Mod' },
       }],
       removed: [{
@@ -1937,6 +1942,50 @@ describe('createTelegramGateway', () => {
       ['910', '1'],
       ['911', undefined],
     ]);
+
+    await gateway.stop();
+  });
+
+  it('refreshes groupStickerPackId on UpdateChannel and emits chat_profile only when it changes', async () => {
+    const chatId = '-100777';
+    let currentPack: string | undefined = 'pack_v1';
+    const mem = createMemoryPlatformStore();
+    const fake = createFakeClients({
+      fetchChatProfile: async () => ({
+        title: 'Sticker Group',
+        ...(currentPack ? { groupStickerPackId: currentPack } : {}),
+      }),
+    });
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+    const delivered: ChatEvent[] = [];
+    await gateway.start({
+      onEvent: (_cid, _eid, event) => { delivered.push(event); },
+      onTyping: () => {},
+    });
+
+    expect(delivered.filter(e => e.payload.type === 'chat_profile')).toHaveLength(1);
+
+    fake.emitChannelUpdate(chatId);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(delivered.filter(e => e.payload.type === 'chat_profile')).toHaveLength(1);
+
+    currentPack = 'pack_v2';
+    fake.emitChannelUpdate(chatId);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const profileEvents = delivered.filter(e => e.payload.type === 'chat_profile');
+    expect(profileEvents).toHaveLength(2);
+    expect(profileEvents[1]?.payload).toMatchObject({
+      type: 'chat_profile',
+      origin: 'sync',
+      profile: { title: 'Sticker Group', groupStickerPackId: 'pack_v2' },
+    });
 
     await gateway.stop();
   });

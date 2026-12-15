@@ -48,6 +48,7 @@ import {
   createChatProfileCache,
   isChatProfileEmpty,
   withChatAvatar,
+  withChatGroupStickerPack,
   withChatPinnedMessage,
   withChatTitle,
 } from './chat-profile-cache';
@@ -247,6 +248,7 @@ const collectCustomEmojis = (
         richEmojis.push({
           id: node.id,
           ...(node.pack ? { pack: node.pack } : {}),
+          ...(node.packId ? { packId: node.packId } : {}),
           ...(node.fallback ? { fallback: node.fallback } : {}),
         });
       }
@@ -260,6 +262,7 @@ const collectCustomEmojis = (
       return [{
         id: ent.customEmojiId,
         ...(ent.customEmojiSetName ? { pack: ent.customEmojiSetName } : {}),
+        ...(ent.customEmojiSetShortName ? { packId: ent.customEmojiSetShortName } : {}),
         ...(fallback ? { fallback } : {}),
       }];
     })),
@@ -269,11 +272,10 @@ const collectCustomEmojis = (
 };
 
 const mergeAttachmentEnrichments = (
-  attachments: Attachment[] | undefined,
+  attachments: readonly Attachment[],
   enrichments: InboundRequiredEnrichTarget['attachmentEnrichments'],
-): Attachment[] | undefined => {
-  if (!attachments) return undefined;
-  return attachments.map((att, i) => {
+): Attachment[] =>
+  attachments.map((att, i) => {
     const enrichment = enrichments[i];
     if (!enrichment) return { ...att };
     return {
@@ -283,7 +285,6 @@ const mergeAttachmentEnrichments = (
       ...(enrichment.mediaError !== undefined ? { mediaError: enrichment.mediaError } : {}),
     };
   });
-};
 
 const raceWithAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> => {
   if (signal.aborted) {
@@ -364,6 +365,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   const stopController = new AbortController();
   const prepareLimit = pLimit({ concurrency: INBOUND_PREPARE_CONCURRENCY, rejectOnClear: true });
   const commitQueues = new Map<string, PQueue>();
+  const pendingChannelProfileRefreshes = new Set<string>();
 
   const recentWebPages = new Map<string, { webPage: ResolvedTelegramWebPage; expiresAt: number }>();
   const webPageWaiters = new Map<string, Set<(webPage: ResolvedTelegramWebPage) => void>>();
@@ -831,8 +833,11 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
           attachmentEnrichments: [],
         };
         await enricher.enrichRequired(mediaTarget, recordSignal);
-        const enrichedAttachments = mergeAttachmentEnrichments(resolved.attachments, mediaTarget.attachmentEnrichments);
-        return enrichedAttachments !== undefined ? { ...resolved, attachments: enrichedAttachments } : resolved;
+        if (!resolved.attachments) return resolved;
+        return {
+          ...resolved,
+          attachments: mergeAttachmentEnrichments(resolved.attachments, mediaTarget.attachmentEnrichments),
+        };
       },
       degrade: () => lastResolved,
     });
@@ -1165,6 +1170,40 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     }, activeHandlers);
   };
 
+  const commitChannelUpdate = async (
+    chatId: string,
+    activeHandlers: ChatPlatformHandlers,
+  ): Promise<void> => {
+    pendingChannelProfileRefreshes.delete(chatId);
+    if (stopController.signal.aborted) return;
+    let remote: TelegramChatProfile | null;
+    try {
+      remote = await withTimeout(
+        userbot.fetchChatProfile(chatId),
+        COMMIT_RPC_TIMEOUT_MS,
+        `fetchChatProfile(${chatId})`,
+        stopController.signal,
+      );
+    } catch (error) {
+      if (stopController.signal.aborted) return;
+      log.withError(error).withFields({ chatId }).warn('Failed to refresh group sticker pack after channel update');
+      return;
+    }
+    if (!remote || stopController.signal.aborted) return;
+    const prev = getOrSeedChatProfile(chatId);
+    const next = withChatGroupStickerPack(prev, remote.groupStickerPackId);
+    if (chatProfilesEqual(prev, next)) return;
+    const nowMs = Date.now();
+    publishChatProfileEvent({
+      chatId,
+      profile: next,
+      origin: 'sync',
+      receivedAtMs: nowMs,
+      timestampSec: Math.floor(nowMs / 1000),
+      utcOffsetMin: -new Date(nowMs).getTimezoneOffset(),
+    }, activeHandlers);
+  };
+
   const enqueueChat = (chatId: string, item: InboundItem, activeHandlers: ChatPlatformHandlers): void => {
     if (stopController.signal.aborted) return;
     const commitQueue = getCommitQueue(chatId);
@@ -1263,6 +1302,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
         ...(remote.title ? { title: remote.title } : {}),
         ...(avatarPhotoId ? { avatarPhotoId } : {}),
         ...(pinnedMessage ? { pinnedMessage } : {}),
+        ...(remote.groupStickerPackId ? { groupStickerPackId: remote.groupStickerPackId } : {}),
       };
 
       if (chatProfilesEqual(persisted, nextProfile) || (persisted === undefined && isChatProfileEmpty(nextProfile))) {
@@ -1379,8 +1419,50 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   };
 
   const sendSticker: ChatPlatform['sendSticker'] = async (chatId, sticker, replyToMessageId, caption) => {
-    const sourceMessageId = parseTelegramMessageId(sticker.sourceMessageId);
     const replyToNum = replyToMessageId !== undefined ? parseTelegramMessageId(replyToMessageId) : undefined;
+    if (sticker.kind === 'pack') {
+      const sent = await bot.sendPackSticker(
+        chatId,
+        { packId: sticker.packId, documentId: sticker.sticker.documentId },
+        { replyToMessageId: replyToNum },
+      );
+      const mimeType = sticker.sticker.format === 'animated'
+        ? 'application/x-tgsticker'
+        : sticker.sticker.format === 'video'
+          ? 'video/webm'
+          : 'image/webp';
+      const baseAttachment: Attachment = {
+        type: 'sticker',
+        mimeType,
+        documentId: sticker.sticker.documentId,
+        stickerSetName: sticker.title,
+        stickerSetShortName: sticker.packId,
+        ...(sticker.sticker.emoji ? { emoji: sticker.sticker.emoji } : {}),
+        ...(sticker.sticker.width !== undefined ? { width: sticker.sticker.width } : {}),
+        ...(sticker.sticker.height !== undefined ? { height: sticker.sticker.height } : {}),
+        ...(sticker.sticker.durationSec !== undefined ? { duration: sticker.sticker.durationSec } : {}),
+        ...(sticker.sticker.format === 'animated' ? { isAnimatedSticker: true } : {}),
+        ...(sticker.sticker.format === 'video' ? { isVideoSticker: true } : {}),
+      };
+      let enriched: Attachment[] = [baseAttachment];
+      if (deps.enricher) {
+        const enrichTarget: InboundRequiredEnrichTarget = {
+          chatId,
+          messageId: String(sent.messageId),
+          plainText: '',
+          attachments: [baseAttachment],
+          customEmojis: [],
+          downloadMedia: () => bot.downloadPackSticker(sticker.packId, sticker.sticker.documentId),
+          attachmentEnrichments: [{}],
+        };
+        await deps.enricher.enrichRequired(enrichTarget);
+        enriched = mergeAttachmentEnrichments([baseAttachment], enrichTarget.attachmentEnrichments);
+      }
+      recordSelfSent(chatId, sent, replyToNum, enriched);
+      return { messageId: String(sent.messageId), date: sent.date };
+    }
+
+    const sourceMessageId = parseTelegramMessageId(sticker.sourceMessageId);
     const sent = await bot.sendSticker(chatId, {
       attachment: sticker.attachment,
       downloadMedia: () => userbot.downloadMessageMedia(chatId, sourceMessageId),
@@ -1454,6 +1536,16 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
         update: captureIngressMetadata(update),
       }, activeHandlers);
     });
+    userbot.onChannelUpdate(chatId => {
+      if (stopController.signal.aborted || heldInbound || !deps.configuredChatIds.has(chatId))
+        return;
+      if (pendingChannelProfileRefreshes.has(chatId)) return;
+      pendingChannelProfileRefreshes.add(chatId);
+      void getCommitQueue(chatId).add(() => commitChannelUpdate(chatId, activeHandlers)).catch(error => {
+        if (!stopController.signal.aborted)
+          log.withError(error).withFields({ chatId }).error('Inbound channel update commit failed');
+      });
+    });
 
     // Capture reconnect time before userbot.start() so recovered messages and startup
     // profile sync always sort at or before live messages held during startup.
@@ -1478,6 +1570,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   const stop = async (): Promise<void> => {
     stopController.abort();
     prepareLimit.clearQueue();
+    pendingChannelProfileRefreshes.clear();
     webPageWaiters.clear();
     lateWebPageTargets.clear();
     recentWebPages.clear();
@@ -1504,6 +1597,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     downloadUserAvatar,
     downloadChatAvatar,
     getCustomEmojiInfo: ids => bot.getCustomEmojiInfo(ids),
+    fetchStickerPack: (packId, knownHash) => bot.fetchStickerPack(packId, knownHash),
     banSpammer: (chatId, messageId) => moderation.banSpammer(chatId, messageId),
   };
 };

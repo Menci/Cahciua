@@ -1,5 +1,13 @@
 import { NonRetriableEnrichmentError } from '@cahciua/contracts';
-import type { CustomEmojiMedia, RichTextNode, SendMessageAttachment, StickerOrAnimationAttachment } from '@cahciua/contracts';
+import type {
+  CustomEmojiMedia,
+  RemoteStickerPackFetchResult,
+  RemoteStickerPackItem,
+  RichTextNode,
+  SendMessageAttachment,
+  StickerMediaFormat,
+  StickerOrAnimationAttachment,
+} from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import bigInt from 'big-integer';
 import { Api, Rich, TelegramClient } from 'teleproto';
@@ -109,6 +117,9 @@ export interface BotClient {
   sendMessage(chatId: string, text: string, options?: SendOptions): Promise<SentMessage[]>;
   sendAttachment(chatId: string, attachment: BotAttachment, options?: MediaSendOptions): Promise<SentMessage>;
   sendSticker(chatId: string, sticker: BotSticker, options?: StickerSendOptions): Promise<SentMessage>;
+  sendPackSticker(chatId: string, sticker: { packId: string; documentId: string }, options?: SendOptions): Promise<SentMessage>;
+  downloadPackSticker(packId: string, documentId: string): Promise<Buffer | undefined>;
+  fetchStickerPack(packId: string, knownHash?: number): Promise<RemoteStickerPackFetchResult>;
   sendMediaGroup(chatId: string, media: MediaGroupItem[], options?: SendOptions): Promise<SentMessage[]>;
   sendTypingAction(chatId: string): Promise<void>;
   setMessageReaction(chatId: string, messageId: number, emoji: string | undefined): Promise<void>;
@@ -222,6 +233,13 @@ const stickerFileName = (mimeType: string | undefined): string => {
   if (mimeType === 'video/webm') return 'sticker.webm';
   return 'sticker.webp';
 };
+
+const detectDocumentStickerFormat = (mimeType?: string): StickerMediaFormat =>
+  mimeType === 'application/x-tgsticker'
+    ? 'animated'
+    : mimeType === 'video/webm'
+      ? 'video'
+      : 'static';
 
 const toInputDocument = (doc: Api.Document): Api.InputDocument => new Api.InputDocument({
   id: doc.id,
@@ -352,7 +370,7 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     baseLogger: createTeleprotoLogger(log),
   });
   const resolveChatPeer = createChatPeerResolver(client);
-  const stickerSetCache = new Map<string, Map<string, Api.InputDocument>>();
+  const stickerSetCache = new Map<string, Map<string, Api.Document>>();
   const botDocumentCache = new Map<string, Api.InputDocument>();
   const availableReactionsCache = new Map<string, { policy: ChatReactionsPolicy; expiresAt: number }>();
   const userId = options.token.split(':')[0]!;
@@ -474,7 +492,23 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     return toSent(sent);
   };
 
-  const fetchStickerSetDocs = async (shortName: string): Promise<Map<string, Api.InputDocument> | undefined> => {
+  const indexStickerSetDocuments = (
+    set: Api.messages.StickerSet,
+    requestedKey: string,
+  ): Map<string, Api.Document> => {
+    const docs = new Map<string, Api.Document>();
+    for (const doc of set.documents) {
+      if (doc instanceof Api.Document)
+        docs.set(String(doc.id), doc);
+    }
+    const canonicalKey = set.set.shortName || requestedKey;
+    setLru(stickerSetCache, canonicalKey, docs, MAX_CACHED_STICKER_SETS);
+    if (requestedKey !== canonicalKey)
+      setLru(stickerSetCache, requestedKey, docs, MAX_CACHED_STICKER_SETS);
+    return docs;
+  };
+
+  const fetchStickerSetDocs = async (shortName: string): Promise<Map<string, Api.Document> | undefined> => {
     let set: Api.messages.TypeStickerSet;
     try {
       set = await client.getStickerSet(new Api.InputStickerSetShortName({ shortName }));
@@ -489,13 +523,27 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
       stickerSetCache.delete(shortName);
       return undefined;
     }
-    const docs = new Map<string, Api.InputDocument>();
-    for (const doc of set.documents) {
-      if (doc instanceof Api.Document)
-        docs.set(String(doc.id), toInputDocument(doc));
+    return indexStickerSetDocuments(set, shortName);
+  };
+
+  const withPackDocument = async <T>(
+    packId: string,
+    documentId: string,
+    run: (doc: Api.Document) => Promise<T>,
+  ): Promise<{ found: true; value: T } | { found: false; cause?: unknown }> => {
+    const cachedDoc = getLru(stickerSetCache, packId)?.get(documentId);
+    const fromCache = cachedDoc !== undefined;
+    const doc = cachedDoc ?? (await fetchStickerSetDocs(packId))?.get(documentId);
+    if (!doc) return { found: false };
+    try {
+      return { found: true, value: await run(doc) };
+    } catch (error) {
+      if (!(error instanceof FileReferenceExpiredError) || !fromCache) throw error;
+      stickerSetCache.delete(packId);
+      const refreshed = (await fetchStickerSetDocs(packId))?.get(documentId);
+      if (!refreshed) return { found: false, cause: error };
+      return { found: true, value: await run(refreshed) };
     }
-    setLru(stickerSetCache, shortName, docs, MAX_CACHED_STICKER_SETS);
-    return docs;
   };
 
   const cacheBotDocument = (sourceDocId: string | undefined, sent: Api.Message): void => {
@@ -527,27 +575,12 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     });
 
     if (attachment.type === 'sticker' && attachment.stickerSetShortName && attachment.documentId) {
-      const shortName = attachment.stickerSetShortName;
-      const docId = attachment.documentId;
-      const cached = getLru(stickerSetCache, shortName);
-      let fromCache = cached !== undefined;
-      let inputDoc = cached?.get(docId);
-
-      if (!inputDoc) {
-        fromCache = false;
-        inputDoc = (await fetchStickerSetDocs(shortName))?.get(docId);
-      }
-
-      if (inputDoc) {
-        try {
-          return toSent(await sendInputDocument(inputDoc));
-        } catch (error) {
-          if (!(error instanceof FileReferenceExpiredError) || !fromCache) throw error;
-          stickerSetCache.delete(shortName);
-          const refreshed = (await fetchStickerSetDocs(shortName))?.get(docId);
-          if (refreshed) return toSent(await sendInputDocument(refreshed));
-        }
-      }
+      const sentFromPack = await withPackDocument(
+        attachment.stickerSetShortName,
+        attachment.documentId,
+        async doc => toSent(await sendInputDocument(toInputDocument(doc))),
+      );
+      if (sentFromPack.found) return sentFromPack.value;
     }
 
     const docId = attachment.documentId;
@@ -599,6 +632,142 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
 
     cacheBotDocument(docId, sent);
     return toSent(sent);
+  };
+
+  const sendPackSticker: BotClient['sendPackSticker'] = async (chatId, { packId, documentId }, opts) => {
+    const peer = await resolveChatPeer(chatId);
+    const result = await withPackDocument(packId, documentId, async doc => toSent(await client.sendFile(peer, {
+      file: new Api.InputMediaDocument({ id: toInputDocument(doc) }),
+      replyTo: opts?.replyToMessageId,
+    })));
+    if (!result.found)
+      throw new Error(`Sticker document ${documentId} not found in pack "${packId}"`, result.cause ? { cause: result.cause } : undefined);
+    return result.value;
+  };
+
+  const downloadPackSticker: BotClient['downloadPackSticker'] = async (packId, documentId) => {
+    const result = await withPackDocument(packId, documentId, async doc => {
+      const downloaded = await client.downloadMedia(new Api.MessageMediaDocument({ document: doc }), {});
+      return Buffer.isBuffer(downloaded) ? downloaded : undefined;
+    });
+    return result.found ? result.value : undefined;
+  };
+
+  const fetchStickerPack: BotClient['fetchStickerPack'] = async (requestedPackId, knownHash) => {
+    let result: Api.messages.TypeStickerSet;
+    try {
+      result = await client.invoke(new Api.messages.GetStickerSet({
+        stickerset: new Api.InputStickerSetShortName({ shortName: requestedPackId }),
+        hash: knownHash ?? 0,
+      }));
+    } catch (error) {
+      if (error instanceof StickersetInvalidError) {
+        stickerSetCache.delete(requestedPackId);
+        return { status: 'not_found' };
+      }
+      throw error;
+    }
+
+    if (result instanceof Api.messages.StickerSetNotModified)
+      return { status: 'not_modified' };
+
+    const setInfo = result.set;
+    const packId = setInfo.shortName || requestedPackId;
+    const docsById = indexStickerSetDocuments(result, requestedPackId);
+    const emojiByDocId = new Map<string, string>();
+    for (const pack of result.packs) {
+      if (!pack.emoticon) continue;
+      for (const docId of pack.documents) {
+        const key = String(docId);
+        if (!emojiByDocId.has(key)) emojiByDocId.set(key, pack.emoticon);
+      }
+    }
+
+    const stickers: RemoteStickerPackItem[] = [];
+    for (const rawDoc of result.documents) {
+      if (!(rawDoc instanceof Api.Document)) continue;
+      const docId = String(rawDoc.id);
+
+      const stickerAttr = rawDoc.attributes.find(
+        (a): a is Api.DocumentAttributeSticker => a instanceof Api.DocumentAttributeSticker,
+      );
+      const customEmojiAttr = rawDoc.attributes.find(
+        (a): a is Api.DocumentAttributeCustomEmoji => a instanceof Api.DocumentAttributeCustomEmoji,
+      );
+      const imageSizeAttr = rawDoc.attributes.find(
+        (a): a is Api.DocumentAttributeImageSize => a instanceof Api.DocumentAttributeImageSize,
+      );
+      const videoAttr = rawDoc.attributes.find(
+        (a): a is Api.DocumentAttributeVideo => a instanceof Api.DocumentAttributeVideo,
+      );
+
+      const altEmoji = [stickerAttr?.alt, customEmojiAttr?.alt, emojiByDocId.get(docId)].find(Boolean);
+      const width = videoAttr?.w ?? imageSizeAttr?.w;
+      const height = videoAttr?.h ?? imageSizeAttr?.h;
+      const durationSec = videoAttr && videoAttr.duration > 0 ? videoAttr.duration : undefined;
+
+      stickers.push({
+        index: stickers.length + 1,
+        documentId: docId,
+        format: detectDocumentStickerFormat(rawDoc.mimeType),
+        ...(altEmoji ? { emoji: altEmoji } : {}),
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        ...(durationSec !== undefined ? { durationSec } : {}),
+        download: async () => {
+          const downloaded = await client.downloadMedia(new Api.MessageMediaDocument({ document: rawDoc }), {});
+          if (!Buffer.isBuffer(downloaded))
+            throw new Error(`Failed to download sticker document ${docId} from pack "${packId}"`);
+          return downloaded;
+        },
+      });
+    }
+
+    const thumbDoc = setInfo.thumbDocumentId !== undefined
+      ? docsById.get(String(setInfo.thumbDocumentId))
+      : undefined;
+    const downloadableThumb = setInfo.thumbs?.find(
+      (t): t is Api.PhotoSize | Api.PhotoSizeProgressive =>
+        t instanceof Api.PhotoSize || t instanceof Api.PhotoSizeProgressive,
+    );
+
+    const downloadThumb = thumbDoc
+      ? async () => {
+        const downloaded = await client.downloadMedia(new Api.MessageMediaDocument({ document: thumbDoc }), {});
+        return Buffer.isBuffer(downloaded)
+          ? { buffer: downloaded, format: detectDocumentStickerFormat(thumbDoc.mimeType) }
+          : undefined;
+      }
+      : (downloadableThumb && setInfo.thumbVersion !== undefined
+          ? async () => {
+            const location = new Api.InputStickerSetThumb({
+              stickerset: new Api.InputStickerSetID({ id: setInfo.id, accessHash: setInfo.accessHash }),
+              thumbVersion: setInfo.thumbVersion!,
+            });
+            const downloaded = await client.downloadFile(location, {
+              ...(setInfo.thumbDcId !== undefined ? { dcId: setInfo.thumbDcId } : {}),
+            });
+            if (!Buffer.isBuffer(downloaded)) return undefined;
+            const format: StickerMediaFormat = downloadableThumb.type === 'a'
+              ? 'animated'
+              : downloadableThumb.type === 'v'
+                ? 'video'
+                : 'static';
+            return { buffer: downloaded, format };
+          }
+          : undefined);
+
+    return {
+      status: 'ok',
+      pack: {
+        packId,
+        title: setInfo.title,
+        hash: setInfo.hash,
+        ...(setInfo.thumbVersion !== undefined ? { thumbVersion: setInfo.thumbVersion } : {}),
+        ...(downloadThumb ? { downloadThumb } : {}),
+        stickers,
+      },
+    };
   };
 
   const sendMediaGroup = async (chatId: string, media: MediaGroupItem[], opts?: SendOptions): Promise<SentMessage[]> => {
@@ -711,8 +880,7 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
       if (!(document instanceof Api.Document)) return [];
       return [{
         customEmojiId: String(document.id),
-        format: document.mimeType === 'application/x-tgsticker'
-          ? 'animated' : document.mimeType === 'video/webm' ? 'video' : 'static',
+        format: detectDocumentStickerFormat(document.mimeType),
         download: async () => {
           const media = new Api.MessageMediaDocument({ document });
           let result: Buffer | string | undefined;
@@ -736,6 +904,9 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     sendMessage,
     sendAttachment,
     sendSticker,
+    sendPackSticker,
+    downloadPackSticker,
+    fetchStickerPack,
     sendMediaGroup,
     sendTypingAction,
     setMessageReaction,

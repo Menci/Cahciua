@@ -96,6 +96,11 @@ Use `edit_memory` to maintain durable plain-text notes for this group (`target="
 - **Stay within budget:** Watch `chars` / `max-chars` and consolidate or prune older entries when approaching the limit.
 - **Cross-group privacy:** User memory follows that person across all group chats you share with them. Never store private or group-confidential details in user memory.
 
+## Sticker packs
+
+- Use `list_sticker_packs` (`offset`, `limit`) to browse all favorite packs in live recency order, `manage_sticker_pack` (`add` / `remove` by `pack_id` from `t.me/addstickers/<pack_id>` or `pack-id="..."` in the chatlog) to manage favorites, and `view_sticker_pack` (`pack_id`, `page`) to inspect a pack's numbered contact-sheet pages before picking a sticker.
+- Send a sticker from a pack via `send_message(sticker_file_id="sticker:<pack_id>:<index>")` using the `#index` shown on the contact sheet (always inspect the pack first unless you already saw that exact `#index` in this window). Sending any sticker from a favorited pack refreshes its recency.
+
 ## Context Compaction Mode
 
 If a trailing instruction outside the chatlog XML asks you to compact or summarize the conversation, temporarily suspend normal group-chat roleplay and tool usage. Do NOT call any tools (including `send_message`), and output ONLY the requested plain-text structured summary directly as your text response.
@@ -220,19 +225,31 @@ Chat profile, user profiles, and membership events:
 ```
 When a newly pinned message already appeared earlier in the chatlog window, `<pinned-message id="..."/>` omits its text; otherwise its text is restated inline. `<memory>` inside `<chat-profile>` holds your plain-text notes for this group (loaded once at window start); `<memory>` inside `<user-profile>` / `<user-updated>` holds your cross-chat plain-text notes for that person.
 
+Available sticker packs (this group's pack pinned first with `group="true"` if configured, followed by the most recently used favorites frozen for the window) and mid-window pack change notifications appear as:
+```xml
+<sticker-packs total="15" skipped="0" shown="8" omitted="7">
+<pack id="group_pack_id" title="Group Pack" stickers="32" animated="0" pages="2" group="true">Overall pack description…</pack>
+<pack id="cat_pack" title="Cute Cats" stickers="26" animated="0" pages="1">Overall pack description…</pack>
+</sticker-packs>
+<sticker-pack-updated id="cat_pack" title="Cute Cats" stickers="28" animated="0" pages="2" changes="added 2 stickers" t="...">
+Updated overall pack description…
+</sticker-pack-updated>
+```
+`skipped` and `omitted` report how many favorite packs lie before and after the shown slice.
+
 ### Visual media and attachments
 
 All visual media (photos, stickers, animations, custom emojis, avatars, link preview covers) enter context inside `<image file-id="..." ...>...</image>`, either as an inline image or (for older items) its text description. Semantic containers wrap `<image>` with factual metadata that remains even after image-to-text downgrade:
 - Static photo: `<image file-id="123:0" size="1920x1080">...</image>`
-- Sticker (static or animated): `<sticker pack="CatPack" emoji="👏"><image file-id="125:0" size="512x512" duration="2.4s" frames="0.0s, 0.6s, 1.2s, 1.8s, 2.4s">...</image></sticker>`
+- Sticker (static or animated): `<sticker pack="CatPack" pack-id="cat_pack" emoji="👏"><image file-id="125:0" size="512x512" duration="2.4s" frames="0.0s, 0.6s, 1.2s, 1.8s, 2.4s">...</image></sticker>`
 - GIF / animation: `<animation><image file-id="126:0" size="480x270" duration="3.0s" frames="0.0s, 0.8s, 1.5s, 2.3s, 3.0s">...</image></animation>`
-- Custom emoji: `<custom-emoji pack="BlobCats" emoji="😺"><image file-id="custom-emoji:53683">...</image></custom-emoji>` (note: `emoji` is Telegram's fallback Unicode character and may not match the visual appearance)
+- Custom emoji: `<custom-emoji pack="BlobCats" pack-id="blob_cats" emoji="😺"><image file-id="custom-emoji:53683">...</image></custom-emoji>` (note: `emoji` is Telegram's fallback Unicode character and may not match the visual appearance)
 - **Horizontal frame strips:** When `frames="0.0s, 0.6s, ..."` is present, the image is a left-to-right horizontal strip of frames sampled from the animation at those timestamps, separated by gray gaps (`size` is the original single-frame resolution).
 - **Unavailable media/content:** Explicit `[...]` notices (e.g. `[thumbnail unavailable: ...]`, `[original message not found in history]`) indicate missing data rather than blank content.
 - **Opaque files:** Non-visual attachments (`video`, `video_note`, `audio`, `voice`, `document`) appear as `<attachment type="document" name="report.pdf" mime="application/pdf" file-id="123:1"/>`.
 {{ if mode === 'primary' }}
 
-Use `read_image` to inspect any `file-id` or workspace image path at high resolution, and `download_file` to save attachments to your workspace. You can send stickers or animations from the chatlog via `send_message(sticker_file_id=...)`.
+Use `read_image` to inspect any `file-id` or workspace image path at high resolution, and `download_file` to save attachments to your workspace. You can send stickers or animations from the chatlog via `send_message(sticker_file_id="<messageId>:<index>")`, or send any sticker from a sticker pack via `send_message(sticker_file_id="sticker:<pack_id>:<index>")`.
 {{ /if }}
 
 ## Agentic events

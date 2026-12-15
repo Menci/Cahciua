@@ -212,6 +212,35 @@ export const reduceChatEvents = (
         ...(payload.result !== undefined ? { result: payload.result } : {}),
       }, inSlice && !excludeSelfGenerated, false);
       break;
+
+    case 'sticker_pack_updated':
+      pushStatic(
+        payload.deleted
+          ? {
+              ...base,
+              kind: 'sticker_pack_updated',
+              packId: payload.packId,
+              title: payload.title,
+              changes: payload.changes,
+              ...(payload.group ? { group: true } : {}),
+              deleted: true,
+            }
+          : {
+              ...base,
+              kind: 'sticker_pack_updated',
+              packId: payload.packId,
+              title: payload.title,
+              stickerCount: payload.stickerCount,
+              animatedCount: payload.animatedCount,
+              pageCount: payload.pageCount,
+              summary: payload.summary,
+              changes: payload.changes,
+              ...(payload.group ? { group: true } : {}),
+            },
+        inSlice,
+        false,
+      );
+      break;
     }
   }
 

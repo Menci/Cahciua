@@ -77,6 +77,13 @@ export interface ImageToTextSystemPromptParams {
   readonly meta?: ImageMeta;
 }
 
+export interface StickerPackSummarySystemPromptParams {
+  readonly packId: string;
+  readonly title: string;
+  readonly stickerCount: number;
+  readonly animatedCount: number;
+}
+
 /** First kept verbatim message metadata used to anchor primary live cache-friendly compaction. */
 export interface CompactionAnchor {
   readonly messageId?: string;
@@ -117,6 +124,7 @@ const lateBindingTemplate = compileTemplate('late-binding.vto.md');
 const subagentSystemTemplate = compileTemplate('subagent-system.vto.md');
 const compactionLateBindingTemplate = compileTemplate('compaction-late-binding.vto.md');
 const imageToTextSystemTemplate = compileTemplate('image-to-text-system.vto.md');
+const stickerPackSummaryTemplate = compileTemplate('sticker-pack-summary.vto.md');
 const spamModerationTemplate = compileTemplate('spam-moderation.vto.md');
 
 export const PRIMARY_COMPACTION_SYSTEM_PROMPT = readFileSync(
@@ -204,6 +212,16 @@ export const renderImageToTextSystemPrompt = (params: ImageToTextSystemPromptPar
   imageToTextSystemTemplate({
     detail: params.detail,
     meta: params.meta,
+  });
+
+export const renderStickerPackSummarySystemPrompt = (
+  params: StickerPackSummarySystemPromptParams,
+): Promise<string> =>
+  stickerPackSummaryTemplate({
+    packId: params.packId,
+    title: params.title,
+    stickerCount: params.stickerCount,
+    animatedCount: params.animatedCount,
   });
 
 const SUBAGENT_COMPACTION_BODY = [

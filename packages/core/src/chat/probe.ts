@@ -94,8 +94,13 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
     activeSubagents,
   });
 
+  const stickerPacks = env.stores.window.ensureStickerPacksSnapshot(
+    () => env.services.stickerPacks.buildWindowSnapshot(env.chatId),
+  );
+
   let prompt = renderChatWindowPrompt(env, timeline, {
     ...(window.summary ? { summary: window.summary } : {}),
+    stickerPacks,
     volatileTail,
   });
 

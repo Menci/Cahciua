@@ -25,6 +25,7 @@ import pLimit from 'p-limit';
 import sharp from 'sharp';
 
 import { canExtractFrames, deduplicateFramesWithTimestamps, extractFrames } from './frame-extractor';
+import { MAX_STICKER_PACK_SHEET_HEIGHT } from './sticker-pack-sheet';
 import { canGenerateThumbnail, generateThumbnail, isFatalImageDecodeError, stitchFrameStrip } from './thumbnail';
 
 const DEFAULT_MAX_ANIMATION_FRAMES = 5;
@@ -109,6 +110,10 @@ export const computeDescriptionCacheKey = (
       hasher.update('\0pack:');
       hasher.update(meta.pack);
     }
+    if ('packId' in meta && meta.packId) {
+      hasher.update('\0packId:');
+      hasher.update(meta.packId);
+    }
     if ('emoji' in meta && meta.emoji) {
       hasher.update('\0emoji:');
       hasher.update(meta.emoji);
@@ -118,6 +123,15 @@ export const computeDescriptionCacheKey = (
       hasher.update(JSON.stringify({
         durationSec: meta.strip.durationSec,
         timestampsSec: meta.strip.timestampsSec.map(t => Number(t.toFixed(2))),
+      }));
+    }
+    if (meta.kind === 'sticker_pack') {
+      hasher.update('\0sheet:');
+      hasher.update(JSON.stringify({
+        title: meta.title,
+        page: meta.page,
+        pageCount: meta.pageCount,
+        stickerNumbers: meta.stickerNumbers,
       }));
     }
   }
@@ -184,7 +198,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
     system: string,
     imageBuffer: Buffer,
     detail: ImageDetail | undefined,
-    isStrip: boolean,
+    maxEdge: number,
     signal?: AbortSignal,
   ): Promise<MediaDescription> => {
     signal?.throwIfAborted();
@@ -199,9 +213,6 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
         if (recheck) return recheck;
         controller.signal.throwIfAborted();
 
-        const maxEdge = isStrip
-          ? (detail === 'high' ? STRIP_TO_TEXT_HIGH_EDGE : STRIP_TO_TEXT_LOW_EDGE)
-          : (detail === 'high' ? IMAGE_TO_TEXT_HIGH_EDGE : IMAGE_TO_TEXT_LOW_EDGE);
         const png = await toPng(imageBuffer, maxEdge);
         controller.signal.throwIfAborted();
 
@@ -309,6 +320,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
             customEmojiId: item.id,
             status: 'error',
             ...(item.pack ? { pack: item.pack } : {}),
+            ...(item.packId ? { packId: item.packId } : {}),
             error: msg,
           });
         }
@@ -328,6 +340,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
           customEmojiId: item.id,
           status: 'error',
           ...(item.pack ? { pack: item.pack } : {}),
+          ...(item.packId ? { packId: item.packId } : {}),
           error: 'sticker not found',
         });
         return;
@@ -344,6 +357,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
             width: thumb.width,
             height: thumb.height,
             ...(item.pack ? { pack: item.pack } : {}),
+            ...(item.packId ? { packId: item.packId } : {}),
           });
         } else {
           const extracted = await extractFrames(buffer, {
@@ -365,6 +379,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
             width: strip.width,
             height: strip.height,
             ...(item.pack ? { pack: item.pack } : {}),
+            ...(item.packId ? { packId: item.packId } : {}),
             ...(durationSec !== undefined && durationSec > 0 ? { durationSec } : {}),
             ...(timestamps && timestamps.length > 1 ? { frameTimestamps: timestamps } : {}),
           });
@@ -379,6 +394,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
             customEmojiId: item.id,
             status: 'error',
             ...(item.pack ? { pack: item.pack } : {}),
+            ...(item.packId ? { packId: item.packId } : {}),
             error: msg,
           });
           return;
@@ -484,10 +500,15 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
       return `[image description unavailable: ${cachedRejection}]`;
 
     const isStrip = Boolean(meta && 'strip' in meta && meta.strip && meta.strip.timestampsSec.length > 1);
+    const maxEdge = meta?.kind === 'sticker_pack'
+      ? MAX_STICKER_PACK_SHEET_HEIGHT
+      : isStrip
+        ? (detail === 'high' ? STRIP_TO_TEXT_HIGH_EDGE : STRIP_TO_TEXT_LOW_EDGE)
+        : (detail === 'high' ? IMAGE_TO_TEXT_HIGH_EDGE : IMAGE_TO_TEXT_LOW_EDGE);
     const system = await renderImageToTextSystemPrompt({ detail, meta });
 
     try {
-      const record = await describeWithCache(cacheKey, cfg.limit, cfg.model, system, buffer, detail, isStrip, signal);
+      const record = await describeWithCache(cacheKey, cfg.limit, cfg.model, system, buffer, detail, maxEdge, signal);
       return record.altText;
     } catch (error) {
       if (signal?.aborted) throw signal.reason;

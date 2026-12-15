@@ -13,6 +13,7 @@ import type { ChatStores } from '@cahciua/db';
 import type { Logger } from '@guiiai/logg';
 
 import type { ResolvedChatConfig } from './config/config';
+import type { StickerPackService } from './sticker-packs';
 
 export interface DriverScope {
   readonly chatId: string;
@@ -26,6 +27,7 @@ export interface RuntimeServices {
   readonly runtime: RuntimeConfig;
   readonly tasks: BackgroundTaskManager;
   readonly memoryLimits: MemoryLimits;
+  readonly stickerPacks: StickerPackService;
   readonly createDriver: (ref: BackendRef, scope: DriverScope) => AgentDriver;
   readonly downloadPreviewImage?: PreviewImageDownloader;
   readonly contactNames?: ReadonlyMap<string, string>;
