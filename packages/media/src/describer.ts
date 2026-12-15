@@ -31,9 +31,16 @@ import { canGenerateThumbnail, generateThumbnail, isFatalImageDecodeError } from
 const MEDIA_MAX_EDGE = 512;
 const HIGH_DETAIL_MAX_EDGE = 1024;
 const EMPTY_ALT_TEXT_MAX_ATTEMPTS = 2;
+const MAX_REJECTED_IMAGE_CACHE = 512;
+const IMAGE_DESCRIPTION_UNAVAILABLE = '(image description unavailable)';
+const PAYLOAD_REJECT_STATUSES = new Set([400, 413, 415, 422]);
 
 const isPermanent4xxStatus = (status: number): boolean =>
   status >= 400 && status < 500 && status !== 408 && status !== 429;
+
+const isPermanentImageRejection = (error: unknown): boolean =>
+  isNonRetriableEnrichmentError(error)
+  || (error instanceof LlmHttpError && PAYLOAD_REJECT_STATUSES.has(error.status));
 
 const classifyMediaError = (error: unknown): unknown => {
   if (isNonRetriableEnrichmentError(error)) return error;
@@ -119,6 +126,25 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
   const log = deps.logger.withContext('media');
   const inflight = new Map<string, InflightDescription>();
   const compiled = new Map<string, CompiledPolicy>();
+  // In-memory LRU keyed by `${model}:${cacheKey}` so a safety-filtered or corrupt
+  // image degrades deterministically without bricking the chat or poisoning SQLite.
+  const rejectedImages = new Set<string>();
+
+  const hasRejectedImage = (key: string): boolean => {
+    if (!rejectedImages.has(key)) return false;
+    rejectedImages.delete(key);
+    rejectedImages.add(key);
+    return true;
+  };
+
+  const rememberRejectedImage = (key: string): void => {
+    rejectedImages.delete(key);
+    rejectedImages.add(key);
+    if (rejectedImages.size > MAX_REJECTED_IMAGE_CACHE) {
+      const oldest = rejectedImages.values().next().value;
+      if (oldest !== undefined) rejectedImages.delete(oldest);
+    }
+  };
 
   for (const [chatId, policy] of deps.policies) {
     compiled.set(chatId, {
@@ -452,24 +478,37 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
     if (!cfg) throw new Error(`Chat ${chatId}: imageToText is not configured`);
     const baseKey = imageCacheKey(buffer);
     const cacheKey = detail === 'high' ? `${baseKey}:high` : baseKey;
+    const rejectionKey = `${cfg.model.model}:${cacheKey}`;
+    if (hasRejectedImage(rejectionKey)) return IMAGE_DESCRIPTION_UNAVAILABLE;
     const maxEdge = detail === 'high' ? HIGH_DETAIL_MAX_EDGE : MEDIA_MAX_EDGE;
-    const desc = await describeWithCache(
-      cacheKey,
-      cfg.limit,
-      cfg.model,
-      'image-to-text',
-      'Describe this image.',
-      async taskSignal => {
-        taskSignal.throwIfAborted();
-        const system = await renderImageToTextSystemPrompt({ caption, detail });
-        taskSignal.throwIfAborted();
-        const image = await toPng(buffer, maxEdge);
-        taskSignal.throwIfAborted();
-        return { system, images: [image] };
-      },
-      signal,
-    );
-    return desc.altText;
+    try {
+      const desc = await describeWithCache(
+        cacheKey,
+        cfg.limit,
+        cfg.model,
+        'image-to-text',
+        'Describe this image.',
+        async taskSignal => {
+          taskSignal.throwIfAborted();
+          const system = await renderImageToTextSystemPrompt({ caption, detail });
+          taskSignal.throwIfAborted();
+          const image = await toPng(buffer, maxEdge);
+          taskSignal.throwIfAborted();
+          return { system, images: [image] };
+        },
+        signal,
+      );
+      return desc.altText;
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason;
+      if (isPermanentImageRejection(error)) {
+        rememberRejectedImage(rejectionKey);
+        log.withError(error).withFields({ chatId, cacheKey, model: cfg.model.model })
+          .warn('Image description rejected permanently; using fallback placeholder');
+        return IMAGE_DESCRIPTION_UNAVAILABLE;
+      }
+      throw error;
+    }
   };
 
   return { enrichInboundMedia, describeImage };

@@ -663,4 +663,58 @@ describe('createMediaDescriber', () => {
     });
     expect(partial).toEqual([{ thumbnailWebp: expect.any(String) }, {}]);
   });
+
+  it('degrades permanently rejected describeImage inputs in memory without poisoning SQLite while propagating auth/transient errors', async () => {
+    const cache = new Map<string, MediaDescription>();
+    const modelA: LlmEndpoint = { ...model, model: 'vision-strict' };
+    const modelB: LlmEndpoint = { ...model, model: 'vision-permissive' };
+    const describer = createMediaDescriber({
+      policies: new Map([
+        ['c1', { image: { model: modelA, maxConcurrency: 2 } }],
+        ['c2', { image: { model: modelB, maxConcurrency: 2 } }],
+      ]),
+      logger,
+      lookupDescription: hash => cache.get(hash) ?? null,
+      persistDescription: record => { cache.set(record.hash, record); },
+      getCustomEmojiInfo: async () => [],
+    });
+
+    const filteredImg = await makeWebp(12, 34, 56);
+    mockedCallLlm.mockRejectedValueOnce(new LlmHttpError('Messages API', 400, '{"error":{"message":"high risk"}}'));
+    const fallback1 = await describer.describeImage({ chatId: 'c1', buffer: filteredImg });
+    expect(fallback1).toBe('(image description unavailable)');
+    expect(cache.size).toBe(0);
+    // Repeated calls on the same model hit the in-memory negative cache without calling the LLM again.
+    expect(await describer.describeImage({ chatId: 'c1', buffer: filteredImg })).toBe('(image description unavailable)');
+    expect(mockedCallLlm).toHaveBeenCalledTimes(1);
+
+    // Another chat configured with a different vision model still attempts to describe the image.
+    mockedCallLlm.mockResolvedValueOnce(llmReply('described by permissive model'));
+    expect(await describer.describeImage({ chatId: 'c2', buffer: filteredImg })).toBe('described by permissive model');
+    expect(mockedCallLlm).toHaveBeenCalledTimes(2);
+    expect(cache.get(imageCacheKey(filteredImg))?.altText).toBe('described by permissive model');
+
+    // Corrupt image bytes and repeated empty alt text also degrade cleanly without persisting.
+    const corrupt = Buffer.from('not-a-valid-image');
+    expect(await describer.describeImage({ chatId: 'c1', buffer: corrupt })).toBe('(image description unavailable)');
+    expect(await describer.describeImage({ chatId: 'c1', buffer: corrupt })).toBe('(image description unavailable)');
+    expect(cache.has(imageCacheKey(corrupt))).toBe(false);
+
+    const emptyImg = await makeWebp(99, 88, 77);
+    mockedCallLlm
+      .mockResolvedValueOnce(llmReply('  '))
+      .mockResolvedValueOnce(llmReply(''));
+    expect(await describer.describeImage({ chatId: 'c1', buffer: emptyImg })).toBe('(image description unavailable)');
+    expect(mockedCallLlm).toHaveBeenCalledTimes(4);
+    expect(cache.has(imageCacheKey(emptyImg))).toBe(false);
+
+    // Auth/config errors (401/404) and transient 5xx must still propagate loudly.
+    const authImg = await makeWebp(1, 2, 3);
+    mockedCallLlm.mockRejectedValueOnce(new LlmHttpError('Messages API', 401, 'invalid api key'));
+    await expect(describer.describeImage({ chatId: 'c1', buffer: authImg })).rejects.toThrow('Messages API 401');
+    mockedCallLlm.mockRejectedValueOnce(new LlmHttpError('Messages API', 404, 'model not found'));
+    await expect(describer.describeImage({ chatId: 'c1', buffer: authImg })).rejects.toThrow('Messages API 404');
+    mockedCallLlm.mockRejectedValueOnce(new LlmHttpError('Messages API', 503, 'overloaded'));
+    await expect(describer.describeImage({ chatId: 'c1', buffer: authImg })).rejects.toThrow('Messages API 503');
+  });
 });
