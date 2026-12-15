@@ -27,6 +27,7 @@ export {
 } from './timeline';
 export type {
   AvatarChange,
+  MemoryChange,
   PinnedMessageChange,
   ReactionGroup,
   ReduceChatEventsOptions,

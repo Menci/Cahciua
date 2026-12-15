@@ -3,6 +3,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 import { createBackgroundTaskManager } from '@cahciua/agent';
+import { DEFAULT_MEMORY_LIMITS, flattenPromptEnvelope } from '@cahciua/contracts';
 import type { ChatEvent, ChatPlatform, ChatUser, StoredChatEvent } from '@cahciua/contracts';
 import { createChatStores, createDatabase, runMigrations } from '@cahciua/db';
 import { createLlmDriver } from '@cahciua/llm';
@@ -14,6 +15,7 @@ import { isAuthorizedOperator, parseChatSlashCommand } from './commands';
 import { selectCompactionBreakpoint } from './compaction-breakpoint';
 import { createChatController } from './controller';
 import { classifyEventWakeup } from './wakeup';
+import { reduceChatWindow, renderChatWindowPrompt } from './window-prompt';
 import type { ChatEnv } from '../env';
 
 const logger = createLogg('chat-test');
@@ -266,6 +268,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         platform,
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
         tasks,
+        memoryLimits: DEFAULT_MEMORY_LIMITS,
         createDriver: (_ref, scope) => createLlmDriver({ endpoint, ...scope }),
         logger,
       },
@@ -421,6 +424,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         },
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
         tasks,
+        memoryLimits: DEFAULT_MEMORY_LIMITS,
         createDriver: (_ref, scope) => createLlmDriver({ endpoint, ...scope }),
         logger,
       },
@@ -450,5 +454,116 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     await vi.waitFor(() => expect(stores.window.load().lastProcessedEventId).toBe(ev2), { timeout: 2_000 });
     await new Promise(r => setTimeout(r, 120));
     expect(requestCount).toBe(2);
+  });
+
+  it('broadcasts user memory updates across chats on next message and injects chat memory only at new window start', () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const storesA = createChatStores(db, '-1001');
+    const storesB = createChatStores(db, '-1002');
+    const tasks = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
+    cleanups.push(() => tasks.disposeAll());
+
+    const stubEndpoint: OpenAiResponsesEndpoint = {
+      apiFormat: 'responses',
+      apiBaseUrl: 'http://127.0.0.1:1/v1',
+      apiKey: 'k',
+      model: 'gpt-test',
+    };
+    const makeEnv = (chatId: string, stores: ReturnType<typeof createChatStores>): ChatEnv => ({
+      chatId,
+      config: {
+        primary: { kind: 'llm', key: 'primary', endpoint: stubEndpoint },
+        systemFiles: [],
+        sendTypingAction: false,
+        blockedUserIds: new Set(),
+        debounce: { initialDelayMs: 20, typingExtendMs: 20, maxDelayMs: 40 },
+        compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxChars: 64_000 },
+        probe: { model: stubEndpoint },
+        maxAnimationFrames: 5,
+        tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+      },
+      services: {
+        platform: {
+          channelName: 'telegram',
+          botUserId: 'bot-1',
+          botUsername: 'mybot',
+          start: async () => {},
+          stop: async () => {},
+          sendMessage: vi.fn(async () => ({ messageId: '1', date: 1 })),
+          sendSticker: vi.fn(async () => ({ messageId: '2', date: 1 })),
+          setMessageReaction: vi.fn(async () => {}),
+          sendTypingAction: vi.fn(async () => {}),
+          setTypingPolling: vi.fn(),
+          downloadMessageMedia: vi.fn(async () => undefined),
+          banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
+        },
+        runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+        tasks,
+        memoryLimits: DEFAULT_MEMORY_LIMITS,
+        createDriver: (_ref, scope) => createLlmDriver({ endpoint: stubEndpoint, ...scope }),
+        logger,
+      },
+      stores,
+      logger,
+    });
+
+    const envA = makeEnv('-1001', storesA);
+    const envB = makeEnv('-1002', storesB);
+
+    // Alice speaks in Chat B before any memory exists
+    storesB.events.persistEvent(makeEvent({
+      type: 'message',
+      messageId: 'b1',
+      sender: alice,
+      plainText: 'hello B',
+      content: [{ type: 'text', text: 'hello B' }],
+      attachments: [],
+    }));
+
+    // Chat A updates Alice's cross-chat memory and Chat A's group memory
+    storesA.events.persistEvent(makeEvent({
+      type: 'message',
+      messageId: 'a1',
+      sender: alice,
+      plainText: 'i moved to Osaka',
+      content: [{ type: 'text', text: 'i moved to Osaka' }],
+      attachments: [],
+    }));
+    storesA.memories.saveUser(alice.id, '[2026-12-16] Lives in Osaka');
+    storesA.memories.saveChat('[2026-12-16] Group A is about distributed systems');
+    const { id: aToolId } = storesA.events.persistEvent(makeEvent({
+      type: 'tool_call',
+      callId: 't1',
+      name: 'edit_memory',
+      args: '{"target":"chat","action":"append"}',
+    }));
+
+    // Next time Alice speaks in Chat B, Chat B sees <user-updated><memory ...> automatically
+    storesB.events.persistEvent(makeEvent({
+      type: 'message',
+      messageId: 'b2',
+      sender: alice,
+      plainText: 'back in B',
+      content: [{ type: 'text', text: 'back in B' }],
+      attachments: [],
+    }));
+    const promptB = flattenPromptEnvelope(renderChatWindowPrompt(envB, reduceChatWindow({ env: envB, cursorEventId: 0 })))
+      .map(p => (p.kind === 'text' ? p.text : ''))
+      .join('');
+    expect(promptB).toContain('<user-updated uid="u1"');
+    expect(promptB).toContain('<memory chars="27" max-chars="2000">\n[2026-12-16] Lives in Osaka\n</memory>');
+    expect(promptB).not.toContain('distributed systems');
+
+    // Chat A's current window (cursor 0) does NOT mutate <chat-profile> mid-window, while new window after aToolId loads it
+    const promptABefore = flattenPromptEnvelope(renderChatWindowPrompt(envA, reduceChatWindow({ env: envA, cursorEventId: 0 })))
+      .map(p => (p.kind === 'text' ? p.text : ''))
+      .join('');
+    expect(promptABefore).not.toContain('<chat-profile>');
+
+    const promptAAfter = flattenPromptEnvelope(renderChatWindowPrompt(envA, reduceChatWindow({ env: envA, cursorEventId: aToolId + 1 })))
+      .map(p => (p.kind === 'text' ? p.text : ''))
+      .join('');
+    expect(promptAAfter).toContain('<chat-profile>\n<memory chars="49" max-chars="8000">\n[2026-12-16] Group A is about distributed systems\n</memory>\n</chat-profile>');
   });
 });

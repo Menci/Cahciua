@@ -1,9 +1,10 @@
-import { formatFileRef } from '@cahciua/contracts';
+import { DEFAULT_MEMORY_LIMITS, formatFileRef } from '@cahciua/contracts';
 import type {
   ChatPinnedMessage,
   ChatReactionChange,
   ChatReactionKey,
   ContentPart,
+  MemoryLimits,
   PromptEnvelope,
   StoredChatEvent,
   ToolCallResultPart,
@@ -69,6 +70,9 @@ const renderReactionsBlock = (
     const count = group.anonymousCount > 0 ? group.actors.length + group.anonymousCount : undefined;
     return el('reaction', { from, count }, renderReactionBody(group.reaction, lookupCustomEmoji));
   }), { block: true });
+
+const renderMemoryXml = (content: string, maxChars: number): XmlElement =>
+  el('memory', { chars: content.length, 'max-chars': maxChars }, content, { block: true });
 
 const renderPinnedMessageXml = (
   pinned: ChatPinnedMessage,
@@ -152,9 +156,11 @@ const renderTimelineItem = (
     readonly chatId: string;
     readonly lookupCustomEmoji: CustomEmojiLookup;
     readonly contactNames?: ReadonlyMap<string, string>;
+    readonly memoryLimits?: MemoryLimits;
   },
 ): ContentPart[] => {
   const { chatId, lookupCustomEmoji, contactNames } = options;
+  const memoryLimits = options.memoryLimits ?? DEFAULT_MEMORY_LIMITS;
 
   switch (item.kind) {
   case 'message_suppressed':
@@ -284,6 +290,8 @@ const renderTimelineItem = (
     }
     if (item.pinnedMessage)
       children.push(renderPinnedMessageXml(item.pinnedMessage, true, 0, contactNames));
+    if (item.memory)
+      children.push(renderMemoryXml(item.memory, memoryLimits.maxChatChars));
     return renderXmlParts(el('chat-profile', { title: nonEmpty(item.title) }, children, { block: true }));
   }
 
@@ -329,6 +337,8 @@ const renderTimelineItem = (
         subject: originalName,
       }));
     }
+    if (item.memory)
+      children.push(renderMemoryXml(item.memory, memoryLimits.maxUserChars));
     return renderXmlParts(el('user-profile', {
       uid: item.user.id,
       name: originalName,
@@ -364,6 +374,11 @@ const renderTimelineItem = (
       }));
     } else if (item.avatarChange?.kind === 'cleared') {
       children.push(el('avatar', { removed: true }));
+    }
+    if (item.memoryChange?.kind === 'set') {
+      children.push(renderMemoryXml(item.memoryChange.content, memoryLimits.maxUserChars));
+    } else if (item.memoryChange?.kind === 'cleared') {
+      children.push(el('memory', { removed: true }));
     }
     return renderXmlParts(el('user-updated', attrs, children, { block: true }));
   }
@@ -427,6 +442,7 @@ export interface RenderPromptOptions {
   readonly chatId: string;
   readonly lookupCustomEmoji: CustomEmojiLookup;
   readonly contactNames?: ReadonlyMap<string, string>;
+  readonly memoryLimits?: MemoryLimits;
   readonly summary?: string;
   readonly header?: string;
   readonly volatileTail?: string;

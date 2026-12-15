@@ -140,10 +140,13 @@ export type {
   SubagentStatus,
   SubagentToMainMessageType,
 } from './records';
+export { DEFAULT_MEMORY_LIMITS } from './stores';
 export type {
   AgentSessionStore,
   CreateAgentSessionInput,
   EventStore,
+  MemoryLimits,
+  MemoryStore,
   SavedToolOutput,
   ToolOutputSlice,
   ToolOutputStore,

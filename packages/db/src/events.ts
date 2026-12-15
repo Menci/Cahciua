@@ -15,6 +15,7 @@ import type {
 import { and, desc, eq, gte, inArray, lt, or, sql } from 'drizzle-orm';
 
 import type { DB } from './client';
+import { loadLatestUserMemoryRevisionId } from './memories';
 import { agentSessions, chatWindows, events, probeLogs } from './schema';
 
 const toStoredChatEvent = (row: typeof events.$inferSelect): StoredChatEvent => ({
@@ -273,16 +274,32 @@ export const persistEvent = (
     }
   }
 
+  let payloadToPersist = event.payload;
+  if (
+    payloadToPersist.type === 'message'
+    && !payloadToPersist.isSelfSent
+    && payloadToPersist.sender
+    && payloadToPersist.sender.memoryRevisionId === undefined
+  ) {
+    const latestMemoryRev = loadLatestUserMemoryRevisionId(db, payloadToPersist.sender.id);
+    if (latestMemoryRev !== null) {
+      payloadToPersist = {
+        ...payloadToPersist,
+        sender: { ...payloadToPersist.sender, memoryRevisionId: latestMemoryRev },
+      };
+    }
+  }
+
   const res = db.insert(events).values({
     chatId: event.chatId,
-    type: event.payload.type,
+    type: payloadToPersist.type,
     receivedAtMs: event.receivedAtMs,
     timestampSec: event.timestampSec,
     utcOffsetMin: event.utcOffsetMin,
     messageId: indexed.messageId,
     senderId: indexed.senderId,
     isSelfSent: indexed.isSelfSent,
-    payload: event.payload,
+    payload: payloadToPersist,
   }).run();
 
   return { id: Number(res.lastInsertRowid), deduplicatedEcho: false };

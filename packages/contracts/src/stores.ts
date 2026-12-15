@@ -68,6 +68,26 @@ export interface ToolOutputStore {
   readSlice: (id: number, offsetChars: number, limitChars: number, maxBytes?: number) => ToolOutputSlice | null;
 }
 
+export interface MemoryLimits {
+  readonly maxUserChars: number;
+  readonly maxChatChars: number;
+}
+
+export const DEFAULT_MEMORY_LIMITS: MemoryLimits = {
+  maxUserChars: 2_000,
+  maxChatChars: 8_000,
+};
+
+/** Durable plain-text memory store backed by append-only revision snapshots for causal KV-cache stability. */
+export interface MemoryStore {
+  readonly readUser: (userId: string) => string;
+  readonly saveUser: (userId: string, content: string) => { readonly revisionId: number; readonly changed: boolean };
+  readonly lookupUserRevision: (revisionId: number) => string | null;
+  readonly readChat: () => string;
+  readonly saveChat: (content: string) => { readonly revisionId: number; readonly changed: boolean };
+  readonly loadChatBeforeEventId: (beforeEventId: number) => string | undefined;
+}
+
 export interface EventStore {
   /** Loads all events in `[fromEventId, ∞)` ordered strictly by `events.id`. */
   loadEventsFromId: (fromEventId?: number) => StoredChatEvent[];

@@ -50,6 +50,13 @@
       "when": 1797333256976,
       "tag": "0006_clean_room_schema",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797352525030,
+      "tag": "0007_memories",
+      "breakpoints": true
     }
   ]
 }

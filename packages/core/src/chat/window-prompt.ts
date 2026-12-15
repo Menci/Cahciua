@@ -23,13 +23,18 @@ export const reduceChatWindow = (params: ReduceChatWindowParams): TimelineResult
   const initialChatProfile = cursorEventId > 0
     ? env.stores.events.loadChatProfileBeforeEventId(cursorEventId)
     : undefined;
+  const initialChatMemory = cursorEventId > 0
+    ? env.stores.memories.loadChatBeforeEventId(cursorEventId)
+    : undefined;
   return reduceChatEvents(events, {
     botUserId: env.services.platform.botUserId,
     blockedUserIds: env.config.blockedUserIds,
     ...(frozenCheckpoints ? { frozenCheckpoints } : {}),
     ...(slice ? { slice } : {}),
     initialChatProfile,
+    initialChatMemory,
     lookupAvatar: env.stores.lookupAvatar,
+    lookupUserMemory: revId => env.stores.memories.lookupUserRevision(revId),
     lookupMessageSnapshot: (msgId, beforeEventId) => env.stores.events.loadMessageSnapshot(msgId, beforeEventId),
     lookupMessageLinkPreviews: (msgId, beforeEventId) => env.stores.events.loadMessageLinkPreviews(msgId, beforeEventId),
   });
@@ -47,6 +52,7 @@ export const renderChatWindowPrompt = (
     chatId: env.chatId,
     lookupCustomEmoji: env.stores.lookupCustomEmoji,
     contactNames: env.services.contactNames,
+    memoryLimits: env.services.memoryLimits,
     ...(options?.summary ? { summary: options.summary } : {}),
     ...(options?.volatileTail ? { volatileTail: options.volatileTail } : {}),
   });

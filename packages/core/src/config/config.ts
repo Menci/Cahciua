@@ -3,9 +3,10 @@ import { basename, dirname, resolve } from 'node:path';
 import { loadEnvFile } from 'node:process';
 
 import type { AcpEndpoint, AcpProviderKind } from '@cahciua/acp';
-import { SUBAGENT_INTERNAL_TOOL_NAMES } from '@cahciua/contracts';
+import { DEFAULT_MEMORY_LIMITS, SUBAGENT_INTERNAL_TOOL_NAMES } from '@cahciua/contracts';
 import type {
   ChatToolsConfig,
+  MemoryLimits,
   RuntimeConfig,
   SubagentInternalToolName,
   WebFetchConfig,
@@ -373,6 +374,14 @@ const ChatSchema = v.strictObject({
   tools: v.optional(ChatToolsSchema, () => ({ banSpammer: false, bash: { defaultWaitMs: 10000 } })),
 });
 
+const MemorySchema = v.optional(
+  v.strictObject({
+    maxUserChars: v.optional(positiveInt, DEFAULT_MEMORY_LIMITS.maxUserChars),
+    maxChatChars: v.optional(positiveInt, DEFAULT_MEMORY_LIMITS.maxChatChars),
+  }),
+  () => ({ ...DEFAULT_MEMORY_LIMITS }),
+);
+
 const RawConfigSchema = v.strictObject({
   models: v.record(nonEmptyString, LlmEndpointSchema),
   acp: v.optional(v.record(nonEmptyString, AcpEndpointSchema), () => ({})),
@@ -393,6 +402,7 @@ const RawConfigSchema = v.strictObject({
   contactsPath: v.optional(nonEmptyString),
   runtime: RuntimeSchema,
   backgroundTasks: BackgroundTasksSchema,
+  memory: MemorySchema,
   chats: v.optional(v.record(nonEmptyString, ChatSchema), () => ({})),
 });
 
@@ -425,6 +435,7 @@ export interface AppConfig {
   contactsPath?: string;
   runtime: RuntimeConfig;
   backgroundTasks: BackgroundTasksConfig;
+  memory: MemoryLimits;
   chats: ReadonlyMap<string, ResolvedChatConfig>;
 }
 
@@ -605,6 +616,7 @@ export const parseConfig = (
     ...(parsed.contactsPath !== undefined ? { contactsPath: parsed.contactsPath } : {}),
     runtime: parsed.runtime,
     backgroundTasks: parsed.backgroundTasks,
+    memory: parsed.memory,
     chats,
   };
 };

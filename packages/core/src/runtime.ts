@@ -151,6 +151,7 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
     platform,
     runtime: config.runtime,
     tasks,
+    memoryLimits: config.memory,
     createDriver,
     ...(linkPreviewer ? { downloadPreviewImage: linkPreviewer.downloadPreviewImage } : {}),
     contactNames,

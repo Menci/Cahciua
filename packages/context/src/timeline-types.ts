@@ -31,6 +31,10 @@ export type AvatarChange =
   | { readonly kind: 'set'; readonly photoId: string; readonly avatar: ProfileAvatar | null }
   | { readonly kind: 'cleared' };
 
+export type MemoryChange =
+  | { readonly kind: 'set'; readonly content: string }
+  | { readonly kind: 'cleared' };
+
 export type PinnedMessageChange =
   | { readonly kind: 'pinned'; readonly message: ChatPinnedMessage; readonly quoteInline: boolean }
   | { readonly kind: 'unpinned' };
@@ -104,6 +108,7 @@ export type TimelineItem =
     readonly avatar?: ProfileAvatar | null;
     /** Always quoted inline because `chat_profile_initial` precedes all messages in the window. */
     readonly pinnedMessage?: ChatPinnedMessage;
+    readonly memory?: string;
   }
   | (TimelineBase & {
     readonly kind: 'chat_profile_updated';
@@ -116,12 +121,14 @@ export type TimelineItem =
     readonly kind: 'user_profile_initial';
     readonly user: ChatUser;
     readonly avatar?: ProfileAvatar | null;
+    readonly memory?: string;
   })
   | (TimelineBase & {
     readonly kind: 'user_profile_updated';
     readonly previous: ChatUser;
     readonly user: ChatUser;
     readonly avatarChange?: AvatarChange;
+    readonly memoryChange?: MemoryChange;
   })
   | (TimelineBase & {
     readonly kind: 'members_joined';
@@ -180,7 +187,9 @@ export interface ReduceChatEventsOptions {
   /** Defaults to `true`. Set `false` for `read_old_messages` so archived reads omit profile/avatar emissions. */
   readonly includeProfiles?: boolean;
   readonly initialChatProfile?: ChatProfile;
+  readonly initialChatMemory?: string;
   readonly lookupAvatar?: (photoId: string) => ProfileAvatar | null;
+  readonly lookupUserMemory?: (revisionId: number) => string | null;
   readonly lookupMessageSnapshot: (messageId: string, beforeEventId?: number) => MessageSnapshot | undefined;
   readonly lookupMessageLinkPreviews: (messageId: string, beforeEventId?: number) => ChatLinkPreview[] | undefined;
 }

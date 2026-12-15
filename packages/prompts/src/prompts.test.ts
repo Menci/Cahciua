@@ -58,4 +58,17 @@ describe('prompts catalog spam moderation injection', () => {
     expect(liveAnchored).toContain('Suspend normal chat roleplay and DO NOT call any tools.');
     expect(liveAnchored).toContain('strictly BEFORE message id=42');
   });
+
+  it('includes dated memory guidance and ASAP stale cleanup in primary prompt while exposing memory XML to probe', async () => {
+    const primary = await renderPrimarySystemPrompt({ ...base, modelName: 'gpt-test', hasSubagents: false });
+    const probe = await renderProbeSystemPrompt(base);
+
+    expect(primary).toContain('## Memory');
+    expect(primary).toContain('edit_memory');
+    expect(primary).toContain('ASAP');
+    expect(primary).toContain('<memory chars=');
+
+    expect(probe).toContain('<memory chars=');
+    expect(probe).not.toContain('## Memory');
+  });
 });

@@ -209,3 +209,24 @@ export const toolOutputs = sqliteTable('tool_outputs', {
 }, table => [
   index('tool_outputs_chat_id_idx').on(table.chatId, table.id),
 ]);
+
+/** Immutable cross-chat user memory revisions referenced by `ChatUser.memoryRevisionId` for causal replay stability. */
+export const userMemoryRevisions = sqliteTable('user_memory_revisions', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  userId: text('user_id').notNull(),
+  content: text('content').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, table => [
+  index('user_memory_revisions_user_id_idx').on(table.userId, table.id),
+]);
+
+/** Immutable per-chat memory revisions ordered by effective event frontier so in-window edits never mutate prior `<chat-profile>` prefixes. */
+export const chatMemoryRevisions = sqliteTable('chat_memory_revisions', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: text('chat_id').notNull(),
+  afterEventId: integer('after_event_id').notNull(),
+  content: text('content').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, table => [
+  index('chat_memory_revisions_chat_event_idx').on(table.chatId, table.afterEventId, table.id),
+]);

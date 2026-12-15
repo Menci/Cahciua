@@ -3,6 +3,7 @@ import type { ChatEventPayload, ChatProfile, ChatUser, ProfileAvatar } from '@ca
 
 import type {
   AvatarChange,
+  MemoryChange,
   PinnedMessageChange,
   TimelineBase,
   TimelineItem,
@@ -26,7 +27,9 @@ const hasChatProfileContent = (profile: ChatProfile): boolean =>
 export interface ProfileTrackerDeps {
   readonly enabled: boolean;
   readonly initialChatProfile?: ChatProfile;
+  readonly initialChatMemory?: string;
   readonly lookupAvatar?: (photoId: string) => ProfileAvatar | null;
+  readonly lookupUserMemory?: (revisionId: number) => string | null;
 }
 
 /** Tracks per-user first-seen/diff emissions and chat-profile initial/change emissions. */
@@ -37,17 +40,25 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
   const resolveAvatar = (photoId: string): ProfileAvatar | null =>
     deps.lookupAvatar ? deps.lookupAvatar(photoId) : null;
 
+  const resolveUserMemory = (revisionId?: number): string => {
+    if (revisionId === undefined || !deps.lookupUserMemory) return '';
+    return deps.lookupUserMemory(revisionId) ?? '';
+  };
+
   const buildInitialChatProfileItem = (): TimelineItem | undefined => {
-    if (!deps.enabled || !deps.initialChatProfile || !hasChatProfileContent(deps.initialChatProfile))
-      return undefined;
+    if (!deps.enabled) return undefined;
     const p = deps.initialChatProfile;
-    currentChatProfile = p;
+    const memory = normalizeOptionalText(deps.initialChatMemory);
+    if ((!p || !hasChatProfileContent(p)) && memory === undefined)
+      return undefined;
+    currentChatProfile = p ?? {};
     return {
       kind: 'chat_profile_initial',
       cacheGroup: 0,
-      ...(p.title ? { title: p.title } : {}),
-      ...(p.avatarPhotoId ? { avatarPhotoId: p.avatarPhotoId, avatar: resolveAvatar(p.avatarPhotoId) } : {}),
-      ...(p.pinnedMessage ? { pinnedMessage: p.pinnedMessage } : {}),
+      ...(p?.title ? { title: p.title } : {}),
+      ...(p?.avatarPhotoId ? { avatarPhotoId: p.avatarPhotoId, avatar: resolveAvatar(p.avatarPhotoId) } : {}),
+      ...(p?.pinnedMessage ? { pinnedMessage: p.pinnedMessage } : {}),
+      ...(memory ? { memory } : {}),
     };
   };
 
@@ -57,15 +68,21 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
     seenUsers.set(sender.id, sender);
 
     if (!prev) {
+      const memory = resolveUserMemory(sender.memoryRevisionId);
       return {
         ...base,
         kind: 'user_profile_initial',
         user: sender,
         ...(sender.avatarPhotoId ? { avatar: resolveAvatar(sender.avatarPhotoId) } : {}),
+        ...(memory ? { memory } : {}),
       };
     }
 
-    if (userFieldsEqual(prev, sender)) return undefined;
+    const prevMemory = resolveUserMemory(prev.memoryRevisionId);
+    const nextMemory = resolveUserMemory(sender.memoryRevisionId);
+    const memoryChanged = prevMemory !== nextMemory;
+
+    if (userFieldsEqual(prev, sender) && !memoryChanged) return undefined;
 
     let avatarChange: AvatarChange | undefined;
     if (prev.avatarPhotoId !== sender.avatarPhotoId) {
@@ -73,12 +90,16 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
         ? { kind: 'set', photoId: sender.avatarPhotoId, avatar: resolveAvatar(sender.avatarPhotoId) }
         : { kind: 'cleared' };
     }
+    const memoryChange: MemoryChange | undefined = memoryChanged
+      ? (nextMemory ? { kind: 'set', content: nextMemory } : { kind: 'cleared' })
+      : undefined;
     return {
       ...base,
       kind: 'user_profile_updated',
       previous: prev,
       user: sender,
       ...(avatarChange ? { avatarChange } : {}),
+      ...(memoryChange ? { memoryChange } : {}),
     };
   };
 

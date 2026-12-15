@@ -11,6 +11,7 @@ export interface ChatUser {
   rank?: string;
   role?: ChatUserRole;
   avatarPhotoId?: string;
+  memoryRevisionId?: number;
 }
 
 export type ChatAttachmentType =

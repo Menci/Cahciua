@@ -592,6 +592,8 @@ export const createChatController = (env: ChatEnv): ChatController => {
           platform: services.platform,
           eventStore: stores.events,
           toolOutputStore: stores.toolOutputs,
+          memories: stores.memories,
+          memoryLimits: services.memoryLimits,
           taskScope,
           runtime: services.runtime,
           toolsConfig: config.tools,

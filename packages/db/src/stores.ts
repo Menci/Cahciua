@@ -4,6 +4,7 @@ import type {
   CreateAgentSessionInput,
   CustomEmojiAsset,
   EventStore,
+  MemoryStore,
   ProfileAvatar,
   ToolOutputStore,
   UpdateAgentSessionPatch,
@@ -26,6 +27,7 @@ import {
   loadMessageSnapshot,
   persistEvent,
 } from './events';
+import { createMemoryStore } from './memories';
 import { messageExists } from './messages';
 import { createProbeStore } from './probe-logs';
 import type { ProbeStore } from './probe-logs';
@@ -40,6 +42,7 @@ export interface ChatStores {
   readonly probe: ProbeStore;
   readonly subagents: SubagentStore;
   readonly toolOutputs: ToolOutputStore;
+  readonly memories: MemoryStore;
   readonly session: (role?: AgentSessionRole) => AgentSessionStore;
   readonly lookupAvatar: (photoId: string) => ProfileAvatar | null;
   readonly lookupCustomEmoji: (customEmojiId: string) => CustomEmojiAsset | null;
@@ -69,6 +72,7 @@ export const createChatStores = (db: DB, chatId: string): ChatStores => ({
   probe: createProbeStore(db, chatId),
   subagents: createSubagentStore(db, chatId),
   toolOutputs: createToolOutputStore(db, chatId),
+  memories: createMemoryStore(db, chatId),
   session: (role = 'primary') => createAgentSessionStore(db, chatId, role),
   lookupAvatar: photoId => loadAvatar(db, photoId),
   lookupCustomEmoji: customEmojiId => loadCustomEmoji(db, customEmojiId),
@@ -78,6 +82,7 @@ export const createChatStores = (db: DB, chatId: string): ChatStores => ({
 export {
   createAgentSessionStore,
   createChatWindowStore,
+  createMemoryStore,
   createProbeStore,
   createSubagentStore,
 };
@@ -87,6 +92,7 @@ export type {
   CreateAgentSessionInput,
   CreateSubagentInput,
   EventStore,
+  MemoryStore,
   ProbeStore,
   SubagentStore,
   ToolOutputStore,

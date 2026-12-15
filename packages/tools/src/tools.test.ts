@@ -222,6 +222,7 @@ describe('L4 tools and background tasks', () => {
       platform,
       eventStore: stores.events,
       toolOutputStore: stores.toolOutputs,
+      memories: stores.memories,
       taskScope: scope,
       runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
       toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
@@ -231,7 +232,7 @@ describe('L4 tools and background tasks', () => {
       logger,
     };
 
-    const primaryTools = createPrimaryTools(shared);
+    const primaryTools = createPrimaryTools({ ...shared, memories: stores.memories });
     expect(primaryTools.find(t => t.name === 'download_file')?.meta.background).toBeDefined();
 
     const primaryExec = createToolExecutor({
@@ -306,6 +307,7 @@ describe('L4 tools and background tasks', () => {
       platform,
       eventStore: stores.events,
       toolOutputStore: stores.toolOutputs,
+      memories: stores.memories,
       taskScope: scope,
       runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
       toolsConfig: { banSpammer: true, bash: { defaultWaitMs: 5_000 } },
@@ -339,5 +341,83 @@ describe('L4 tools and background tasks', () => {
     const failedBody = JSON.parse((failed.content[0] as { text: string }).text) as Record<string, unknown>;
     expect(failedBody.account_link).toBe('<a href="tg://user?id=42">spam account</a>');
     expect(String(failedBody.confidentiality)).toContain('Do not repeat the spam message text');
+  });
+
+  it('edits chat and cross-chat user memories via append/replace/overwrite/read with uniqueness and char-limit guards', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+    const platform = makeStubPlatform();
+    const manager = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
+    cleanups.push(() => manager.disposeAll());
+    const scope = manager.createScope({ toolOutputStore: stores.toolOutputs, onCompleted: () => {} });
+
+    const tools = createPrimaryTools({
+      chatId: '-1001',
+      platform,
+      eventStore: stores.events,
+      toolOutputStore: stores.toolOutputs,
+      memories: stores.memories,
+      memoryLimits: { maxUserChars: 60, maxChatChars: 120 },
+      taskScope: scope,
+      runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+      toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+      maxToolTextBytes: 9_000,
+      blockedUserIds: new Set<string>(),
+      lookupCustomEmoji: () => null,
+      logger,
+    });
+    const exec = createToolExecutor({ tools, toolOutputStore: stores.toolOutputs, maxToolTextBytes: 9_000, logger });
+    const run = async (args: Record<string, unknown>) =>
+      JSON.parse(((await exec.execute({ callId: 'mem', name: 'edit_memory', args })).content[0] as { text: string }).text) as Record<string, unknown>;
+
+    // Validation errors for mismatched target / user_id
+    expect((await run({ target: 'user', action: 'read' })).error).toContain('`user_id` is required');
+    expect((await run({ target: 'chat', user_id: 'u1', action: 'read' })).error).toContain('`user_id` must be omitted');
+
+    // Append twice and verify newline join + read
+    expect(await run({ target: 'user', user_id: 'u1', action: 'append', text: '[2026-12-01] Likes tea' })).toMatchObject({
+      ok: true,
+      target: 'user',
+      user_id: 'u1',
+      chars: 22,
+      max_chars: 60,
+    });
+    expect(await run({ target: 'user', user_id: 'u1', action: 'append', text: '[2026-12-15] Likes tea' })).toMatchObject({
+      ok: true,
+      chars: 45,
+    });
+
+    // Replace rejects ambiguous match (2 occurrences) and returns current_content
+    const dupRes = await run({ target: 'user', user_id: 'u1', action: 'replace', old_text: 'Likes tea', new_text: 'Likes coffee' });
+    expect(dupRes.error).toContain('matched 2 times');
+    expect(dupRes.current_content).toBe('[2026-12-01] Likes tea\n[2026-12-15] Likes tea');
+
+    // Replace rejects missing match and returns current_content
+    const missRes = await run({ target: 'user', user_id: 'u1', action: 'replace', old_text: 'Not here', new_text: 'x' });
+    expect(missRes.error).toContain('not found');
+    expect(missRes.current_content).toBe('[2026-12-01] Likes tea\n[2026-12-15] Likes tea');
+
+    // Unique replace succeeds
+    expect(await run({
+      target: 'user',
+      user_id: 'u1',
+      action: 'replace',
+      old_text: '[2026-12-15] Likes tea',
+      new_text: '[2026-12-15] Switched to coffee',
+    })).toMatchObject({ ok: true, chars: 54 });
+
+    // Exceeding maxUserChars rejects cleanly without mutating stored text
+    const overRes = await run({ target: 'user', user_id: 'u1', action: 'append', text: '1234567890' });
+    expect(overRes.error).toContain('exceeds limit (60 chars)');
+    expect(overRes.current_content).toBe('[2026-12-01] Likes tea\n[2026-12-15] Switched to coffee');
+
+    // Overwrite clears user memory cleanly
+    expect(await run({ target: 'user', user_id: 'u1', action: 'overwrite', text: '' })).toMatchObject({ ok: true, chars: 0 });
+    expect(await run({ target: 'user', user_id: 'u1', action: 'read' })).toMatchObject({ content: '', chars: 0, max_chars: 60 });
+
+    // Chat memory uses its own larger limit
+    expect(await run({ target: 'chat', action: 'append', text: '[2026-12-16] Group note exceeding 60 chars: aaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }))
+      .toMatchObject({ ok: true, target: 'chat', max_chars: 120 });
   });
 });

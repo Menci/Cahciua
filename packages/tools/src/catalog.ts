@@ -9,6 +9,8 @@ import type {
   ChatPlatform,
   ChatToolsConfig,
   EventStore,
+  MemoryLimits,
+  MemoryStore,
   PreviewImageDownloader,
   RuntimeConfig,
   SendMessageAttachment,
@@ -22,6 +24,7 @@ import * as v from 'valibot';
 
 import { createBashTool } from './bash';
 import { createDownloadFileTool, createReadImageTool } from './media-tools';
+import { createEditMemoryTool } from './memory';
 import { createWebFetchTool, createWebSearchTool } from './web';
 
 export { DEFAULT_MAX_TOOL_TEXT_BYTES };
@@ -43,6 +46,8 @@ export interface SharedToolsDeps {
 }
 
 export interface PrimaryToolsDeps extends SharedToolsDeps {
+  readonly memories: MemoryStore;
+  readonly memoryLimits?: MemoryLimits;
   readonly subagents?: SubagentControl;
 }
 
@@ -444,6 +449,7 @@ export const createPrimaryTools = (deps: PrimaryToolsDeps): ToolDefinition[] => 
   const tools: ToolDefinition[] = [
     createSendMessageTool(deps),
     createReactTool(deps),
+    createEditMemoryTool(deps),
   ];
   if (deps.toolsConfig.banSpammer)
     tools.push(createBanSpammerTool(deps));

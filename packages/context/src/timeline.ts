@@ -22,6 +22,7 @@ import type {
 
 export type {
   AvatarChange,
+  MemoryChange,
   PinnedMessageChange,
   ReactionGroup,
   ReduceChatEventsOptions,
@@ -85,7 +86,9 @@ export const reduceChatEvents = (
   const profiles = createProfileTracker({
     enabled: options.includeProfiles ?? true,
     initialChatProfile: options.initialChatProfile,
+    initialChatMemory: options.initialChatMemory,
     lookupAvatar: options.lookupAvatar,
+    lookupUserMemory: options.lookupUserMemory,
   });
 
   const initialProfile = profiles.buildInitialChatProfileItem();

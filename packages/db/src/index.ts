@@ -3,6 +3,16 @@ export { createDatabase, inTransaction, runMigrations } from './client';
 export type { DB } from './client';
 export { loadCustomEmoji, persistCustomEmoji } from './custom-emojis';
 export { loadMediaDescription, persistMediaDescription } from './media';
+export {
+  createMemoryStore,
+  loadChatMemoryBeforeEventId,
+  loadLatestChatMemory,
+  loadLatestUserMemory,
+  loadLatestUserMemoryRevisionId,
+  loadUserMemoryByRevision,
+  saveChatMemory,
+  saveUserMemory,
+} from './memories';
 export { migrateV2ToV3 } from './migrate-v3';
 export type { MigrationStats } from './migrate-v3';
 export { createPlatformStore } from './platform-store';
@@ -22,6 +32,7 @@ export type {
   CreateAgentSessionInput,
   CreateSubagentInput,
   EventStore,
+  MemoryStore,
   ProbeStore,
   SubagentStore,
   ToolOutputStore,

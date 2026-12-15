@@ -276,4 +276,82 @@ describe('L3 context engine', () => {
     expect(oldText).toContain('<message id="m1"');
     expect(oldText).not.toContain('<user-profile');
   });
+
+  it('renders chat memory in initial chat-profile and user memory initial/updated/cleared transitions without spurious removals', () => {
+    const userMems = new Map<number, string>([
+      [1, '[2026-12-01] Writes Rust & TypeScript <3'],
+      [2, '[2026-12-01] Writes Rust & TypeScript <3\n[2026-12-16] Flying to Tokyo'],
+      [3, ''],
+    ]);
+    const events: StoredChatEvent[] = [
+      // Alice appears with rev 1
+      makeEvent(1, {
+        type: 'message',
+        messageId: 'm1',
+        sender: { ...alice, memoryRevisionId: 1 },
+        plainText: 'first',
+        content: [{ type: 'text', text: 'first' }],
+        attachments: [],
+      }),
+      // Bob appears with no memory
+      makeEvent(2, {
+        type: 'message',
+        messageId: 'm2',
+        sender: bob,
+        plainText: 'bob 1',
+        content: [{ type: 'text', text: 'bob 1' }],
+        attachments: [],
+      }),
+      // Alice appears with updated rev 2 -> <user-updated><memory ...>
+      makeEvent(3, {
+        type: 'message',
+        messageId: 'm3',
+        sender: { ...alice, memoryRevisionId: 2 },
+        plainText: 'second',
+        content: [{ type: 'text', text: 'second' }],
+        attachments: [],
+      }),
+      // Alice appears with cleared rev 3 -> <user-updated><memory removed="true"/>
+      makeEvent(4, {
+        type: 'message',
+        messageId: 'm4',
+        sender: { ...alice, memoryRevisionId: 3 },
+        plainText: 'third',
+        content: [{ type: 'text', text: 'third' }],
+        attachments: [],
+      }),
+      // Bob had no memory before and now carries cleared rev 3 (written then cleared elsewhere) -> NO spurious update
+      makeEvent(5, {
+        type: 'message',
+        messageId: 'm5',
+        sender: { ...bob, memoryRevisionId: 3 },
+        plainText: 'bob 2',
+        content: [{ type: 'text', text: 'bob 2' }],
+        attachments: [],
+      }),
+    ];
+
+    const timeline = reduceChatEvents(events, {
+      botUserId: 'bot',
+      initialChatMemory: '[2026-12-10] Weekly standup on Monday',
+      lookupUserMemory: id => userMems.get(id) ?? null,
+      lookupMessageSnapshot: () => undefined,
+      lookupMessageLinkPreviews: () => undefined,
+    });
+
+    const prompt = renderTimelinePrompt(timeline, {
+      chatId: '-1001',
+      lookupCustomEmoji: () => null,
+      memoryLimits: { maxUserChars: 1500, maxChatChars: 6000 },
+    });
+    const text = flattenPromptEnvelope(prompt).map(p => (p.kind === 'text' ? p.text : '')).join('');
+
+    expect(text).toContain('<chat-profile>\n<memory chars="37" max-chars="6000">\n[2026-12-10] Weekly standup on Monday\n</memory>\n</chat-profile>');
+    expect(text).toContain('<user-profile uid="u1"');
+    expect(text).toContain('<memory chars="40" max-chars="1500">\n[2026-12-01] Writes Rust &amp; TypeScript &lt;3\n</memory>');
+    expect(text).toContain('<user-updated uid="u1"');
+    expect(text).toContain('[2026-12-16] Flying to Tokyo');
+    expect(text).toContain('<memory removed="true"/>');
+    expect(text).not.toContain('<user-updated uid="u2"');
+  });
 });

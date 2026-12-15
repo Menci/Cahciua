@@ -285,4 +285,61 @@ describe('@cahciua/db stores and migrations', () => {
     const desc = sqlite.prepare('SELECT hash, alt_text FROM media_descriptions WHERE hash = ?').get('abc');
     expect(desc).toEqual({ hash: 'abc', alt_text: 'a cat' });
   });
+
+  it('persists immutable user/chat memory revisions, stamps cross-chat messages, and scopes chat memory by event frontier', () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const chatA = createChatStores(db, '-1001');
+    const chatB = createChatStores(db, '-1002');
+
+    const alice = { id: 'u-alice', displayName: 'Alice', username: 'alice', isBot: false };
+    const { id: b1 } = chatB.events.persistEvent({
+      receivedAtMs: 1_000,
+      timestampSec: 1,
+      utcOffsetMin: 480,
+      payload: { type: 'message', messageId: 'b1', sender: alice, plainText: 'hi', content: [{ type: 'text', text: 'hi' }], attachments: [] },
+    });
+
+    // Update Alice's user memory from Chat A; repeated identical save is a no-op.
+    const rev1 = chatA.memories.saveUser('u-alice', '[2026-12-16] Writes Rust');
+    expect(rev1.changed).toBe(true);
+    const noop = chatA.memories.saveUser('u-alice', '[2026-12-16] Writes Rust');
+    expect(noop).toEqual({ revisionId: rev1.revisionId, changed: false });
+    expect(chatB.memories.readUser('u-alice')).toBe('[2026-12-16] Writes Rust');
+    expect(chatB.memories.lookupUserRevision(rev1.revisionId)).toBe('[2026-12-16] Writes Rust');
+
+    // Alice's next message in Chat B automatically receives memoryRevisionId = rev1 without mutating b1.
+    const { id: b2 } = chatB.events.persistEvent({
+      receivedAtMs: 2_000,
+      timestampSec: 2,
+      utcOffsetMin: 480,
+      payload: { type: 'message', messageId: 'b2', sender: alice, plainText: 'back', content: [{ type: 'text', text: 'back' }], attachments: [] },
+    });
+    const bEvents = chatB.events.loadEventsFromId(0);
+    expect(bEvents.find(e => e.id === b1)?.event.payload).toMatchObject({ sender: { id: 'u-alice' } });
+    expect((bEvents.find(e => e.id === b1)?.event.payload as { sender?: { memoryRevisionId?: number } }).sender?.memoryRevisionId).toBeUndefined();
+    expect((bEvents.find(e => e.id === b2)?.event.payload as { sender?: { memoryRevisionId?: number } }).sender?.memoryRevisionId).toBe(rev1.revisionId);
+
+    // Chat memory revision recorded after event a1 is invisible at cursor <= a1+1 and visible after tool_call is evicted.
+    const { id: a1 } = chatA.events.persistEvent({
+      receivedAtMs: 3_000,
+      timestampSec: 3,
+      utcOffsetMin: 480,
+      payload: { type: 'message', messageId: 'a1', sender: alice, plainText: 'remember rule', content: [{ type: 'text', text: 'remember rule' }], attachments: [] },
+    });
+    const chatRev = chatA.memories.saveChat('[2026-12-16] Friday game night');
+    expect(chatRev.changed).toBe(true);
+    const { id: aTool } = chatA.events.persistEvent({
+      receivedAtMs: 3_100,
+      timestampSec: 3,
+      utcOffsetMin: 480,
+      payload: { type: 'tool_call', callId: 'c1', name: 'edit_memory', args: '{}' },
+    });
+    expect(chatA.memories.loadChatBeforeEventId(0)).toBeUndefined();
+    expect(chatA.memories.loadChatBeforeEventId(a1)).toBeUndefined();
+    expect(chatA.memories.loadChatBeforeEventId(aTool)).toBeUndefined();
+    expect(chatA.memories.loadChatBeforeEventId(aTool + 1)).toBe('[2026-12-16] Friday game night');
+    // Chat B remains isolated from Chat A's group memory.
+    expect(chatB.memories.readChat()).toBe('');
+  });
 });
