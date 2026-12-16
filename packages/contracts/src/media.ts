@@ -50,16 +50,22 @@ export interface InboundMediaAttachment {
   readonly isAnimatedSticker?: boolean;
   readonly isVideoSticker?: boolean;
   readonly stickerSetName?: string;
-  readonly thumbnailWebp?: string;
+  readonly thumbnailHash?: string;
   readonly frameTimestamps?: readonly number[];
   readonly mediaError?: string;
 }
 
 export interface InboundAttachmentEnrichment {
-  thumbnailWebp?: string;
+  thumbnailHash?: string;
   frameTimestamps?: number[];
   mediaError?: string;
 }
+
+/** Content-addressed binary WebP thumbnail lookup by SHA-256 hex digest. */
+export type MediaBlobLookup = (hash: string) => Buffer | null;
+
+/** Content-addressed binary WebP thumbnail persister returning its SHA-256 hex digest. */
+export type MediaBlobPersister = (dataWebp: Buffer) => string;
 
 export type ImageDescriber = (params: {
   buffer: Buffer;

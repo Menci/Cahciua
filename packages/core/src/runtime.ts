@@ -11,6 +11,7 @@ import {
   loadMediaDescription,
   persistAvatar,
   persistCustomEmoji,
+  persistMediaBlob,
   persistMediaDescription,
   runMigrations,
 } from '@cahciua/db';
@@ -109,8 +110,11 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
     if (chatCfg.tools.banSpammer) moderationEnabledChatIds.add(chatId);
   }
 
+  const persistBlob = (dataWebp: Buffer): string => persistMediaBlob(db, dataWebp);
+
   const media = createMediaDescriber({
     policies: mediaPolicies,
+    persistMediaBlob: persistBlob,
     lookupDescription: hash => loadMediaDescription(db, hash),
     persistDescription: record => persistMediaDescription(db, record),
     lookupCustomEmoji: id => loadCustomEmoji(db, id),
@@ -120,7 +124,7 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
   });
 
   const linkPreviewer = linkPreviewConfigs.size > 0
-    ? createLinkPreviewer({ configs: linkPreviewConfigs, logger })
+    ? createLinkPreviewer({ configs: linkPreviewConfigs, persistMediaBlob: persistBlob, logger })
     : undefined;
 
   const avatarEnricher = createAvatarEnricher({

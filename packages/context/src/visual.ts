@@ -7,6 +7,7 @@ import type {
   ImageDetail,
   ImageFrameStrip,
   ImageMeta,
+  MediaBlobLookup,
 } from '@cahciua/contracts';
 
 import type { TimelineLinkPreview } from './timeline-types';
@@ -173,6 +174,7 @@ export const renderAttachmentXml = (
   att: ChatAttachment,
   messageId: string,
   index: number,
+  lookupMediaBlob: MediaBlobLookup,
   caption?: string,
 ): XmlElement => {
   const fileId = formatFileRef({ kind: 'attachment', messageId, index });
@@ -204,11 +206,12 @@ export const renderAttachmentXml = (
             ...(caption ? { caption } : {}),
           };
 
-    if (att.thumbnailWebp) {
+    const blob = att.thumbnailHash ? lookupMediaBlob(att.thumbnailHash) : null;
+    if (blob) {
       return renderVisualXml({
         ref: { fileId, size },
         status: 'image',
-        data: Buffer.from(att.thumbnailWebp, 'base64'),
+        data: blob,
         mimeType: 'image/webp',
         meta,
       });
@@ -238,6 +241,7 @@ export const renderAttachmentXml = (
 export const renderLinkPreviewXml = (
   entry: TimelineLinkPreview,
   messageId: string,
+  lookupMediaBlob: MediaBlobLookup,
 ): XmlElement => {
   const lp: ChatLinkPreview = entry.preview;
   const rawTitle = nonEmpty(lp.title);
@@ -256,11 +260,12 @@ export const renderLinkPreviewXml = (
       ...(title ? { title } : {}),
       ...(desc ? { description: desc } : {}),
     };
-    imageNode = lp.image.thumbnailWebp
+    const blob = lp.image.thumbnailHash ? lookupMediaBlob(lp.image.thumbnailHash) : null;
+    imageNode = blob
       ? renderVisualXml({
           ref: { fileId, size },
           status: 'image',
-          data: Buffer.from(lp.image.thumbnailWebp, 'base64'),
+          data: blob,
           mimeType: 'image/webp',
           meta,
         })

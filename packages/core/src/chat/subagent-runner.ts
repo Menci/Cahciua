@@ -7,6 +7,7 @@ import type {
   SerialExecutor,
 } from '@cahciua/agent';
 import {
+  contentToToolResultParts,
   el,
   formatTimestamp,
   reduceSubagentEvents,
@@ -90,7 +91,9 @@ const createSubagentHistory = (
       callId: call.callId,
       name: call.name,
       args: call.args,
-      ...(call.result !== undefined ? { result: [...call.result] } : {}),
+      ...(call.result !== undefined
+        ? { result: contentToToolResultParts(call.result, env.stores.persistMediaBlob) }
+        : {}),
     });
   },
 
@@ -139,6 +142,7 @@ const createSubagentHistory = (
           {
             chatId: env.chatId,
             lookupCustomEmoji: env.stores.lookupCustomEmoji,
+            lookupMediaBlob: env.stores.lookupMediaBlob,
             header: missionHeader,
             ...(summary ? { summary } : {}),
           },
@@ -180,6 +184,7 @@ const createSubagentContextSource = (params: {
       const prompt = renderTimelinePrompt(timeline, {
         chatId: env.chatId,
         lookupCustomEmoji: env.stores.lookupCustomEmoji,
+        lookupMediaBlob: env.stores.lookupMediaBlob,
         header: missionHeader,
         ...(current.windowSummary ? { summary: current.windowSummary } : {}),
         volatileTail: await buildVolatileTail(),
@@ -196,6 +201,7 @@ const createSubagentContextSource = (params: {
       const prompt = renderTimelinePrompt(timeline, {
         chatId: env.chatId,
         lookupCustomEmoji: env.stores.lookupCustomEmoji,
+        lookupMediaBlob: env.stores.lookupMediaBlob,
         volatileTail: await buildVolatileTail(),
       });
       return {
@@ -270,6 +276,7 @@ export const mountSubagentRunner = async (
     maxToolTextBytes: DEFAULT_MAX_TOOL_TEXT_BYTES,
     blockedUserIds: env.config.blockedUserIds,
     lookupCustomEmoji: env.stores.lookupCustomEmoji,
+    lookupMediaBlob: env.stores.lookupMediaBlob,
     contactNames: env.services.contactNames,
     downloadPreviewImage: env.services.downloadPreviewImage,
     logger: env.logger,

@@ -3,6 +3,7 @@ export { createDatabase, inTransaction, runMigrations } from './client';
 export type { DB } from './client';
 export { loadCustomEmoji, persistCustomEmoji } from './custom-emojis';
 export { loadMediaDescription, persistMediaDescription } from './media';
+export { loadMediaBlob, persistMediaBlob } from './media-blobs';
 export {
   createMemoryStore,
   loadChatMemoryBeforeEventId,

@@ -119,6 +119,8 @@ export type {
   ImageDescriber,
   InboundAttachmentEnrichment,
   InboundMediaAttachment,
+  MediaBlobLookup,
+  MediaBlobPersister,
   MediaDescriber,
   MediaDescription,
   ProfileAvatar,

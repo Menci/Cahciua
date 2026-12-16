@@ -269,6 +269,7 @@ describe('L4 tools and background tasks', () => {
       maxToolTextBytes: 9_000,
       blockedUserIds: new Set<string>(),
       lookupCustomEmoji: () => ({ customEmojiId: 'ce-7', status: 'ready' as const, thumbnailWebp: '', width: 32, height: 32, pack: 'BlobCats' }),
+      lookupMediaBlob: stores.lookupMediaBlob,
       logger,
     };
 
@@ -373,6 +374,7 @@ describe('L4 tools and background tasks', () => {
       maxToolTextBytes: 9_000,
       blockedUserIds: new Set<string>(),
       lookupCustomEmoji: () => null,
+      lookupMediaBlob: stores.lookupMediaBlob,
       logger,
     });
     const exec = createToolExecutor({ tools, toolOutputStore: stores.toolOutputs, maxToolTextBytes: 9_000, logger });
@@ -432,6 +434,7 @@ describe('L4 tools and background tasks', () => {
       maxToolTextBytes: 9_000,
       blockedUserIds: new Set<string>(),
       lookupCustomEmoji: () => null,
+      lookupMediaBlob: stores.lookupMediaBlob,
       logger,
     });
     const exec = createToolExecutor({ tools, toolOutputStore: stores.toolOutputs, maxToolTextBytes: 9_000, logger });
@@ -561,6 +564,7 @@ describe('L4 tools and background tasks', () => {
       maxToolTextBytes: 9_000,
       blockedUserIds: new Set<string>(),
       lookupCustomEmoji: () => null,
+      lookupMediaBlob: stores.lookupMediaBlob,
       logger,
     });
     const exec = createToolExecutor({ tools, toolOutputStore: stores.toolOutputs, maxToolTextBytes: 9_000, logger });
@@ -699,6 +703,7 @@ describe('L4 tools and background tasks', () => {
       maxToolTextBytes: 8_000,
       blockedUserIds: new Set(),
       lookupCustomEmoji: () => null,
+      lookupMediaBlob: stores.lookupMediaBlob,
       logger,
       sendGuard: {
         review: async draft => {

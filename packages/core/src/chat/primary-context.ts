@@ -1,4 +1,5 @@
 import type { AgentHistory, ContextSource, FallbackSliceOptions } from '@cahciua/agent';
+import { contentToToolResultParts } from '@cahciua/context';
 import type { ActiveSubagentInfo, ChatEvent, RunningBackgroundTaskSummary } from '@cahciua/contracts';
 import { renderPrimaryLiveCompactionPrompt, renderPrimaryVolatileTail } from '@cahciua/prompts';
 import type { PrimaryTurnTrigger } from '@cahciua/prompts';
@@ -40,7 +41,9 @@ export const createPrimaryHistory = (deps: PrimaryHistoryDeps): AgentHistory => 
           callId: call.callId,
           name: call.name,
           args: call.args,
-          ...(call.result !== undefined ? { result: [...call.result] } : {}),
+          ...(call.result !== undefined
+            ? { result: contentToToolResultParts(call.result, stores.persistMediaBlob) }
+            : {}),
         },
       });
     },

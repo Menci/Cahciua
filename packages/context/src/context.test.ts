@@ -74,7 +74,7 @@ describe('L3 context engine', () => {
             duration: 2.4,
             stickerSetName: 'CatMeme',
             emoji: '👏',
-            thumbnailWebp: b64('sticker-strip'),
+            thumbnailHash: 'sticker-strip-hash',
             frameTimestamps: [0, 0.6, 1.2, 1.8, 2.4],
           },
           {
@@ -107,9 +107,14 @@ describe('L3 context engine', () => {
       lookupMessageLinkPreviews: () => undefined,
     });
 
+    const mediaBlobs = new Map<string, Buffer>([
+      ['sticker-strip-hash', Buffer.from('sticker-strip')],
+    ]);
+
     const envelope = renderTimelinePrompt(timeline, {
       chatId: '-1001',
       lookupCustomEmoji: id => customEmojis.get(id) ?? null,
+      lookupMediaBlob: hash => mediaBlobs.get(hash) ?? null,
     });
 
     // Verify all images are inline inside their semantic containers and carry typed ImageMeta
@@ -212,7 +217,11 @@ describe('L3 context engine', () => {
       lookupMessageLinkPreviews: () => undefined,
     });
 
-    const env = renderTimelinePrompt(full, { chatId: '-1001', lookupCustomEmoji: () => null });
+    const env = renderTimelinePrompt(full, {
+      chatId: '-1001',
+      lookupCustomEmoji: () => null,
+      lookupMediaBlob: () => null,
+    });
     expect(env.stableGroups).toHaveLength(2);
 
     const g0 = env.stableGroups[0]!.map(p => (p.kind === 'text' ? p.text : '')).join('');
@@ -266,7 +275,11 @@ describe('L3 context engine', () => {
       lookupMessageLinkPreviews: () => undefined,
     });
     const replySelfText = flattenPromptEnvelope(
-      renderTimelinePrompt(replySelfTl, { chatId: '-1001', lookupCustomEmoji: () => null }),
+      renderTimelinePrompt(replySelfTl, {
+        chatId: '-1001',
+        lookupCustomEmoji: () => null,
+        lookupMediaBlob: () => null,
+      }),
     ).map(p => (p.kind === 'text' ? p.text : '')).join('');
     expect(replySelfText).toContain('<in-reply-to id="b1" sender="Cahciua (@cahciua_bot)" myself="true">bot line</in-reply-to>');
     expect(replySelfText).toContain('<in-reply-to id="b0" sender="Cahciua (@cahciua_bot)" myself="true">older bot line</in-reply-to>');
@@ -280,7 +293,11 @@ describe('L3 context engine', () => {
       lookupMessageSnapshot: () => undefined,
       lookupMessageLinkPreviews: () => undefined,
     });
-    const slicedEnv = renderTimelinePrompt(sliced, { chatId: '-1001', lookupCustomEmoji: () => null });
+    const slicedEnv = renderTimelinePrompt(sliced, {
+      chatId: '-1001',
+      lookupCustomEmoji: () => null,
+      lookupMediaBlob: () => null,
+    });
     const slicedText = flattenPromptEnvelope(slicedEnv).map(p => (p.kind === 'text' ? p.text : '')).join('');
     expect(slicedText).toBe(g1);
   });
@@ -312,6 +329,7 @@ describe('L3 context engine', () => {
         chatId: '-1001',
         botUserId: 'bot',
         lookupCustomEmoji: () => null,
+        lookupMediaBlob: () => null,
         lookupMessageSnapshot: () => undefined,
         lookupMessageLinkPreviews: () => undefined,
       },
@@ -386,6 +404,7 @@ describe('L3 context engine', () => {
     const prompt = renderTimelinePrompt(timeline, {
       chatId: '-1001',
       lookupCustomEmoji: () => null,
+      lookupMediaBlob: () => null,
       memoryLimits: { maxUserChars: 1500, maxChatChars: 6000 },
     });
     const text = flattenPromptEnvelope(prompt).map(p => (p.kind === 'text' ? p.text : '')).join('');
@@ -418,7 +437,7 @@ describe('L3 context engine', () => {
           emoji: '🐱',
           width: 512,
           height: 512,
-          thumbnailWebp: Buffer.from('webp').toString('base64'),
+          thumbnailHash: 'cat-pack-sticker-hash',
         }],
       }),
       makeEvent(2, {
@@ -464,6 +483,7 @@ describe('L3 context engine', () => {
         pack: 'EmojiPack',
         packId: 'emoji_pack',
       }),
+      lookupMediaBlob: hash => (hash === 'cat-pack-sticker-hash' ? Buffer.from('webp') : null),
       stickerPacks: {
         groupPack: {
           packId: 'grp_pack',

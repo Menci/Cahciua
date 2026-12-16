@@ -256,7 +256,7 @@ const mergeAttachmentEnrichments = (
     if (!enrichment) return { ...att };
     return {
       ...att,
-      ...(enrichment.thumbnailWebp !== undefined ? { thumbnailWebp: enrichment.thumbnailWebp } : {}),
+      ...(enrichment.thumbnailHash !== undefined ? { thumbnailHash: enrichment.thumbnailHash } : {}),
       ...(enrichment.frameTimestamps !== undefined ? { frameTimestamps: enrichment.frameTimestamps } : {}),
       ...(enrichment.mediaError !== undefined ? { mediaError: enrichment.mediaError } : {}),
     };

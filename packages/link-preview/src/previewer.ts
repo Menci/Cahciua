@@ -3,6 +3,7 @@ import type {
   ChatLinkPreview,
   ChatLinkPreviewImage,
   InboundBestEffortEnrichTarget,
+  MediaBlobPersister,
   NativeWebPageData,
   NativeWebPageHint,
 } from '@cahciua/contracts';
@@ -69,6 +70,7 @@ interface CacheEntry {
 
 export interface LinkPreviewerDeps {
   configs: ReadonlyMap<string, LinkPreviewConfig>;
+  persistMediaBlob: MediaBlobPersister;
   logger: Logger;
   lookup?: DnsLookupFn;
   fetchFn?: typeof fetch;
@@ -433,12 +435,13 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
       signal?.throwIfAborted();
       if (dims.width == null || dims.height == null || !isImageAcceptable(dims.width, dims.height))
         return undefined;
-      const { thumbnailWebp, width, height } = await generateThumbnail(buffer);
+      const { data, width, height } = await generateThumbnail(buffer);
       signal?.throwIfAborted();
+      const thumbnailHash = deps.persistMediaBlob(data);
       return {
         width,
         height,
-        thumbnailWebp,
+        thumbnailHash,
         ...(meta.imageUrl ? { imageUrl: meta.imageUrl } : {}),
         ...(meta.fromPlatformWebPage ? { fromPlatformWebPage: true } : {}),
       };

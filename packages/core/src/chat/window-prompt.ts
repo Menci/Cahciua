@@ -52,6 +52,7 @@ export const renderChatWindowPrompt = (
   renderTimelinePrompt(timeline, {
     chatId: env.chatId,
     lookupCustomEmoji: env.stores.lookupCustomEmoji,
+    lookupMediaBlob: env.stores.lookupMediaBlob,
     contactNames: env.services.contactNames,
     memoryLimits: env.services.memoryLimits,
     ...(options?.summary ? { summary: options.summary } : {}),

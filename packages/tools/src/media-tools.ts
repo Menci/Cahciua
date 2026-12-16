@@ -9,6 +9,7 @@ import type {
   ImageDetail,
   ImageFrameStrip,
   ImageMeta,
+  MediaBlobLookup,
   PreviewImageDownloader,
   RuntimeConfig,
 } from '@cahciua/contracts';
@@ -32,6 +33,7 @@ export interface MediaToolsDeps {
   readonly eventStore: EventStore;
   readonly runtime: RuntimeConfig;
   readonly lookupCustomEmoji: CustomEmojiLookup;
+  readonly lookupMediaBlob: MediaBlobLookup;
   readonly downloadPreviewImage?: PreviewImageDownloader;
 }
 
@@ -105,8 +107,8 @@ const downloadByFileId = async (
       buffer = await deps.platform.downloadWebPagePhoto(deps.chatId, ref.messageId);
     } else if (lp.image.imageUrl && deps.downloadPreviewImage) {
       buffer = await deps.downloadPreviewImage(lp.image.imageUrl, lp.resolvedUrl ?? lp.url, signal);
-    } else if (lp.image.thumbnailWebp) {
-      buffer = Buffer.from(lp.image.thumbnailWebp, 'base64');
+    } else if (lp.image.thumbnailHash) {
+      buffer = deps.lookupMediaBlob(lp.image.thumbnailHash) ?? undefined;
     }
     if (!buffer) throw new Error(`Link preview image "${fileId}" is unavailable.`);
 
@@ -284,7 +286,7 @@ export const createReadImageTool = (deps: MediaToolsDeps): ToolDefinition => {
         const strip = await stitchFrameStrip(unique.frames, {
           frameMaxEdge: detail === 'high' ? READ_STRIP_HIGH_FRAME_EDGE : READ_STRIP_LOW_FRAME_EDGE,
         });
-        webpBuffer = Buffer.from(strip.thumbnailWebp, 'base64');
+        webpBuffer = strip.data;
         width = strip.width;
         height = strip.height;
         const frameStrip: ImageFrameStrip | undefined = unique.frames.length > 1 && unique.frameTimestamps

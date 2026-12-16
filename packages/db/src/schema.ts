@@ -12,7 +12,7 @@ import type {
   ToolCall,
   WindowStickerPacksSnapshot,
 } from '@cahciua/contracts';
-import { index, integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import { blob, index, integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 /** Append-only chat timeline ordered strictly by monotonic `events.id`. */
 export const events = sqliteTable('events', {
@@ -136,6 +136,13 @@ export const probeLogs = sqliteTable('probe_logs', {
 }, table => [
   index('probe_logs_chat_epoch_idx').on(table.chatId, table.windowEpochId),
 ]);
+
+/** Content-addressed binary WebP thumbnail blobs deduplicated by SHA-256 hex digest. */
+export const mediaBlobs = sqliteTable('media_blobs', {
+  hash: text('hash').primaryKey(),
+  dataWebp: blob('data_webp', { mode: 'buffer' }).notNull(),
+  createdAt: integer('created_at').notNull(),
+});
 
 /** Cross-chat image-to-text cache keyed by SHA-256 of image bytes + detail + intrinsic metadata. */
 export const mediaDescriptions = sqliteTable('media_descriptions', {

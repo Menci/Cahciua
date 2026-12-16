@@ -4,6 +4,8 @@ import type {
   ChatReactionChange,
   ChatReactionKey,
   ContentPart,
+  MediaBlobLookup,
+  MediaBlobPersister,
   MemoryLimits,
   PromptEnvelope,
   StoredChatEvent,
@@ -44,13 +46,16 @@ export { renderVisualXml } from './visual';
 export type { CustomEmojiLookup, VisualMedia, VisualRef } from './visual';
 
 /** Converts executed multimodal tool content into durable `ToolCallResultPart`s for event logs. */
-export const contentToToolResultParts = (content: readonly ContentPart[]): ToolCallResultPart[] =>
+export const contentToToolResultParts = (
+  content: readonly ContentPart[],
+  persistMediaBlob: MediaBlobPersister,
+): ToolCallResultPart[] =>
   content.map(part =>
     part.kind === 'text'
       ? { type: 'text', text: part.text }
       : {
           type: 'image',
-          thumbnailWebp: part.data.toString('base64'),
+          thumbnailHash: persistMediaBlob(part.data),
           ...(part.detail ? { detail: part.detail } : {}),
           ...(part.meta ? { meta: part.meta } : {}),
         });
@@ -95,6 +100,7 @@ const renderToolCallParts = (
   name: string,
   args: string,
   timestamp: string,
+  lookupMediaBlob: MediaBlobLookup,
   result?: readonly ToolCallResultPart[],
 ): ContentPart[] => {
   const openTag = `[Tool Call: ${name} @ ${timestamp}]`;
@@ -115,13 +121,22 @@ const renderToolCallParts = (
       else
         parts.push({ kind: 'text', text: item.text });
     } else {
-      parts.push({
-        kind: 'image',
-        data: Buffer.from(item.thumbnailWebp, 'base64'),
-        mimeType: 'image/webp',
-        ...(item.detail ? { detail: item.detail } : {}),
-        ...(item.meta ? { meta: item.meta } : {}),
-      });
+      const data = lookupMediaBlob(item.thumbnailHash);
+      if (data) {
+        parts.push({
+          kind: 'image',
+          data,
+          mimeType: 'image/webp',
+          ...(item.detail ? { detail: item.detail } : {}),
+          ...(item.meta ? { meta: item.meta } : {}),
+        });
+      } else {
+        const prev = parts.at(-1);
+        if (prev?.kind === 'text')
+          parts[parts.length - 1] = { kind: 'text', text: `${prev.text}[image unavailable]` };
+        else
+          parts.push({ kind: 'text', text: '[image unavailable]' });
+      }
     }
   }
   const prev = parts.at(-1);
@@ -157,11 +172,12 @@ const renderTimelineItem = (
   options: {
     readonly chatId: string;
     readonly lookupCustomEmoji: CustomEmojiLookup;
+    readonly lookupMediaBlob: MediaBlobLookup;
     readonly contactNames?: ReadonlyMap<string, string>;
     readonly memoryLimits?: MemoryLimits;
   },
 ): ContentPart[] => {
-  const { chatId, lookupCustomEmoji, contactNames } = options;
+  const { chatId, lookupCustomEmoji, lookupMediaBlob, contactNames } = options;
   const memoryLimits = options.memoryLimits ?? DEFAULT_MEMORY_LIMITS;
 
   switch (item.kind) {
@@ -224,9 +240,9 @@ const renderTimelineItem = (
 
     const caption = nonEmpty(extractPlainText(item.content));
     for (let i = 0; i < item.attachments.length; i++)
-      children.push(renderAttachmentXml(item.attachments[i]!, item.messageId, i, caption));
+      children.push(renderAttachmentXml(item.attachments[i]!, item.messageId, i, lookupMediaBlob, caption));
     for (const lp of item.linkPreviews)
-      children.push(renderLinkPreviewXml(lp, item.messageId));
+      children.push(renderLinkPreviewXml(lp, item.messageId, lookupMediaBlob));
     if (item.reactions.length > 0)
       children.push(renderReactionsBlock(item.reactions, lookupCustomEmoji, contactNames));
 
@@ -240,9 +256,9 @@ const renderTimelineItem = (
 
     const caption = nonEmpty(extractPlainText(item.content));
     for (let i = 0; i < item.attachments.length; i++)
-      children.push(renderAttachmentXml(item.attachments[i]!, item.messageId, i, caption));
+      children.push(renderAttachmentXml(item.attachments[i]!, item.messageId, i, lookupMediaBlob, caption));
     for (const lp of item.linkPreviews)
-      children.push(renderLinkPreviewXml(lp, item.messageId));
+      children.push(renderLinkPreviewXml(lp, item.messageId, lookupMediaBlob));
 
     return renderXmlParts(el('message-edited', {
       id: item.messageId,
@@ -280,7 +296,7 @@ const renderTimelineItem = (
     return renderXmlParts(el('link-preview-added', {
       'message-id': item.messageId,
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
-    }, item.linkPreviews.map(lp => renderLinkPreviewXml(lp, item.messageId)), { block: true }));
+    }, item.linkPreviews.map(lp => renderLinkPreviewXml(lp, item.messageId, lookupMediaBlob)), { block: true }));
 
   case 'chat_profile_initial': {
     const children: XmlChild[] = [];
@@ -447,6 +463,7 @@ const renderTimelineItem = (
       item.name,
       item.args,
       formatTimestamp(item.timestampSec, item.utcOffsetMin),
+      lookupMediaBlob,
       item.result,
     );
 
@@ -467,6 +484,7 @@ const renderTimelineItem = (
 export interface RenderPromptOptions {
   readonly chatId: string;
   readonly lookupCustomEmoji: CustomEmojiLookup;
+  readonly lookupMediaBlob: MediaBlobLookup;
   readonly contactNames?: ReadonlyMap<string, string>;
   readonly memoryLimits?: MemoryLimits;
   readonly summary?: string;
@@ -481,6 +499,7 @@ export type RenderOldMessagesOptions = Pick<
 > & {
   readonly chatId: string;
   readonly lookupCustomEmoji: CustomEmojiLookup;
+  readonly lookupMediaBlob: MediaBlobLookup;
   readonly contactNames?: ReadonlyMap<string, string>;
 };
 

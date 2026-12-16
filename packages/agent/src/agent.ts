@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 
-import { contentToToolResultParts } from '@cahciua/context';
 import {
   addTokenUsage,
   countPromptImages,
@@ -201,7 +200,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
           name: executed.name,
           args: executed.args,
           requestedAtMs: executed.requestedAtMs,
-          result: contentToToolResultParts(executed.content),
+          result: executed.content,
         });
       }
       if (activeTools.size > 0) setPhase('running_tools');

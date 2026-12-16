@@ -31,8 +31,8 @@ export interface ChatAttachment {
   width?: number;
   height?: number;
   duration?: number;
-  thumbnailWebp?: string;
-  /** Sampled frame timestamps in seconds when `thumbnailWebp` is a horizontal multi-frame strip. */
+  thumbnailHash?: string;
+  /** Sampled frame timestamps in seconds when the blob referenced by `thumbnailHash` is a horizontal multi-frame strip. */
   frameTimestamps?: number[];
   /** Explicit error text recorded when ingress thumbnail or frame-strip generation failed. */
   mediaError?: string;
@@ -263,7 +263,7 @@ export interface ChatProfilePayload {
 export interface ChatLinkPreviewImage {
   width?: number;
   height?: number;
-  thumbnailWebp?: string;
+  thumbnailHash?: string;
   /** Source image URL for direct HTTP previews, enabling on-demand full-res reads. */
   imageUrl?: string;
   /** Routes on-demand full-res downloads to `ChatPlatform.downloadWebPagePhoto`. */
@@ -338,7 +338,7 @@ export interface TaskCompletedPayload {
 
 export type ToolCallResultPart =
   | { type: 'text'; text: string }
-  | { type: 'image'; thumbnailWebp: string; detail?: ImageDetail; meta?: ImageMeta };
+  | { type: 'image'; thumbnailHash: string; detail?: ImageDetail; meta?: ImageMeta };
 
 export interface MessageSnapshot {
   sender?: ChatUser;
@@ -473,7 +473,7 @@ const mergeSinglePreview = (
 
   if (incoming.image) {
     const preferIncomingImage = !merged.image
-      || (!merged.image.thumbnailWebp && Boolean(incoming.image.thumbnailWebp));
+      || (!merged.image.thumbnailHash && Boolean(incoming.image.thumbnailHash));
     if (preferIncomingImage) {
       merged.image = incoming.image;
       changed = true;

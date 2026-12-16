@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { imageCacheKey } from '@cahciua/contracts';
 import { createLogg } from '@guiiai/logg';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -9,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { createDatabase, runMigrations } from './client';
 import { loadCustomEmoji, persistCustomEmoji } from './custom-emojis';
+import { loadMediaBlob, persistMediaBlob } from './media-blobs';
 import * as schema from './schema';
 import { createStickerPackStore } from './sticker-packs';
 import { createChatStores } from './stores';
@@ -577,6 +579,143 @@ describe('@cahciua/db stores and migrations', () => {
         { actor: { id: 'u10', displayName: 'Judy' } },
       ],
       removed: [{ actor: { id: 'u11', tag: '删反应' } }],
+    });
+  });
+
+  it('deduplicates binary media_blobs and migrates inline thumbnailWebp losslessly via 0012_media_blobs.sql', () => {
+    const db = createDatabase(':memory:', logger);
+    for (const file of [
+      '0000_init.sql',
+      '0001_avatars.sql',
+      '0002_add_subagents.sql',
+      '0003_reliability.sql',
+      '0004_chat_settings.sql',
+      '0005_tool_call_result_parts.sql',
+      '0006_clean_room_schema.sql',
+      '0007_memories.sql',
+      '0008_sticker_packs.sql',
+      '0009_agent_steps.sql',
+      '0010_user_tag.sql',
+      '0011_drop_legacy_archive.sql',
+    ]) {
+      runSqlFile(db.$client, file);
+    }
+
+    const bytesA = Buffer.from('webp-bytes-alpha');
+    const bytesB = Buffer.from('webp-bytes-beta');
+    const bytesC = Buffer.from('webp-bytes-gamma');
+    const hashA = imageCacheKey(bytesA);
+    const hashB = imageCacheKey(bytesB);
+    const hashC = imageCacheKey(bytesC);
+
+    const insertEvent = (id: number, type: string, payload: unknown) => {
+      db.$client.prepare(
+        'INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, is_self_sent, payload) VALUES (?, ?, ?, ?, ?, ?, 0, ?)',
+      ).run(id, '-1001', type, id * 1000, id, 0, JSON.stringify(payload));
+    };
+
+    // 12 attachments to verify numeric array ordering (index 10/11 stay after index 9) + duplicate + empty thumbnailWebp.
+    const twelveAttachments = Array.from({ length: 12 }, (_, idx) => {
+      if (idx === 0 || idx === 11)
+        return { type: 'photo', fileName: `p-${idx}.jpg`, thumbnailWebp: bytesA.toString('base64') };
+      if (idx === 2)
+        return { type: 'photo', fileName: `p-${idx}.jpg`, thumbnailWebp: '' };
+      if (idx === 10)
+        return { type: 'sticker', fileName: `p-${idx}.webp`, thumbnailWebp: bytesB.toString('base64') };
+      return { type: 'document', fileName: `d-${idx}.bin` };
+    });
+
+    insertEvent(1, 'message', {
+      type: 'message',
+      messageId: 'm1',
+      plainText: 'album',
+      content: [],
+      attachments: twelveAttachments,
+      linkPreviews: [
+        { url: 'https://example.com/1', title: 'One', image: { width: 200, height: 100, thumbnailWebp: bytesA.toString('base64') } },
+        { url: 'https://example.com/2', title: 'NoImg' },
+      ],
+    });
+    insertEvent(2, 'message_enrich', {
+      type: 'message_enrich',
+      messageId: 'm1',
+      linkPreviews: [
+        { url: 'https://example.com/3', image: { width: 300, height: 200, thumbnailWebp: bytesB.toString('base64') } },
+      ],
+    });
+    insertEvent(3, 'tool_call', {
+      type: 'tool_call',
+      callId: 'c1',
+      name: 'read_image',
+      args: '{}',
+      result: [
+        { type: 'text', text: '<image>' },
+        { type: 'image', thumbnailWebp: bytesC.toString('base64'), detail: 'high' },
+        { type: 'text', text: '</image>' },
+      ],
+    });
+
+    db.$client.prepare(
+      'INSERT INTO subagents (chat_id, subagent_id, status, config_snapshot, task, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run('-1001', 'sa-1', 'active', '{}', 'inspect', 1000, 1000);
+    db.$client.prepare(
+      'INSERT INTO subagent_events (id, chat_id, subagent_id, payload, created_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(1, '-1001', 'sa-1', JSON.stringify({
+      type: 'tool_call',
+      callId: 'sc1',
+      name: 'read_image',
+      args: '{}',
+      result: [
+        { type: 'image', thumbnailWebp: bytesC.toString('base64') },
+      ],
+    }), 2000);
+
+    runSqlFile(db.$client, '0012_media_blobs.sql');
+
+    // Exactly 3 deduplicated binary blobs exist with matching SHA-256 keys and exact bytes.
+    const blobCount = db.$client.prepare('SELECT COUNT(*) AS n FROM media_blobs').get() as { n: number };
+    expect(blobCount.n).toBe(3);
+    expect(loadMediaBlob(db, hashA)?.equals(bytesA)).toBe(true);
+    expect(loadMediaBlob(db, hashB)?.equals(bytesB)).toBe(true);
+    expect(loadMediaBlob(db, hashC)?.equals(bytesC)).toBe(true);
+    expect(loadMediaBlob(db, 'missing-hash')).toBeNull();
+
+    // Runtime persistMediaBlob is idempotent and deduplicates against migrated rows.
+    expect(persistMediaBlob(db, bytesA)).toBe(hashA);
+    expect((db.$client.prepare('SELECT COUNT(*) AS n FROM media_blobs').get() as { n: number }).n).toBe(3);
+
+    const eventRows = db.$client.prepare('SELECT id, payload FROM events ORDER BY id').all() as Array<{ id: number; payload: string }>;
+    for (const row of eventRows)
+      expect(row.payload).not.toContain('thumbnailWebp');
+
+    const msg1 = JSON.parse(eventRows[0]!.payload) as {
+      attachments: Array<{ fileName: string; thumbnailHash?: string }>;
+      linkPreviews: Array<{ url: string; image?: { thumbnailHash?: string } }>;
+    };
+    expect(msg1.attachments.map(a => a.fileName)).toEqual(Array.from({ length: 12 }, (_, idx) => (
+      idx === 0 || idx === 2 || idx === 11 ? `p-${idx}.jpg` : idx === 10 ? 'p-10.webp' : `d-${idx}.bin`
+    )));
+    expect(msg1.attachments[0]!.thumbnailHash).toBe(hashA);
+    expect(msg1.attachments[2]!.thumbnailHash).toBeUndefined();
+    expect(msg1.attachments[10]!.thumbnailHash).toBe(hashB);
+    expect(msg1.attachments[11]!.thumbnailHash).toBe(hashA);
+    expect(msg1.linkPreviews[0]!.image?.thumbnailHash).toBe(hashA);
+    expect(msg1.linkPreviews[1]!.image).toBeUndefined();
+
+    const lp2 = JSON.parse(eventRows[1]!.payload) as { linkPreviews: Array<{ image?: { thumbnailHash?: string } }> };
+    expect(lp2.linkPreviews[0]!.image?.thumbnailHash).toBe(hashB);
+
+    const tc3 = JSON.parse(eventRows[2]!.payload) as { result: Array<{ type: string; thumbnailHash?: string; detail?: string }> };
+    expect(tc3.result).toEqual([
+      { type: 'text', text: '<image>' },
+      { type: 'image', thumbnailHash: hashC, detail: 'high' },
+      { type: 'text', text: '</image>' },
+    ]);
+
+    const saRow = db.$client.prepare('SELECT payload FROM subagent_events WHERE id = 1').get() as { payload: string };
+    expect(saRow.payload).not.toContain('thumbnailWebp');
+    expect(JSON.parse(saRow.payload)).toMatchObject({
+      result: [{ type: 'image', thumbnailHash: hashC }],
     });
   });
 });

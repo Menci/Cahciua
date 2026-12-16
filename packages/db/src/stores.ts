@@ -4,6 +4,8 @@ import type {
   CreateAgentSessionInput,
   CustomEmojiAsset,
   EventStore,
+  MediaBlobLookup,
+  MediaBlobPersister,
   MemoryStore,
   ProfileAvatar,
   ToolOutputStore,
@@ -28,6 +30,7 @@ import {
   messageExists,
   persistEvent,
 } from './events';
+import { loadMediaBlob, persistMediaBlob } from './media-blobs';
 import { createMemoryStore } from './memories';
 import { createProbeStore } from './probe-logs';
 import type { ProbeStore } from './probe-logs';
@@ -46,6 +49,8 @@ export interface ChatStores {
   readonly session: (role?: AgentSessionRole) => AgentSessionStore;
   readonly lookupAvatar: (photoId: string) => ProfileAvatar | null;
   readonly lookupCustomEmoji: (customEmojiId: string) => CustomEmojiAsset | null;
+  readonly lookupMediaBlob: MediaBlobLookup;
+  readonly persistMediaBlob: MediaBlobPersister;
   readonly inTransaction: <T>(fn: () => T) => T;
 }
 
@@ -76,6 +81,8 @@ export const createChatStores = (db: DB, chatId: string): ChatStores => ({
   session: (role = 'primary') => createAgentSessionStore(db, chatId, role),
   lookupAvatar: photoId => loadAvatar(db, photoId),
   lookupCustomEmoji: customEmojiId => loadCustomEmoji(db, customEmojiId),
+  lookupMediaBlob: hash => loadMediaBlob(db, hash),
+  persistMediaBlob: data => persistMediaBlob(db, data),
   inTransaction: fn => inTransaction(db, fn),
 });
 

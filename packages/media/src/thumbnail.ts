@@ -22,7 +22,7 @@ export const isFatalImageDecodeError = (error: unknown): boolean => {
 export const generateThumbnail = async (
   buffer: Buffer,
   options: { maxPixels?: number; maxEdge?: number } = {},
-): Promise<{ thumbnailWebp: string; width: number; height: number }> => {
+): Promise<{ data: Buffer; thumbnailWebp: string; width: number; height: number }> => {
   let meta: sharp.Metadata;
   try {
     meta = await sharp(buffer).metadata();
@@ -48,7 +48,7 @@ export const generateThumbnail = async (
       .resize(maxLongEdge, maxLongEdge, { fit: 'inside', withoutEnlargement: true })
       .webp({ quality: 80 })
       .toBuffer();
-    return { thumbnailWebp: webp.toString('base64'), width: w, height: h };
+    return { data: webp, thumbnailWebp: webp.toString('base64'), width: w, height: h };
   } catch (error) {
     if (isFatalImageDecodeError(error)) throw error;
     throw new NonRetriableEnrichmentError('Failed to encode thumbnail WebP', { cause: error });
@@ -64,7 +64,7 @@ export const generateThumbnail = async (
 export const stitchFrameStrip = async (
   frames: readonly Buffer[],
   options: { frameMaxEdge?: number } = {},
-): Promise<{ thumbnailWebp: string; width: number; height: number }> => {
+): Promise<{ data: Buffer; thumbnailWebp: string; width: number; height: number }> => {
   if (frames.length === 0)
     throw new NonRetriableEnrichmentError('Cannot stitch an empty frame list');
 
@@ -118,6 +118,7 @@ export const stitchFrameStrip = async (
       .toBuffer();
 
     return {
+      data: webp,
       thumbnailWebp: webp.toString('base64'),
       width: origWidth,
       height: origHeight,

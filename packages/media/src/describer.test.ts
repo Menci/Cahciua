@@ -1,6 +1,6 @@
 import { gzipSync } from 'node:zlib';
 
-import { NonRetriableEnrichmentError, ProviderError } from '@cahciua/contracts';
+import { imageCacheKey, NonRetriableEnrichmentError, ProviderError } from '@cahciua/contracts';
 import type { CustomEmojiAsset, MediaDescription } from '@cahciua/contracts';
 import { createLogg } from '@guiiai/logg';
 import sharp from 'sharp';
@@ -97,6 +97,7 @@ describe('@cahciua/media unified pipeline', () => {
   it('performs pure-local ingress enrichment (zero LLM calls) for static images, animated stickers, custom emojis, and records explicit mediaError', async () => {
     const descCache = new Map<string, MediaDescription>();
     const emojiCache = new Map<string, CustomEmojiAsset>();
+    const blobCache = new Map<string, Buffer>();
     const png = await makeSolidPng(20, 120, 240, 128);
     const tgs = makeTgs(4);
 
@@ -106,6 +107,11 @@ describe('@cahciua/media unified pipeline', () => {
       persistDescription: r => { descCache.set(r.hash, r); },
       lookupCustomEmoji: id => emojiCache.get(id) ?? null,
       persistCustomEmoji: r => { emojiCache.set(r.customEmojiId, r); },
+      persistMediaBlob: data => {
+        const hash = imageCacheKey(data);
+        blobCache.set(hash, data);
+        return hash;
+      },
       getCustomEmojiInfo: async ids => ids.flatMap(id => (id === 'ce-ok'
         ? [{ customEmojiId: id, format: 'static' as const, download: async () => png }]
         : [])),
@@ -123,7 +129,8 @@ describe('@cahciua/media unified pipeline', () => {
       caption: '',
       downloadMedia: async () => png,
     });
-    expect(staticRes[0]?.thumbnailWebp).toBeTruthy();
+    expect(staticRes[0]?.thumbnailHash).toBeTruthy();
+    expect(blobCache.get(staticRes[0]!.thumbnailHash!)).toBeInstanceOf(Buffer);
     expect(staticRes[0]?.mediaError).toBeUndefined();
 
     expect(emojiCache.get('ce-ok')).toMatchObject({
@@ -145,7 +152,8 @@ describe('@cahciua/media unified pipeline', () => {
       caption: '',
       downloadMedia: async () => tgs,
     });
-    expect(animRes[0]?.thumbnailWebp).toBeTruthy();
+    expect(animRes[0]?.thumbnailHash).toBeTruthy();
+    expect(blobCache.get(animRes[0]!.thumbnailHash!)).toBeInstanceOf(Buffer);
     expect(animRes[0]?.frameTimestamps?.length).toBeGreaterThan(1);
 
     // 2. Permanent download failure records explicit mediaError instead of silent empty enrichment
@@ -174,6 +182,7 @@ describe('@cahciua/media unified pipeline', () => {
       persistDescription: r => { descCache.set(r.hash, r); },
       lookupCustomEmoji: () => null,
       persistCustomEmoji: () => {},
+      persistMediaBlob: data => imageCacheKey(data),
       getCustomEmojiInfo: async () => [],
       logger,
     });

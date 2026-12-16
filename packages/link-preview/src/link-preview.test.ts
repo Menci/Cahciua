@@ -1,6 +1,6 @@
 import { crc32, deflateSync } from 'node:zlib';
 
-import { mergeLinkPreviews, normalizeUrlKey } from '@cahciua/contracts';
+import { imageCacheKey, mergeLinkPreviews, normalizeUrlKey } from '@cahciua/contracts';
 import type {
   InboundBestEffortEnrichTarget,
   NativeWebPageData,
@@ -16,6 +16,8 @@ import { cleanResolvedUrl, extractMessageUrls, shouldEmitResolvedUrl } from './u
 
 initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('link-preview-test');
+
+const persistBlob = (data: Buffer): string => imageCacheKey(data);
 
 const publicLookup: DnsLookupFn = async () => [{ address: '93.184.216.34', family: 4 }];
 
@@ -221,6 +223,7 @@ describe('createLinkPreviewer', () => {
     const fetchFn = vi.fn<typeof fetch>();
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', DEFAULT_LINK_PREVIEW_CONFIG]]),
+      persistMediaBlob: persistBlob,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -253,7 +256,7 @@ describe('createLinkPreviewer', () => {
       image: {
         width: 320,
         height: 240,
-        thumbnailWebp: expect.any(String),
+        thumbnailHash: expect.any(String),
         fromPlatformWebPage: true,
       },
     }]);
@@ -272,6 +275,7 @@ describe('createLinkPreviewer', () => {
 
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', { ...DEFAULT_LINK_PREVIEW_CONFIG, nativeWaitMs: 30, fetchTimeoutMs: 500, totalTimeoutMs: 1_000 }]]),
+      persistMediaBlob: persistBlob,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -303,6 +307,7 @@ describe('createLinkPreviewer', () => {
     const fastCfg = { ...DEFAULT_LINK_PREVIEW_CONFIG, nativeWaitMs: 5_000, fetchTimeoutMs: 500, totalTimeoutMs: 6_000 };
     const fastPreviewer = createLinkPreviewer({
       configs: new Map([['chat-1', fastCfg]]),
+      persistMediaBlob: persistBlob,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -344,6 +349,7 @@ describe('createLinkPreviewer', () => {
 
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', { ...DEFAULT_LINK_PREVIEW_CONFIG, maxConcurrency: 2 }]]),
+      persistMediaBlob: persistBlob,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -389,6 +395,7 @@ describe('createLinkPreviewer', () => {
 
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', DEFAULT_LINK_PREVIEW_CONFIG]]),
+      persistMediaBlob: persistBlob,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -422,6 +429,7 @@ describe('createLinkPreviewer', () => {
 
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', DEFAULT_LINK_PREVIEW_CONFIG]]),
+      persistMediaBlob: persistBlob,
       logger,
       lookup: publicLookup,
       fetchFn,
@@ -502,6 +510,7 @@ describe('createLinkPreviewer', () => {
 
     const previewer = createLinkPreviewer({
       configs: new Map([['chat-1', { ...DEFAULT_LINK_PREVIEW_CONFIG, nativeWaitMs: 50, fetchTimeoutMs: 500, totalTimeoutMs: 1_000 }]]),
+      persistMediaBlob: persistBlob,
       logger,
       lookup: publicLookup,
       fetchFn,

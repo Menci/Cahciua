@@ -3,6 +3,7 @@ import type {
   AgentDriver,
   AgentSessionRole,
   AgentSessionStore,
+  ContentPart,
   DriverColdCompactionParams,
   DriverLiveCompactionParams,
   DriverLiveCompactionResult,
@@ -18,7 +19,6 @@ import type {
   RemoteTurnSession,
   SessionBackendKind,
   TokenUsage,
-  ToolCallResultPart,
   ToolOutputStore,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
@@ -86,7 +86,7 @@ export interface AgentToolCallRecord {
   readonly args: string;
   readonly requestedAtMs: number;
   /** Omitted for crash-interrupted tool calls whose execution outcome is unknown. */
-  readonly result?: readonly ToolCallResultPart[];
+  readonly result?: readonly ContentPart[];
 }
 
 export interface CompactionSelection {

@@ -9,6 +9,7 @@ import type {
   ChatPlatform,
   ChatToolsConfig,
   EventStore,
+  MediaBlobLookup,
   MemoryLimits,
   MemoryStore,
   OutgoingSendDraft,
@@ -44,6 +45,7 @@ export interface SharedToolsDeps {
   readonly maxToolTextBytes: number;
   readonly blockedUserIds: ReadonlySet<string>;
   readonly lookupCustomEmoji: CustomEmojiLookup;
+  readonly lookupMediaBlob: MediaBlobLookup;
   readonly contactNames?: ReadonlyMap<string, string>;
   readonly downloadPreviewImage?: PreviewImageDownloader;
   readonly logger: Logger;
@@ -165,6 +167,7 @@ const createReadOldMessagesTool = (deps: SharedToolsDeps): ToolDefinition => ({
       botUserId: deps.platform.botUserId,
       blockedUserIds: deps.blockedUserIds,
       lookupCustomEmoji: deps.lookupCustomEmoji,
+      lookupMediaBlob: deps.lookupMediaBlob,
       contactNames: deps.contactNames,
       lookupMessageSnapshot: (msgId, beforeEventId) => deps.eventStore.loadMessageSnapshot(msgId, beforeEventId),
       lookupMessageLinkPreviews: (msgId, beforeEventId) => deps.eventStore.loadMessageLinkPreviews(msgId, beforeEventId),

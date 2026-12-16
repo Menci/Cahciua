@@ -77,8 +77,8 @@ export interface Attachment {
   height?: number;
   duration?: number;
 
-  // Low-res thumbnail (WebP, ≤512px) for LLM context (~85 tokens)
-  thumbnailWebp?: string;
+  // Content-addressed hash into `media_blobs` for the low-res WebP thumbnail.
+  thumbnailHash?: string;
 
   // Sticker-specific
   emoji?: string;

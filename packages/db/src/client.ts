@@ -2,6 +2,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { imageCacheKey } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -30,6 +31,16 @@ export const createDatabase = (dbPath: string, logger: Logger) => {
   sqlite.pragma('journal_mode = WAL');
   sqlite.pragma('synchronous = NORMAL');
   sqlite.pragma('foreign_keys = ON');
+  // Deterministic helpers consumed by SQL migration `0012_media_blobs.sql` when
+  // migrating inline base64 thumbnails out of `events` / `subagent_events` into `media_blobs`.
+  sqlite.function('cahciua_sha256_b64', { deterministic: true }, (b64: unknown) => {
+    if (typeof b64 !== 'string') throw new TypeError('cahciua_sha256_b64 expects a base64 string');
+    return imageCacheKey(b64);
+  });
+  sqlite.function('cahciua_b64_decode', { deterministic: true }, (b64: unknown) => {
+    if (typeof b64 !== 'string') throw new TypeError('cahciua_b64_decode expects a base64 string');
+    return Buffer.from(b64, 'base64');
+  });
   log.withFields({ path: dbPath }).log('Database opened');
   return drizzle(sqlite, { schema });
 };

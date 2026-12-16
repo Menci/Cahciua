@@ -85,6 +85,13 @@
       "when": 1797447422711,
       "tag": "0011_drop_legacy_archive",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797447528536,
+      "tag": "0012_media_blobs",
+      "breakpoints": true
     }
   ]
 }

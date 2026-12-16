@@ -16,6 +16,7 @@ import type {
   ImageDetail,
   ImageMeta,
   InboundAttachmentEnrichment,
+  MediaBlobPersister,
   MediaDescriber,
   MediaDescription,
 } from '@cahciua/contracts';
@@ -120,6 +121,7 @@ export interface MediaDescriberDeps {
   readonly persistDescription: (record: MediaDescription) => void;
   readonly lookupCustomEmoji: (customEmojiId: string) => CustomEmojiAsset | null;
   readonly persistCustomEmoji: (record: CustomEmojiAsset) => void;
+  readonly persistMediaBlob: MediaBlobPersister;
   readonly getCustomEmojiInfo: (customEmojiIds: string[], signal?: AbortSignal) => Promise<CustomEmojiMedia[]>;
   readonly logger: Logger;
 }
@@ -400,7 +402,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
 
     for (let index = 0; index < attachments.length; index++) {
       const att = attachments[index]!;
-      if (att.thumbnailWebp) continue;
+      if (att.thumbnailHash) continue;
 
       if (canGenerateThumbnail(att)) {
         tasks.push((async () => {
@@ -410,9 +412,9 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
             signal?.throwIfAborted();
             if (!buffer)
               throw new NonRetriableEnrichmentError('media unavailable or deleted');
-            const { thumbnailWebp } = await generateThumbnail(buffer);
+            const { data } = await generateThumbnail(buffer);
             signal?.throwIfAborted();
-            enrichments[index]!.thumbnailWebp = thumbnailWebp;
+            enrichments[index]!.thumbnailHash = deps.persistMediaBlob(data);
           } catch (error) {
             if (signal?.aborted) throw signal.reason;
             if (isNonRetriableEnrichmentError(error)) {
@@ -437,7 +439,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
             const unique = deduplicateFramesWithTimestamps(extracted.frames, extracted.frameTimestamps);
             const strip = await stitchFrameStrip(unique.frames, { frameMaxEdge: MEDIA_STRIP_FRAME_EDGE });
             signal?.throwIfAborted();
-            enrichments[index]!.thumbnailWebp = strip.thumbnailWebp;
+            enrichments[index]!.thumbnailHash = deps.persistMediaBlob(strip.data);
             if (unique.frames.length > 1 && unique.frameTimestamps && unique.frameTimestamps.length > 1)
               enrichments[index]!.frameTimestamps = unique.frameTimestamps;
           } catch (error) {

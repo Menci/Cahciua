@@ -455,6 +455,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
           maxToolTextBytes: DEFAULT_MAX_TOOL_TEXT_BYTES,
           blockedUserIds: config.blockedUserIds,
           lookupCustomEmoji: stores.lookupCustomEmoji,
+          lookupMediaBlob: stores.lookupMediaBlob,
           contactNames: services.contactNames,
           downloadPreviewImage: services.downloadPreviewImage,
           logger: env.logger,
