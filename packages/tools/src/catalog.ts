@@ -236,19 +236,6 @@ const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => {
             return { content: JSON.stringify({ error: 'Stickers do not support captions; send text separately.' }), turnControl: 'continue' };
 
           const resolved = await deps.stickerPacks.resolvePackSticker(ref.packId, ref.index, ctx.signal);
-          const blocked = await checkSendGuard({
-            ...(replyTo !== undefined ? { replyToMessageId: replyTo } : {}),
-            sticker: {
-              kind: 'pack',
-              packId: resolved.packId,
-              title: resolved.title,
-              index: ref.index,
-              ...(resolved.sticker.emoji ? { emoji: resolved.sticker.emoji } : {}),
-            },
-            ...(still_working !== undefined ? { stillWorking: still_working } : {}),
-          }, ctx.signal);
-          if (blocked) return blocked;
-
           const sent = await deps.platform.sendSticker(
             deps.chatId,
             { kind: 'pack', ...resolved },
@@ -270,20 +257,20 @@ const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => {
         if (att.type === 'sticker' && hasText)
           return { content: JSON.stringify({ error: 'Stickers do not support captions; send text separately.' }), turnControl: 'continue' };
 
-        const blocked = await checkSendGuard({
-          ...(hasText ? { text: messageText } : {}),
-          ...(replyTo !== undefined ? { replyToMessageId: replyTo } : {}),
-          sticker: {
-            kind: 'message',
-            sourceMessageId: ref.messageId,
-            attachmentType: att.type,
-            ...(att.stickerSetName ? { pack: att.stickerSetName } : {}),
-            ...(att.stickerSetShortName ? { packId: att.stickerSetShortName } : {}),
-            ...(att.emoji ? { emoji: att.emoji } : {}),
-          },
-          ...(still_working !== undefined ? { stillWorking: still_working } : {}),
-        }, ctx.signal);
-        if (blocked) return blocked;
+        if (hasText) {
+          const blocked = await checkSendGuard({
+            text: messageText,
+            ...(replyTo !== undefined ? { replyToMessageId: replyTo } : {}),
+            animation: {
+              sourceMessageId: ref.messageId,
+              ...(att.stickerSetName ? { pack: att.stickerSetName } : {}),
+              ...(att.stickerSetShortName ? { packId: att.stickerSetShortName } : {}),
+              ...(att.emoji ? { emoji: att.emoji } : {}),
+            },
+            ...(still_working !== undefined ? { stillWorking: still_working } : {}),
+          }, ctx.signal);
+          if (blocked) return blocked;
+        }
 
         const sent = await deps.platform.sendSticker(
           deps.chatId,
@@ -305,13 +292,15 @@ const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => {
       const normalized: SendMessageAttachment[] | undefined = attachments?.map(
         ({ file_name, ...rest }) => ({ ...rest, ...(file_name !== undefined ? { fileName: file_name } : {}) }),
       );
-      const blocked = await checkSendGuard({
-        ...(hasText ? { text: messageText } : {}),
-        ...(replyTo !== undefined ? { replyToMessageId: replyTo } : {}),
-        ...(normalized ? { attachments: normalized } : {}),
-        ...(still_working !== undefined ? { stillWorking: still_working } : {}),
-      }, ctx.signal);
-      if (blocked) return blocked;
+      if (hasText) {
+        const blocked = await checkSendGuard({
+          text: messageText,
+          ...(replyTo !== undefined ? { replyToMessageId: replyTo } : {}),
+          ...(normalized ? { attachments: normalized } : {}),
+          ...(still_working !== undefined ? { stillWorking: still_working } : {}),
+        }, ctx.signal);
+        if (blocked) return blocked;
+      }
 
       const sent = await deps.platform.sendMessage(deps.chatId, messageText, replyTo, normalized);
       return {

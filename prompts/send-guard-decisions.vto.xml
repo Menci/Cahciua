@@ -24,7 +24,7 @@
       Good / NOT a problem: witty banter, playful self-deprecation, concise direct technical answers, warm short replies, or ordinary punctuation.
     </instructions>
     <yes>Noticeably robotic, preachy, formal workplace/assistant phrasing, cliché contrast/summary templates, or awkward mechanical persona tics.</yes>
-    <no>Natural casual human chatroom tone matching the persona (or a sticker / brief factual reply with no tone issue).</no>
+    <no>Natural casual human chatroom tone matching the persona (or a brief factual reply with no tone issue).</no>
   </predicate>
 
   <predicate name="format_or_leak_defect">

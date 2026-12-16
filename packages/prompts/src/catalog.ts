@@ -210,9 +210,7 @@ export const renderPrimaryColdCompactionPrompt = (): Promise<string> =>
   compactionLateBindingTemplate({ mode: 'cold' });
 
 export const renderCandidateOutgoingMessageXml = (draft: OutgoingSendDraft): string => {
-  const children: XmlChild[] = [];
-  if (draft.text !== undefined && draft.text.length > 0)
-    children.push(draft.text);
+  const children: XmlChild[] = [draft.text];
   if (draft.attachments) {
     for (const att of draft.attachments) {
       const name = att.fileName ?? att.path.split('/').pop();
@@ -222,22 +220,13 @@ export const renderCandidateOutgoingMessageXml = (draft: OutgoingSendDraft): str
       }));
     }
   }
-  if (draft.sticker) {
-    if (draft.sticker.kind === 'pack') {
-      children.push(el('sticker', {
-        'pack': draft.sticker.title,
-        'pack-id': draft.sticker.packId,
-        'index': String(draft.sticker.index),
-        ...(draft.sticker.emoji ? { emoji: draft.sticker.emoji } : {}),
-      }));
-    } else {
-      children.push(el(draft.sticker.attachmentType, {
-        'source-message-id': draft.sticker.sourceMessageId,
-        ...(draft.sticker.pack ? { pack: draft.sticker.pack } : {}),
-        ...(draft.sticker.packId ? { 'pack-id': draft.sticker.packId } : {}),
-        ...(draft.sticker.emoji ? { emoji: draft.sticker.emoji } : {}),
-      }));
-    }
+  if (draft.animation) {
+    children.push(el('animation', {
+      'source-message-id': draft.animation.sourceMessageId,
+      ...(draft.animation.pack ? { pack: draft.animation.pack } : {}),
+      ...(draft.animation.packId ? { 'pack-id': draft.animation.packId } : {}),
+      ...(draft.animation.emoji ? { emoji: draft.animation.emoji } : {}),
+    }));
   }
 
   return renderXmlText(el(

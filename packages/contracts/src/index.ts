@@ -168,8 +168,8 @@ export type {
   RetryTransientOptions,
 } from './retry';
 export type {
+  OutgoingAnimationDraft,
   OutgoingSendDraft,
-  OutgoingStickerDraft,
   SendMessageGuard,
   SendMessageGuardVerdict,
 } from './send-guard';

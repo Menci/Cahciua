@@ -232,7 +232,14 @@ describe('L4 tools and background tasks', () => {
       eventStore: stores.events,
       toolOutputStore: stores.toolOutputs,
       memories: stores.memories,
-      stickerPacks: makeStubStickerPacks(),
+      stickerPacks: {
+        ...makeStubStickerPacks(),
+        resolvePackSticker: async (packId: string, index: number) => ({
+          packId,
+          title: 'Cat Pack',
+          sticker: { index, documentId: `doc-${index}`, format: 'static' as const, emoji: '🐱' },
+        }),
+      },
       taskScope: scope,
       runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
       toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
@@ -245,7 +252,14 @@ describe('L4 tools and background tasks', () => {
     const primaryTools = createPrimaryTools({
       ...shared,
       memories: stores.memories,
-      stickerPacks: makeStubStickerPacks(),
+      stickerPacks: {
+        ...makeStubStickerPacks(),
+        resolvePackSticker: async (packId: string, index: number) => ({
+          packId,
+          title: 'Cat Pack',
+          sticker: { index, documentId: `doc-${index}`, format: 'static' as const, emoji: '🐱' },
+        }),
+      },
     });
     expect(primaryTools.find(t => t.name === 'download_file')?.meta.background).toBeDefined();
 
@@ -322,7 +336,14 @@ describe('L4 tools and background tasks', () => {
       eventStore: stores.events,
       toolOutputStore: stores.toolOutputs,
       memories: stores.memories,
-      stickerPacks: makeStubStickerPacks(),
+      stickerPacks: {
+        ...makeStubStickerPacks(),
+        resolvePackSticker: async (packId: string, index: number) => ({
+          packId,
+          title: 'Cat Pack',
+          sticker: { index, documentId: `doc-${index}`, format: 'static' as const, emoji: '🐱' },
+        }),
+      },
       taskScope: scope,
       runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
       toolsConfig: { banSpammer: true, bash: { defaultWaitMs: 5_000 } },
@@ -374,7 +395,14 @@ describe('L4 tools and background tasks', () => {
       toolOutputStore: stores.toolOutputs,
       memories: stores.memories,
       memoryLimits: { maxUserChars: 60, maxChatChars: 120 },
-      stickerPacks: makeStubStickerPacks(),
+      stickerPacks: {
+        ...makeStubStickerPacks(),
+        resolvePackSticker: async (packId: string, index: number) => ({
+          packId,
+          title: 'Cat Pack',
+          sticker: { index, documentId: `doc-${index}`, format: 'static' as const, emoji: '🐱' },
+        }),
+      },
       taskScope: scope,
       runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
       toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
@@ -606,13 +634,27 @@ describe('L4 tools and background tasks', () => {
     expect(sentTargets).toHaveLength(2);
   });
 
-  it('invokes sendGuard before platform delivery on text and sticker sends and returns continue on rejection', async () => {
+  it('invokes sendGuard only on text-bearing sends and bypasses it for captionless media and stickers', async () => {
     const db = createDatabase(':memory:', logger);
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
     const platform = makeStubPlatform();
     const manager = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
     cleanups.push(() => manager.disposeAll());
+
+    stores.events.persistEvent({
+      receivedAtMs: 1_000,
+      timestampSec: 1,
+      utcOffsetMin: 0,
+      payload: {
+        type: 'message',
+        messageId: '77',
+        sender: { id: 'u1', displayName: 'Alice', isBot: false },
+        content: [],
+        plainText: '',
+        attachments: [{ type: 'animation', mimeType: 'video/mp4', emoji: '🎬' }],
+      },
+    });
 
     const reviewedDrafts: unknown[] = [];
     let allowNext = false;
@@ -622,7 +664,14 @@ describe('L4 tools and background tasks', () => {
       eventStore: stores.events,
       toolOutputStore: stores.toolOutputs,
       memories: stores.memories,
-      stickerPacks: makeStubStickerPacks(),
+      stickerPacks: {
+        ...makeStubStickerPacks(),
+        resolvePackSticker: async (packId: string, index: number) => ({
+          packId,
+          title: 'Cat Pack',
+          sticker: { index, documentId: `doc-${index}`, format: 'static' as const, emoji: '🐱' },
+        }),
+      },
       taskScope: manager.createScope({ toolOutputStore: stores.toolOutputs, onCompleted: () => {} }),
       runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
       toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
@@ -641,6 +690,44 @@ describe('L4 tools and background tasks', () => {
     });
     const exec = createToolExecutor({ tools, toolOutputStore: stores.toolOutputs, maxToolTextBytes: 8_000, logger });
 
+    // Captionless photo, pack sticker, and captionless animation all bypass sendGuard even when allowNext is false.
+    const photoOnly = await exec.execute({
+      callId: 'sg-photo',
+      name: 'send_message',
+      args: { attachments: [{ type: 'photo', path: '/tmp/cat.jpg' }] },
+    });
+    expect(photoOnly.turnControl).toBe('yield');
+    expect(platform.sendMessage).toHaveBeenCalledTimes(1);
+
+    const packSticker = await exec.execute({
+      callId: 'sg-pack',
+      name: 'send_message',
+      args: { sticker_file_id: 'sticker:cat_pack:1' },
+    });
+    expect(packSticker.turnControl).toBe('yield');
+
+    const animOnly = await exec.execute({
+      callId: 'sg-anim-only',
+      name: 'send_message',
+      args: { sticker_file_id: '77:0' },
+    });
+    expect(animOnly.turnControl).toBe('yield');
+    expect(platform.sendSticker).toHaveBeenCalledTimes(2);
+    expect(reviewedDrafts).toHaveLength(0);
+
+    // Captioned animation and plain text both pass through sendGuard.
+    const blockedAnim = await exec.execute({
+      callId: 'sg-anim-text',
+      name: 'send_message',
+      args: { sticker_file_id: '77:0', text: 'Certainly! Here is a gif.' },
+    });
+    expect(blockedAnim.turnControl).toBe('continue');
+    expect(reviewedDrafts).toHaveLength(1);
+    expect(reviewedDrafts[0]).toMatchObject({
+      text: 'Certainly! Here is a gif.',
+      animation: { sourceMessageId: '77', emoji: '🎬' },
+    });
+
     const blocked = await exec.execute({
       callId: 'sg1',
       name: 'send_message',
@@ -653,7 +740,7 @@ describe('L4 tools and background tasks', () => {
       error: 'Sounds robotic',
       suggestion: 'Keep it casual',
     });
-    expect(platform.sendMessage).not.toHaveBeenCalled();
+    expect(platform.sendMessage).toHaveBeenCalledTimes(1);
 
     allowNext = true;
     const allowed = await exec.execute({
@@ -663,7 +750,7 @@ describe('L4 tools and background tasks', () => {
     });
     expect(allowed.turnControl).toBe('yield');
     expect(JSON.parse((allowed.content[0] as { text: string }).text)).toMatchObject({ ok: true, message_id: '999' });
-    expect(platform.sendMessage).toHaveBeenCalledTimes(1);
-    expect(reviewedDrafts).toHaveLength(2);
+    expect(platform.sendMessage).toHaveBeenCalledTimes(2);
+    expect(reviewedDrafts).toHaveLength(3);
   });
 });
