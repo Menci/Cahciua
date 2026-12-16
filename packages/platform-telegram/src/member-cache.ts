@@ -1,8 +1,9 @@
-import { isTransientError, retryTransient } from '@cahciua/contracts';
+import { retryTransient } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
 import type { TelegramMemberRole, TelegramUser } from './message';
 import { isSupergroupChatId } from './peer';
+import { getTelegramRetryAfterMs, isTransientTelegramError } from './telegram-errors';
 import type { ChannelAdminEntry, ParticipantUpdateEvent } from './userbot';
 
 const ADMIN_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -45,7 +46,8 @@ export const createMemberCache = (deps: {
             maxRetries: 2,
             baseDelayMs: 500,
             maxDelayMs: 3_000,
-            shouldRetry: isTransientError,
+            shouldRetry: isTransientTelegramError,
+            getRetryAfterMs: getTelegramRetryAfterMs,
             onRetry: ({ error, attempt, maxRetries, delayMs }) => {
               log.withError(error).withFields({ chatId, attempt, maxRetries, delayMs })
                 .warn('Transient channel admin refresh error; retrying');

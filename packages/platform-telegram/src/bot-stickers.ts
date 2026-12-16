@@ -14,7 +14,7 @@ import { FileReferenceExpiredError, StickersetInvalidError } from 'teleproto/err
 import type { BotSticker, SendOptions, SentMessage, StickerSendOptions } from './bot';
 import { prepareTelegramCaptionHtml } from './html';
 import { getLru, setLru } from './lru';
-import { isPermanentTelegramError } from './userbot';
+import { isPermanentTelegramError } from './telegram-errors';
 
 const MAX_CACHED_STICKER_SETS = 128;
 const MAX_CACHED_BOT_DOCUMENTS = 512;
@@ -257,9 +257,16 @@ export const createBotStickers = (deps: BotStickersDeps) => {
     return result.value;
   };
 
-  const downloadPackSticker = async (packId: string, documentId: string): Promise<Buffer | undefined> => {
+  const downloadPackSticker = async (
+    packId: string,
+    documentId: string,
+    signal?: AbortSignal,
+  ): Promise<Buffer | undefined> => {
     const result = await withPackDocument(packId, documentId, async doc => {
-      const downloaded = await client.downloadMedia(new Api.MessageMediaDocument({ document: doc }), {});
+      const downloaded = await client.downloadMedia(
+        new Api.MessageMediaDocument({ document: doc }),
+        signal ? { signal } : {},
+      );
       return Buffer.isBuffer(downloaded) ? downloaded : undefined;
     });
     return result.found ? result.value : undefined;
@@ -329,8 +336,11 @@ export const createBotStickers = (deps: BotStickersDeps) => {
         ...(width !== undefined ? { width } : {}),
         ...(height !== undefined ? { height } : {}),
         ...(durationSec !== undefined ? { durationSec } : {}),
-        download: async () => {
-          const downloaded = await client.downloadMedia(new Api.MessageMediaDocument({ document: rawDoc }), {});
+        download: async signal => {
+          const downloaded = await client.downloadMedia(
+            new Api.MessageMediaDocument({ document: rawDoc }),
+            signal ? { signal } : {},
+          );
           if (!Buffer.isBuffer(downloaded))
             throw new Error(`Failed to download sticker document ${docId} from pack "${packId}"`);
           return downloaded;
@@ -347,20 +357,24 @@ export const createBotStickers = (deps: BotStickersDeps) => {
     );
 
     const downloadThumb = thumbDoc
-      ? async () => {
-        const downloaded = await client.downloadMedia(new Api.MessageMediaDocument({ document: thumbDoc }), {});
+      ? async (signal?: AbortSignal) => {
+        const downloaded = await client.downloadMedia(
+          new Api.MessageMediaDocument({ document: thumbDoc }),
+          signal ? { signal } : {},
+        );
         return Buffer.isBuffer(downloaded)
           ? { buffer: downloaded, format: detectDocumentStickerFormat(thumbDoc.mimeType) }
           : undefined;
       }
       : (downloadableThumb && setInfo.thumbVersion !== undefined
-          ? async () => {
+          ? async (signal?: AbortSignal) => {
             const location = new Api.InputStickerSetThumb({
               stickerset: new Api.InputStickerSetID({ id: setInfo.id, accessHash: setInfo.accessHash }),
               thumbVersion: setInfo.thumbVersion!,
             });
             const downloaded = await client.downloadFile(location, {
               ...(setInfo.thumbDcId !== undefined ? { dcId: setInfo.thumbDcId } : {}),
+              ...(signal ? { signal } : {}),
             });
             if (!Buffer.isBuffer(downloaded)) return undefined;
             const format: StickerMediaFormat = downloadableThumb.type === 'a'
@@ -400,11 +414,11 @@ export const createBotStickers = (deps: BotStickersDeps) => {
       return [{
         customEmojiId: String(document.id),
         format: detectDocumentStickerFormat(document.mimeType),
-        download: async () => {
+        download: async signal => {
           const media = new Api.MessageMediaDocument({ document });
           let result: Buffer | string | undefined;
           try {
-            result = await client.downloadMedia(media, {});
+            result = await client.downloadMedia(media, signal ? { signal } : {});
           } catch (error) {
             if (isPermanentTelegramError(error))
               throw new NonRetriableEnrichmentError(error instanceof Error ? error.message : String(error), { cause: error });

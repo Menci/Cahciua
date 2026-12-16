@@ -1,4 +1,4 @@
-import { isTransientError, retryTransient } from '@cahciua/contracts';
+import { raceWithAbort, retryTransient } from '@cahciua/contracts';
 import type {
   ChatEvent,
   ChatPinnedMessage,
@@ -24,7 +24,11 @@ import {
 import type { IngressMetadata, IngressTelegramMessage } from './ingress-meta';
 import type { MemberCache } from './member-cache';
 import type { TelegramMessage, TelegramUser } from './message';
-import { isInaccessibleChatError } from './userbot';
+import {
+  getTelegramRetryAfterMs,
+  isInaccessibleChatError,
+  isTransientTelegramError,
+} from './telegram-errors';
 import type { PinnedUpdateEvent, TelegramChatProfile, UserbotClient } from './userbot';
 
 export type IngressPinnedUpdate = PinnedUpdateEvent & IngressMetadata;
@@ -45,49 +49,8 @@ export const classifyChatProfileAction = (msg: TelegramMessage): ChatProfileServ
 
 const COMMIT_RPC_TIMEOUT_MS = 5_000;
 
-class RpcTimeoutError extends Error {
-  constructor(label: string, timeoutMs: number) {
-    super(`Telegram RPC "${label}" timed out after ${timeoutMs}ms`);
-    this.name = 'RpcTimeoutError';
-  }
-}
-
-const withTimeout = <T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  label: string,
-  signal: AbortSignal,
-): Promise<T> => {
-  if (signal.aborted) {
-    void promise.catch(() => undefined);
-    return Promise.reject(signal.reason);
-  }
-  return new Promise<T>((resolve, reject) => {
-    const cleanup = (): void => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onAbort);
-    };
-    const onAbort = (): void => {
-      cleanup();
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new RpcTimeoutError(label, timeoutMs));
-    }, timeoutMs);
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      value => {
-        cleanup();
-        resolve(value);
-      },
-      error => {
-        cleanup();
-        reject(error);
-      },
-    );
-  });
-};
+const isRpcTimeoutError = (error: unknown): boolean =>
+  error instanceof Error && error.name === 'TimeoutError';
 
 export interface ChatProfileSyncDeps {
   readonly userbot: UserbotClient;
@@ -152,32 +115,34 @@ export const createChatProfileSync = (deps: ChatProfileSyncDeps): ChatProfileSyn
     return adapter.adaptPinnedMessage(sender ? { ...msg, sender } : msg);
   };
 
-  const runCommitRpc = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
-    const deadlineMs = Date.now() + COMMIT_RPC_TIMEOUT_MS;
-    return await retryTransient(
-      () => {
-        const remainingMs = Math.max(1, deadlineMs - Date.now());
-        return withTimeout(fn(), remainingMs, label, stopSignal);
-      },
-      {
-        maxRetries: 2,
-        baseDelayMs: 300,
-        maxDelayMs: 1_500,
-        maxRetryTimeMs: COMMIT_RPC_TIMEOUT_MS,
-        signal: stopSignal,
-        shouldRetry: err => !isInaccessibleChatError(err) && isTransientError(err),
-      },
-    );
+  const runCommitRpc = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const timeoutController = new AbortController();
+    const timer = setTimeout(() => {
+      timeoutController.abort(new DOMException(`RPC timed out after ${COMMIT_RPC_TIMEOUT_MS}ms`, 'TimeoutError'));
+    }, COMMIT_RPC_TIMEOUT_MS);
+    const signal = AbortSignal.any([stopSignal, timeoutController.signal]);
+    try {
+      return await retryTransient(
+        () => raceWithAbort(fn(), signal),
+        {
+          maxRetries: 2,
+          baseDelayMs: 300,
+          maxDelayMs: 1_500,
+          signal,
+          shouldRetry: isTransientTelegramError,
+          getRetryAfterMs: getTelegramRetryAfterMs,
+        },
+      );
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   const resolvePinnedMessage = async (chatId: string, messageId: number): Promise<ChatPinnedMessage> => {
     const local = store.loadPinnedMessage(chatId, String(messageId));
     if (local) return local;
     try {
-      const remote = await runCommitRpc(
-        `fetchMessage(${chatId}, ${messageId})`,
-        () => userbot.fetchMessage(chatId, messageId),
-      );
+      const remote = await runCommitRpc(() => userbot.fetchMessage(chatId, messageId));
       if (remote) return adaptRemotePinnedMessage(chatId, remote);
       return { messageId: String(messageId), plainText: '' };
     } catch (error) {
@@ -186,7 +151,7 @@ export const createChatProfileSync = (deps: ChatProfileSyncDeps): ChatProfileSyn
         log.withError(error).withFields({ chatId, messageId }).debug('Pinned message inaccessible; using empty snapshot');
         return { messageId: String(messageId), plainText: '' };
       }
-      if (error instanceof RpcTimeoutError) {
+      if (isRpcTimeoutError(error)) {
         log.withError(error).withFields({ chatId, messageId, timeoutMs: COMMIT_RPC_TIMEOUT_MS })
           .warn('Timed out fetching pinned message; using empty snapshot');
         return { messageId: String(messageId), plainText: '' };
@@ -285,13 +250,10 @@ export const createChatProfileSync = (deps: ChatProfileSyncDeps): ChatProfileSyn
       if (!update.messageIds.some(id => String(id) === prev.pinnedMessage!.messageId)) return;
       let nextPinnedRaw: TelegramMessage | undefined;
       try {
-        nextPinnedRaw = await runCommitRpc(
-          `fetchLatestPinnedMessage(${chatId})`,
-          () => userbot.fetchLatestPinnedMessage(chatId),
-        );
+        nextPinnedRaw = await runCommitRpc(() => userbot.fetchLatestPinnedMessage(chatId));
       } catch (error) {
         if (stopSignal.aborted) return;
-        if (error instanceof RpcTimeoutError) {
+        if (isRpcTimeoutError(error)) {
           log.withError(error).withFields({ chatId, timeoutMs: COMMIT_RPC_TIMEOUT_MS })
             .warn('Timed out fetching latest pinned message after unpin; clearing pinned snapshot');
           nextPinnedRaw = undefined;
@@ -323,10 +285,7 @@ export const createChatProfileSync = (deps: ChatProfileSyncDeps): ChatProfileSyn
     if (stopSignal.aborted) return;
     let remote: TelegramChatProfile | null;
     try {
-      remote = await runCommitRpc(
-        `fetchChatProfile(${chatId})`,
-        () => userbot.fetchChatProfile(chatId),
-      );
+      remote = await runCommitRpc(() => userbot.fetchChatProfile(chatId, { includePinnedMessage: false }));
     } catch (error) {
       if (stopSignal.aborted) return;
       log.withError(error).withFields({ chatId }).warn('Failed to refresh group sticker pack after channel update');
@@ -378,7 +337,8 @@ export const createChatProfileSync = (deps: ChatProfileSyncDeps): ChatProfileSyn
             baseDelayMs: 500,
             maxDelayMs: 3_000,
             signal: stopSignal,
-            shouldRetry: err => !isInaccessibleChatError(err) && isTransientError(err),
+            shouldRetry: isTransientTelegramError,
+            getRetryAfterMs: getTelegramRetryAfterMs,
             onRetry: ({ error, attempt, maxRetries, delayMs }) => {
               log.withError(error).withFields({ chatId, attempt, maxRetries, delayMs })
                 .warn('Transient chat profile sync error; retrying');

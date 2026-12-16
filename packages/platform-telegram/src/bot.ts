@@ -9,14 +9,6 @@ import type {
 import type { Logger } from '@guiiai/logg';
 import bigInt from 'big-integer';
 import { Api, Rich, TelegramClient } from 'teleproto';
-import {
-  ChannelInvalidError,
-  ChannelPrivateError,
-  ChatAdminRequiredError,
-  ParticipantIdInvalidError,
-  UserIdInvalidError,
-  UserNotParticipantError,
-} from 'teleproto/errors';
 import { StoreSession, StringSession } from 'teleproto/sessions';
 
 import { createBotCommands } from './bot-commands';
@@ -33,6 +25,8 @@ import type { MessageEntity } from './message';
 import { parseRichMessage } from './message/rich-message';
 import { convertEntities } from './message/teleproto';
 import { createChatPeerResolver } from './peer';
+import type { ChatPeerResolver } from './peer';
+import { isParticipantLookupError } from './telegram-errors';
 import { createTeleprotoLogger } from './teleproto-logger';
 
 export { DisallowedReactionError };
@@ -95,13 +89,14 @@ export interface BotClient {
   sendAttachment(chatId: string, attachment: BotAttachment, options?: MediaSendOptions): Promise<SentMessage>;
   sendSticker(chatId: string, sticker: BotSticker, options?: StickerSendOptions): Promise<SentMessage>;
   sendPackSticker(chatId: string, sticker: { packId: string; documentId: string }, options?: SendOptions): Promise<SentMessage>;
-  downloadPackSticker(packId: string, documentId: string): Promise<Buffer | undefined>;
+  downloadPackSticker(packId: string, documentId: string, signal?: AbortSignal): Promise<Buffer | undefined>;
   fetchStickerPack(packId: string, knownHash?: number): Promise<RemoteStickerPackFetchResult>;
   sendMediaGroup(chatId: string, media: MediaGroupItem[], options?: SendOptions): Promise<SentMessage[]>;
   sendTypingAction(chatId: string): Promise<void>;
   setMessageReaction(chatId: string, messageId: number, emoji: string | undefined): Promise<void>;
   getCustomEmojiInfo(customEmojiIds: string[]): Promise<CustomEmojiMedia[]>;
   registerCommands(registration: PlatformCommandRegistration): Promise<void>;
+  resolveChatPeer: ChatPeerResolver;
   raw(): TelegramClient;
   botUserId(): string;
   botInfo(): BotInfo | undefined;
@@ -109,13 +104,6 @@ export interface BotClient {
 
 const IMAGE_EXTENSIONS = /\.(png|jpe?g)$/i;
 const MAX_WARMED_MENTIONS = 4096;
-
-const previewOptionsFor = (plainText: string, linkUrls: readonly string[], chatId: string) =>
-  decideLinkPreviewOptions(
-    plainText,
-    linkUrls.map(url => new Api.MessageEntityTextUrl({ offset: 0, length: 0, url })),
-    chatId,
-  );
 
 /**
  * teleproto decides photo-vs-document purely from the file name extension and
@@ -143,14 +131,6 @@ const toSent = (message: Api.Message): SentMessage => {
     ...(rich ? { richContent: rich.content } : {}),
   };
 };
-
-const isExpectedMentionLookupError = (error: unknown): boolean =>
-  error instanceof UserNotParticipantError
-  || error instanceof ParticipantIdInvalidError
-  || error instanceof UserIdInvalidError
-  || error instanceof ChatAdminRequiredError
-  || error instanceof ChannelInvalidError
-  || error instanceof ChannelPrivateError;
 
 interface AttachmentSendSpec {
   resolveFileName: (fileName: string | undefined) => string;
@@ -240,7 +220,7 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
         }));
         rememberWarmedMention(`${chatId}:${targetUserId}`);
       } catch (error) {
-        if (isExpectedMentionLookupError(error)) {
+        if (isParticipantLookupError(error)) {
           log.withError(error).withFields({ chatId, userId: targetUserId }).debug('Mention entity lookup skipped');
           return;
         }
@@ -251,7 +231,7 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
 
   const stickers = createBotStickers({ client, resolveChatPeer, warmMentionEntities, toSent, namedBuffer });
   const reactions = createBotReactions({ client, resolveChatPeer, logger: log });
-  const commands = createBotCommands({ client, resolveChatPeer, isExpectedMentionLookupError, logger: log });
+  const commands = createBotCommands({ client, resolveChatPeer, logger: log });
 
   const start = async () => {
     log.log('Starting bot...');
@@ -283,7 +263,7 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
       const sent = await client.sendMessage(peer, {
         richMessage: Rich.html(prepared.html),
         replyTo: opts?.replyToMessageId,
-        ...previewOptionsFor(prepared.plainText, prepared.linkUrls, chatId),
+        ...decideLinkPreviewOptions(prepared.plainText, prepared.linkUrls, chatId),
       });
       return [toSent(sent)];
     }
@@ -298,7 +278,7 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
         message: chunkHtml,
         parseMode: 'html',
         replyTo: i === 0 ? opts?.replyToMessageId : undefined,
-        ...previewOptionsFor(chunkMeta.plainText, chunkMeta.linkUrls, chatId),
+        ...decideLinkPreviewOptions(chunkMeta.plainText, chunkMeta.linkUrls, chatId),
       });
       sentMessages.push(toSent(sent));
     }
@@ -364,6 +344,7 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     setMessageReaction: reactions.setMessageReaction,
     getCustomEmojiInfo: stickers.getCustomEmojiInfo,
     registerCommands: commands.registerCommands,
+    resolveChatPeer,
     raw: () => client,
     botUserId: () => userId,
     botInfo: () => info,

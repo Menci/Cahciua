@@ -1,10 +1,15 @@
-import { isTransientError, retryTransient } from '@cahciua/contracts';
+import { retryTransient } from '@cahciua/contracts';
 import type { PlatformCommandRegistration } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import bigInt from 'big-integer';
 import { Api, type TelegramClient } from 'teleproto';
 
-import { isInaccessibleChatError, isPermanentTelegramError } from './userbot';
+import {
+  getTelegramRetryAfterMs,
+  isInaccessibleChatError,
+  isParticipantLookupError,
+  isTransientTelegramError,
+} from './telegram-errors';
 
 const toInputUserFromList = (users: readonly Api.TypeUser[], targetUserId: string): Api.InputUser | undefined => {
   const found = users.find(
@@ -20,19 +25,19 @@ const toInputUserFromList = (users: readonly Api.TypeUser[], targetUserId: strin
 export interface BotCommandsDeps {
   readonly client: TelegramClient;
   readonly resolveChatPeer: (chatId: string) => Promise<Api.TypeInputPeer>;
-  readonly isExpectedMentionLookupError: (error: unknown) => boolean;
   readonly logger: Logger;
 }
 
 export const createBotCommands = (deps: BotCommandsDeps) => {
-  const { client, resolveChatPeer, isExpectedMentionLookupError, logger: log } = deps;
+  const { client, resolveChatPeer, logger: log } = deps;
 
   const invokeCommandRpc = <T>(label: string, run: () => Promise<T>): Promise<T> =>
     retryTransient(run, {
       maxRetries: 2,
       baseDelayMs: 500,
       maxDelayMs: 3_000,
-      shouldRetry: error => !isPermanentTelegramError(error) && isTransientError(error),
+      shouldRetry: isTransientTelegramError,
+      getRetryAfterMs: getTelegramRetryAfterMs,
       onRetry: ({ error, attempt, maxRetries, delayMs }) => {
         log.withError(error).withFields({ label, attempt, maxRetries, delayMs })
           .warn('Transient Telegram bot command RPC error; retrying');
@@ -93,7 +98,7 @@ export const createBotCommands = (deps: BotCommandsDeps) => {
               })));
             inputUser = toInputUserFromList(participant.users, targetUserId);
           } catch (error) {
-            if (isExpectedMentionLookupError(error)) {
+            if (isParticipantLookupError(error)) {
               log.withError(error).withFields({ chatId, userId: targetUserId })
                 .debug('Operator command scope skipped; user not resolved in channel');
               continue;
@@ -109,8 +114,17 @@ export const createBotCommands = (deps: BotCommandsDeps) => {
           operatorScopes++;
         }
       } else if (peer instanceof Api.InputPeerChat) {
-        const fullChat = await invokeCommandRpc(`full_chat:${chatId}`, () =>
-          client.invoke(new Api.messages.GetFullChat({ chatId: peer.chatId })));
+        let fullChat: Api.messages.ChatFull;
+        try {
+          fullChat = await invokeCommandRpc(`full_chat:${chatId}`, () =>
+            client.invoke(new Api.messages.GetFullChat({ chatId: peer.chatId })));
+        } catch (error) {
+          if (isInaccessibleChatError(error)) {
+            log.withError(error).withFields({ chatId }).warn('Skipping command registration for inaccessible basic group');
+            continue;
+          }
+          throw error;
+        }
         for (const targetUserId of userIds) {
           const inputUser = toInputUserFromList(fullChat.users, targetUserId);
           if (!inputUser) continue;

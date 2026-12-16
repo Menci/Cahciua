@@ -1,8 +1,10 @@
 import bigInt from 'big-integer';
 import { Api, type TelegramClient } from 'teleproto';
+import { ParticipantIdInvalidError, UserNotParticipantError } from 'teleproto/errors';
 
 import type { ModerationApi, ModerationTarget } from './moderation-types';
 import { createChatPeerResolver } from './peer';
+import type { ChatPeerResolver } from './peer';
 
 const participantStatus = (participant: Api.TypeChannelParticipant): ModerationTarget['status'] => {
   if (participant instanceof Api.ChannelParticipantCreator || participant instanceof Api.ChannelParticipantAdmin) return 'protected';
@@ -10,8 +12,6 @@ const participantStatus = (participant: Api.TypeChannelParticipant): ModerationT
   if (participant instanceof Api.ChannelParticipantLeft) return 'left';
   return 'member';
 };
-
-const NOT_A_PARTICIPANT = /USER_NOT_PARTICIPANT|PARTICIPANT_ID_INVALID|CHANNEL_INVALID/;
 
 /**
  * Spam moderation runs as the bot and addresses targets purely by id plus the
@@ -21,8 +21,10 @@ const NOT_A_PARTICIPANT = /USER_NOT_PARTICIPANT|PARTICIPANT_ID_INVALID|CHANNEL_I
  * for its timestamp, to decide whether deletion is still within Telegram's
  * window.
  */
-export const createModerationApi = (client: TelegramClient): ModerationApi => {
-  const resolveChatPeer = createChatPeerResolver(client);
+export const createModerationApi = (
+  client: TelegramClient,
+  resolveChatPeer: ChatPeerResolver = createChatPeerResolver(client),
+): ModerationApi => {
   const channelPeer = async (chatId: string): Promise<Api.InputPeerChannel> => {
     const peer = await resolveChatPeer(chatId);
     if (!(peer instanceof Api.InputPeerChannel)) throw new Error('Spam moderation requires a supergroup');
@@ -70,7 +72,7 @@ export const createModerationApi = (client: TelegramClient): ModerationApi => {
           && selfStatus.adminRights.deleteMessages === true
           && selfStatus.adminRights.banUsers === true);
 
-      const inputUser = new Api.InputUser({
+      const inputUser = new Api.InputPeerUser({
         userId: bigInt(target.userId),
         accessHash: bigInt(target.accessHash),
       });
@@ -80,7 +82,8 @@ export const createModerationApi = (client: TelegramClient): ModerationApi => {
       } catch (error) {
         // A target who left or was never a member is still bannable, so an
         // unknown-participant answer means "not currently here", not "invalid".
-        if (!(error instanceof Error) || !NOT_A_PARTICIPANT.test(error.message)) throw error;
+        if (!(error instanceof UserNotParticipantError || error instanceof ParticipantIdInvalidError))
+          throw error;
         return { canModerate, status: 'left', inputUser };
       }
     },
@@ -94,7 +97,7 @@ export const createModerationApi = (client: TelegramClient): ModerationApi => {
     ban: async (chatId, target) => {
       await client.invoke(new Api.channels.EditBanned({
         channel: await channelPeer(chatId),
-        participant: target.inputUser as Api.TypeInputPeer,
+        participant: target.inputUser,
         bannedRights: new Api.ChatBannedRights({ untilDate: 0, viewMessages: true }),
       }));
     },

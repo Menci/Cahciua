@@ -1,6 +1,13 @@
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
-import { ChatAdminRequiredError } from 'teleproto/errors';
+import {
+  ChatAdminRequiredError,
+  ChatIdInvalidError,
+  FileReferenceExpiredError,
+  FloodWaitError,
+  MessageIdInvalidError,
+  ServerError,
+} from 'teleproto/errors';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -12,9 +19,14 @@ import {
   withChatTitle,
 } from './chat-profile-cache';
 import {
+  getTelegramRetryAfterMs,
+  isInaccessibleChatError,
+  isPermanentTelegramError,
+  isTransientTelegramError,
+} from './telegram-errors';
+import {
   extractChatProfileForTesting,
   fromTeleprotoPinnedUpdateForTesting,
-  isInaccessibleChatError,
   shouldCacheUserEntityForTesting,
   toInputUserForTesting,
 } from './userbot';
@@ -150,7 +162,16 @@ describe('chat-profile-cache and teleproto chat profile helpers', () => {
       hash: bigInt(0),
     });
     expect(isInaccessibleChatError(new ChatAdminRequiredError({ request: req }))).toBe(true);
+    expect(isInaccessibleChatError(new ChatIdInvalidError({ request: req }))).toBe(true);
     expect(isInaccessibleChatError(new Error('CHAT_ADMIN_REQUIRED'))).toBe(false);
+
+    expect(isPermanentTelegramError(new MessageIdInvalidError({ request: req }))).toBe(true);
+    expect(isPermanentTelegramError(new FileReferenceExpiredError({ request: req }))).toBe(false);
+    expect(isTransientTelegramError(new FileReferenceExpiredError({ request: req }))).toBe(true);
+    expect(isTransientTelegramError(new ServerError('INTERNAL', req, 500))).toBe(true);
+    const flood = new FloodWaitError({ request: req, capture: 42 });
+    expect(isTransientTelegramError(flood)).toBe(true);
+    expect(getTelegramRetryAfterMs(flood)).toBe(42_000);
 
     const minUser = new Api.User({ id: bigInt(1), min: true, accessHash: bigInt(99) });
     const hashlessUser = new Api.User({ id: bigInt(2), min: false, self: false });

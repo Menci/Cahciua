@@ -22,8 +22,8 @@ export const loadUserbotSession = (paths: TelegramSessionPaths): StringSession =
   try {
     return new StringSession(readFileSync(path, 'utf-8').trim());
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-      throw new Error(`Userbot session not found at ${path}; run \`pnpm login\` first`);
+    if (typeof error === 'object' && error !== null && (error as NodeJS.ErrnoException).code === 'ENOENT')
+      throw new Error(`Userbot session not found at ${path}; run \`pnpm login\` first`, { cause: error });
     throw error;
   }
 };

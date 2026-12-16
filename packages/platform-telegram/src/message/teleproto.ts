@@ -181,10 +181,13 @@ export const convertEntities = (entities: Api.TypeMessageEntity[] | undefined): 
   });
 };
 
-const photoToAttachment = (media: Api.MessageMediaPhoto): Attachment => {
+const photoToAttachment = (media: Api.MessageMediaPhoto): Attachment | undefined => {
   const photo = media.photo;
-  if (!(photo instanceof Api.Photo)) throw new Error('Photo media has no photo');
-  const sizes = photo.sizes.flatMap(size => size instanceof Api.PhotoSize ? [size] : []);
+  if (!(photo instanceof Api.Photo)) return undefined;
+  const sizes = photo.sizes.filter(
+    (size): size is Api.PhotoSize | Api.PhotoSizeProgressive =>
+      size instanceof Api.PhotoSize || size instanceof Api.PhotoSizeProgressive,
+  );
   const largest = sizes.sort((a, b) => b.w * b.h - a.w * a.h)[0];
   return {
     type: 'photo',
@@ -207,23 +210,27 @@ const classifyDocumentMedia = (media: Api.MessageMediaDocument, document: Api.Do
   return 'document';
 };
 
-const documentToAttachment = (media: Api.MessageMediaDocument): Attachment => {
+const documentToAttachment = (media: Api.MessageMediaDocument): Attachment | undefined => {
   const document = media.document;
-  if (!(document instanceof Api.Document)) throw new Error('Document media has no document');
+  if (!(document instanceof Api.Document)) return undefined;
   const fileName = documentAttribute(document, Api.DocumentAttributeFilename)?.fileName;
   const mimeType = document.mimeType === '' ? undefined : document.mimeType;
   const base = { fileName, mimeType };
   const type = classifyDocumentMedia(media, document);
   switch (type) {
-  case 'voice':
-    return { type, duration: Math.round(documentAttribute(document, Api.DocumentAttributeAudio)?.duration ?? 0), ...base };
+  case 'voice': {
+    const audio = documentAttribute(document, Api.DocumentAttributeAudio);
+    return {
+      type,
+      ...(audio ? { duration: Math.round(audio.duration) } : {}),
+      ...base,
+    };
+  }
   case 'video_note': {
     const video = documentAttribute(document, Api.DocumentAttributeVideo);
     return {
       type,
-      width: video?.w ?? 0,
-      height: video?.h ?? 0,
-      duration: Math.round(video?.duration ?? 0),
+      ...(video ? { width: video.w, height: video.h, duration: Math.round(video.duration) } : {}),
       ...base,
     };
   }
@@ -255,9 +262,7 @@ const documentToAttachment = (media: Api.MessageMediaDocument): Attachment => {
     return {
       type,
       documentId: String(document.id),
-      width: video?.w,
-      height: video?.h,
-      duration: Math.round(video?.duration ?? 0),
+      ...(video ? { width: video.w, height: video.h, duration: Math.round(video.duration) } : {}),
       ...base,
     };
   }
@@ -282,10 +287,16 @@ interface ContentResult {
   attachments?: Attachment[];
 }
 
-const convertMedia = (media: Api.TypeMessageMedia | undefined): ContentResult | undefined => {
+const convertMedia = (media: Api.TypeMessageMedia | undefined): Attachment[] | undefined => {
   if (!media) return undefined;
-  if (media instanceof Api.MessageMediaPhoto) return { text: '', attachments: [photoToAttachment(media)] };
-  if (media instanceof Api.MessageMediaDocument) return { text: '', attachments: [documentToAttachment(media)] };
+  if (media instanceof Api.MessageMediaPhoto) {
+    const att = photoToAttachment(media);
+    return att ? [att] : undefined;
+  }
+  if (media instanceof Api.MessageMediaDocument) {
+    const att = documentToAttachment(media);
+    return att ? [att] : undefined;
+  }
   return undefined;
 };
 
@@ -355,20 +366,20 @@ const extractMessageWebPage = (media: Api.TypeMessageMedia | undefined): Telegra
   media instanceof Api.MessageMediaWebPage ? convertWebPage(media.webpage) : undefined;
 
 const convertContent = (message: Api.Message): ContentResult => {
-  const media = convertMedia(message.media);
+  const attachments = convertMedia(message.media);
   if (message.richMessage instanceof Api.RichMessage && (message.richMessage.blocks.length > 0 || message.richMessage.part === true)) {
     const rich = parseRichMessage(message.richMessage);
     return {
       text: rich.plainText,
       richContent: rich.content,
       ...(message.richMessage.part === true ? { richContentTruncated: true } : {}),
-      ...(media ? { attachments: media.attachments } : {}),
+      ...(attachments ? { attachments } : {}),
     };
   }
   return {
     text: message.message,
     entities: convertEntities(message.entities),
-    ...(media ? { attachments: media.attachments } : {}),
+    ...(attachments ? { attachments } : {}),
   };
 };
 

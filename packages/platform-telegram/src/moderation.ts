@@ -1,6 +1,7 @@
 import type { Logger } from '@guiiai/logg';
 
 import type { BanOutcome, BanSpammerResult, DeletionOutcome, ModerationApi } from './moderation-types';
+import { isSupergroupChatId, parseTelegramMessageId } from './peer';
 
 const MESSAGE_LIMIT = 10;
 const BOT_DELETE_WINDOW_SEC = 48 * 60 * 60;
@@ -54,10 +55,8 @@ export const createModerationService = (deps: {
 
   const banSpammer = async (chatId: string, messageId: string): Promise<BanSpammerResult> => {
     if (!deps.enabledChatIds.has(chatId)) return { status: 'rejected', reason: 'disabled_chat' };
-    if (!/^-100[1-9]\d*$/.test(chatId)) return { status: 'rejected', reason: 'unsupported_chat' };
-    const numericId = Number(messageId);
-    if (!/^[1-9]\d*$/.test(messageId) || !Number.isSafeInteger(numericId) || numericId > 0x7FFFFFFF)
-      throw new Error('Invalid Telegram message ID');
+    if (!isSupergroupChatId(chatId)) return { status: 'rejected', reason: 'unsupported_chat' };
+    parseTelegramMessageId(messageId);
 
     // The archive is the sole authority on who posted the evidence. Moderation
     // never consults the message to identify its sender: that would make an

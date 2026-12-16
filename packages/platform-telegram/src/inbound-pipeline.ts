@@ -1,7 +1,6 @@
 import {
   isNonRetriableEnrichmentError,
   isProgrammerError,
-  isTransientError,
   NonRetriableEnrichmentError,
   raceWithAbort,
   retryTransient,
@@ -34,6 +33,7 @@ import type {
   IngressTelegramMessageEdit,
   IngressTelegramReactionUpdate,
 } from './ingress-meta';
+import { getLru, setLru } from './lru';
 import type { MemberCache } from './member-cache';
 import type {
   Attachment,
@@ -42,7 +42,11 @@ import type {
   TelegramUser,
 } from './message';
 import type { MetadataResolver } from './message/resolve-metadata';
-import { isInaccessibleChatError, isPermanentTelegramError } from './userbot';
+import {
+  getTelegramRetryAfterMs,
+  isPermanentTelegramError,
+  isTransientTelegramError,
+} from './telegram-errors';
 import type { UserbotClient } from './userbot';
 import type { WebPageTracker } from './web-page-tracker';
 
@@ -82,6 +86,7 @@ type PreparedItem =
 
 const RECOVERY_MAX_RETRIES = 5;
 const RECOVERY_MAX_RETRY_TIME_MS = 60_000;
+const MAX_READY_USER_AVATARS = 4096;
 
 const isPermanentInboundError = (error: unknown): boolean =>
   isNonRetriableEnrichmentError(error) || isPermanentTelegramError(error);
@@ -233,7 +238,7 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
       return msg;
     // Keep the last ready avatar for this chat when available; dropping it directly
     // would trigger a false `avatar="removed"` diff.
-    const prior = lastReadyUserAvatar.get(userAvatarKey(msg.chatId, msg.sender.id));
+    const prior = getLru(lastReadyUserAvatar, userAvatarKey(msg.chatId, msg.sender.id));
     if (prior !== undefined)
       return { ...msg, sender: { ...msg.sender, avatarPhotoId: prior } };
     const rest = { ...msg.sender };
@@ -259,6 +264,7 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
         ...(fromRecovery ? { maxRetryTimeMs: RECOVERY_MAX_RETRY_TIME_MS } : {}),
         signal: params.signal,
         shouldRetry: error => !isPermanentInboundError(error) && !isProgrammerError(error),
+        getRetryAfterMs: getTelegramRetryAfterMs,
         onRetry: ({ error, attempt, delayMs }) => {
           log.withError(error).withFields({
             chatId: params.chatId,
@@ -370,9 +376,9 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
             options.getExtraSpans?.(resolved),
             'initialReactions' in resolved ? resolved.initialReactions : undefined,
           ),
-          downloadMedia: async () => {
+          downloadMedia: async signal => {
             try {
-              return await userbot.downloadMessageMedia(resolved.chatId, resolved.messageId);
+              return await userbot.downloadMessageMedia(resolved.chatId, resolved.messageId, signal);
             } catch (error) {
               if (isPermanentTelegramError(error))
                 throw new NonRetriableEnrichmentError(error instanceof Error ? error.message : String(error), { cause: error });
@@ -583,7 +589,7 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
         if (withRole.sender.avatarPhotoId === undefined)
           lastReadyUserAvatar.delete(key);
         else if (prepared.avatarReady === true)
-          lastReadyUserAvatar.set(key, withRole.sender.avatarPhotoId);
+          setLru(lastReadyUserAvatar, key, withRole.sender.avatarPhotoId, MAX_READY_USER_AVATARS);
       }
       if (prepared.pendingWebPageId)
         webPageTracker.registerLateWebPageIfNeeded(msg.chatId, msg.messageId, prepared.pendingWebPageId, activeHandlers);
@@ -680,7 +686,8 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
           baseDelayMs: 500,
           maxDelayMs: 3_000,
           signal: stopSignal,
-          shouldRetry: err => !isInaccessibleChatError(err) && isTransientError(err),
+          shouldRetry: isTransientTelegramError,
+          getRetryAfterMs: getTelegramRetryAfterMs,
           onRetry: ({ error, attempt, maxRetries, delayMs }) => {
             log.withError(error).withFields({ chatId, attempt, maxRetries, delayMs })
               .warn('Transient missed-message recovery error; retrying');

@@ -61,14 +61,17 @@ export const createWebPageTracker = (deps: WebPageTrackerDeps): WebPageTracker =
 
   const recentWebPages = new Map<string, { webPage: ResolvedTelegramWebPage; expiresAt: number }>();
   const webPageWaiters = new Map<string, Set<(webPage: ResolvedTelegramWebPage) => void>>();
-  const lateWebPageTargets = new Map<string, { chatId: string; messageId: number; expiresAt: number }>();
+  const lateWebPageTargets = new Map<string, Map<string, { chatId: string; messageId: number; expiresAt: number }>>();
 
   const pruneMaps = (now: number): void => {
     for (const [id, entry] of recentWebPages) {
       if (entry.expiresAt <= now) recentWebPages.delete(id);
     }
-    for (const [id, entry] of lateWebPageTargets) {
-      if (entry.expiresAt <= now) lateWebPageTargets.delete(id);
+    for (const [id, targets] of lateWebPageTargets) {
+      for (const [key, entry] of targets) {
+        if (entry.expiresAt <= now) targets.delete(key);
+      }
+      if (targets.size === 0) lateWebPageTargets.delete(id);
     }
   };
 
@@ -151,11 +154,13 @@ export const createWebPageTracker = (deps: WebPageTrackerDeps): WebPageTracker =
       for (const resolve of waiters) resolve(webPage);
     }
 
-    const lateTarget = lateWebPageTargets.get(webPage.id);
-    if (lateTarget) {
+    const lateTargets = lateWebPageTargets.get(webPage.id);
+    if (lateTargets) {
       lateWebPageTargets.delete(webPage.id);
-      if (webPage.kind === 'ready')
-        dispatchLateWebPageEnrich(lateTarget.chatId, lateTarget.messageId, webPage, activeHandlers);
+      if (webPage.kind === 'ready') {
+        for (const lateTarget of lateTargets.values())
+          dispatchLateWebPageEnrich(lateTarget.chatId, lateTarget.messageId, webPage, activeHandlers);
+      }
     }
   };
 
@@ -234,7 +239,12 @@ export const createWebPageTracker = (deps: WebPageTrackerDeps): WebPageTracker =
         dispatchLateWebPageEnrich(chatId, messageId, recent.webPage, activeHandlers);
       return;
     }
-    lateWebPageTargets.set(webPageId, { chatId, messageId, expiresAt: now + WEB_PAGE_TRACKER_TTL_MS });
+    let targets = lateWebPageTargets.get(webPageId);
+    if (!targets) {
+      targets = new Map();
+      lateWebPageTargets.set(webPageId, targets);
+    }
+    targets.set(`${chatId}:${messageId}`, { chatId, messageId, expiresAt: now + WEB_PAGE_TRACKER_TTL_MS });
   };
 
   const clear = (): void => {

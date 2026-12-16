@@ -1,4 +1,6 @@
 import type { Logger } from '@guiiai/logg';
+import bigInt from 'big-integer';
+import { Api } from 'teleproto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createModerationService } from './moderation';
@@ -8,6 +10,7 @@ const CHAT = '-100123';
 const USER = '456';
 const HASH = '987654321';
 const NOW = 1_800_000_000_000;
+const MOCK_INPUT_PEER_USER = new Api.InputPeerUser({ userId: bigInt(USER), accessHash: bigInt(HASH) });
 
 const fixture = (count = 1) => {
   vi.useFakeTimers();
@@ -17,7 +20,7 @@ const fixture = (count = 1) => {
     inspectMembers: vi.fn<ModerationApi['inspectMembers']>(async () => ({
       canModerate: true,
       status: 'member',
-      inputUser: { className: 'InputUser' },
+      inputUser: MOCK_INPUT_PEER_USER,
     })),
     inspectMessage: vi.fn<ModerationApi['inspectMessage']>(async () => ({ date: NOW / 1000 - 1 })),
     ban: vi.fn<ModerationApi['ban']>(async () => {}),
@@ -92,7 +95,7 @@ describe('spam moderation', () => {
 
   it.each(['left', 'banned'] as const)('bans an account with %s membership', async status => {
     const f = fixture();
-    f.api.inspectMembers.mockResolvedValue({ canModerate: true, status, inputUser: {} });
+    f.api.inspectMembers.mockResolvedValue({ canModerate: true, status, inputUser: MOCK_INPUT_PEER_USER });
     expect(await f.service.banSpammer(CHAT, '1')).toMatchObject({ status: 'completed', ban: { status: 'banned' } });
     expect(f.api.ban).toHaveBeenCalledWith(CHAT, expect.objectContaining({ userId: USER }));
   });
@@ -125,7 +128,7 @@ describe('spam moderation', () => {
 
   it('deletes messages even when the bot lacks ban rights', async () => {
     const f = fixture();
-    f.api.inspectMembers.mockResolvedValue({ canModerate: false, status: 'member', inputUser: {} });
+    f.api.inspectMembers.mockResolvedValue({ canModerate: false, status: 'member', inputUser: MOCK_INPUT_PEER_USER });
     expect(await f.service.banSpammer(CHAT, '1')).toMatchObject({
       status: 'partial',
       ban: { status: 'missing_permissions' },
@@ -137,7 +140,7 @@ describe('spam moderation', () => {
 
   it('deletes messages even when the target is protected', async () => {
     const f = fixture();
-    f.api.inspectMembers.mockResolvedValue({ canModerate: true, status: 'protected', inputUser: {} });
+    f.api.inspectMembers.mockResolvedValue({ canModerate: true, status: 'protected', inputUser: MOCK_INPUT_PEER_USER });
     expect(await f.service.banSpammer(CHAT, '1')).toMatchObject({
       ban: { status: 'protected' },
       deletion: { deletedMessageIds: ['1'] },
@@ -158,7 +161,7 @@ describe('spam moderation', () => {
     const f = fixture(2);
     f.api.deleteMessage.mockImplementation(async (_chatId, id) => { if (id === 2) throw new Error('network failure'); });
     expect(await f.service.banSpammer(CHAT, '1')).toMatchObject({ status: 'partial', ban: { status: 'banned' }, deletion: { deletedMessageIds: ['1'], failedMessageIds: ['2'] } });
-    f.api.inspectMembers.mockResolvedValue({ canModerate: true, status: 'banned', inputUser: {} });
+    f.api.inspectMembers.mockResolvedValue({ canModerate: true, status: 'banned', inputUser: MOCK_INPUT_PEER_USER });
     f.api.inspectMessage.mockImplementation(async (_chatId, id) => id === 1 ? undefined : { date: NOW / 1000 - 1 });
     f.api.deleteMessage.mockResolvedValue();
     expect(await f.restart().banSpammer(CHAT, '1')).toMatchObject({ status: 'completed', deletion: { deletedMessageIds: ['2'], unavailableMessageIds: ['1'] } });

@@ -3,7 +3,14 @@ import { Api, type TelegramClient } from 'teleproto';
 
 export type ChatPeerResolver = (chatId: string | number) => Promise<Api.TypeInputPeer>;
 
-export const isSupergroupChatId = (chatId: string): boolean => /^-100\d+$/.test(chatId);
+export const isSupergroupChatId = (chatId: string): boolean => /^-100[1-9]\d*$/.test(chatId);
+
+export const parseTelegramMessageId = (messageId: string): number => {
+  const num = Number(messageId);
+  if (!/^[1-9]\d*$/.test(messageId) || !Number.isSafeInteger(num) || num > 0x7FFFFFFF)
+    throw new Error(`Invalid Telegram message ID: ${messageId}`);
+  return num;
+};
 
 /**
  * teleproto resolves entities from its session cache. A bot that never owns

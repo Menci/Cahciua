@@ -11,16 +11,10 @@ import { mergeAttachmentEnrichments } from './inbound-pipeline';
 import { captureIngressMetadata } from './ingress-meta';
 import type { IngressTelegramMessage } from './ingress-meta';
 import type { Attachment } from './message';
+import { parseTelegramMessageId } from './peer';
 import type { UserbotClient } from './userbot';
 
 const MEDIA_GROUP_TYPES = new Set(['photo', 'video', 'audio', 'document']);
-
-export const parseTelegramMessageId = (messageId: string): number => {
-  const num = Number(messageId);
-  if (!/^[1-9]\d*$/.test(messageId) || !Number.isSafeInteger(num) || num > 0x7FFFFFFF)
-    throw new Error(`Invalid Telegram message ID: ${messageId}`);
-  return num;
-};
 
 export interface TelegramOutboundDeps {
   readonly bot: BotClient;
@@ -111,11 +105,6 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
   const sendSticker: ChatPlatform['sendSticker'] = async (chatId, sticker, replyToMessageId, caption) => {
     const replyToNum = replyToMessageId !== undefined ? parseTelegramMessageId(replyToMessageId) : undefined;
     if (sticker.kind === 'pack') {
-      const sent = await bot.sendPackSticker(
-        chatId,
-        { packId: sticker.packId, documentId: sticker.sticker.documentId },
-        { replyToMessageId: replyToNum },
-      );
       const mimeType = sticker.sticker.format === 'animated'
         ? 'application/x-tgsticker'
         : sticker.sticker.format === 'video'
@@ -138,16 +127,21 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
       if (enricher) {
         const enrichTarget: InboundRequiredEnrichTarget = {
           chatId,
-          messageId: String(sent.messageId),
+          messageId: `pack:${sticker.packId}:${sticker.sticker.documentId}`,
           plainText: '',
           attachments: [baseAttachment],
           customEmojis: [],
-          downloadMedia: () => bot.downloadPackSticker(sticker.packId, sticker.sticker.documentId),
+          downloadMedia: signal => bot.downloadPackSticker(sticker.packId, sticker.sticker.documentId, signal),
           attachmentEnrichments: [{}],
         };
         await enricher.enrichRequired(enrichTarget);
         enriched = mergeAttachmentEnrichments([baseAttachment], enrichTarget.attachmentEnrichments);
       }
+      const sent = await bot.sendPackSticker(
+        chatId,
+        { packId: sticker.packId, documentId: sticker.sticker.documentId },
+        { replyToMessageId: replyToNum },
+      );
       recordSelfSent(chatId, sent, replyToNum, enriched);
       return { messageId: String(sent.messageId), date: sent.date };
     }

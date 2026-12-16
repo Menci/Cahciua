@@ -21,7 +21,8 @@ import { createMemberCache } from './member-cache';
 import { createMetadataResolver } from './message/resolve-metadata';
 import { createModerationService } from './moderation';
 import { createModerationApi } from './moderation-api';
-import { createTelegramOutbound, parseTelegramMessageId } from './outbound';
+import { createTelegramOutbound } from './outbound';
+import { parseTelegramMessageId } from './peer';
 import { createUserbotClient } from './userbot';
 import type { TypingEvent, UserbotClient } from './userbot';
 import { createWebPageTracker } from './web-page-tracker';
@@ -154,7 +155,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   });
 
   const moderation = createModerationService({
-    api: createModerationApi(bot.raw()),
+    api: createModerationApi(bot.raw(), bot.resolveChatPeer),
     findAuthor: (chatId, messageId) => deps.store.findModerationAuthor(chatId, messageId),
     loadMessageIds: (chatId, userId) =>
       deps.store.loadModerationMessageIds(chatId, userId)

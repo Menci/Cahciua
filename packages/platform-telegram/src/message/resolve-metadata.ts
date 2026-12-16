@@ -4,6 +4,7 @@ import bigInt from 'big-integer';
 import { Api, type TelegramClient } from 'teleproto';
 import { StickersetInvalidError } from 'teleproto/errors';
 
+import { getLru, setLru } from '../lru';
 import type {
   Attachment,
   MessageEntity,
@@ -42,6 +43,8 @@ interface ResolvedStickerSet {
 }
 
 const UNKNOWN_STICKER_SET: ResolvedStickerSet = { title: 'unknown' };
+const MAX_STICKER_SET_CACHE = 1024;
+const MAX_CUSTOM_EMOJI_CACHE = 4096;
 
 const collectPendingCustomEmojiIds = (entities: MessageEntity[] | undefined): string[] =>
   (entities ?? [])
@@ -108,7 +111,7 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
         : undefined;
     if (!key)
       return raceWithAbort(fetchStickerSetInfo(inputSet), signal);
-    const cached = stickerSetCache.get(key);
+    const cached = getLru(stickerSetCache, key);
     if (cached) return raceWithAbort(cached, signal);
     const created = fetchStickerSetInfo(inputSet).catch(error => {
       if (stickerSetCache.get(key) === created) stickerSetCache.delete(key);
@@ -116,7 +119,7 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
     });
     // Teleproto RPCs cannot be cancelled natively; silence late rejections from orphaned calls.
     void created.catch(() => undefined);
-    stickerSetCache.set(key, created);
+    setLru(stickerSetCache, key, created, MAX_STICKER_SET_CACHE);
     return raceWithAbort(created, signal);
   };
 
@@ -141,7 +144,10 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
           if (state.waiters === 0)
             throw new DOMException('Aborted', 'AbortError');
           const document = docsById.get(id);
-          if (!document) return { pack: 'unknown' };
+          if (!document) {
+            if (customEmojiCache.get(id)?.promise === promise) customEmojiCache.delete(id);
+            return { pack: 'unknown' };
+          }
           const custom = document.attributes.find(
             (a): a is Api.DocumentAttributeCustomEmoji => a instanceof Api.DocumentAttributeCustomEmoji,
           );
@@ -169,14 +175,14 @@ export const createMetadataResolver = (client: TelegramClient): MetadataResolver
           },
         );
       void promise.catch(() => undefined);
-      customEmojiCache.set(id, { promise, state });
+      setLru(customEmojiCache, id, { promise, state }, MAX_CUSTOM_EMOJI_CACHE);
     }
   };
 
   const resolveCustomEmojiMeta = (id: string, signal?: AbortSignal): Promise<ResolvedCustomEmoji> => {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (!customEmojiCache.has(id)) primeCustomEmojiCache([id]);
-    const entry = customEmojiCache.get(id)!;
+    const entry = getLru(customEmojiCache, id)!;
     entry.state.waiters++;
 
     if (!signal) {

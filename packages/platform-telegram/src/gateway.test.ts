@@ -174,6 +174,7 @@ const createFakeClients = (opts: {
   const bot = {
     start: async () => {},
     stop: async () => {},
+    resolveChatPeer: async () => ({}) as never,
     botUserId: () => 'bot1',
     botInfo: () => ({ id: 1, firstName: 'Cahciua', username: 'cahciua_bot' }),
     sendMessage: async (chatId: string, text: string): Promise<SentMessage[]> => {

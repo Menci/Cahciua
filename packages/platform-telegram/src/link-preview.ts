@@ -1,9 +1,9 @@
-import { Api } from 'teleproto';
+import { isSupergroupChatId } from './peer';
 
 const TELEGRAM_HOSTS = new Set(['t.me', 'telegram.me', 'telegram.org', 'telegram.dog']);
 
 const telegramPathPrefix = (chatId: string): string =>
-  chatId.startsWith('-100') ? `https://t.me/c/${chatId.slice(4)}/` : '';
+  isSupergroupChatId(chatId) ? `https://t.me/c/${chatId.slice(4)}/` : '';
 
 /**
  * Enables Telegram link previews for `https://t.me/c/<id>/...` deep links into
@@ -12,7 +12,8 @@ const telegramPathPrefix = (chatId: string): string =>
  * single-segment paths, and other Telegram links.
  */
 export const qualifiesForPreview = (rawUrl: string, chatId?: string): boolean => {
-  if (chatId && telegramPathPrefix(chatId) !== '' && rawUrl.startsWith(telegramPathPrefix(chatId)))
+  const prefix = chatId ? telegramPathPrefix(chatId) : '';
+  if (prefix !== '' && rawUrl.startsWith(prefix))
     return true;
   let url: URL;
   try { url = new URL(rawUrl); } catch { return false; }
@@ -23,17 +24,12 @@ export const qualifiesForPreview = (rawUrl: string, chatId?: string): boolean =>
 };
 
 export const decideLinkPreviewOptions = (
-  text: string,
-  entities: ReadonlyArray<Api.TypeMessageEntity>,
+  plainText: string,
+  linkUrls: readonly string[],
   chatId?: string,
 ): { linkPreview: boolean } => {
-  const hasOwnDeepLink = chatId != null
-    && text.includes(telegramPathPrefix(chatId));
-  const hasQualifyingUrl = entities.some(entity =>
-    entity instanceof Api.MessageEntityTextUrl
-      ? qualifiesForPreview(entity.url, chatId)
-      : entity instanceof Api.MessageEntityUrl
-        ? qualifiesForPreview(text.slice(entity.offset, entity.offset + entity.length), chatId)
-        : false);
+  const prefix = chatId ? telegramPathPrefix(chatId) : '';
+  const hasOwnDeepLink = prefix !== '' && plainText.includes(prefix);
+  const hasQualifyingUrl = linkUrls.some(url => qualifiesForPreview(url, chatId));
   return { linkPreview: hasOwnDeepLink || hasQualifyingUrl };
 };
