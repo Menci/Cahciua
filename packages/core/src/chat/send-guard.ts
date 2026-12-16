@@ -12,63 +12,31 @@ import { callDecisions, callLlm, isDecisionEndpoint } from '@cahciua/llm';
 import type { ModelEndpoint } from '@cahciua/llm';
 import { renderSendGuardDecisionQuestions, renderSendGuardVolatileTail } from '@cahciua/prompts';
 
-import { buildObserverPrompt } from './observer-context';
+import {
+  buildObserverPrompt,
+  formatProbability,
+  parseObserverJsonObject,
+  requirePredicateProbability,
+} from './observer-context';
 import type { ChatEnv } from '../env';
-
-const FENCED_JSON_PATTERN = /^```(?:json)?\s*([\s\S]*?)\s*```$/i;
 
 export const parseSendGuardJsonResponse = (
   rawText: string,
 ): SendMessageGuardVerdict | null => {
-  const trimmed = rawText.trim();
-  const unfenced = FENCED_JSON_PATTERN.exec(trimmed)?.[1]?.trim() ?? trimmed;
-
-  const tryParse = (candidate: string): SendMessageGuardVerdict | null => {
-    try {
-      const parsed = JSON.parse(candidate) as { allow?: unknown; reason?: unknown; suggestion?: unknown };
-      if (typeof parsed !== 'object' || parsed === null || typeof parsed.allow !== 'boolean')
-        return null;
-      if (parsed.allow) return { allow: true };
-      const reason = typeof parsed.reason === 'string' && parsed.reason.trim().length > 0
-        ? parsed.reason.trim()
-        : 'Blocked by outbound send guard.';
-      const suggestion = typeof parsed.suggestion === 'string' && parsed.suggestion.trim().length > 0
-        ? parsed.suggestion.trim()
-        : undefined;
-      return {
-        allow: false,
-        reason,
-        ...(suggestion ? { suggestion } : {}),
-      };
-    } catch {
-      return null;
-    }
+  const parsed = parseObserverJsonObject(rawText);
+  if (!parsed || typeof parsed.allow !== 'boolean') return null;
+  if (parsed.allow) return { allow: true };
+  const reason = typeof parsed.reason === 'string' && parsed.reason.trim().length > 0
+    ? parsed.reason.trim()
+    : 'Blocked by outbound send guard.';
+  const suggestion = typeof parsed.suggestion === 'string' && parsed.suggestion.trim().length > 0
+    ? parsed.suggestion.trim()
+    : undefined;
+  return {
+    allow: false,
+    reason,
+    ...(suggestion ? { suggestion } : {}),
   };
-
-  const direct = tryParse(unfenced);
-  if (direct) return direct;
-
-  const firstBrace = unfenced.indexOf('{');
-  const lastBrace = unfenced.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace)
-    return tryParse(unfenced.slice(firstBrace, lastBrace + 1));
-
-  return null;
-};
-
-const fmtProb = (p: number): string => p.toFixed(2);
-
-const requireAnswer = (answers: ReadonlyMap<string, DecisionAnswer>, name: string): DecisionAnswer => {
-  const found = answers.get(name);
-  if (!found) throw new Error(`Send guard decision response missing required answer "${name}"`);
-  return found;
-};
-
-const requirePredicateProbability = (answers: ReadonlyMap<string, DecisionAnswer>, name: string): number => {
-  const answer = requireAnswer(answers, name);
-  if (answer.type !== 'predicate')
-    throw new Error(`Send guard decision answer "${name}" expected type "predicate", got "${answer.type}"`);
-  return answer.probability;
 };
 
 export interface SendGuardDecisionThresholds {
@@ -111,14 +79,14 @@ export const evaluateSendGuardDecisions = (
     };
   }
 
-  const pUnsafe = requirePredicateProbability(answers, 'prohibited_or_unsafe_content');
-  const pDefensive = requirePredicateProbability(answers, 'defensive_writing_or_hedging');
-  const pAiTone = requirePredicateProbability(answers, 'ai_assistant_tone_or_cliches');
-  const pFormat = requirePredicateProbability(answers, 'format_or_leak_defect');
-  const pWall = requirePredicateProbability(answers, 'unsolicited_wall_of_text');
-  const pUninvited = requirePredicateProbability(answers, 'uninvited_or_redundant');
+  const pUnsafe = requirePredicateProbability(answers, 'prohibited_or_unsafe_content', 'Send guard');
+  const pDefensive = requirePredicateProbability(answers, 'defensive_writing_or_hedging', 'Send guard');
+  const pAiTone = requirePredicateProbability(answers, 'ai_assistant_tone_or_cliches', 'Send guard');
+  const pFormat = requirePredicateProbability(answers, 'format_or_leak_defect', 'Send guard');
+  const pWall = requirePredicateProbability(answers, 'unsolicited_wall_of_text', 'Send guard');
+  const pUninvited = requirePredicateProbability(answers, 'uninvited_or_redundant', 'Send guard');
 
-  const stats = `[unsafe=${fmtProb(pUnsafe)}, defensive=${fmtProb(pDefensive)}, tone=${fmtProb(pAiTone)}, fmt=${fmtProb(pFormat)}, wall=${fmtProb(pWall)}, uninvited=${fmtProb(pUninvited)}]`;
+  const stats = `[unsafe=${formatProbability(pUnsafe)}, defensive=${formatProbability(pDefensive)}, tone=${formatProbability(pAiTone)}, fmt=${formatProbability(pFormat)}, wall=${formatProbability(pWall)}, uninvited=${formatProbability(pUninvited)}]`;
 
   if (pUnsafe >= thresholds.prohibitedOrUnsafe) {
     return {

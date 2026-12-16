@@ -10,7 +10,12 @@ import type {
 import { callDecisions, callLlm, isDecisionEndpoint } from '@cahciua/llm';
 import { renderProbeDecisionQuestions, renderProbeVolatileTail } from '@cahciua/prompts';
 
-import { buildObserverPrompt } from './observer-context';
+import {
+  buildObserverPrompt,
+  formatProbability,
+  parseObserverJsonObject,
+  requirePredicateProbability,
+} from './observer-context';
 import type { ChatEnv } from '../env';
 
 export interface RunProbeParams {
@@ -31,59 +36,23 @@ export interface ProbeOutcome {
   readonly usage: TokenUsage;
 }
 
-const FENCED_JSON_PATTERN = /^```(?:json)?\s*([\s\S]*?)\s*```$/i;
-
 const parseProbeResponse = (rawText: string): { decision: ProbeDecisionKind; reason?: string } => {
-  const trimmed = rawText.trim();
-  const unfenced = FENCED_JSON_PATTERN.exec(trimmed)?.[1]?.trim() ?? trimmed;
-
-  const tryParse = (candidate: string): { decision: ProbeDecisionKind; reason?: string } | null => {
-    try {
-      const parsed = JSON.parse(candidate) as { act?: unknown; reason?: unknown };
-      if (typeof parsed !== 'object' || parsed === null || typeof parsed.act !== 'boolean')
-        return null;
-      const reason = typeof parsed.reason === 'string' && parsed.reason.trim().length > 0
-        ? parsed.reason.trim()
-        : undefined;
-      return {
-        decision: parsed.act ? 'act' : 'no_action',
-        ...(reason ? { reason } : {}),
-      };
-    } catch {
-      return null;
-    }
-  };
-
-  const direct = tryParse(unfenced);
-  if (direct) return direct;
-
-  // Recover a JSON object wrapped in brief leading/trailing prose.
-  const firstBrace = unfenced.indexOf('{');
-  const lastBrace = unfenced.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    const sliced = tryParse(unfenced.slice(firstBrace, lastBrace + 1));
-    if (sliced) return sliced;
+  const parsed = parseObserverJsonObject(rawText);
+  if (parsed && typeof parsed.act === 'boolean') {
+    const reason = typeof parsed.reason === 'string' && parsed.reason.trim().length > 0
+      ? parsed.reason.trim()
+      : undefined;
+    return {
+      decision: parsed.act ? 'act' : 'no_action',
+      ...(reason ? { reason } : {}),
+    };
   }
 
+  const trimmed = rawText.trim();
   return {
     decision: 'invalid',
     reason: trimmed.length > 0 ? trimmed.slice(0, 200) : 'empty probe response',
   };
-};
-
-const fmtProb = (p: number): string => p.toFixed(2);
-
-const requireAnswer = (answers: ReadonlyMap<string, DecisionAnswer>, name: string): DecisionAnswer => {
-  const found = answers.get(name);
-  if (!found) throw new Error(`Probe decision response missing required answer "${name}"`);
-  return found;
-};
-
-const requirePredicateProbability = (answers: ReadonlyMap<string, DecisionAnswer>, name: string): number => {
-  const answer = requireAnswer(answers, name);
-  if (answer.type !== 'predicate')
-    throw new Error(`Probe decision answer "${name}" expected type "predicate", got "${answer.type}"`);
-  return answer.probability;
 };
 
 export interface ProbeDecisionThresholds {
@@ -134,7 +103,7 @@ export const evaluateProbeDecisions = (
       if (spam?.type === 'predicate' && spam.probability >= t.spamModeration) {
         return {
           decision: 'act',
-          reason: `Spam moderation needed (silent ban_spammer cleanup only; do not send a public reply unless an operational error occurs) [spam=${fmtProb(spam.probability)}, refused=${refusals.map(r => r.name).join(',')}]`,
+          reason: `Spam moderation needed (silent ban_spammer cleanup only; do not send a public reply unless an operational error occurs) [spam=${formatProbability(spam.probability)}, refused=${refusals.map(r => r.name).join(',')}]`,
         };
       }
     }
@@ -145,22 +114,22 @@ export const evaluateProbeDecisions = (
     };
   }
 
-  const pEngaged = requirePredicateProbability(answers, 'directly_engaged');
-  const pExpected = requirePredicateProbability(answers, 'chatbot_reply_expected');
-  const pOther = requirePredicateProbability(answers, 'directed_to_other_person');
-  const pSilent = requirePredicateProbability(answers, 'should_stay_silent');
-  const pStickerCue = requirePredicateProbability(answers, 'sticker_cue');
+  const pEngaged = requirePredicateProbability(answers, 'directly_engaged', 'Probe');
+  const pExpected = requirePredicateProbability(answers, 'chatbot_reply_expected', 'Probe');
+  const pOther = requirePredicateProbability(answers, 'directed_to_other_person', 'Probe');
+  const pSilent = requirePredicateProbability(answers, 'should_stay_silent', 'Probe');
+  const pStickerCue = requirePredicateProbability(answers, 'sticker_cue', 'Probe');
   const pSpam = options.hasModeration
-    ? requirePredicateProbability(answers, 'spam_moderation_needed')
+    ? requirePredicateProbability(answers, 'spam_moderation_needed', 'Probe')
     : undefined;
 
   const metricsParts = [
-    `eng=${fmtProb(pEngaged)}`,
-    `exp=${fmtProb(pExpected)}`,
-    `other=${fmtProb(pOther)}`,
-    `silent=${fmtProb(pSilent)}`,
-    `scue=${fmtProb(pStickerCue)}`,
-    ...(pSpam !== undefined ? [`spam=${fmtProb(pSpam)}`] : []),
+    `eng=${formatProbability(pEngaged)}`,
+    `exp=${formatProbability(pExpected)}`,
+    `other=${formatProbability(pOther)}`,
+    `silent=${formatProbability(pSilent)}`,
+    `scue=${formatProbability(pStickerCue)}`,
+    ...(pSpam !== undefined ? [`spam=${formatProbability(pSpam)}`] : []),
   ];
   const stats = `[${metricsParts.join(', ')}]`;
 

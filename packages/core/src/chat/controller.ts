@@ -3,36 +3,29 @@ import {
   createSerialExecutor,
   runWithOverflowRecovery,
 } from '@cahciua/agent';
-import type {
-  Agent,
-  AgentHistory,
-  ContextSource,
-  FallbackSliceOptions,
-} from '@cahciua/agent';
-import type { ChatEvent, RunningBackgroundTaskSummary } from '@cahciua/contracts';
+import type { Agent } from '@cahciua/agent';
+import type { ActiveSubagentInfo, ChatEvent, RunningBackgroundTaskSummary } from '@cahciua/contracts';
 import { isDecisionEndpoint } from '@cahciua/llm';
 import {
   renderPrimaryColdCompactionPrompt,
   renderPrimaryCompactionSystemPrompt,
-  renderPrimaryLiveCompactionPrompt,
   renderPrimarySystemPrompt,
-  renderPrimaryVolatileTail,
   renderProbeSystemPrompt,
   renderSendGuardSystemPrompt,
 } from '@cahciua/prompts';
 import type { PrimaryTurnTrigger } from '@cahciua/prompts';
 import { createPrimaryTools, DEFAULT_MAX_TOOL_TEXT_BYTES } from '@cahciua/tools';
 
+import { executeChatSlashCommand } from './command-executor';
+import type { QueuedCommand } from './command-executor';
 import { isAuthorizedOperator, parseChatSlashCommand } from './commands';
-import type { ChatSlashCommand } from './commands';
-import { selectCompactionBreakpoint } from './compaction-breakpoint';
+import { createPrimaryContextSource, createPrimaryHistory } from './primary-context';
 import { runProbe } from './probe';
 import { createSendMessageGuard } from './send-guard';
 import type { SendMessageGuardController } from './send-guard';
 import { createSubagentManager } from './subagent-manager';
 import { createChatTypingController } from './typing';
 import { classifyEventWakeup } from './wakeup';
-import { reduceChatWindow, renderChatWindowPrompt } from './window-prompt';
 import type { ChatEnv } from '../env';
 
 /**
@@ -52,13 +45,6 @@ interface DebounceState {
   readonly firstMs: number;
   readonly fireAtMs: number;
   readonly senderId?: string;
-}
-
-interface QueuedCommand {
-  readonly command: ChatSlashCommand;
-  readonly messageId: string;
-  readonly eventId: number;
-  readonly operator?: string;
 }
 
 export const createChatController = (env: ChatEnv): ChatController => {
@@ -123,131 +109,21 @@ export const createChatController = (env: ChatEnv): ChatController => {
       })
     : undefined;
 
-  const primaryHistory: AgentHistory = {
-    getEpoch: () => stores.window.load().windowEpochId,
+  const getActiveSubagents = (): ActiveSubagentInfo[] => subagents?.listActiveInfo() ?? [];
 
-    advanceCursor: eventId => stores.window.advanceLastProcessedEventId(eventId),
-
-    appendToolCall: call => {
-      const now = call.requestedAtMs;
-      stores.events.persistEvent({
-        receivedAtMs: now,
-        timestampSec: Math.floor(now / 1000),
-        utcOffsetMin: -new Date(now).getTimezoneOffset(),
-        payload: {
-          type: 'tool_call',
-          callId: call.callId,
-          name: call.name,
-          args: call.args,
-          ...(call.result !== undefined ? { result: [...call.result] } : {}),
-        },
-      });
-    },
-
-    selectCompaction: async ({ mode, lastFedCursor }) => {
-      const window = stores.window.load();
-      const events = stores.events.loadEventsFromId(window.cursorEventId);
-      if (events.every(e => isSlashCommandEvent(e.event))) return null;
-
-      const bp = selectCompactionBreakpoint(events, config.compaction, {
-        force: mode === 'overflow' || mode === 'manual',
-        blockedUserIds: config.blockedUserIds,
-        botUserId: services.platform.botUserId,
-      });
-      if (!bp) return null;
-
-      const evictedEvents = events.filter(e => e.id < bp.nextCursorEventId);
-      if (evictedEvents.length === 0) return null;
-
-      const hasUnseenExternal = evictedEvents.some(
-        e => e.id > lastFedCursor && classifyEventWakeup(e.event, wakeupPolicy) !== 'silent',
-      );
-      const anchor = bp.nextCursorEventId <= lastFedCursor ? bp.anchor : undefined;
-      let evictedTimeline: ReturnType<typeof reduceChatWindow> | null = null;
-      const getEvictedTimeline = () => {
-        evictedTimeline ??= reduceChatWindow({
-          env,
-          cursorEventId: window.cursorEventId,
-          events: evictedEvents,
-        });
-        return evictedTimeline;
-      };
-
-      return {
-        nextCursor: bp.nextCursorEventId,
-        // Partial-window live compaction requires an explicit anchor so kept messages are not duplicated into summary.
-        allowLive: !hasUnseenExternal && (bp.nextCursorEventId > lastFedCursor || anchor !== undefined),
-        livePrompt: await renderPrimaryLiveCompactionPrompt({ model: primaryModel, anchor }),
-        buildFallbackSlice: (sliceOpts?: FallbackSliceOptions) => {
-          const timeline = getEvictedTimeline();
-          const sliceItems = sliceOpts?.range
-            ? timeline.items.slice(sliceOpts.range.start, sliceOpts.range.end)
-            : timeline.items;
-          const summary = sliceOpts?.summaryOverride ?? window.summary ?? undefined;
-          const prompt = renderChatWindowPrompt(
-            env,
-            { items: sliceItems, lastCursor: timeline.lastCursor, hasExternalContent: true },
-            summary ? { summary } : undefined,
-          );
-          return { prompt, itemCount: sliceItems.length };
-        },
-      };
-    },
-
-    commitCompaction: ({ nextCursor, summary, usage, modelName }) => {
-      stores.window.advanceWindow({ cursorEventId: nextCursor, summary, usage, modelName });
-    },
-  };
-
-  const buildPrimaryContext = (trigger: PrimaryTurnTrigger): ContextSource => ({
-    loadFullWindow: async () => {
-      const window = stores.window.load();
-      const timeline = reduceChatWindow({ env, cursorEventId: window.cursorEventId });
-      const stickerPacks = stores.window.ensureStickerPacksSnapshot(
-        () => services.stickerPacks.buildWindowSnapshot(chatId),
-      );
-      const nowMs = Date.now();
-      const volatileTail = await renderPrimaryVolatileTail({
-        model: primaryModel,
-        nowMs,
-        utcOffsetMin: -new Date(nowMs).getTimezoneOffset(),
-        activeTasks: getRunningTasks(),
-        activeSubagents: subagents?.listActiveInfo() ?? [],
-        trigger,
-      });
-      return {
-        cursor: timeline.lastCursor,
-        prompt: renderChatWindowPrompt(env, timeline, {
-          ...(window.summary ? { summary: window.summary } : {}),
-          stickerPacks,
-          volatileTail,
-        }),
-      };
-    },
-
-    loadDelta: async (afterCursor, reason) => {
-      const window = stores.window.load();
-      const timeline = reduceChatWindow({
-        env,
-        cursorEventId: window.cursorEventId,
-        slice: { afterEventId: afterCursor, excludeSelfGenerated: true },
-      });
-      const nowMs = Date.now();
-      const volatileTail = await renderPrimaryVolatileTail({
-        model: primaryModel,
-        nowMs,
-        utcOffsetMin: -new Date(nowMs).getTimezoneOffset(),
-        activeTasks: getRunningTasks(),
-        activeSubagents: subagents?.listActiveInfo() ?? [],
-        ...(reason === 'turn_start' ? { trigger } : {}),
-      });
-      return {
-        cursor: timeline.lastCursor,
-        prompt: renderChatWindowPrompt(env, timeline, { volatileTail }),
-        hasExternalContent: timeline.hasExternalContent,
-      };
-    },
+  const primaryHistory = createPrimaryHistory({
+    env,
+    wakeupPolicy,
+    isSlashCommandEvent,
+    getPrimaryModel: () => primaryModel,
   });
+
+  const primaryContextDeps = {
+    env,
+    getPrimaryModel: () => primaryModel,
+    getRunningTasks,
+    getActiveSubagents,
+  };
 
   const cancelDebounce = (): void => {
     if (!debounce) return;
@@ -287,16 +163,6 @@ export const createChatController = (env: ChatEnv): ChatController => {
     armDebounce(firstMs, nextFireAt, senderId ?? debounce?.senderId);
   };
 
-  const sendCommandReply = async (replyToMessageId: string, text: string): Promise<string | undefined> => {
-    try {
-      const sent = await services.platform.sendMessage(chatId, text, replyToMessageId);
-      return sent.messageId;
-    } catch (error) {
-      log.withError(error).warn('Failed to send slash command reply');
-      return undefined;
-    }
-  };
-
   const evaluateUnprocessedRoute = (): {
     readonly route: 'none' | 'probe' | 'direct_primary' | 'restart';
     readonly maxEventId: number;
@@ -317,87 +183,13 @@ export const createChatController = (env: ChatEnv): ChatController => {
     return { route, maxEventId };
   };
 
-  const executeSlashCommand = async (item: QueuedCommand, signal: AbortSignal): Promise<void> => {
-    const agent = primary;
-    if (!agent || disposed) return;
-    const { command, messageId, eventId, operator } = item;
-    failedAtEventId = 0;
-    log.withFields({ command, messageId, ...(operator ? { operator } : {}) }).log('Operator command');
-
-    switch (command) {
-    case 'offline':
-      if (agent.hasUnfinishedTurn()) await agent.reset();
-      stores.window.setOffline();
-      if (eventId > 0) stores.window.advanceLastProcessedEventId(eventId);
-      await sendCommandReply(messageId, 'Switched to offline mode.');
-      break;
-
-    case 'online': {
-      const latestId = stores.events.loadLatestEventId();
-      stores.window.setOnline(latestId);
-      await sendCommandReply(messageId, 'Back online.');
-      break;
-    }
-
-    case 'clear': {
-      taskScope.killAll();
-      if (subagents) await subagents.killAllActive();
-      await agent.reset();
-      const preReplyLatestId = stores.events.loadLatestEventId();
-      const replyMessageId = await sendCommandReply(
-        messageId,
-        'Context cleared and active background tasks/subagents stopped.',
-      );
-      let clearCursor = preReplyLatestId + 1;
-      if (replyMessageId !== undefined) {
-        const firstPost = stores.events.loadEventsFromId(preReplyLatestId + 1)[0];
-        if (firstPost?.event.payload.type === 'message'
-          && firstPost.event.payload.isSelfSent
-          && firstPost.event.payload.messageId === replyMessageId) {
-          clearCursor = firstPost.id + 1;
-        }
-      }
-      stores.window.clearWindow(clearCursor);
-      break;
-    }
-
-    case 'compact': {
-      const compacted = await agent.compact({ mode: 'manual' }, signal);
-      if (eventId > 0) stores.window.advanceLastProcessedEventId(eventId);
-      if (!disposed && !signal.aborted) {
-        await sendCommandReply(
-          messageId,
-          compacted ? 'Context compacted.' : 'Nothing to compact in the current window.',
-        );
-      }
-      break;
-    }
-
-    case 'status': {
-      if (eventId > 0) stores.window.advanceLastProcessedEventId(eventId);
-      const w = stores.window.load();
-      const stats = agent.getStats();
-      const lines = [
-        '<b>Status</b>',
-        `mode: ${w.offline ? 'offline' : 'online'}`,
-        `backend: ${agent.backendKind} (${agent.model})`,
-        `window: epoch=${w.windowEpochId}, cursor=${w.cursorEventId}, processed=${w.lastProcessedEventId}, summary=${w.summary ? `${w.summary.length} chars` : 'none'}`,
-        `session: warm=${stats.warm}, tokens=${stats.lastInputTokens}, images=${stats.activeImageCount}, steps=${stats.stepCount}`,
-        `running: ${getRunningTasks().length} tasks, ${subagents?.listActiveInfo().length ?? 0} subagents`,
-      ];
-      await sendCommandReply(messageId, lines.join('\n'));
-      break;
-    }
-    }
-  };
-
   const runPrimaryTurn = async (trigger: PrimaryTurnTrigger, signal: AbortSignal): Promise<void> => {
     const agent = primary;
     if (!agent) return;
     sendGuardController?.resetTurn();
     try {
       await agent.runTurn({
-        context: buildPrimaryContext(trigger),
+        context: createPrimaryContextSource(primaryContextDeps, trigger),
         triggerLabel: trigger.kind,
         signal,
         onPhaseChange: phase => {
@@ -430,7 +222,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
               systemPrompt: probeSystemPrompt,
               window: stores.window.load(),
               activeTasks: getRunningTasks(),
-              activeSubagents: subagents?.listActiveInfo() ?? [],
+              activeSubagents: getActiveSubagents(),
               signal,
             }),
             onOverflow: () => agent.compact({ mode: 'overflow' }, signal),
@@ -488,7 +280,20 @@ export const createChatController = (env: ChatEnv): ChatController => {
   const enqueueCommand = (item: QueuedCommand): void => {
     const preempt = item.command === 'clear' || item.command === 'offline';
     cancelDebounce();
-    void lane.enqueue(signal => executeSlashCommand(item, signal), { preempt }).catch(error => {
+    void lane.enqueue(async signal => {
+      if (!primary || disposed) return;
+      failedAtEventId = 0;
+      await executeChatSlashCommand({
+        env,
+        agent: primary,
+        taskScope,
+        ...(subagents ? { subagents } : {}),
+        getRunningTasks,
+        getActiveSubagents,
+        isDisposed: () => disposed,
+        log,
+      }, item, signal);
+    }, { preempt }).catch(error => {
       if (!disposed)
         log.withError(error).withFields({ command: item.command }).error('Slash command failed');
     });
@@ -629,7 +434,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
           model: config.sendGuard.model,
           maxRejectionsPerTurn: config.sendGuard.maxRejectionsPerTurn,
           getActiveTasks: getRunningTasks,
-          getActiveSubagents: () => subagents?.listActiveInfo() ?? [],
+          getActiveSubagents,
         })
       : undefined;
     primary = createAgent(
