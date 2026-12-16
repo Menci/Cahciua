@@ -11,7 +11,7 @@ import type { OpenAiDecisionsEndpoint, OpenAiResponsesEndpoint } from '@cahciua/
 import { createLogg } from '@guiiai/logg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { isAuthorizedOperator, parseChatSlashCommand } from './commands';
+import { CHAT_SLASH_COMMANDS, isAuthorizedOperator, parseChatSlashCommand } from './commands';
 import { selectCompactionBreakpoint } from './compaction-breakpoint';
 import { createChatController } from './controller';
 import { evaluateProbeDecisions } from './probe';
@@ -129,11 +129,14 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     expect(classifyEventWakeup(makeEvent({ type: 'message', messageId: '2', sender: botUser, plainText: 'self', content: [], attachments: [], isSelfSent: true }), policy)).toBe('silent');
     expect(classifyEventWakeup(makeEvent({ type: 'message', messageId: '3', sender: { ...alice, id: 'u-blocked' }, plainText: 'spam', content: [], attachments: [] }), policy)).toBe('silent');
 
+    expect(CHAT_SLASH_COMMANDS.map(c => c.command)).toEqual(['status', 'online', 'offline', 'compact', 'clear']);
     expect(parseChatSlashCommand('/clear', 'mybot')).toBe('clear');
     expect(parseChatSlashCommand('/compact@mybot', 'mybot')).toBe('compact');
     expect(parseChatSlashCommand('/compact@otherbot', 'mybot')).toBeNull();
     expect(parseChatSlashCommand('hello /clear', 'mybot')).toBeNull();
     expect(isAuthorizedOperator(alice)).toBe(false);
+    expect(isAuthorizedOperator(alice, new Set(['u1']))).toBe(true);
+    expect(isAuthorizedOperator(alice, new Set(['other-uid']))).toBe(false);
     expect(isAuthorizedOperator(admin)).toBe(true);
   });
 
@@ -283,6 +286,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         systemFiles: [],
         sendTypingAction: true,
         blockedUserIds: new Set(),
+        operatorUserIds: new Set(['u-op']),
         debounce: { initialDelayMs: 25, typingExtendMs: 25, maxDelayMs: 80 },
         compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxChars: 64_000 },
         probe: { model: endpoint },
@@ -340,11 +344,12 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     expect(stores.window.load().windowEpochId).toBe(2);
     expect(stores.session('primary').load()).toBeNull();
 
-    // 3. /offline suppresses probe; /online resumes
+    // 3. /offline suppresses probe; /online resumes (also authorized via configured operatorUserIds without admin role)
+    const privilegedNonAdmin: ChatUser = { id: 'u-op', displayName: 'Operator', username: 'op', isBot: false };
     const offlineMsg = makeEvent({
       type: 'message',
       messageId: '12',
-      sender: admin,
+      sender: privilegedNonAdmin,
       plainText: '/offline',
       content: [{ type: 'text', text: '/offline' }],
       attachments: [],
@@ -427,6 +432,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         systemFiles: [],
         sendTypingAction: false,
         blockedUserIds: new Set(),
+        operatorUserIds: new Set(),
         debounce: { initialDelayMs: 20, typingExtendMs: 20, maxDelayMs: 40 },
         compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxChars: 64_000 },
         probe: { model: endpoint },
@@ -504,6 +510,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         systemFiles: [],
         sendTypingAction: false,
         blockedUserIds: new Set(),
+        operatorUserIds: new Set(),
         debounce: { initialDelayMs: 20, typingExtendMs: 20, maxDelayMs: 40 },
         compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxChars: 64_000 },
         probe: { model: stubEndpoint },
@@ -780,6 +787,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         systemFiles: [],
         sendTypingAction: false,
         blockedUserIds: new Set(),
+        operatorUserIds: new Set(),
         debounce: { initialDelayMs: 5, typingExtendMs: 5, maxDelayMs: 20 },
         compaction: { maxContextTokens: 100_000, keepMinMessages: 5, keepMaxMessages: 10, keepMaxChars: 10_000 },
         probe: { model: decisionEndpoint },

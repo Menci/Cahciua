@@ -103,6 +103,8 @@ chats:
         - "prompts/model-style.vto.md"
       sendTypingAction: true
       blockedUserIds: []
+      # Privileged operator user IDs allowed to invoke slash commands in addition to chat admins.
+      operatorUserIds: []
 
       debounce:
         initialDelayMs: 2500

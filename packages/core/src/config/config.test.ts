@@ -88,6 +88,24 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     });
     expect(example.models.get('primary')?.apiFormat).toBe('responses');
     expect(example.models.get('probe')?.apiFormat).toBe('anthropic-messages');
+    expect(example.chats.get('-1000000000000')?.operatorUserIds.size).toBe(0);
+
+    const withOperators = parseConfig({
+      ...baseConfig(),
+      chats: {
+        profiles: {
+          default: {
+            operatorUserIds: [751414718, '10001'],
+          },
+        },
+        entries: {
+          '-1001': { use: ['default'] },
+          '-1002': { use: ['default'], operatorUserIds: ['20002'] },
+        },
+      },
+    });
+    expect([...withOperators.chats.get('-1001')!.operatorUserIds]).toEqual(['751414718', '10001']);
+    expect([...withOperators.chats.get('-1002')!.operatorUserIds]).toEqual(['20002']);
     expect(example.telegram.apiId).toBe(42);
     expect(example.chats.has('-1000000000000')).toBe(true);
   });

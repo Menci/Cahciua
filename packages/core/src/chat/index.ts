@@ -1,4 +1,4 @@
-export { isAuthorizedOperator, parseChatSlashCommand } from './commands';
+export { CHAT_SLASH_COMMANDS, isAuthorizedOperator, parseChatSlashCommand } from './commands';
 export type { ChatSlashCommand } from './commands';
 export { selectCompactionBreakpoint } from './compaction-breakpoint';
 export type { SelectedCompactionBreakpoint } from './compaction-breakpoint';

@@ -1621,6 +1621,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     downloadChatAvatar,
     getCustomEmojiInfo: ids => bot.getCustomEmojiInfo(ids),
     fetchStickerPack: (packId, knownHash) => bot.fetchStickerPack(packId, knownHash),
+    registerCommands: registration => bot.registerCommands(registration),
     banSpammer: (chatId, messageId) => moderation.banSpammer(chatId, messageId),
   };
 };

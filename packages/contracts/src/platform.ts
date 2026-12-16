@@ -77,6 +77,18 @@ export type BanSpammerResult =
     deletion: DeletionOutcome;
   };
 
+export interface BotCommandDefinition {
+  readonly command: string;
+  readonly description: string;
+}
+
+export interface PlatformCommandRegistration {
+  /** Commands exposed to chat administrators and configured privileged operators. */
+  readonly operatorCommands: readonly BotCommandDefinition[];
+  /** Per-chat privileged operator UIDs who receive command menus even without chat admin status. */
+  readonly operatorUserIdsByChat: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
 export interface ChatPlatformHandlers {
   onEvent: (chatId: string, eventId: number, event: ChatEvent) => void;
   onTyping: (chatId: string, userId: string, isBot?: boolean) => void;
@@ -110,6 +122,7 @@ export interface ChatPlatform {
   getCustomEmojiInfo?: (customEmojiIds: string[]) => Promise<CustomEmojiMedia[]>;
   fetchStickerPack?: (packId: string, knownHash?: number) => Promise<RemoteStickerPackFetchResult>;
   getMessageLinkPrefix?: (chatId: string) => string | undefined;
+  registerCommands?: (registration: PlatformCommandRegistration) => Promise<void>;
   banSpammer: (chatId: string, messageId: string) => Promise<BanSpammerResult>;
 }
 

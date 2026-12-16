@@ -501,7 +501,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
     if (event.payload.type === 'message' && !event.payload.isSelfSent) {
       const cmd = parseChatSlashCommand(event.payload.plainText, services.platform.botUsername);
       if (cmd !== null) {
-        if (!isAuthorizedOperator(event.payload.sender)) {
+        if (!isAuthorizedOperator(event.payload.sender, config.operatorUserIds)) {
           log.withFields({ command: cmd, senderId: event.payload.sender?.id }).warn('Ignored unauthorized slash command');
           return;
         }

@@ -119,6 +119,7 @@ export type {
 export type {
   BanOutcome,
   BanSpammerResult,
+  BotCommandDefinition,
   ChatPlatform,
   ChatPlatformHandlers,
   DeletionOutcome,
@@ -127,6 +128,7 @@ export type {
   PlatformArchiveMessageDelete,
   PlatformArchiveMessageEdit,
   PlatformArchiveUser,
+  PlatformCommandRegistration,
   PlatformStore,
   RemoteStickerPack,
   RemoteStickerPackFetchResult,

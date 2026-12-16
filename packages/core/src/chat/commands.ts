@@ -1,8 +1,20 @@
-import type { ChatUser } from '@cahciua/contracts';
+import type { BotCommandDefinition, ChatUser } from '@cahciua/contracts';
 
-export type ChatSlashCommand = 'compact' | 'clear' | 'offline' | 'online' | 'status';
+/** Single source of truth for supported slash commands (parsed and registered with the platform). */
+export const CHAT_SLASH_COMMANDS = [
+  { command: 'status', description: 'Show bot status, session, and active tasks' },
+  { command: 'online', description: 'Resume responding in this chat' },
+  { command: 'offline', description: 'Pause responding in this chat' },
+  { command: 'compact', description: 'Compact the current context window' },
+  { command: 'clear', description: 'Clear context and stop running tasks/subagents' },
+] as const satisfies readonly BotCommandDefinition[];
 
-const COMMAND_PATTERN = /^\/(compact|clear|offline|online|status)(?:@([A-Za-z0-9_]+))?(?:\s.*)?$/i;
+export type ChatSlashCommand = (typeof CHAT_SLASH_COMMANDS)[number]['command'];
+
+const COMMAND_PATTERN = new RegExp(
+  `^\\/(${CHAT_SLASH_COMMANDS.map(c => c.command).join('|')})(?:@([A-Za-z0-9_]+))?(?:\\s.*)?$`,
+  'i',
+);
 
 export const parseChatSlashCommand = (
   text: string,
@@ -21,6 +33,11 @@ export const parseChatSlashCommand = (
   return command;
 };
 
-/** Admin/creator gate required before executing slash commands (including destructive `/clear`). */
-export const isAuthorizedOperator = (sender?: ChatUser): boolean =>
-  sender?.role === 'creator' || sender?.role === 'admin';
+/** Admin/creator or configured privileged operator UID gate required before executing slash commands. */
+export const isAuthorizedOperator = (
+  sender: ChatUser | undefined,
+  operatorUserIds?: ReadonlySet<string>,
+): boolean =>
+  sender?.role === 'creator'
+  || sender?.role === 'admin'
+  || (sender !== undefined && operatorUserIds?.has(sender.id) === true);

@@ -28,7 +28,7 @@ import {
 import { createWorkspaceFileReader } from '@cahciua/tools';
 import type { Logger } from '@guiiai/logg';
 
-import { createChatController } from './chat';
+import { CHAT_SLASH_COMMANDS, createChatController } from './chat';
 import type { ChatController } from './chat';
 import { loadConfig } from './config/config';
 import type { AppConfig } from './config/config';
@@ -223,6 +223,18 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
         controllers.get(chatId)?.handleTyping(userId, isBot);
       },
     });
+
+    if (stopped) return;
+
+    if (platform.registerCommands) {
+      const operatorUserIdsByChat = new Map(
+        [...config.chats].map(([chatId, chatCfg]) => [chatId, chatCfg.operatorUserIds]),
+      );
+      await platform.registerCommands({
+        operatorCommands: CHAT_SLASH_COMMANDS,
+        operatorUserIdsByChat,
+      });
+    }
 
     if (stopped) return;
 

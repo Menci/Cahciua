@@ -654,4 +654,73 @@ describe('teleproto bot client', () => {
     await expect(bAll.setMessageReaction('-1001', 10, '🥞')).rejects.toSatisfy((err: unknown) =>
       err instanceof DisallowedReactionError && err.cause === invalidErr);
   });
+
+  it('registers operator-only bot commands for chat admins and per-chat privileged UIDs while clearing public scopes', async () => {
+    const opUser = new Api.User({
+      id: bigInt('751414718'),
+      accessHash: bigInt('999'),
+      firstName: 'Menci',
+    });
+    const notMemberErr = new UserNotParticipantError({
+      request: new Api.channels.GetParticipant({
+        channel: new Api.InputPeerChannel({ channelId: bigInt(1), accessHash: bigInt(123) }),
+        participant: new Api.InputPeerUser({ userId: bigInt('404'), accessHash: bigInt(0) }),
+      }),
+    });
+
+    client.invoke.mockImplementation(async (req?: unknown) => {
+      if (req instanceof Api.channels.GetChannels) return channelResponse();
+      if (req instanceof Api.channels.GetParticipant) {
+        const pid = (req.participant as Api.InputPeerUser).userId;
+        if (pid.eq(bigInt('404'))) throw notMemberErr;
+        return { participant: {}, chats: [], users: [opUser] };
+      }
+      if (req instanceof Api.messages.GetFullChat) {
+        return { fullChat: {}, chats: [], users: [opUser] };
+      }
+      return true;
+    });
+
+    await bot().registerCommands({
+      operatorCommands: [
+        { command: 'status', description: 'Show status' },
+        { command: 'offline', description: 'Go offline' },
+      ],
+      operatorUserIdsByChat: new Map([
+        ['-1001', new Set(['751414718', '404'])],
+        ['-2002', new Set(['751414718'])],
+      ]),
+    });
+
+    const resetScopes = client.invoke.mock.calls
+      .map(([req]) => req)
+      .filter((req): req is Api.bots.ResetBotCommands => req instanceof Api.bots.ResetBotCommands)
+      .map(req => req.scope?.className);
+    expect(resetScopes).toEqual([
+      'BotCommandScopeDefault',
+      'BotCommandScopeChats',
+      'BotCommandScopeUsers',
+    ]);
+
+    const setCalls = client.invoke.mock.calls
+      .map(([req]) => req)
+      .filter((req): req is Api.bots.SetBotCommands => req instanceof Api.bots.SetBotCommands);
+    expect(setCalls).toHaveLength(3);
+    expect(setCalls[0]!.scope).toBeInstanceOf(Api.BotCommandScopeChatAdmins);
+    expect(setCalls[0]!.commands).toEqual([
+      expect.objectContaining({ command: 'status', description: 'Show status' }),
+      expect.objectContaining({ command: 'offline', description: 'Go offline' }),
+    ]);
+
+    const channelPeerUser = setCalls[1]!.scope as Api.BotCommandScopePeerUser;
+    expect(channelPeerUser).toBeInstanceOf(Api.BotCommandScopePeerUser);
+    expect(channelPeerUser.peer).toBeInstanceOf(Api.InputPeerChannel);
+    expect((channelPeerUser.userId as Api.InputUser).userId.toString()).toBe('751414718');
+    expect((channelPeerUser.userId as Api.InputUser).accessHash.toString()).toBe('999');
+
+    const groupPeerUser = setCalls[2]!.scope as Api.BotCommandScopePeerUser;
+    expect(groupPeerUser).toBeInstanceOf(Api.BotCommandScopePeerUser);
+    expect(groupPeerUser.peer).toBeInstanceOf(Api.InputPeerChat);
+    expect((groupPeerUser.userId as Api.InputUser).userId.toString()).toBe('751414718');
+  });
 });

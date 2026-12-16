@@ -202,6 +202,10 @@ const loadOptionalEnvFile = (envPath: string): void => {
 const nonEmptyString = v.pipe(v.string(), v.minLength(1));
 const positiveInt = v.pipe(v.number(), v.integer(), v.minValue(1));
 const nonNegativeInt = v.pipe(v.number(), v.integer(), v.minValue(0));
+const userIdString = v.union([
+  v.pipe(nonNegativeInt, v.transform(String)),
+  nonEmptyString,
+]);
 const integerOrNumericString = v.union([
   nonNegativeInt,
   v.pipe(v.string(), v.regex(/^\d+$/), v.transform(Number)),
@@ -419,7 +423,8 @@ const ChatSchema = v.strictObject({
   primary: v.optional(AgentBackendTargetSchema, () => ({ model: 'primary' })),
   systemFiles: v.optional(v.array(nonEmptyString), () => []),
   sendTypingAction: v.optional(v.boolean(), true),
-  blockedUserIds: v.optional(v.array(v.string()), () => []),
+  blockedUserIds: v.optional(v.array(userIdString), () => []),
+  operatorUserIds: v.optional(v.array(userIdString), () => []),
   debounce: v.optional(DebounceSchema, () => ({ initialDelayMs: 2500, typingExtendMs: 5000, maxDelayMs: 30000 })),
   compaction: v.optional(CompactionSchema, () => ({
     maxContextTokens: 120_000,
@@ -495,6 +500,7 @@ export interface ResolvedChatConfig {
   systemFiles: { filename: string; content: string }[];
   sendTypingAction: boolean;
   blockedUserIds: ReadonlySet<string>;
+  operatorUserIds: ReadonlySet<string>;
   debounce: DebounceConfig;
   compaction: CompactionConfig;
   probe: { model: ModelEndpoint };
@@ -699,6 +705,7 @@ export const parseConfig = (
       })),
       sendTypingAction: chat.sendTypingAction,
       blockedUserIds: new Set(chat.blockedUserIds),
+      operatorUserIds: new Set(chat.operatorUserIds),
       debounce: chat.debounce,
       compaction: chat.compaction,
       probe: { model: probeModel },
