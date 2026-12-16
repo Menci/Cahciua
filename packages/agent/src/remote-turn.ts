@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 
 import {
   countContentImages,
-  isAbortError,
   isProviderError,
   plainPrompt,
 } from '@cahciua/contracts';
@@ -72,6 +71,13 @@ export const runRemoteTurnAttempt = async (
     let steerQueued = false;
     let steerPromise: Promise<void> | null = null;
     let unregisterSteer: (() => void) | null = null;
+    let rejectedSteerFloorCursor: number | null = null;
+
+    const committedCursor = (): number => (
+      rejectedSteerFloorCursor !== null
+        ? Math.min(currentFedCursor, rejectedSteerFloorCursor)
+        : currentFedCursor
+    );
 
     const drainSteer = async (): Promise<void> => {
       do {
@@ -91,12 +97,19 @@ export const runRemoteTurnAttempt = async (
           return;
         }
 
-        const steered = await session.steer(steer.prompt);
+        const preSteerCursor = currentFedCursor;
+        const steered = await session.steer(steer.prompt, {
+          onRejected: () => {
+            rejectedSteerFloorCursor = rejectedSteerFloorCursor === null
+              ? preSteerCursor
+              : Math.min(rejectedSteerFloorCursor, preSteerCursor);
+          },
+        });
         if (steered && steerActive) {
           currentImages += steer.addedImages;
           currentFedCursor = steer.cursor;
           sessionStore.update(row.id, {
-            lastFedCursor: currentFedCursor,
+            lastFedCursor: committedCursor(),
             activeImageCount: currentImages,
           });
           log.withFields({ cursor: currentFedCursor, images: currentImages }).log('Steered active remote turn');
@@ -112,11 +125,13 @@ export const runRemoteTurnAttempt = async (
       }
       steerPromise = drainSteer()
         .catch(err => {
-          if (!turnAbort.signal.aborted && !isAbortError(err))
+          if (!turnAbort.signal.aborted)
             log.withError(err).warn('Remote mid-turn steer failed');
         })
         .finally(() => {
           steerPromise = null;
+          if (steerQueued && steerActive && !turnAbort.signal.aborted)
+            triggerSteer();
         });
     };
 
@@ -128,26 +143,23 @@ export const runRemoteTurnAttempt = async (
       if (steerPromise) await steerPromise;
     };
 
-    // Mark turn as running BEFORE wire send, but NEVER advance `lastFedCursor` or `activeImageCount`
-    // until `onSendEntered` proves the prompt actually entered the remote transport.
-    sessionStore.update(row.id, {
-      turnState: { status: 'running', pendingTools: [] },
-    });
+    // Wait until `onSendEntered` transitions warm rows to `running` so pre-send aborts preserve healthy sessions.
     rt.setPhase('thinking');
 
     const finalizeRemoteIdle = async (inputTokens?: number): Promise<TurnAttemptOutcome> => {
+      const finalCursor = committedCursor();
       if (!session.isHealthy()) {
-        await rt.clearAndAdvanceCursor(currentFedCursor);
-        return { status: 'completed', lastFedCursor: currentFedCursor, terminated: terminatedByTool };
+        await rt.clearAndAdvanceCursor(finalCursor);
+        return { status: 'completed', lastFedCursor: finalCursor, terminated: terminatedByTool };
       }
       rt.commitIdleAndCursor(row.id, {
         backendState: session.getState(),
-        lastFedCursor: currentFedCursor,
+        lastFedCursor: finalCursor,
         ...(inputTokens !== undefined ? { lastInputTokens: inputTokens } : {}),
         activeImageCount: currentImages,
         stepCount: currentSteps + 1,
-      }, currentFedCursor);
-      return { status: 'completed', lastFedCursor: currentFedCursor, terminated: terminatedByTool };
+      }, finalCursor);
+      return { status: 'completed', lastFedCursor: finalCursor, terminated: terminatedByTool };
     };
 
     try {
@@ -241,7 +253,7 @@ export const runRemoteTurnAttempt = async (
         currentSteps += 1;
         sessionStore.update(row.id, {
           backendState: session.getState(),
-          lastFedCursor: currentFedCursor,
+          lastFedCursor: committedCursor(),
           lastInputTokens: res.usage.inputTokens,
           activeImageCount: currentImages,
           stepCount: currentSteps,

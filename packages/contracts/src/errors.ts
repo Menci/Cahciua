@@ -50,7 +50,7 @@ export const isProviderError = (
 
 export const isAbortError = (error: unknown): boolean =>
   isProviderError(error, 'aborted')
-  || (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError'));
+  || (error instanceof Error && error.name === 'AbortError');
 
 const SESSION_NOT_FOUND_PATTERNS = [
   /previous_response_id/i,

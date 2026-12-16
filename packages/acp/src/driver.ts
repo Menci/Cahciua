@@ -78,7 +78,7 @@ export const createAcpDriver = (params: CreateAcpDriverParams): AcpTurnDriver =>
         activeToolHandler = null;
       }
     },
-    steer: prompt => conv.steer(prompt),
+    steer: (prompt, options) => conv.steer(prompt, options),
     getState: () => conv.getState(),
     isHealthy: () => conv.isHealthy(),
   });

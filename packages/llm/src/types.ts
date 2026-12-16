@@ -1,7 +1,8 @@
 import type {
-  ContentPart,
   DecisionAnswer,
   DecisionQuestion,
+  HostStepResult,
+  HostToolResult,
   ModelImageFormat,
   ModelImagesConfig,
   PromptEnvelope,
@@ -107,10 +108,7 @@ export interface DecisionCallResult {
   readonly usage: TokenUsage;
 }
 
-export interface ToolResult {
-  readonly callId: string;
-  readonly content: readonly ContentPart[];
-}
+export type ToolResult = HostToolResult;
 
 export interface LlmCallParams {
   readonly endpoint: LlmEndpoint;
@@ -149,12 +147,7 @@ export interface LlmStepParams {
   readonly dumpId?: string;
 }
 
-export interface LlmStepResult {
-  readonly text: string;
-  readonly reasoning?: string;
-  readonly toolCalls: readonly ToolCall[];
-  readonly usage: TokenUsage;
-}
+export type LlmStepResult = HostStepResult;
 
 /**
  * Protocol-opaque, storage-pure multi-turn conversation backed by 1st-party

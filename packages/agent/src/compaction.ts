@@ -23,13 +23,15 @@ export type CompactionTrigger =
 
 export type CompactionMode = CompactionTrigger['mode'];
 
-const appendVolatileInstruction = (envelope: PromptEnvelope, instruction: string): PromptEnvelope => ({
-  stableGroups: envelope.stableGroups,
-  volatileTail: [
-    ...(envelope.volatileTail ?? []),
-    { kind: 'text', text: `\n\n${instruction}` },
-  ],
-});
+const appendVolatileInstruction = (envelope: PromptEnvelope, instruction: string): PromptEnvelope => {
+  const tail = envelope.volatileTail ?? [];
+  return {
+    stableGroups: envelope.stableGroups,
+    volatileTail: tail.length > 0
+      ? [...tail, { kind: 'text', text: `\n\n${instruction}` }]
+      : [{ kind: 'text', text: instruction }],
+  };
+};
 
 export interface CompactAgentWindowParams {
   readonly label: string;
@@ -88,128 +90,143 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
   let summary: string | null = null;
   let usage: TokenUsage = emptyTokenUsage();
   let usedFallback = false;
+  let liveSendEntered = false;
+  let committed = false;
 
-  // Phase 1: Cache-friendly live compaction against the warm idle session.
-  if (
-    trigger.mode !== 'overflow'
-    && selection.allowLive
-    && ledger.isRowCompatible(existingRow)
-    && existingRow.turnState.status === 'idle'
-  ) {
-    let liveSendEntered = false;
-    try {
-      const liveRes = await retryProviderCall(
-        () => driver.compactLive({
-          systemPrompt,
-          prompt: selection.livePrompt,
-          state: existingRow.backendState,
-          loadChunks: () => ledger.store.loadChunks(existingRow.id),
-          toolSchemas,
-          onSendEntered: () => { liveSendEntered = true; },
-          signal,
-        }),
-        {
-          ...retry,
-          signal,
-          logger: log,
-          label: `${label}:compact-live`,
-          canRetry: () => !liveSendEntered,
-        },
-      );
-      if (liveRes.ok) {
-        summary = liveRes.summary;
-        usage = liveRes.usage;
-      } else {
-        log.withFields({ reason: liveRes.reason }).warn('Live compaction unusable; falling back to cold compaction');
-      }
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      if (!isProviderError(error, 'context_overflow') && !isProviderError(error, 'session_not_found'))
-        throw error;
-      log.withError(error).warn('Live compaction failed; falling back to cold compaction');
-    }
-  }
-
-  // Phase 2: Cold fallback compaction with binary-halving chunk support on overflow.
-  if (summary === null) {
-    usedFallback = true;
-    const coldUsage = emptyTokenUsage();
-    const compactRange = async (
-      range: { start: number; end: number } | undefined,
-      summaryOverride?: string,
-    ): Promise<string> => {
-      signal?.throwIfAborted();
-      const built = selection.buildFallbackSlice({
-        ...(range ? { range } : {}),
-        ...(summaryOverride !== undefined ? { summaryOverride } : {}),
-      });
-      const fullPrompt = appendVolatileInstruction(built.prompt, config.fallbackInstruction);
-      const budgeted = await ledger.budgetPrompt(fullPrompt, 'exact', signal);
+  try {
+    // Phase 1: Cache-friendly live compaction against the warm idle session.
+    if (
+      trigger.mode !== 'overflow'
+      && selection.allowLive
+      && ledger.isRowCompatible(existingRow)
+      && existingRow.turnState.status === 'idle'
+    ) {
       try {
-        const res = await retryProviderCall(
-          () => driver.compactCold({
-            systemPrompt: config.fallbackSystemPrompt,
-            prompt: budgeted.prompt,
+        const liveRes = await retryProviderCall(
+          () => driver.compactLive({
+            systemPrompt,
+            prompt: selection.livePrompt,
+            state: existingRow.backendState,
+            loadChunks: () => ledger.store.loadChunks(existingRow.id),
+            toolSchemas,
+            onSendEntered: () => { liveSendEntered = true; },
             signal,
           }),
-          { ...retry, signal, logger: log, label: `${label}:compact-cold` },
+          {
+            ...retry,
+            signal,
+            logger: log,
+            label: `${label}:compact-live`,
+            canRetry: () => !liveSendEntered,
+          },
         );
-        Object.assign(coldUsage, addTokenUsage(coldUsage, res.usage));
-        const text = res.text.trim();
-        if (text.length === 0)
-          throw new Error('Cold compaction returned an empty summary');
-        return text;
+        if (liveRes.ok) {
+          summary = liveRes.summary;
+          usage = liveRes.usage;
+        } else {
+          log.withFields({ reason: liveRes.reason }).warn('Live compaction unusable; falling back to cold compaction');
+        }
       } catch (error) {
         if (signal?.aborted) throw error;
-        if (!isProviderError(error, 'context_overflow') || built.itemCount <= 1)
+        if (!isProviderError(error, 'context_overflow') && !isProviderError(error, 'session_not_found'))
           throw error;
-
-        const start = range?.start ?? 0;
-        const end = range?.end ?? built.itemCount;
-        if (end - start <= 1) throw error;
-        const mid = start + Math.floor((end - start) / 2);
-        log.withFields({ start, mid, end }).warn('Cold compaction overflowed; binary-halving range');
-        const firstHalfSummary = await compactRange({ start, end: mid }, summaryOverride);
-        return await compactRange({ start: mid, end }, firstHalfSummary);
+        log.withError(error).warn('Live compaction failed; falling back to cold compaction');
       }
-    };
+    }
 
-    const probe = selection.buildFallbackSlice();
-    summary = flattenPromptEnvelope(probe.prompt).length === 0
-      ? ''
-      : await compactRange(undefined);
-    usage = coldUsage;
-  }
+    // Phase 2: Cold fallback compaction with binary-halving chunk support on overflow.
+    if (summary === null) {
+      usedFallback = true;
+      const coldUsage = emptyTokenUsage();
+      const compactRange = async (
+        range: { start: number; end: number } | undefined,
+        summaryOverride?: string,
+        prebuilt?: { readonly prompt: PromptEnvelope; readonly itemCount: number },
+      ): Promise<string> => {
+        signal?.throwIfAborted();
+        const built = prebuilt ?? selection.buildFallbackSlice({
+          ...(range ? { range } : {}),
+          ...(summaryOverride !== undefined ? { summaryOverride } : {}),
+        });
+        const fullPrompt = appendVolatileInstruction(built.prompt, config.fallbackInstruction);
+        const budgeted = await ledger.budgetPrompt(fullPrompt, 'exact', signal);
+        try {
+          const res = await retryProviderCall(
+            () => driver.compactCold({
+              systemPrompt: config.fallbackSystemPrompt,
+              prompt: budgeted.prompt,
+              signal,
+            }),
+            { ...retry, signal, logger: log, label: `${label}:compact-cold` },
+          );
+          Object.assign(coldUsage, addTokenUsage(coldUsage, res.usage));
+          const text = res.text.trim();
+          if (text.length === 0)
+            throw new Error('Cold compaction returned an empty summary');
+          return text;
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          if (!isProviderError(error, 'context_overflow') || built.itemCount <= 1)
+            throw error;
 
-  signal?.throwIfAborted();
-  if (startEpoch !== undefined && history.getEpoch?.() !== startEpoch) {
-    log.withFields({ startEpoch, currentEpoch: history.getEpoch?.() })
-      .warn('Window epoch advanced during compaction; discarding stale summary');
-    return false;
-  }
+          const start = range?.start ?? 0;
+          const end = range?.end ?? built.itemCount;
+          if (end - start <= 1) throw error;
+          const mid = start + Math.floor((end - start) / 2);
+          log.withFields({ start, mid, end }).warn('Cold compaction overflowed; binary-halving range');
+          const firstHalfSummary = await compactRange({ start, end: mid }, summaryOverride);
+          return await compactRange({ start: mid, end }, firstHalfSummary);
+        }
+      };
 
-  const oldRemoteState = ledger.store.load()?.backendState ?? null;
-  ledger.store.inTransaction(() => {
-    ledger.store.clear();
-    history.commitCompaction({
-      nextCursor: selection.nextCursor,
-      summary,
-      usage,
-      modelName: driver.model,
+      const probe = selection.buildFallbackSlice();
+      summary = flattenPromptEnvelope(probe.prompt).length === 0
+        ? ''
+        : await compactRange(undefined, undefined, probe);
+      usage = coldUsage;
+    }
+
+    signal?.throwIfAborted();
+    if (startEpoch !== undefined && history.getEpoch?.() !== startEpoch) {
+      log.withFields({ startEpoch, currentEpoch: history.getEpoch?.() })
+        .warn('Window epoch advanced during compaction; discarding stale summary');
+      return false;
+    }
+
+    const finalSummary = summary;
+    const oldRemoteState = ledger.store.load()?.backendState ?? null;
+    ledger.store.inTransaction(() => {
+      ledger.store.clear();
+      history.commitCompaction({
+        nextCursor: selection.nextCursor,
+        summary: finalSummary,
+        usage,
+        modelName: driver.model,
+      });
     });
-  });
-  await driver.terminateContinuation?.(oldRemoteState);
+    committed = true;
+    await driver.terminateContinuation?.(oldRemoteState);
 
-  log.withFields({
-    mode: trigger.mode,
-    usedFallback,
-    cursor: selection.nextCursor,
-    summaryChars: summary.length,
-    ms: Date.now() - startedAt,
-    in: usage.inputTokens,
-    out: usage.outputTokens,
-  }).log('Compaction completed');
-  return true;
+    log.withFields({
+      mode: trigger.mode,
+      usedFallback,
+      cursor: selection.nextCursor,
+      summaryChars: summary.length,
+      ms: Date.now() - startedAt,
+      in: usage.inputTokens,
+      out: usage.outputTokens,
+    }).log('Compaction completed');
+    return true;
+  } finally {
+    // A remote live-compaction prompt mutates the remote transcript in-place on send;
+    // never leave that mutated session warm if compaction fails, aborts, or is discarded.
+    if (liveSendEntered && !committed) {
+      const staleState = ledger.store.load()?.backendState ?? existingRow?.backendState ?? null;
+      if (existingRow && ledger.store.load()?.id === existingRow.id)
+        ledger.store.clear();
+      await driver.terminateContinuation?.(staleState);
+    }
+  }
 };
 
 export interface RunWithOverflowRecoveryParams<TResult> {

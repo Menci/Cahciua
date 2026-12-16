@@ -99,10 +99,32 @@ export const plainPrompt = (parts: readonly ContentPart[]): PromptEnvelope => ({
   stableGroups: parts.length > 0 ? [parts] : [],
 });
 
+const appendCoalescedPart = (target: ContentPart[], part: ContentPart): void => {
+  const prev = target.at(-1);
+  if (part.kind === 'text' && prev?.kind === 'text')
+    target[target.length - 1] = { kind: 'text', text: prev.text + part.text };
+  else
+    target.push(part);
+};
+
+/**
+ * Flattens a `PromptEnvelope` into ordered `ContentPart`s using canonical
+ * delimiters (`\n` between non-empty `stableGroups`, `\n\n` before a
+ * non-empty `volatileTail`) and coalesces adjacent text parts.
+ */
 export const flattenPromptEnvelope = (envelope: PromptEnvelope): ContentPart[] => {
   const out: ContentPart[] = [];
-  for (const group of envelope.stableGroups) out.push(...group);
-  if (envelope.volatileTail) out.push(...envelope.volatileTail);
+  let hasStable = false;
+  for (const group of envelope.stableGroups) {
+    if (group.length === 0) continue;
+    if (hasStable) appendCoalescedPart(out, { kind: 'text', text: '\n' });
+    for (const part of group) appendCoalescedPart(out, part);
+    hasStable = true;
+  }
+  if (envelope.volatileTail && envelope.volatileTail.length > 0) {
+    if (out.length > 0) appendCoalescedPart(out, { kind: 'text', text: '\n\n' });
+    for (const part of envelope.volatileTail) appendCoalescedPart(out, part);
+  }
   return out;
 };
 

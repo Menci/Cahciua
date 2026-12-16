@@ -3,6 +3,7 @@ import type {
   ContentPart,
   ModelImagesConfig,
   PromptEnvelope,
+  RemoteSteerOptions,
   TokenUsage,
   ToolSchema,
 } from '@cahciua/contracts';
@@ -80,7 +81,7 @@ export interface AcpRunTurnOptions {
  */
 export interface AcpConversation {
   runTurn: (prompt: PromptEnvelope, options?: AcpRunTurnOptions) => Promise<AcpPromptResult>;
-  steer: (prompt: PromptEnvelope) => Promise<boolean>;
+  steer: (prompt: PromptEnvelope, options?: RemoteSteerOptions) => Promise<boolean>;
   getState: () => string | null;
   /** False once closed, quarantined on unfenced cancel/timeout/error, or detached after process crash. */
   isHealthy: () => boolean;
@@ -277,13 +278,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
           turnAbort.abort(options?.signal?.reason);
           client.cancelTurn(sessionId, options?.signal?.reason);
         };
-        if (options?.signal) {
-          if (options.signal.aborted) {
-            onExternalAbort();
-          } else {
-            options.signal.addEventListener('abort', onExternalAbort, { once: true });
-          }
-        }
+        options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
         const startedAt = Date.now();
         try {
@@ -291,7 +286,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
             sessionId,
             blocks,
             openParams.endpoint.turnTimeoutSec * 1000,
-            { onSendEntered: options?.onSendEntered },
+            { signal: turnAbort.signal, onSendEntered: options?.onSendEntered },
           );
           const reasoning = raw.thoughts.trim();
           const text = raw.text.trim();
@@ -326,11 +321,11 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
         }
       },
 
-      async steer(prompt: PromptEnvelope): Promise<boolean> {
+      async steer(prompt: PromptEnvelope, steerOptions?: RemoteSteerOptions): Promise<boolean> {
         if (!isHealthy() || !sessionAttached || !remoteSessionId) return false;
         const blocks = await encodePromptForAcp(prompt, AGY_MAX_PROMPT_BYTES, openParams.endpoint.images);
         if (!isHealthy() || !sessionAttached || !remoteSessionId) return false;
-        return client.steerTurn(remoteSessionId, blocks);
+        return client.steerTurn(remoteSessionId, blocks, steerOptions?.onRejected);
       },
 
       getState(): string | null {

@@ -35,6 +35,7 @@ export type {
   HostStepSession,
   HostToolResult,
   LlmStepDriver,
+  RemoteSteerOptions,
   RemoteToolCallRequest,
   RemoteTurnResult,
   RemoteTurnRunOptions,

@@ -1,4 +1,4 @@
-import { flattenPromptEnvelope } from '@cahciua/contracts';
+import { flattenPromptEnvelope, ProviderError } from '@cahciua/contracts';
 import type {
   ContentPart,
   DecisionAnswer,
@@ -112,12 +112,12 @@ const parseOpenAiDecisionAnswers = (
   expectedNames: readonly string[],
 ): Map<string, DecisionAnswer> => {
   if (!Array.isArray(rawAnswers))
-    throw new Error('OpenAI Decisions response missing `answers` array');
+    throw new ProviderError('transient', 'OpenAI Decisions response missing `answers` array');
 
   const out = new Map<string, DecisionAnswer>();
   for (const item of rawAnswers) {
     if (typeof item.name !== 'string' || item.name.length === 0)
-      throw new Error(`Malformed OpenAI Decisions answer item missing name: ${JSON.stringify(item)}`);
+      throw new ProviderError('transient', `Malformed OpenAI Decisions answer item missing name: ${JSON.stringify(item)}`);
 
     const { name } = item;
     if (item.type === 'refusal') {
@@ -131,17 +131,17 @@ const parseOpenAiDecisionAnswers = (
 
     if (item.type === 'predicate') {
       if (typeof item.probability !== 'number' || !Number.isFinite(item.probability))
-        throw new Error(`OpenAI Decisions predicate "${name}" missing numeric probability`);
+        throw new ProviderError('transient', `OpenAI Decisions predicate "${name}" missing numeric probability`);
       out.set(name, { type: 'predicate', name, probability: item.probability });
       continue;
     }
 
-    throw new Error(`Unsupported OpenAI Decisions answer type "${item.type}" for "${name}"`);
+    throw new ProviderError('transient', `Unsupported OpenAI Decisions answer type "${item.type}" for "${name}"`);
   }
 
   for (const name of expectedNames) {
     if (!out.has(name))
-      throw new Error(`OpenAI Decisions response omitted answer for question "${name}"`);
+      throw new ProviderError('transient', `OpenAI Decisions response omitted answer for question "${name}"`);
   }
   return out;
 };
@@ -380,7 +380,7 @@ const callSystemOne = async (
   for (const q of params.questions) {
     const item = response.answers?.[q.name];
     if (item?.type !== 'noul' || typeof item.noul !== 'number' || !Number.isFinite(item.noul))
-      throw new Error(`System One response missing or invalid noul answer for "${q.name}"`);
+      throw new ProviderError('transient', `System One response missing or invalid noul answer for "${q.name}"`);
     answers.set(q.name, { type: 'predicate', name: q.name, probability: item.noul });
   }
 

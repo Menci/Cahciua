@@ -23,6 +23,7 @@ import {
   classifyProviderErrorMessage,
   emptyTokenUsage,
   ProviderError,
+  raceWithAbort,
 } from '@cahciua/contracts';
 import type { TokenUsage } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
@@ -80,6 +81,7 @@ export interface AcpRawTurnResult {
 }
 
 export interface AcpClientRunTurnOptions {
+  readonly signal?: AbortSignal;
   readonly onSendEntered?: () => void;
 }
 
@@ -196,8 +198,8 @@ const pickPermissionOption = (
 
 const classifyAlertError = (alerts: readonly string[]): ProviderError => {
   const message = alerts.join(' | ');
-  const category = classifyProviderErrorMessage(message);
-  if (category === 'context_overflow' || category === 'rate_limited' || category === 'auth')
+  const category = classifyProviderErrorMessage(message, { includePayloadRejected: true });
+  if (category === 'context_overflow' || category === 'rate_limited' || category === 'auth' || category === 'payload_rejected')
     return new ProviderError(category, `ACP alert: ${message}`);
   return new ProviderError('transient', `ACP alert: ${message}`);
 };
@@ -221,14 +223,14 @@ const mapAcpError = (error: unknown): Error => {
       return new ProviderError('session_not_found', fullText, { cause: error });
     if (error.code === -32000)
       return new ProviderError('auth', fullText, { cause: error });
-    const category = classifyProviderErrorMessage(fullText);
-    if (category === 'context_overflow' || category === 'rate_limited')
+    const category = classifyProviderErrorMessage(fullText, { includePayloadRejected: true });
+    if (category)
       return new ProviderError(category, fullText, { cause: error });
     return new ProviderError('fatal', `ACP RPC ${error.code}: ${fullText}`, { cause: error });
   }
   const message = error instanceof Error ? error.message : String(error);
-  const category = classifyProviderErrorMessage(message);
-  if (category === 'context_overflow' || category === 'rate_limited')
+  const category = classifyProviderErrorMessage(message, { includePayloadRejected: true });
+  if (category)
     return new ProviderError(category, message, { cause: error });
   return new ProviderError('transient', message, { cause: error });
 };
@@ -561,12 +563,12 @@ export const createAcpClient = (deps: AcpClientDeps) => {
     state: ActiveTurnState,
     conn: ClientConnection,
     prompt: AcpContentBlock[],
-    onSendEntered?: () => void,
+    hooks?: { readonly onSendEntered?: () => void; readonly onRejected?: (error: unknown) => void },
   ): void => {
     const seq = ++state.latestPromptSeq;
     state.livePromptSeqs.add(seq);
     resetWatchdog(state);
-    onSendEntered?.();
+    hooks?.onSendEntered?.();
 
     void requestAgent(conn, methods.agent.session.prompt, {
       sessionId: state.sessionId,
@@ -612,10 +614,21 @@ export const createAcpClient = (deps: AcpClientDeps) => {
       // Never abort an active prompt when a concurrent steer RPC is rejected (e.g. while awaiting permission).
       if (state.livePromptSeqs.size > 0) {
         log.withError(error).withFields({ sessionId: state.sessionId, seq }).warn('Concurrent ACP prompt rejected while another prompt remains active');
+        hooks?.onRejected?.(error);
         return;
       }
 
       if (!settleActiveTurn(state)) return;
+      if (state.timedOut) {
+        quarantineSession(state.sessionId, 'idle_timeout');
+        state.rejectTurn(new ProviderError('transient', `ACP turn timed out after ${state.timeoutMs}ms`, { cause: error }));
+        return;
+      }
+      if (state.cancelled) {
+        quarantineSession(state.sessionId, 'cancel_rpc_error');
+        state.rejectTurn(new ProviderError('aborted', 'ACP turn cancelled', { cause: state.cancelReason ?? error }));
+        return;
+      }
       quarantineSession(state.sessionId, 'prompt_rpc_error');
       state.rejectTurn(mapAcpError(error));
     });
@@ -712,7 +725,11 @@ export const createAcpClient = (deps: AcpClientDeps) => {
       throw new ProviderError('session_not_found', `ACP session ${sessionId} was quarantined`);
     if (activeTurns.has(sessionId))
       throw new ProviderError('fatal', `ACP session ${sessionId} already has an active turn`);
-    const conn = await ensureStarted();
+    if (options?.signal?.aborted)
+      throw new ProviderError('aborted', 'ACP turn cancelled', { cause: options.signal.reason });
+    const conn = await raceWithAbort(ensureStarted(), options?.signal);
+    if (options?.signal?.aborted)
+      throw new ProviderError('aborted', 'ACP turn cancelled', { cause: options.signal.reason });
 
     return await new Promise<AcpRawTurnResult>((resolveTurn, rejectTurn) => {
       const state: ActiveTurnState = {
@@ -731,16 +748,20 @@ export const createAcpClient = (deps: AcpClientDeps) => {
         rejectTurn,
       };
       activeTurns.set(sessionId, state);
-      dispatchPrompt(state, conn, prompt, options?.onSendEntered);
+      dispatchPrompt(state, conn, prompt, { onSendEntered: options?.onSendEntered });
     });
   };
 
-  const steerTurn = (sessionId: string, prompt: AcpContentBlock[]): boolean => {
+  const steerTurn = (
+    sessionId: string,
+    prompt: AcpContentBlock[],
+    onRejected?: (error: unknown) => void,
+  ): boolean => {
     if (quarantinedSessions.has(sessionId)) return false;
     const state = activeTurns.get(sessionId);
     if (!state || state.settled || state.timedOut || state.cancelled) return false;
     if (!isConnectionOpen(connection)) return false;
-    dispatchPrompt(state, connection, prompt);
+    dispatchPrompt(state, connection, prompt, { onRejected });
     return true;
   };
 

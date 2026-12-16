@@ -90,9 +90,14 @@ export interface RemoteTurnResult {
   readonly usage: TokenUsage;
 }
 
+export interface RemoteSteerOptions {
+  /** Invoked asynchronously if the remote transport rejects a dispatched mid-turn steer RPC. */
+  readonly onRejected?: (error: unknown) => void;
+}
+
 export interface RemoteTurnSession {
   readonly runTurn: (prompt: PromptEnvelope, options: RemoteTurnRunOptions) => Promise<RemoteTurnResult>;
-  readonly steer: (prompt: PromptEnvelope) => Promise<boolean>;
+  readonly steer: (prompt: PromptEnvelope, options?: RemoteSteerOptions) => Promise<boolean>;
   readonly getState: () => string | null;
   /** False once closed, quarantined on unfenced cancel/timeout, or disconnected. */
   readonly isHealthy: () => boolean;

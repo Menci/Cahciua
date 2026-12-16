@@ -10,7 +10,7 @@ import type {
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
-import { callLlm, createLlmConversation, getLlmBackendKind } from './index';
+import { callLlm, createLlmConversation, getLlmBackendKind } from './client';
 import type { LlmEndpoint } from './types';
 
 export interface CreateLlmDriverParams {

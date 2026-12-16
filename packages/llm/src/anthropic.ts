@@ -79,25 +79,38 @@ interface BuiltPromptBlocks {
   readonly stableBreakpointIndices: number[];
 }
 
+const pushDelimitedBlocks = (
+  blocks: ContentBlockParam[],
+  parts: readonly ContentPart[],
+  delimiter: string,
+): boolean => {
+  const groupBlocks: ContentBlockParam[] = [];
+  for (const part of parts) {
+    const block = partToBlock(part);
+    if (block) groupBlocks.push(block);
+  }
+  if (groupBlocks.length === 0) return false;
+  if (blocks.length > 0) {
+    const first = groupBlocks[0]!;
+    if (first.type === 'text')
+      groupBlocks[0] = { ...first, text: `${delimiter}${first.text}` };
+    else
+      blocks.push({ type: 'text', text: delimiter });
+  }
+  blocks.push(...groupBlocks);
+  return true;
+};
+
 const buildPromptBlocks = (envelope: PromptEnvelope): BuiltPromptBlocks => {
   const blocks: ContentBlockParam[] = [];
   const stableBreakpointIndices: number[] = [];
 
   for (const group of envelope.stableGroups) {
-    const before = blocks.length;
-    for (const part of group) {
-      const block = partToBlock(part);
-      if (block) blocks.push(block);
-    }
-    if (blocks.length > before)
+    if (pushDelimitedBlocks(blocks, group, '\n'))
       stableBreakpointIndices.push(blocks.length - 1);
   }
-  if (envelope.volatileTail) {
-    for (const part of envelope.volatileTail) {
-      const block = partToBlock(part);
-      if (block) blocks.push(block);
-    }
-  }
+  if (envelope.volatileTail)
+    pushDelimitedBlocks(blocks, envelope.volatileTail, '\n\n');
   if (blocks.length === 0)
     blocks.push({ type: 'text', text: '(empty)' });
 

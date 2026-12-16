@@ -102,6 +102,28 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
     await driver.terminateContinuation?.(persistedState);
   };
 
+  const flushInterruptedToolsAndReset = async (logMessage: string): Promise<void> => {
+    const existing = sessionStore.load();
+    if (!existing) return;
+    const oldState = existing.backendState;
+    const pending = existing.turnState.status === 'running' ? existing.turnState.pendingTools : [];
+    if (pending.length > 0)
+      log.withFields({ tools: pending.map(t => t.name) }).warn(logMessage);
+    const now = Date.now();
+    sessionStore.inTransaction(() => {
+      for (const tool of pending) {
+        history.appendToolCall({
+          callId: tool.callId,
+          name: tool.name,
+          args: tool.args,
+          requestedAtMs: now,
+        });
+      }
+      sessionStore.clear();
+    });
+    await driver.terminateContinuation?.(oldState);
+  };
+
   const clearAndAdvanceCursor = async (fedCursor: number): Promise<void> => {
     const persistedState = sessionStore.load()?.backendState ?? null;
     sessionStore.inTransaction(() => {
@@ -356,7 +378,8 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
       if (attempt.status === 'reseed') {
         const progressed = (sessionStore.load()?.stepCount ?? 0) > stepsBeforeAttempt;
         if (attempt.sessionNotFound) sessionNotFoundRetried = true;
-        await resetSession();
+        await flushInterruptedToolsAndReset('Recorded interrupted tools before mid-turn reseed');
+        activeTools.clear();
         noteZeroStepReseed(progressed);
         forceReseed = true;
         continue;
@@ -396,28 +419,8 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
 
       try {
         // Atomic crash recovery: persist interrupted tools and clear the crashed session row in one transaction.
-        const existing = sessionStore.load();
-        if (existing?.turnState.status === 'running') {
-          const oldState = existing.backendState;
-          const pending = existing.turnState.pendingTools;
-          if (pending.length > 0) {
-            log.withFields({ tools: pending.map(t => t.name) })
-              .warn('Recovered interrupted tools from prior run');
-          }
-          const now = Date.now();
-          sessionStore.inTransaction(() => {
-            for (const tool of pending) {
-              history.appendToolCall({
-                callId: tool.callId,
-                name: tool.name,
-                args: tool.args,
-                requestedAtMs: now,
-              });
-            }
-            sessionStore.clear();
-          });
-          await driver.terminateContinuation?.(oldState);
-        }
+        if (sessionStore.load()?.turnState.status === 'running')
+          await flushInterruptedToolsAndReset('Recovered interrupted tools from prior run');
 
         // Pre-turn threshold compaction (O(1) no-op for cold or under-budget sessions; uses real inputTokens only).
         await compact({ mode: 'threshold', maxContextTokens: compaction.maxContextTokens }, options.signal);

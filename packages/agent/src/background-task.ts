@@ -135,6 +135,7 @@ export const createBackgroundTaskManager = (
   const createScope = (scopeParams: CreateBackgroundTaskScopeParams): BackgroundTaskScope => {
     const scopeLog = (scopeParams.logger ?? logger).withContext('tasks');
     const tasks = new Map<number, InternalTask>();
+    const foregroundTasks = new Set<InternalTask>();
     let nextTaskId = 1;
     let disposed = false;
 
@@ -219,7 +220,7 @@ export const createBackgroundTaskManager = (
       params.foregroundSignal?.throwIfAborted();
 
       pruneFinishedIfNeeded();
-      const runningCount = [...tasks.values()].filter(t => t.status === 'running').length;
+      const runningCount = [...tasks.values()].filter(t => t.status === 'running').length + foregroundTasks.size;
       if (runningCount >= config.maxTasksPerScope) {
         throw new Error(
           `Maximum concurrent background tasks (${config.maxTasksPerScope}) reached; kill or wait for existing tasks first.`,
@@ -256,6 +257,8 @@ export const createBackgroundTaskManager = (
         appendOutput: chunk => appendOutput(task, chunk),
         setPreview: preview => { task.preview = normalizePreview(preview); },
       };
+
+      foregroundTasks.add(task);
 
       if (params.maxTimeoutMs !== undefined) {
         const limitMs = params.maxTimeoutMs;
@@ -367,8 +370,13 @@ export const createBackgroundTaskManager = (
           if (waitTimer) clearTimeout(waitTimer);
           params.foregroundSignal?.removeEventListener('abort', onForegroundAbort);
         }
-        if (foregroundAborted) params.foregroundSignal?.throwIfAborted();
+        if (foregroundAborted) {
+          foregroundTasks.delete(task);
+          params.foregroundSignal?.throwIfAborted();
+        }
       }
+
+      foregroundTasks.delete(task);
 
       if (foregroundResult !== null) {
         const settled = foregroundResult as { ok: true; output: ToolOutput } | { ok: false; error: unknown };
@@ -382,7 +390,13 @@ export const createBackgroundTaskManager = (
         throw settled.error;
       }
 
+      if (disposed) {
+        abortTask(task, 'killed', true, new Error('BackgroundTaskScope disposed'));
+        throw new Error('BackgroundTaskScope has been disposed');
+      }
+
       // Foreground wait budget elapsed while still running: promote to background.
+      pruneFinishedIfNeeded();
       task.backgrounded = true;
       tasks.set(id, task);
       scopeLog.withFields({
@@ -432,7 +446,7 @@ export const createBackgroundTaskManager = (
     };
 
     const killAll = (): void => {
-      for (const task of tasks.values()) {
+      for (const task of [...tasks.values(), ...foregroundTasks]) {
         if (task.finishedAtMs === undefined)
           abortTask(task, 'killed', true, new Error('All background tasks killed'));
       }
@@ -443,7 +457,7 @@ export const createBackgroundTaskManager = (
       disposed = true;
       scopes.delete(scope);
       const pending: Promise<void>[] = [];
-      for (const task of tasks.values()) {
+      for (const task of [...tasks.values(), ...foregroundTasks]) {
         task.suppressed = true;
         if (task.finishedAtMs === undefined) {
           abortTask(task, 'killed', true, new Error('BackgroundTaskScope disposed'));
@@ -451,6 +465,7 @@ export const createBackgroundTaskManager = (
         }
       }
       if (pending.length > 0) await Promise.allSettled(pending);
+      foregroundTasks.clear();
       tasks.clear();
     };
 
