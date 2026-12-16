@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  renderCandidateOutgoingMessageXml,
   renderImageToTextSystemPrompt,
   renderPrimaryColdCompactionPrompt,
   renderPrimaryLiveCompactionPrompt,
   renderPrimarySystemPrompt,
+  renderProbeDecisionQuestions,
   renderProbeSystemPrompt,
+  renderProbeVolatileTail,
+  renderSendGuardDecisionQuestions,
+  renderSendGuardSystemPrompt,
+  renderSendGuardVolatileTail,
   renderStickerPackSummarySystemPrompt,
 } from './catalog';
+import { parseDecisionQuestionsXml } from './decision-questions';
 
 describe('prompts catalog spam moderation injection', () => {
   const base = {
@@ -100,5 +107,72 @@ describe('prompts catalog spam moderation injection', () => {
     });
     expect(sheetPrompt).toContain('page 1/2');
     expect(sheetPrompt).toContain('#1, #2, #3');
+  });
+
+  it('parses probe and send-guard XML decision questions and renders observer modes cleanly', async () => {
+    const probeWithoutMod = await renderProbeDecisionQuestions({ hasModeration: false });
+    expect(probeWithoutMod.map(q => q.name)).toEqual([
+      'directly_addressed',
+      'about_this_chatbot',
+      'expected_responder',
+      'pending_or_requested_task',
+      'should_stay_silent',
+      'chiming_in_value',
+    ]);
+    const probeWithMod = await renderProbeDecisionQuestions({ hasModeration: true });
+    expect(probeWithMod.map(q => q.name)).toContain('spam_moderation_needed');
+
+    const guardQuestions = await renderSendGuardDecisionQuestions({ hasModeration: true });
+    expect(guardQuestions.map(q => q.name)).toEqual([
+      'prohibited_or_unsafe_content',
+      'ai_assistant_or_defensive_tone',
+      'format_or_length_problem',
+      'uninvited_or_redundant',
+      'overall_verdict',
+    ]);
+
+    const probeDecSys = await renderProbeSystemPrompt({ ...base, mode: 'decisions', hasModeration: true });
+    expect(probeDecSys).not.toContain('Respond with ONLY a raw JSON object');
+    expect(probeDecSys).toContain('spam_moderation_needed');
+
+    const probeDecTail = await renderProbeVolatileTail({
+      nowMs: 1_700_000_000_000,
+      utcOffsetMin: 480,
+      activeTasks: [],
+      activeSubagents: [],
+      mode: 'decisions',
+    });
+    expect(probeDecTail).not.toContain('raw JSON object');
+
+    const guardLlmSys = await renderSendGuardSystemPrompt({ ...base, mode: 'llm', hasModeration: true });
+    expect(guardLlmSys).toContain('<candidate-outgoing-message>');
+    expect(guardLlmSys).toContain('"allow": true');
+    expect(guardLlmSys).toContain('Send Guard Rules For Spam Moderation');
+
+    const guardDecTail = await renderSendGuardVolatileTail({
+      nowMs: 1_700_000_000_000,
+      utcOffsetMin: 480,
+      activeTasks: [],
+      activeSubagents: [],
+      mode: 'decisions',
+      draft: {
+        text: 'Hello <b>world</b>',
+        replyToMessageId: '42',
+        attachments: [{ type: 'document', path: '/tmp/a.txt', fileName: 'report.txt' }],
+      },
+    });
+    expect(guardDecTail).toContain('<candidate-outgoing-message reply-to="42">');
+    expect(guardDecTail).toContain('Hello &lt;b&gt;world&lt;/b&gt;');
+    expect(guardDecTail).toContain('<attachment type="document" name="report.txt"/>');
+    expect(guardDecTail).not.toContain('raw JSON object');
+
+    expect(renderCandidateOutgoingMessageXml({
+      sticker: { kind: 'pack', packId: 'cat_pack', title: 'Cats', index: 3, emoji: '😺' },
+    })).toContain('<sticker pack="Cats" pack-id="cat_pack" index="3" emoji="😺"/>');
+
+    expect(() => parseDecisionQuestionsXml('<questions><predicate name="a"><instructions>ok</instructions><yes>y</yes></predicate></questions>'))
+      .toThrow(/both <yes> and <no>/);
+    expect(() => parseDecisionQuestionsXml('<questions><choice name="a"><instructions>ok</instructions><option value="x">only one</option></choice></questions>'))
+      .toThrow(/at least 2/);
   });
 });

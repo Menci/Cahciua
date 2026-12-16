@@ -3,15 +3,25 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 import { isProviderError, plainPrompt } from '@cahciua/contracts';
-import type { PromptEnvelope } from '@cahciua/contracts';
+import type { DecisionQuestion, PromptEnvelope } from '@cahciua/contracts';
 import { createLogg } from '@guiiai/logg';
+import sharp from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { callLlm, createLlmConversation, createLlmDriver, getLlmBackendKind } from './index';
+import {
+  callDecisions,
+  callLlm,
+  createLlmConversation,
+  createLlmDriver,
+  getLlmBackendKind,
+  isDecisionEndpoint,
+} from './index';
 import type {
   AnthropicMessagesEndpoint,
   OpenAiChatEndpoint,
+  OpenAiDecisionsEndpoint,
   OpenAiResponsesEndpoint,
+  SystemOneEndpoint,
 } from './types';
 
 interface RecordedRequest {
@@ -577,5 +587,164 @@ describe('@cahciua/llm', () => {
       userPrompt: plainPrompt([{ kind: 'text', text: 'hi' }]),
       tools: [],
     })).rejects.toSatisfy(err => isProviderError(err, 'rate_limited') && err.retryAfterMs === 3000);
+  });
+
+  it('calls OpenAI /v1/decisions and TypeSafe /v1/systemone, converts WebP images to PNG, handles refusals, and classifies HTTP errors', async () => {
+    const webpBuf = await sharp({
+      create: { width: 8, height: 8, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } },
+    }).webp().toBuffer();
+
+    const questions: DecisionQuestion[] = [
+      {
+        type: 'predicate',
+        name: 'addressed',
+        instructions: 'Was the bot addressed?',
+        criteria: { yes: 'Mentioned directly', no: 'Not mentioned' },
+      },
+      {
+        type: 'choice',
+        name: 'responder',
+        instructions: 'Who replies next?',
+        choices: [
+          { value: 'chatbot', description: 'Bot' },
+          { value: 'nobody', description: 'Nobody' },
+        ],
+      },
+      {
+        type: 'score',
+        name: 'value',
+        instructions: 'Chime-in value',
+        levels: [
+          { label: 'none', description: 'None' },
+          { label: 'high', description: 'High' },
+        ],
+      },
+    ];
+
+    const mock = await startMockServer(req => {
+      if (req.url === '/v1/decisions' && req.body.model === 'err-model') {
+        return {
+          status: 429,
+          headers: { 'retry-after': '2' },
+          body: { error: { message: 'too many requests' } },
+        };
+      }
+      if (req.url === '/v1/decisions') {
+        return {
+          body: {
+            model: 'gpt-6-luna',
+            answers: [
+              { type: 'predicate', name: 'addressed', probability: 0.91 },
+              { type: 'choice', name: 'responder', choice: 'chatbot', confidence: 0.85, probabilities: { chatbot: 0.85, nobody: 0.15 } },
+              { type: 'refusal', name: 'value', reason: 'policy' },
+            ],
+            usage: {
+              input_tokens: 150,
+              output_tokens: 0,
+              input_tokens_details: { cached_tokens: 100, cache_write_tokens: 50 },
+            },
+          },
+        };
+      }
+      if (req.url === '/v1/systemone') {
+        return {
+          body: {
+            model: 'microsoft-decision-1-1',
+            answers: {
+              addressed: { type: 'noul', noul: 0.12 },
+              responder: { type: 'choice', choice: 'nobody', confidence: 0.9, probabilities: { chatbot: 0.1, nobody: 0.9 } },
+              value: {
+                type: 'score',
+                score: 0.1,
+                confidence: 0.9,
+                probabilities: { 0: 0.9, 1: 0.1 },
+              },
+            },
+            usage: { input_tokens: 200, output_tokens: 0 },
+          },
+        };
+      }
+      return { status: 404, body: { error: { message: 'not found' } } };
+    });
+    cleanups.push(mock.close);
+
+    const prompt: PromptEnvelope = {
+      stableGroups: [[
+        { kind: 'text', text: '<message id="1">' },
+        { kind: 'image', data: webpBuf, mimeType: 'image/webp' },
+        { kind: 'text', text: '</message>' },
+      ]],
+      volatileTail: [{ kind: 'text', text: 'Current time: now' }],
+    };
+
+    const decisionsEndpoint: OpenAiDecisionsEndpoint = {
+      apiFormat: 'decisions',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k1',
+      model: 'gpt-6-luna-decisions',
+      enablePromptCacheKey: true,
+    };
+    const systemOneEndpoint: SystemOneEndpoint = {
+      apiFormat: 'systemone',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k2',
+      model: 'microsoft-decision-1-1',
+      enableLongContext: true,
+    };
+    expect(isDecisionEndpoint(decisionsEndpoint)).toBe(true);
+    expect(isDecisionEndpoint(systemOneEndpoint)).toBe(true);
+
+    const decRes = await callDecisions({
+      endpoint: decisionsEndpoint,
+      system: 'sys prompt',
+      prompt,
+      questions,
+      promptCacheKey: 'chat:probe',
+      logger,
+      label: 'test-dec',
+    });
+    expect(decRes.usage).toEqual({ inputTokens: 150, outputTokens: 0, cacheReadTokens: 100, cacheWriteTokens: 50 });
+    expect(decRes.answers.get('addressed')).toEqual({ type: 'predicate', name: 'addressed', probability: 0.91 });
+    expect(decRes.answers.get('value')).toEqual({ type: 'refusal', name: 'value', reason: 'policy' });
+
+    const decReq = mock.requests[0]!;
+    expect(decReq.url).toBe('/v1/decisions');
+    expect(decReq.body.prompt_cache_key).toBe('chat:probe');
+    const decInput = decReq.body.input as Array<{ role: string; content: unknown }>;
+    expect(decInput[0]).toEqual({ role: 'developer', content: 'sys prompt' });
+    const decUserParts = decInput[1]!.content as Array<{ type: string; image_url?: string }>;
+    expect(decUserParts.find(p => p.type === 'input_image')?.image_url).toMatch(/^data:image\/png;base64,/);
+    const decQuestions = decReq.body.questions as Array<Record<string, unknown>>;
+    expect(decQuestions[0]!.criteria).toBeUndefined();
+    expect(String(decQuestions[0]!.instructions)).toContain('Yes: Mentioned directly');
+
+    const sysOneRes = await callDecisions({
+      endpoint: systemOneEndpoint,
+      system: 'sys prompt',
+      prompt,
+      questions,
+      logger,
+      label: 'test-sysone',
+    });
+    expect(sysOneRes.answers.get('addressed')).toEqual({ type: 'predicate', name: 'addressed', probability: 0.12 });
+    expect(sysOneRes.answers.get('value')).toMatchObject({ type: 'score', score: 0.1 });
+
+    const sysReq = mock.requests[1]!;
+    expect(sysReq.url).toBe('/v1/systemone');
+    expect(sysReq.headers['typesafe-danger-zone-images']).toBe('true');
+    expect(sysReq.headers['typesafe-danger-zone-long-context']).toBe('true');
+    expect(typeof sysReq.body.state).toBe('string');
+    expect(sysReq.body.state).toContain('__cahciua_img_0__');
+    const assets = sysReq.body.assets as Record<string, { type: string; format: string; data_base64: string }>;
+    expect(assets.__cahciua_img_0__?.format).toBe('png');
+
+    await expect(callDecisions({
+      endpoint: { ...decisionsEndpoint, model: 'err-model' },
+      system: 'sys',
+      prompt,
+      questions,
+      logger,
+      label: 'test-err',
+    })).rejects.toSatisfy(err => isProviderError(err, 'rate_limited') && err.retryAfterMs === 2000);
   });
 });

@@ -17,6 +17,7 @@
     "@cahciua/contracts": "workspace:*",
     "@guiiai/logg": "^1.2.11",
     "openai": "^7.74.1",
+    "sharp": "^0.34.5",
     "undici": "^8.14.1"
   }
 }

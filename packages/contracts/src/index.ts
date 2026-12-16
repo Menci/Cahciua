@@ -18,6 +18,14 @@ export type {
   ToolSchema,
 } from './content';
 export type {
+  DecisionAnswer,
+  DecisionChoiceOption,
+  DecisionPredicateCriteria,
+  DecisionQuestion,
+  DecisionScoreLevel,
+  DecisionScoreProbability,
+} from './decisions';
+export type {
   AcpTurnDriver,
   AgentDriver,
   DriverColdCompactionParams,
@@ -157,6 +165,12 @@ export type {
   RetryPolicy,
   RetryTransientOptions,
 } from './retry';
+export type {
+  OutgoingSendDraft,
+  OutgoingStickerDraft,
+  SendMessageGuard,
+  SendMessageGuardVerdict,
+} from './send-guard';
 export type {
   ResolvedPackSticker,
   StickerMediaFormat,

@@ -4,16 +4,18 @@ import type { AddressInfo } from 'node:net';
 
 import { createBackgroundTaskManager } from '@cahciua/agent';
 import { DEFAULT_MEMORY_LIMITS, flattenPromptEnvelope } from '@cahciua/contracts';
-import type { ChatEvent, ChatPlatform, ChatUser, StoredChatEvent } from '@cahciua/contracts';
+import type { ChatEvent, ChatPlatform, ChatUser, DecisionAnswer, StoredChatEvent } from '@cahciua/contracts';
 import { createChatStores, createDatabase, runMigrations } from '@cahciua/db';
 import { createLlmDriver } from '@cahciua/llm';
-import type { OpenAiResponsesEndpoint } from '@cahciua/llm';
+import type { OpenAiDecisionsEndpoint, OpenAiResponsesEndpoint } from '@cahciua/llm';
 import { createLogg } from '@guiiai/logg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { isAuthorizedOperator, parseChatSlashCommand } from './commands';
 import { selectCompactionBreakpoint } from './compaction-breakpoint';
 import { createChatController } from './controller';
+import { evaluateProbeDecisions } from './probe';
+import { evaluateSendGuardDecisions, parseSendGuardJsonResponse } from './send-guard';
 import { classifyEventWakeup } from './wakeup';
 import { reduceChatWindow, renderChatWindowPrompt } from './window-prompt';
 import type { ChatEnv } from '../env';
@@ -76,16 +78,19 @@ const makeStoredMsg = (
 });
 
 const startMockLlm = async (
-  handler: (body: Record<string, unknown>, reqIndex: number) => unknown,
-): Promise<{ baseUrl: string; requests: Record<string, unknown>[]; close: () => Promise<void> }> => {
+  handler: (body: Record<string, unknown>, reqIndex: number, url: string) => unknown,
+): Promise<{ baseUrl: string; requests: Record<string, unknown>[]; urls: string[]; close: () => Promise<void> }> => {
   const requests: Record<string, unknown>[] = [];
+  const urls: string[] = [];
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => chunks.push(c));
     req.on('end', () => {
       const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      const url = req.url ?? '/';
       requests.push(parsed);
-      const payload = handler(parsed, requests.length);
+      urls.push(url);
+      const payload = handler(parsed, requests.length, url);
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(payload));
     });
@@ -95,6 +100,7 @@ const startMockLlm = async (
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     requests,
+    urls,
     close: () => new Promise<void>((resolve, reject) => {
       server.close(err => (err ? reject(err) : resolve()));
       server.closeAllConnections();
@@ -587,5 +593,243 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       .map(p => (p.kind === 'text' ? p.text : ''))
       .join('');
     expect(promptAAfter).toContain('<chat-profile>\n<memory chars="49" max-chars="8000">\n[2026-12-16] Group A is about distributed systems\n</memory>\n</chat-profile>');
+  });
+
+  it('evaluates Probe v2 and Send Guard decision policies deterministically across edge cases', () => {
+    const makeProbeAnswers = (overrides: Partial<Record<string, DecisionAnswer>> = {}): Map<string, DecisionAnswer> => {
+      const base: Record<string, DecisionAnswer> = {
+        directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.05 },
+        about_this_chatbot: { type: 'predicate', name: 'about_this_chatbot', probability: 0.05 },
+        expected_responder: {
+          type: 'choice',
+          name: 'expected_responder',
+          choice: 'nobody',
+          confidence: 0.8,
+          probabilities: { chatbot: 0.05, other_human: 0.1, anyone: 0.05, nobody: 0.8 },
+        },
+        pending_or_requested_task: { type: 'predicate', name: 'pending_or_requested_task', probability: 0.02 },
+        should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.1 },
+        chiming_in_value: {
+          type: 'score',
+          name: 'chiming_in_value',
+          score: 0.2,
+          confidence: 0.8,
+          probabilities: [
+            { value: 0, label: 'none', probability: 0.8 },
+            { value: 1, label: 'low', probability: 0.15 },
+            { value: 2, label: 'high', probability: 0.05 },
+          ],
+        },
+      };
+      return new Map(Object.entries({ ...base, ...overrides }) as Array<[string, DecisionAnswer]>);
+    };
+
+    // Directly addressed + expected responder chatbot -> act
+    expect(evaluateProbeDecisions(makeProbeAnswers({
+      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.95 },
+      expected_responder: {
+        type: 'choice',
+        name: 'expected_responder',
+        choice: 'chatbot',
+        confidence: 0.88,
+        probabilities: { chatbot: 0.88, other_human: 0.05, anyone: 0.05, nobody: 0.02 },
+      },
+    }), { hasModeration: false }).decision).toBe('act');
+
+    // Mentioned earlier but now expected responder is another human (0.95) -> no_action
+    expect(evaluateProbeDecisions(makeProbeAnswers({
+      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.95 },
+      expected_responder: {
+        type: 'choice',
+        name: 'expected_responder',
+        choice: 'other_human',
+        confidence: 0.95,
+        probabilities: { chatbot: 0.02, other_human: 0.95, anyone: 0.02, nobody: 0.01 },
+      },
+    }), { hasModeration: false }).decision).toBe('no_action');
+
+    // Stay-silent veto overrides conversational triggers, while spam moderation still triggers silent cleanup
+    const silentSpam = evaluateProbeDecisions(makeProbeAnswers({
+      should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.92 },
+      spam_moderation_needed: { type: 'predicate', name: 'spam_moderation_needed', probability: 0.96 },
+    }), { hasModeration: true });
+    expect(silentSpam.decision).toBe('act');
+    expect(silentSpam.reason).toContain('silent ban_spammer cleanup only');
+
+    // Refusal defaults safely to no_action
+    expect(evaluateProbeDecisions(makeProbeAnswers({
+      should_stay_silent: { type: 'refusal', name: 'should_stay_silent', reason: 'safety' },
+    }), { hasModeration: false }).decision).toBe('no_action');
+
+    // Send guard JSON parsing & decision evaluation
+    expect(parseSendGuardJsonResponse('```json\n{"allow": false, "reason": "Too robotic", "suggestion": "Be brief"}\n```'))
+      .toEqual({ allow: false, reason: 'Too robotic', suggestion: 'Be brief' });
+    expect(parseSendGuardJsonResponse('{"allow": true}')).toEqual({ allow: true });
+
+    const guardAllow = evaluateSendGuardDecisions(new Map<string, DecisionAnswer>([
+      ['prohibited_or_unsafe_content', { type: 'predicate', name: 'prohibited_or_unsafe_content', probability: 0.01 }],
+      ['ai_assistant_or_defensive_tone', { type: 'predicate', name: 'ai_assistant_or_defensive_tone', probability: 0.1 }],
+      ['format_or_length_problem', { type: 'predicate', name: 'format_or_length_problem', probability: 0.05 }],
+      ['uninvited_or_redundant', { type: 'predicate', name: 'uninvited_or_redundant', probability: 0.08 }],
+      ['overall_verdict', { type: 'choice', name: 'overall_verdict', choice: 'allow', confidence: 0.92, probabilities: { allow: 0.92, revise: 0.06, suppress: 0.02 } }],
+    ]));
+    expect(guardAllow).toEqual({ allow: true });
+
+    const guardRevise = evaluateSendGuardDecisions(new Map<string, DecisionAnswer>([
+      ['prohibited_or_unsafe_content', { type: 'predicate', name: 'prohibited_or_unsafe_content', probability: 0.02 }],
+      ['ai_assistant_or_defensive_tone', { type: 'predicate', name: 'ai_assistant_or_defensive_tone', probability: 0.85 }],
+      ['format_or_length_problem', { type: 'predicate', name: 'format_or_length_problem', probability: 0.1 }],
+      ['uninvited_or_redundant', { type: 'predicate', name: 'uninvited_or_redundant', probability: 0.1 }],
+      ['overall_verdict', { type: 'choice', name: 'overall_verdict', choice: 'revise', confidence: 0.82, probabilities: { allow: 0.15, revise: 0.82, suppress: 0.03 } }],
+    ]));
+    expect(guardRevise.allow).toBe(false);
+    if (!guardRevise.allow) expect(guardRevise.reason).toContain('AI-assistant');
+  });
+
+  it('runs Decisions Probe v2 and Send Guard end-to-end inside ChatController with per-turn rejection cap', async () => {
+    let primaryStep = 0;
+    let guardCalls = 0;
+    const mock = await startMockLlm((body, _idx, url) => {
+      if (url === '/v1/decisions' && body.prompt_cache_key === '-1001:probe') {
+        return {
+          model: 'gpt-6-luna',
+          answers: [
+            { type: 'predicate', name: 'directly_addressed', probability: 0.96 },
+            { type: 'predicate', name: 'about_this_chatbot', probability: 0.9 },
+            { type: 'choice', name: 'expected_responder', choice: 'chatbot', confidence: 0.92, probabilities: { chatbot: 0.92, other_human: 0.02, anyone: 0.04, nobody: 0.02 } },
+            { type: 'predicate', name: 'pending_or_requested_task', probability: 0.1 },
+            { type: 'predicate', name: 'should_stay_silent', probability: 0.02 },
+            { type: 'score', name: 'chiming_in_value', score: 1.8, confidence: 0.85, probabilities: [{ value: 0, label: 'none', probability: 0.05 }, { value: 1, label: 'low', probability: 0.1 }, { value: 2, label: 'high', probability: 0.85 }] },
+          ],
+          usage: { input_tokens: 100, output_tokens: 0 },
+        };
+      }
+      if (url === '/v1/decisions' && body.prompt_cache_key === '-1001:send-guard') {
+        guardCalls++;
+        return {
+          model: 'gpt-6-luna',
+          answers: [
+            { type: 'predicate', name: 'prohibited_or_unsafe_content', probability: 0.01 },
+            { type: 'predicate', name: 'ai_assistant_or_defensive_tone', probability: 0.9 },
+            { type: 'predicate', name: 'format_or_length_problem', probability: 0.1 },
+            { type: 'predicate', name: 'uninvited_or_redundant', probability: 0.05 },
+            { type: 'choice', name: 'overall_verdict', choice: 'revise', confidence: 0.88, probabilities: { allow: 0.1, revise: 0.88, suppress: 0.02 } },
+          ],
+          usage: { input_tokens: 110, output_tokens: 0 },
+        };
+      }
+      primaryStep++;
+      if (primaryStep === 1) {
+        return {
+          id: 'resp_1',
+          object: 'response',
+          status: 'completed',
+          output: [{ type: 'function_call', id: 'fc1', call_id: 'c1', name: 'send_message', arguments: '{"text":"Certainly! Here is my formal reply."}' }],
+          usage: { input_tokens: 120, output_tokens: 15, total_tokens: 135 },
+        };
+      }
+      if (primaryStep === 2) {
+        return {
+          id: 'resp_2',
+          object: 'response',
+          status: 'completed',
+          output: [{ type: 'function_call', id: 'fc2', call_id: 'c2', name: 'send_message', arguments: '{"text":"行，我看看"}' }],
+          usage: { input_tokens: 140, output_tokens: 10, total_tokens: 150 },
+        };
+      }
+      return {
+        id: 'resp_3',
+        object: 'response',
+        status: 'completed',
+        output: [{ type: 'message', id: 'm3', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '', annotations: [] }] }],
+        usage: { input_tokens: 150, output_tokens: 2, total_tokens: 152 },
+      };
+    });
+    cleanups.push(mock.close);
+
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+    const tasks = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
+    cleanups.push(() => tasks.disposeAll());
+
+    const sentTexts: string[] = [];
+    const primaryEndpoint: OpenAiResponsesEndpoint = {
+      apiFormat: 'responses',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'gpt-main',
+    };
+    const decisionEndpoint: OpenAiDecisionsEndpoint = {
+      apiFormat: 'decisions',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'gpt-6-luna-decisions',
+      enablePromptCacheKey: true,
+    };
+
+    const env: ChatEnv = {
+      chatId: '-1001',
+      config: {
+        primary: { kind: 'llm', key: 'primary', endpoint: primaryEndpoint },
+        systemFiles: [],
+        sendTypingAction: false,
+        blockedUserIds: new Set(),
+        debounce: { initialDelayMs: 5, typingExtendMs: 5, maxDelayMs: 20 },
+        compaction: { maxContextTokens: 100_000, keepMinMessages: 5, keepMaxMessages: 10, keepMaxChars: 10_000 },
+        probe: { model: decisionEndpoint },
+        sendGuard: { model: decisionEndpoint, maxRejectionsPerTurn: 1 },
+        maxAnimationFrames: 5,
+        tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+      },
+      services: {
+        platform: {
+          channelName: 'telegram',
+          botUserId: 'bot-1',
+          botUsername: 'mybot',
+          start: async () => {},
+          stop: async () => {},
+          sendMessage: vi.fn(async (_cid, text) => {
+            sentTexts.push(text);
+            return { messageId: String(100 + sentTexts.length), date: 1 };
+          }),
+          sendSticker: vi.fn(async () => ({ messageId: '200', date: 1 })),
+          setMessageReaction: vi.fn(async () => {}),
+          sendTypingAction: vi.fn(async () => {}),
+          setTypingPolling: vi.fn(),
+          downloadMessageMedia: vi.fn(async () => undefined),
+          banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
+        },
+        runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+        tasks,
+        memoryLimits: DEFAULT_MEMORY_LIMITS,
+        stickerPacks: makeStubStickerPackService(),
+        createDriver: (_ref, scope) => createLlmDriver({ endpoint: primaryEndpoint, ...scope }),
+        logger,
+      },
+      stores,
+      logger,
+    };
+
+    const controller = createChatController(env);
+    cleanups.push(() => controller.dispose());
+    await controller.rehydrateOnStart();
+
+    const ev = makeEvent({
+      type: 'message',
+      messageId: 'm1',
+      sender: alice,
+      plainText: '@mybot help me check this',
+      content: [{ type: 'text', text: '@mybot help me check this' }],
+      attachments: [],
+    });
+    const { id } = stores.events.persistEvent(ev);
+    controller.handleEvent(id, ev);
+
+    await vi.waitFor(() => expect(sentTexts).toEqual(['行，我看看']), { timeout: 3_000 });
+    // First send was blocked by Decisions send guard (maxRejectionsPerTurn=1),
+    // second send bypassed guard cap and succeeded without a second guard API call.
+    expect(guardCalls).toBe(1);
+    expect(mock.urls.filter(u => u === '/v1/decisions')).toHaveLength(2);
   });
 });

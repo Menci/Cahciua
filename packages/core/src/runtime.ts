@@ -16,7 +16,7 @@ import {
 } from '@cahciua/db';
 import { createLinkPreviewer } from '@cahciua/link-preview';
 import type { LinkPreviewConfig } from '@cahciua/link-preview';
-import { createLlmDriver } from '@cahciua/llm';
+import { createLlmDriver, isDecisionEndpoint } from '@cahciua/llm';
 import { createMediaDescriber } from '@cahciua/media';
 import type { ChatMediaPolicy } from '@cahciua/media';
 import {
@@ -141,6 +141,8 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
       const endpoint = config.models.get(ref.key);
       if (!endpoint)
         throw new Error(`Chat ${scope.chatId} (${scope.role}): unknown LLM model "${ref.key}"`);
+      if (isDecisionEndpoint(endpoint))
+        throw new Error(`Chat ${scope.chatId} (${scope.role}): model "${ref.key}" (${endpoint.apiFormat}) cannot be used as a generative agent backend`);
       return createLlmDriver({ endpoint, ...scope });
     }
     const endpoint = config.acp.get(ref.key);

@@ -605,4 +605,65 @@ describe('L4 tools and background tasks', () => {
       .toEqual(expect.any(String));
     expect(sentTargets).toHaveLength(2);
   });
+
+  it('invokes sendGuard before platform delivery on text and sticker sends and returns continue on rejection', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+    const platform = makeStubPlatform();
+    const manager = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
+    cleanups.push(() => manager.disposeAll());
+
+    const reviewedDrafts: unknown[] = [];
+    let allowNext = false;
+    const tools = createPrimaryTools({
+      chatId: '-1001',
+      platform,
+      eventStore: stores.events,
+      toolOutputStore: stores.toolOutputs,
+      memories: stores.memories,
+      stickerPacks: makeStubStickerPacks(),
+      taskScope: manager.createScope({ toolOutputStore: stores.toolOutputs, onCompleted: () => {} }),
+      runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+      toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+      maxToolTextBytes: 8_000,
+      blockedUserIds: new Set(),
+      lookupCustomEmoji: () => null,
+      logger,
+      sendGuard: {
+        review: async draft => {
+          reviewedDrafts.push(draft);
+          if (!allowNext)
+            return { allow: false, reason: 'Sounds robotic', suggestion: 'Keep it casual' };
+          return { allow: true };
+        },
+      },
+    });
+    const exec = createToolExecutor({ tools, toolOutputStore: stores.toolOutputs, maxToolTextBytes: 8_000, logger });
+
+    const blocked = await exec.execute({
+      callId: 'sg1',
+      name: 'send_message',
+      args: { text: 'Certainly! Here is a bulleted report.' },
+    });
+    expect(blocked.turnControl).toBe('continue');
+    expect(JSON.parse((blocked.content[0] as { text: string }).text)).toEqual({
+      ok: false,
+      blocked_by_guard: true,
+      error: 'Sounds robotic',
+      suggestion: 'Keep it casual',
+    });
+    expect(platform.sendMessage).not.toHaveBeenCalled();
+
+    allowNext = true;
+    const allowed = await exec.execute({
+      callId: 'sg2',
+      name: 'send_message',
+      args: { text: '哈哈确实' },
+    });
+    expect(allowed.turnControl).toBe('yield');
+    expect(JSON.parse((allowed.content[0] as { text: string }).text)).toMatchObject({ ok: true, message_id: '999' });
+    expect(platform.sendMessage).toHaveBeenCalledTimes(1);
+    expect(reviewedDrafts).toHaveLength(2);
+  });
 });

@@ -1,5 +1,7 @@
 import type {
   ContentPart,
+  DecisionAnswer,
+  DecisionQuestion,
   PromptEnvelope,
   TokenUsage,
   ToolCall,
@@ -56,12 +58,52 @@ export interface OpenAiChatEndpoint extends BaseLlmEndpoint {
   enablePromptCacheKey?: boolean;
 }
 
+/** OpenAI-compatible Decisions API (`POST /v1/decisions`) endpoint configuration. */
+export interface OpenAiDecisionsEndpoint extends BaseLlmEndpoint {
+  apiFormat: 'decisions';
+  enablePromptCacheKey?: boolean;
+}
+
+/** TypeSafe AI System One API (`POST /v1/systemone`) endpoint configuration. */
+export interface SystemOneEndpoint extends BaseLlmEndpoint {
+  apiFormat: 'systemone';
+  enableLongContext?: boolean;
+}
+
 export type LlmEndpoint =
   | AnthropicMessagesEndpoint
   | OpenAiResponsesEndpoint
   | OpenAiChatEndpoint;
 
+export type DecisionEndpoint =
+  | OpenAiDecisionsEndpoint
+  | SystemOneEndpoint;
+
+export type ModelEndpoint = LlmEndpoint | DecisionEndpoint;
+
 export type ProviderFormat = LlmEndpoint['apiFormat'];
+export type DecisionProviderFormat = DecisionEndpoint['apiFormat'];
+
+export const isDecisionEndpoint = (endpoint: ModelEndpoint): endpoint is DecisionEndpoint =>
+  endpoint.apiFormat === 'decisions' || endpoint.apiFormat === 'systemone';
+
+export interface DecisionCallParams {
+  readonly endpoint: DecisionEndpoint;
+  readonly system: string;
+  readonly prompt: PromptEnvelope;
+  readonly questions: readonly DecisionQuestion[];
+  readonly signal?: AbortSignal;
+  readonly logger: Logger;
+  readonly label: string;
+  readonly dumpId?: string;
+  readonly promptCacheKey?: string;
+}
+
+export interface DecisionCallResult {
+  readonly model: string;
+  readonly answers: ReadonlyMap<string, DecisionAnswer>;
+  readonly usage: TokenUsage;
+}
 
 export interface ToolResult {
   readonly callId: string;

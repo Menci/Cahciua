@@ -61,6 +61,16 @@ For an eligible one-off spam account, remove it silently unless an operational f
 ### Probe Evaluation For Spam Moderation
 
 When eligible spam cleanup is needed, return `{"act": true, "reason": "..."}` identifying the spam message ID(s) and giving a concise assessment of the account's activity. State explicitly in `reason` when spam cleanup is the sole reason to act (so primary removes the spam silently without sending a chat message), or note when ordinary member conversation in the same window also expects a reply. Apply the usual conversational wake-up criteria to ordinary members.
+{{ else if mode === 'probe_decisions' }}
+
+### Probe Evaluation For Spam Moderation
+
+Evaluate `spam_moderation_needed` strictly against the eligibility criteria above: answer yes only when a recent unprocessed message comes from an eligible one-off spam account (or summoned ad inline bot) requiring silent `ban_spammer` cleanup, and no for ordinary members joking, quoting ads, or discussing crypto normally.
+{{ else if mode === 'send_guard' || mode === 'send_guard_decisions' }}
+
+### Send Guard Rules For Spam Moderation
+
+Routine `ban_spammer` removals (including completed bans/deletions, already-absent targets, and already-deleted messages) MUST stay silent — reject public chat messages announcing routine removals. When an operational problem genuinely requires notifying human administrators, the public message MUST NOT repeat spam message text, display names, usernames, profile text, links, media, or audit reasoning.
 {{ else if mode === 'primary' }}
 
 ### Executing `ban_spammer` And Silent Cleanup

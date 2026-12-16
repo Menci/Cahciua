@@ -2,15 +2,20 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { formatTimestamp } from '@cahciua/context';
+import { el, formatTimestamp, renderXmlText } from '@cahciua/context';
+import type { XmlChild } from '@cahciua/context';
 import type {
   ActiveSubagentInfo,
+  DecisionQuestion,
   ImageDetail,
   ImageMeta,
+  OutgoingSendDraft,
   RunningBackgroundTaskSummary,
 } from '@cahciua/contracts';
 import vento from 'ventojs';
 import autoTrim from 'ventojs/plugins/auto_trim.js';
+
+import { parseDecisionQuestionsXml } from './decision-questions';
 
 export interface SystemPromptFile {
   readonly filename: string;
@@ -44,6 +49,8 @@ export interface PrimaryVolatileTailParams {
   readonly trigger?: PrimaryTurnTrigger;
 }
 
+export type ObserverPromptMode = 'llm' | 'decisions';
+
 export interface ProbeSystemPromptParams {
   readonly platform: string;
   readonly chatId: string;
@@ -51,6 +58,7 @@ export interface ProbeSystemPromptParams {
   readonly botUsername?: string;
   readonly systemFiles: readonly SystemPromptFile[];
   readonly hasModeration?: boolean;
+  readonly mode?: ObserverPromptMode;
 }
 
 export interface ProbeVolatileTailParams {
@@ -58,6 +66,30 @@ export interface ProbeVolatileTailParams {
   readonly utcOffsetMin: number;
   readonly activeTasks: readonly RunningBackgroundTaskSummary[];
   readonly activeSubagents: readonly ActiveSubagentInfo[];
+  readonly mode?: ObserverPromptMode;
+}
+
+export interface SendGuardSystemPromptParams {
+  readonly platform: string;
+  readonly chatId: string;
+  readonly botUserId: string;
+  readonly botUsername?: string;
+  readonly systemFiles: readonly SystemPromptFile[];
+  readonly hasModeration?: boolean;
+  readonly mode?: ObserverPromptMode;
+}
+
+export interface SendGuardVolatileTailParams {
+  readonly nowMs: number;
+  readonly utcOffsetMin: number;
+  readonly activeTasks: readonly RunningBackgroundTaskSummary[];
+  readonly activeSubagents: readonly ActiveSubagentInfo[];
+  readonly draft: OutgoingSendDraft;
+  readonly mode?: ObserverPromptMode;
+}
+
+export interface DecisionQuestionsPromptParams {
+  readonly hasModeration?: boolean;
 }
 
 export interface SubagentSystemPromptParams {
@@ -126,13 +158,22 @@ const compactionLateBindingTemplate = compileTemplate('compaction-late-binding.v
 const imageToTextSystemTemplate = compileTemplate('image-to-text-system.vto.md');
 const stickerPackSummaryTemplate = compileTemplate('sticker-pack-summary.vto.md');
 const spamModerationTemplate = compileTemplate('spam-moderation.vto.md');
+const probeDecisionsTemplate = compileTemplate('probe-decisions.vto.xml');
+const sendGuardDecisionsTemplate = compileTemplate('send-guard-decisions.vto.xml');
 
 export const PRIMARY_COMPACTION_SYSTEM_PROMPT = readFileSync(
   resolve(promptsDir, 'compaction-system.vto.md'),
   'utf-8',
 ).trim();
 
-export const renderSpamModerationPrompt = (mode: 'primary' | 'probe'): Promise<string> =>
+export type SpamModerationPromptMode =
+  | 'primary'
+  | 'probe'
+  | 'probe_decisions'
+  | 'send_guard'
+  | 'send_guard_decisions';
+
+export const renderSpamModerationPrompt = (mode: SpamModerationPromptMode): Promise<string> =>
   spamModerationTemplate({ mode });
 
 export const renderPrimarySystemPrompt = async (params: PrimarySystemPromptParams): Promise<string> => {
@@ -168,10 +209,52 @@ export const renderPrimaryLiveCompactionPrompt = (anchor?: CompactionAnchor): Pr
 export const renderPrimaryColdCompactionPrompt = (): Promise<string> =>
   compactionLateBindingTemplate({ mode: 'cold' });
 
+export const renderCandidateOutgoingMessageXml = (draft: OutgoingSendDraft): string => {
+  const children: XmlChild[] = [];
+  if (draft.text !== undefined && draft.text.length > 0)
+    children.push(draft.text);
+  if (draft.attachments) {
+    for (const att of draft.attachments) {
+      const name = att.fileName ?? att.path.split('/').pop();
+      children.push(el('attachment', {
+        type: att.type,
+        ...(name ? { name } : {}),
+      }));
+    }
+  }
+  if (draft.sticker) {
+    if (draft.sticker.kind === 'pack') {
+      children.push(el('sticker', {
+        'pack': draft.sticker.title,
+        'pack-id': draft.sticker.packId,
+        'index': String(draft.sticker.index),
+        ...(draft.sticker.emoji ? { emoji: draft.sticker.emoji } : {}),
+      }));
+    } else {
+      children.push(el(draft.sticker.attachmentType, {
+        'source-message-id': draft.sticker.sourceMessageId,
+        ...(draft.sticker.pack ? { pack: draft.sticker.pack } : {}),
+        ...(draft.sticker.packId ? { 'pack-id': draft.sticker.packId } : {}),
+        ...(draft.sticker.emoji ? { emoji: draft.sticker.emoji } : {}),
+      }));
+    }
+  }
+
+  return renderXmlText(el(
+    'candidate-outgoing-message',
+    {
+      ...(draft.replyToMessageId ? { 'reply-to': draft.replyToMessageId } : {}),
+      ...(draft.stillWorking ? { 'still-working': 'true' } : {}),
+    },
+    children,
+  ));
+};
+
 export const renderProbeSystemPrompt = async (params: ProbeSystemPromptParams): Promise<string> => {
-  const moderationPrompt = params.hasModeration ? await renderSpamModerationPrompt('probe') : undefined;
+  const templateMode = params.mode === 'decisions' ? 'probe_decisions' : 'probe';
+  const moderationPrompt = params.hasModeration ? await renderSpamModerationPrompt(templateMode) : undefined;
   return await systemTemplate({
-    mode: 'probe',
+    mode: templateMode,
     platform: params.platform,
     chatId: params.chatId,
     modelName: '',
@@ -185,12 +268,52 @@ export const renderProbeSystemPrompt = async (params: ProbeSystemPromptParams): 
 
 export const renderProbeVolatileTail = (params: ProbeVolatileTailParams): Promise<string> =>
   lateBindingTemplate({
-    mode: 'probe',
+    mode: params.mode === 'decisions' ? 'probe_decisions' : 'probe',
     timeNow: formatTimestamp(Math.floor(params.nowMs / 1000), params.utcOffsetMin),
     nowMs: params.nowMs,
     activeTasks: params.activeTasks,
     activeSubagents: params.activeSubagents,
   });
+
+export const renderProbeDecisionQuestions = async (
+  params: DecisionQuestionsPromptParams = {},
+): Promise<DecisionQuestion[]> => {
+  const xml = await probeDecisionsTemplate({ hasModeration: params.hasModeration ?? false });
+  return parseDecisionQuestionsXml(xml);
+};
+
+export const renderSendGuardSystemPrompt = async (params: SendGuardSystemPromptParams): Promise<string> => {
+  const templateMode = params.mode === 'decisions' ? 'send_guard_decisions' : 'send_guard';
+  const moderationPrompt = params.hasModeration ? await renderSpamModerationPrompt(templateMode) : undefined;
+  return await systemTemplate({
+    mode: templateMode,
+    platform: params.platform,
+    chatId: params.chatId,
+    modelName: '',
+    botUserId: params.botUserId,
+    botUsername: params.botUsername,
+    systemFiles: params.systemFiles,
+    hasSubagents: false,
+    moderationPrompt,
+  });
+};
+
+export const renderSendGuardVolatileTail = (params: SendGuardVolatileTailParams): Promise<string> =>
+  lateBindingTemplate({
+    mode: params.mode === 'decisions' ? 'send_guard_decisions' : 'send_guard',
+    timeNow: formatTimestamp(Math.floor(params.nowMs / 1000), params.utcOffsetMin),
+    nowMs: params.nowMs,
+    activeTasks: params.activeTasks,
+    activeSubagents: params.activeSubagents,
+    candidateMessageXml: renderCandidateOutgoingMessageXml(params.draft),
+  });
+
+export const renderSendGuardDecisionQuestions = async (
+  params: DecisionQuestionsPromptParams = {},
+): Promise<DecisionQuestion[]> => {
+  const xml = await sendGuardDecisionsTemplate({ hasModeration: params.hasModeration ?? false });
+  return parseDecisionQuestionsXml(xml);
+};
 
 export const renderSubagentSystemPrompt = (params: SubagentSystemPromptParams): Promise<string> =>
   subagentSystemTemplate({

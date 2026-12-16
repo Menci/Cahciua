@@ -10,6 +10,7 @@ import type {
   FallbackSliceOptions,
 } from '@cahciua/agent';
 import type { ChatEvent, RunningBackgroundTaskSummary } from '@cahciua/contracts';
+import { isDecisionEndpoint } from '@cahciua/llm';
 import {
   PRIMARY_COMPACTION_SYSTEM_PROMPT,
   renderPrimaryColdCompactionPrompt,
@@ -17,6 +18,7 @@ import {
   renderPrimarySystemPrompt,
   renderPrimaryVolatileTail,
   renderProbeSystemPrompt,
+  renderSendGuardSystemPrompt,
 } from '@cahciua/prompts';
 import type { PrimaryTurnTrigger } from '@cahciua/prompts';
 import { createPrimaryTools, DEFAULT_MAX_TOOL_TEXT_BYTES } from '@cahciua/tools';
@@ -25,6 +27,8 @@ import { isAuthorizedOperator, parseChatSlashCommand } from './commands';
 import type { ChatSlashCommand } from './commands';
 import { selectCompactionBreakpoint } from './compaction-breakpoint';
 import { runProbe } from './probe';
+import { createSendMessageGuard } from './send-guard';
+import type { SendMessageGuardController } from './send-guard';
 import { createSubagentManager } from './subagent-manager';
 import { createChatTypingController } from './typing';
 import { classifyEventWakeup } from './wakeup';
@@ -80,6 +84,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
   // Initialized once inside `rehydrateOnStart()` after `platform.start()` populates bot identity.
   let primary: Agent | null = null;
   let probeSystemPrompt = '';
+  let sendGuardController: SendMessageGuardController | undefined;
 
   const isSlashCommandEvent = (event: ChatEvent): boolean =>
     event.payload.type === 'message'
@@ -386,6 +391,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
   const runPrimaryTurn = async (trigger: PrimaryTurnTrigger, signal: AbortSignal): Promise<void> => {
     const agent = primary;
     if (!agent) return;
+    sendGuardController?.resetTurn();
     try {
       await agent.runTurn({
         context: buildPrimaryContext(trigger),
@@ -557,7 +563,12 @@ export const createChatController = (env: ChatEnv): ChatController => {
     );
 
     // All static prompt invariants (model, botUsername, messageLinkPrefix) are now finalized.
-    const [primarySystemPrompt, renderedProbeSystemPrompt, primaryColdCompactionPrompt] = await Promise.all([
+    const [
+      primarySystemPrompt,
+      renderedProbeSystemPrompt,
+      renderedSendGuardSystemPrompt,
+      primaryColdCompactionPrompt,
+    ] = await Promise.all([
       renderPrimarySystemPrompt({
         platform: services.platform.channelName,
         chatId,
@@ -577,7 +588,19 @@ export const createChatController = (env: ChatEnv): ChatController => {
         botUsername: services.platform.botUsername,
         systemFiles: config.systemFiles,
         hasModeration: config.tools.banSpammer,
+        mode: isDecisionEndpoint(config.probe.model) ? 'decisions' : 'llm',
       }),
+      config.sendGuard
+        ? renderSendGuardSystemPrompt({
+            platform: services.platform.channelName,
+            chatId,
+            botUserId: services.platform.botUserId,
+            botUsername: services.platform.botUsername,
+            systemFiles: config.systemFiles,
+            hasModeration: config.tools.banSpammer,
+            mode: isDecisionEndpoint(config.sendGuard.model) ? 'decisions' : 'llm',
+          })
+        : Promise.resolve(undefined),
       renderPrimaryColdCompactionPrompt(),
     ]);
 
@@ -587,6 +610,16 @@ export const createChatController = (env: ChatEnv): ChatController => {
     }
 
     probeSystemPrompt = renderedProbeSystemPrompt;
+    sendGuardController = config.sendGuard && renderedSendGuardSystemPrompt !== undefined
+      ? createSendMessageGuard({
+          env,
+          systemPrompt: renderedSendGuardSystemPrompt,
+          model: config.sendGuard.model,
+          maxRejectionsPerTurn: config.sendGuard.maxRejectionsPerTurn,
+          getActiveTasks: getRunningTasks,
+          getActiveSubagents: () => subagents?.listActiveInfo() ?? [],
+        })
+      : undefined;
     primary = createAgent(
       {
         role: 'primary',
@@ -609,6 +642,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
           downloadPreviewImage: services.downloadPreviewImage,
           logger: env.logger,
           subagents,
+          ...(sendGuardController ? { sendGuard: sendGuardController.guard } : {}),
         }),
         compaction: {
           maxContextTokens: config.compaction.maxContextTokens,

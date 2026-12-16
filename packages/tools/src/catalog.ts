@@ -11,9 +11,11 @@ import type {
   EventStore,
   MemoryLimits,
   MemoryStore,
+  OutgoingSendDraft,
   PreviewImageDownloader,
   RuntimeConfig,
   SendMessageAttachment,
+  SendMessageGuard,
   StickerOrAnimationAttachment,
   StickerPackControl,
   SubagentControl,
@@ -52,6 +54,7 @@ export interface PrimaryToolsDeps extends SharedToolsDeps {
   readonly memoryLimits?: MemoryLimits;
   readonly stickerPacks: StickerPackControl;
   readonly subagents?: SubagentControl;
+  readonly sendGuard?: SendMessageGuard;
 }
 
 export interface SubagentToolsDeps extends SharedToolsDeps {
@@ -185,83 +188,139 @@ const SendMessageSchema = v.object({
   )),
 });
 
-const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => ({
-  name: 'send_message',
-  description: 'Send a message to the current chat, optionally with file attachments or a sticker/animation via `sticker_file_id` (`<messageId>:<index>` or `sticker:<pack_id>:<index>`).',
-  schema: SendMessageSchema,
-  meta: { concurrency: 'exclusive', recordEvent: false, truncateOutput: false },
-  execute: async (input, ctx) => {
-    const { text, reply_to, still_working, attachments, sticker_file_id } = input as v.InferOutput<typeof SendMessageSchema>;
-    const replyTo = reply_to !== undefined && reply_to !== '' ? reply_to : undefined;
-    if (replyTo !== undefined && !deps.eventStore.messageExists(replyTo)) {
-      return {
-        content: JSON.stringify({ error: `Unknown reply_to message_id "${replyTo}" in this chat.` }),
-        turnControl: 'continue',
-      };
-    }
+const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => {
+  const checkSendGuard = async (
+    draft: OutgoingSendDraft,
+    signal?: AbortSignal,
+  ): Promise<{ content: string; turnControl: 'continue' } | null> => {
+    if (!deps.sendGuard) return null;
+    const verdict = await deps.sendGuard.review(draft, signal);
+    if (verdict.allow) return null;
+    return {
+      content: JSON.stringify({
+        ok: false,
+        blocked_by_guard: true,
+        error: verdict.reason,
+        ...(verdict.suggestion ? { suggestion: verdict.suggestion } : {}),
+      }),
+      turnControl: 'continue',
+    };
+  };
 
-    const messageText = text ?? '';
-    const hasText = messageText.trim().length > 0;
-    const hasAttachments = (attachments?.length ?? 0) > 0;
-    const stickerFileId = sticker_file_id !== undefined && sticker_file_id !== '' ? sticker_file_id : undefined;
+  return {
+    name: 'send_message',
+    description: 'Send a message to the current chat, optionally with file attachments or a sticker/animation via `sticker_file_id` (`<messageId>:<index>` or `sticker:<pack_id>:<index>`).',
+    schema: SendMessageSchema,
+    meta: { concurrency: 'exclusive', recordEvent: false, truncateOutput: false },
+    execute: async (input, ctx) => {
+      const { text, reply_to, still_working, attachments, sticker_file_id } = input as v.InferOutput<typeof SendMessageSchema>;
+      const replyTo = reply_to !== undefined && reply_to !== '' ? reply_to : undefined;
+      if (replyTo !== undefined && !deps.eventStore.messageExists(replyTo)) {
+        return {
+          content: JSON.stringify({ error: `Unknown reply_to message_id "${replyTo}" in this chat.` }),
+          turnControl: 'continue',
+        };
+      }
 
-    if (stickerFileId !== undefined) {
-      if (hasAttachments)
-        return { content: JSON.stringify({ error: 'Cannot combine `sticker_file_id` with `attachments`.' }), turnControl: 'continue' };
-      const ref = parseFileRef(stickerFileId);
-      if (ref?.kind === 'sticker_pack_item') {
-        if (hasText)
+      const messageText = text ?? '';
+      const hasText = messageText.trim().length > 0;
+      const hasAttachments = (attachments?.length ?? 0) > 0;
+      const stickerFileId = sticker_file_id !== undefined && sticker_file_id !== '' ? sticker_file_id : undefined;
+
+      if (stickerFileId !== undefined) {
+        if (hasAttachments)
+          return { content: JSON.stringify({ error: 'Cannot combine `sticker_file_id` with `attachments`.' }), turnControl: 'continue' };
+        const ref = parseFileRef(stickerFileId);
+        if (ref?.kind === 'sticker_pack_item') {
+          if (hasText)
+            return { content: JSON.stringify({ error: 'Stickers do not support captions; send text separately.' }), turnControl: 'continue' };
+
+          const resolved = await deps.stickerPacks.resolvePackSticker(ref.packId, ref.index, ctx.signal);
+          const blocked = await checkSendGuard({
+            ...(replyTo !== undefined ? { replyToMessageId: replyTo } : {}),
+            sticker: {
+              kind: 'pack',
+              packId: resolved.packId,
+              title: resolved.title,
+              index: ref.index,
+              ...(resolved.sticker.emoji ? { emoji: resolved.sticker.emoji } : {}),
+            },
+            ...(still_working !== undefined ? { stillWorking: still_working } : {}),
+          }, ctx.signal);
+          if (blocked) return blocked;
+
+          const sent = await deps.platform.sendSticker(
+            deps.chatId,
+            { kind: 'pack', ...resolved },
+            replyTo,
+          );
+          deps.stickerPacks.recordPackUsed(resolved.packId);
+          return {
+            content: JSON.stringify({ ok: true, message_id: sent.messageId }),
+            turnControl: still_working ? 'continue' : 'yield',
+          };
+        }
+        if (ref?.kind !== 'attachment')
+          return { content: JSON.stringify({ error: `Invalid sticker_file_id "${stickerFileId}". Expected "<messageId>:<index>" or "sticker:<pack_id>:<index>".` }), turnControl: 'continue' };
+        const att = deps.eventStore.loadMessageAttachments(ref.messageId)?.[ref.index];
+        if (!att)
+          return { content: JSON.stringify({ error: `No attachment found for sticker_file_id "${stickerFileId}".` }), turnControl: 'continue' };
+        if (!isStickerOrAnimation(att))
+          return { content: JSON.stringify({ error: `Attachment "${stickerFileId}" has type "${att.type}", not "sticker" or "animation".` }), turnControl: 'continue' };
+        if (att.type === 'sticker' && hasText)
           return { content: JSON.stringify({ error: 'Stickers do not support captions; send text separately.' }), turnControl: 'continue' };
 
-        const resolved = await deps.stickerPacks.resolvePackSticker(ref.packId, ref.index, ctx.signal);
+        const blocked = await checkSendGuard({
+          ...(hasText ? { text: messageText } : {}),
+          ...(replyTo !== undefined ? { replyToMessageId: replyTo } : {}),
+          sticker: {
+            kind: 'message',
+            sourceMessageId: ref.messageId,
+            attachmentType: att.type,
+            ...(att.stickerSetName ? { pack: att.stickerSetName } : {}),
+            ...(att.stickerSetShortName ? { packId: att.stickerSetShortName } : {}),
+            ...(att.emoji ? { emoji: att.emoji } : {}),
+          },
+          ...(still_working !== undefined ? { stillWorking: still_working } : {}),
+        }, ctx.signal);
+        if (blocked) return blocked;
+
         const sent = await deps.platform.sendSticker(
           deps.chatId,
-          { kind: 'pack', ...resolved },
+          { kind: 'message', sourceMessageId: ref.messageId, attachment: att },
           replyTo,
+          hasText ? messageText : undefined,
         );
-        deps.stickerPacks.recordPackUsed(resolved.packId);
+        if (att.type === 'sticker' && att.stickerSetShortName)
+          deps.stickerPacks.recordPackUsed(att.stickerSetShortName);
         return {
           content: JSON.stringify({ ok: true, message_id: sent.messageId }),
           turnControl: still_working ? 'continue' : 'yield',
         };
       }
-      if (ref?.kind !== 'attachment')
-        return { content: JSON.stringify({ error: `Invalid sticker_file_id "${stickerFileId}". Expected "<messageId>:<index>" or "sticker:<pack_id>:<index>".` }), turnControl: 'continue' };
-      const att = deps.eventStore.loadMessageAttachments(ref.messageId)?.[ref.index];
-      if (!att)
-        return { content: JSON.stringify({ error: `No attachment found for sticker_file_id "${stickerFileId}".` }), turnControl: 'continue' };
-      if (!isStickerOrAnimation(att))
-        return { content: JSON.stringify({ error: `Attachment "${stickerFileId}" has type "${att.type}", not "sticker" or "animation".` }), turnControl: 'continue' };
-      if (att.type === 'sticker' && hasText)
-        return { content: JSON.stringify({ error: 'Stickers do not support captions; send text separately.' }), turnControl: 'continue' };
 
-      const sent = await deps.platform.sendSticker(
-        deps.chatId,
-        { kind: 'message', sourceMessageId: ref.messageId, attachment: att },
-        replyTo,
-        hasText ? messageText : undefined,
+      if (!hasText && !hasAttachments)
+        return { content: JSON.stringify({ error: 'Provide non-empty `text`, `attachments`, or `sticker_file_id`.' }), turnControl: 'continue' };
+
+      const normalized: SendMessageAttachment[] | undefined = attachments?.map(
+        ({ file_name, ...rest }) => ({ ...rest, ...(file_name !== undefined ? { fileName: file_name } : {}) }),
       );
-      if (att.type === 'sticker' && att.stickerSetShortName)
-        deps.stickerPacks.recordPackUsed(att.stickerSetShortName);
+      const blocked = await checkSendGuard({
+        ...(hasText ? { text: messageText } : {}),
+        ...(replyTo !== undefined ? { replyToMessageId: replyTo } : {}),
+        ...(normalized ? { attachments: normalized } : {}),
+        ...(still_working !== undefined ? { stillWorking: still_working } : {}),
+      }, ctx.signal);
+      if (blocked) return blocked;
+
+      const sent = await deps.platform.sendMessage(deps.chatId, messageText, replyTo, normalized);
       return {
         content: JSON.stringify({ ok: true, message_id: sent.messageId }),
         turnControl: still_working ? 'continue' : 'yield',
       };
-    }
-
-    if (!hasText && !hasAttachments)
-      return { content: JSON.stringify({ error: 'Provide non-empty `text`, `attachments`, or `sticker_file_id`.' }), turnControl: 'continue' };
-
-    const normalized: SendMessageAttachment[] | undefined = attachments?.map(
-      ({ file_name, ...rest }) => ({ ...rest, ...(file_name !== undefined ? { fileName: file_name } : {}) }),
-    );
-    const sent = await deps.platform.sendMessage(deps.chatId, messageText, replyTo, normalized);
-    return {
-      content: JSON.stringify({ ok: true, message_id: sent.messageId }),
-      turnControl: still_working ? 'continue' : 'yield',
-    };
-  },
-});
+    },
+  };
+};
 
 const ReactSchema = v.object({
   message_id: v.pipe(v.string(), v.minLength(1), v.description('Target message ID.')),

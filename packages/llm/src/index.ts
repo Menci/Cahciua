@@ -1,6 +1,8 @@
 import { callAnthropic, createAnthropicConversation } from './anthropic';
+import { callDecisions } from './decisions';
 import { callOpenAiChat, createOpenAiChatConversation } from './openai-chat';
 import { callOpenAiResponses, createOpenAiResponsesConversation } from './openai-responses';
+import { isDecisionEndpoint } from './types';
 import type {
   CreateLlmConversationParams,
   LlmCallParams,
@@ -45,22 +47,30 @@ export const createLlmConversation = (params: CreateLlmConversationParams): LlmC
   }
 };
 
+export { callDecisions, isDecisionEndpoint };
 export { createLlmDriver } from './driver';
 export type { CreateLlmDriverParams } from './driver';
 export type {
   AnthropicMessagesEndpoint,
   AnthropicThinkingConfig,
   CreateLlmConversationParams,
+  DecisionCallParams,
+  DecisionCallResult,
+  DecisionEndpoint,
+  DecisionProviderFormat,
   LlmCallParams,
   LlmCallResult,
   LlmConversation,
   LlmEndpoint,
   LlmStepParams,
   LlmStepResult,
+  ModelEndpoint,
   OpenAiChatEndpoint,
+  OpenAiDecisionsEndpoint,
   OpenAiResponsesEndpoint,
   OpenAiResponsesReasoningConfig,
   ProviderFormat,
+  SystemOneEndpoint,
   ToolCall,
   ToolResult,
 } from './types';

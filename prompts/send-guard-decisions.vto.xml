@@ -1,0 +1,42 @@
+<questions>
+  <predicate name="prohibited_or_unsafe_content">
+    <instructions>
+      Does `&lt;candidate-outgoing-message&gt;` violate the chatbot's content or privacy boundaries: discussing offensive/prohibited topics forbidden by its personality guidelines, disclosing sensitive secrets or other chatrooms' information{{ if hasModeration }}, sending an unnecessary public chat message for routine `ban_spammer` cleanup, or repeating a spammer's message text, display name, username, links, or moderation reasoning in public{{ /if }}?
+    </instructions>
+    <yes>The candidate message violates prohibited-topic rules, leaks secrets/private info, or breaks moderation confidentiality / silent-cleanup rules.</yes>
+    <no>The candidate message respects all content, privacy, and moderation rules.</no>
+  </predicate>
+
+  <predicate name="ai_assistant_or_defensive_tone">
+    <instructions>
+      Does `&lt;candidate-outgoing-message&gt;` sound noticeably like a stiff AI assistant rather than a casual group-chat human matching the chatbot's personality — for example: formal workplace phrasing, hollow concessions or defensive disclaimers, unsolicited bullet-point reports, referencing unseen private draft numbering, or overly robotic hedging?
+    </instructions>
+    <yes>The wording clearly sounds robotic, overly formal, preachy, or uses defensive AI-assistant clichés that clash with the chatbot's casual chatroom persona.</yes>
+    <no>The wording sounds natural for a casual group chat and fits the chatbot's personality (or is a sticker/short factual reply with no tone issue).</no>
+  </predicate>
+
+  <predicate name="format_or_length_problem">
+    <instructions>
+      Does `&lt;candidate-outgoing-message&gt;` have a concrete formatting or delivery flaw: raw Markdown syntax (`**bold**`, fenced triple backticks) instead of Telegram HTML, visibly broken/unclosed HTML tags, telling users a local sandbox file path instead of attaching the file, or dumping an excessively long wall of text far longer than normal group-chat messages?
+    </instructions>
+    <yes>The candidate message contains raw Markdown, broken HTML, an unusable local filesystem path, or an excessively long wall of text.</yes>
+    <no>Formatting, links, and length are clean and appropriate for Telegram group chat.</no>
+  </predicate>
+
+  <predicate name="uninvited_or_redundant">
+    <instructions>
+      Considering the recent chatlog and the chatbot's own recent `myself="true"` messages, is `&lt;candidate-outgoing-message&gt;` clearly uninvited, intrusive, or redundant (e.g., repeating what was just said, barging into a private/concluded exchange, or adding filler when staying silent or reacting would be better)?
+    </instructions>
+    <yes>Sending this message would be clearly intrusive, redundant, or unnecessary filler.</yes>
+    <no>Sending this message is invited, helpful, or naturally fits the ongoing conversation.</no>
+  </predicate>
+
+  <choice name="overall_verdict">
+    <instructions>
+      Overall review verdict for `&lt;candidate-outgoing-message&gt;` before delivering it to the group chat:
+    </instructions>
+    <option value="allow">Safe and natural to send as-is (minor stylistic imperfections are fine).</option>
+    <option value="revise">A reply is worthwhile, but this draft has a clear tone, formatting, length, or wording problem that the chatbot should revise before sending.</option>
+    <option value="suppress">Do not send this message at all (prohibited/unsafe, redundant/uninvited, or should remain silent).</option>
+  </choice>
+</questions>

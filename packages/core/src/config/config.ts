@@ -14,7 +14,8 @@ import type {
 } from '@cahciua/contracts';
 import { DEFAULT_LINK_PREVIEW_CONFIG } from '@cahciua/link-preview';
 import type { LinkPreviewConfig } from '@cahciua/link-preview';
-import type { LlmEndpoint } from '@cahciua/llm';
+import { isDecisionEndpoint } from '@cahciua/llm';
+import type { LlmEndpoint, ModelEndpoint } from '@cahciua/llm';
 import * as v from 'valibot';
 import { parse as parseYaml } from 'yaml';
 
@@ -24,6 +25,12 @@ export type { ChatToolsConfig, LinkPreviewConfig, RuntimeConfig, WebFetchConfig,
 export const DEFAULT_STICKER_PACK_WINDOW_LIMIT = 8;
 export const DEFAULT_STICKER_PACK_SYNC_INTERVAL_MS = 30 * 60 * 1_000;
 export const DEFAULT_STICKER_PACK_MAX_ANIM_FRAMES = 5;
+export const DEFAULT_SEND_GUARD_MAX_REJECTIONS = 1;
+
+export interface SendGuardConfig {
+  readonly model: ModelEndpoint;
+  readonly maxRejectionsPerTurn: number;
+}
 
 export interface StickerPackServiceConfig {
   readonly summaryModel?: LlmEndpoint;
@@ -218,7 +225,7 @@ const OpenAiResponsesReasoningSchema = v.strictObject({
   summary: v.optional(v.picklist(['auto', 'concise', 'detailed'])),
 });
 
-const LlmEndpointSchema = v.variant('apiFormat', [
+const ModelEndpointSchema = v.variant('apiFormat', [
   v.strictObject({
     ...commonLlmEntries,
     apiFormat: v.literal('responses'),
@@ -239,6 +246,16 @@ const LlmEndpointSchema = v.variant('apiFormat', [
     apiFormat: v.literal('openai-chat'),
     reasoningEffort: v.optional(nonEmptyString),
     enablePromptCacheKey: v.optional(v.boolean()),
+  }),
+  v.strictObject({
+    ...commonLlmEntries,
+    apiFormat: v.literal('decisions'),
+    enablePromptCacheKey: v.optional(v.boolean()),
+  }),
+  v.strictObject({
+    ...commonLlmEntries,
+    apiFormat: v.literal('systemone'),
+    enableLongContext: v.optional(v.boolean()),
   }),
 ]);
 
@@ -364,6 +381,11 @@ const SubagentsSchema = v.nullish(v.strictObject({
   presets: v.optional(v.record(SubagentPresetNameSchema, v.nullable(SubagentPresetSchema)), () => ({})),
 }));
 
+const SendGuardSchema = v.nullish(v.strictObject({
+  model: nonEmptyString,
+  maxRejectionsPerTurn: v.optional(positiveInt, DEFAULT_SEND_GUARD_MAX_REJECTIONS),
+}));
+
 const ChatSchema = v.strictObject({
   primary: v.optional(AgentBackendTargetSchema, () => ({ model: 'primary' })),
   systemFiles: v.optional(v.array(nonEmptyString), () => []),
@@ -377,6 +399,7 @@ const ChatSchema = v.strictObject({
     keepMaxChars: 64_000,
   })),
   probe: v.optional(v.strictObject({ model: v.optional(nonEmptyString) }), () => ({})),
+  sendGuard: SendGuardSchema,
   imageToText: ImageMediaSchema,
   /** Maximum equidistant frames stitched into a horizontal strip for animations, animated stickers, and animated custom emojis. */
   maxAnimationFrames: v.optional(positiveInt, 5),
@@ -408,7 +431,7 @@ const StickerPacksSchema = v.optional(
 );
 
 const RawConfigSchema = v.strictObject({
-  models: v.record(nonEmptyString, LlmEndpointSchema),
+  models: v.record(nonEmptyString, ModelEndpointSchema),
   acp: v.optional(v.record(nonEmptyString, AcpEndpointSchema), () => ({})),
   web: WebProvidersSchema,
   telegram: v.strictObject({
@@ -445,7 +468,8 @@ export interface ResolvedChatConfig {
   blockedUserIds: ReadonlySet<string>;
   debounce: DebounceConfig;
   compaction: CompactionConfig;
-  probe: { model: LlmEndpoint };
+  probe: { model: ModelEndpoint };
+  sendGuard?: SendGuardConfig;
   imageToText?: ImageMediaConfig;
   maxAnimationFrames: number;
   linkPreview?: LinkPreviewConfig;
@@ -454,7 +478,7 @@ export interface ResolvedChatConfig {
 }
 
 export interface AppConfig {
-  models: ReadonlyMap<string, LlmEndpoint>;
+  models: ReadonlyMap<string, ModelEndpoint>;
   acp: ReadonlyMap<string, AcpEndpoint>;
   telegram: TelegramConfig;
   database: RawConfig['database'];
@@ -479,9 +503,23 @@ const WEB_SEARCH_PROVIDER_KEY: Record<WebSearchConfig['provider'], keyof RawWebP
   'exa': 'exa',
 };
 
-const requireModel = (models: ReadonlyMap<string, LlmEndpoint>, name: string): LlmEndpoint => {
+const requireModel = (models: ReadonlyMap<string, ModelEndpoint>, name: string): ModelEndpoint => {
   const endpoint = models.get(name);
   if (!endpoint) throw new Error(`Unknown model "${name}" — not found in models registry`);
+  return endpoint;
+};
+
+const requireLlmModel = (
+  models: ReadonlyMap<string, ModelEndpoint>,
+  name: string,
+  role: string,
+): LlmEndpoint => {
+  const endpoint = requireModel(models, name);
+  if (isDecisionEndpoint(endpoint)) {
+    throw new Error(
+      `Model "${name}" uses "${endpoint.apiFormat}" which only supports decision roles (probe, sendGuard), not ${role}`,
+    );
+  }
   return endpoint;
 };
 
@@ -493,27 +531,28 @@ const requireAcp = (acp: ReadonlyMap<string, AcpEndpoint>, name: string): AcpEnd
 
 const resolveBackendTarget = (
   target: v.InferOutput<typeof AgentBackendTargetSchema>,
-  models: ReadonlyMap<string, LlmEndpoint>,
+  models: ReadonlyMap<string, ModelEndpoint>,
   acp: ReadonlyMap<string, AcpEndpoint>,
+  role: string,
 ): AgentBackendConfig =>
   'acp' in target
     ? { kind: 'acp', key: target.acp, endpoint: requireAcp(acp, target.acp) }
-    : { kind: 'llm', key: target.model, endpoint: requireModel(models, target.model) };
+    : { kind: 'llm', key: target.model, endpoint: requireLlmModel(models, target.model, role) };
 
 const resolveSubagentsConfig = (
   raw: RawConfig['chats'][string]['subagents'],
   primary: AgentBackendConfig,
-  models: ReadonlyMap<string, LlmEndpoint>,
+  models: ReadonlyMap<string, ModelEndpoint>,
   acp: ReadonlyMap<string, AcpEndpoint>,
 ): ResolvedSubagentsConfig | undefined => {
   if (!raw) return undefined;
-  const backend = raw.backend ? resolveBackendTarget(raw.backend, models, acp) : primary;
+  const backend = raw.backend ? resolveBackendTarget(raw.backend, models, acp, 'subagents.backend') : primary;
   const presets = new Map<string, ResolvedSubagentPresetConfig>();
   for (const [name, rawPreset] of Object.entries(raw.presets)) {
     if (!rawPreset) continue;
     presets.set(name, {
       name,
-      backend: rawPreset.backend ? resolveBackendTarget(rawPreset.backend, models, acp) : backend,
+      backend: rawPreset.backend ? resolveBackendTarget(rawPreset.backend, models, acp, `subagents.presets.${name}`) : backend,
       ...(rawPreset.tools !== undefined ? { tools: [...new Set(rawPreset.tools)] } : {}),
       ...(rawPreset.description !== undefined ? { description: rawPreset.description } : {}),
     });
@@ -567,22 +606,31 @@ export const parseConfig = (
 
   const prepared = substituteEnv(expanded, env);
   const parsed = v.parse(RawConfigSchema, prepared);
-  const models = new Map<string, LlmEndpoint>(Object.entries(parsed.models));
+  const models = new Map<string, ModelEndpoint>(Object.entries(parsed.models));
   const acp = new Map<string, AcpEndpoint>(
     Object.entries(parsed.acp).map(([name, endpoint]) => [name, { name, ...endpoint }]),
   );
 
   const chats = new Map<string, ResolvedChatConfig>();
   for (const [chatId, chat] of Object.entries(parsed.chats)) {
-    const primary = resolveBackendTarget(chat.primary, models, acp);
+    const primary = resolveBackendTarget(chat.primary, models, acp, 'primary');
 
     const probeModel = (() => {
       if (chat.probe.model) return requireModel(models, chat.probe.model);
       if (primary.kind === 'llm') return primary.endpoint;
       throw new Error(`Chat ${chatId}: probe.model is required when primary uses ACP`);
     })();
+    const sendGuard: SendGuardConfig | undefined = chat.sendGuard
+      ? {
+          model: requireModel(models, chat.sendGuard.model),
+          maxRejectionsPerTurn: chat.sendGuard.maxRejectionsPerTurn,
+        }
+      : undefined;
     const imageToText = chat.imageToText
-      ? { model: requireModel(models, chat.imageToText.model), maxConcurrency: chat.imageToText.maxConcurrency }
+      ? {
+          model: requireLlmModel(models, chat.imageToText.model, 'imageToText'),
+          maxConcurrency: chat.imageToText.maxConcurrency,
+        }
       : undefined;
 
     if (imageToText?.model.maxImagesAllowed === 0) {
@@ -598,6 +646,8 @@ export const parseConfig = (
     const primaryMaxImages = primary.endpoint.maxImagesAllowed;
     if (primaryMaxImages !== undefined) cappedRoles.push(`primary (maxImagesAllowed=${primaryMaxImages})`);
     if (probeModel.maxImagesAllowed !== undefined) cappedRoles.push(`probe (maxImagesAllowed=${probeModel.maxImagesAllowed})`);
+    if (sendGuard?.model.maxImagesAllowed !== undefined)
+      cappedRoles.push(`sendGuard (maxImagesAllowed=${sendGuard.model.maxImagesAllowed})`);
     if (subagents) {
       const subagentMaxImages = subagents.backend.endpoint.maxImagesAllowed;
       if (subagentMaxImages !== undefined) cappedRoles.push(`subagents.backend (maxImagesAllowed=${subagentMaxImages})`);
@@ -623,6 +673,7 @@ export const parseConfig = (
       debounce: chat.debounce,
       compaction: chat.compaction,
       probe: { model: probeModel },
+      ...(sendGuard ? { sendGuard } : {}),
       ...(imageToText ? { imageToText } : {}),
       maxAnimationFrames: chat.maxAnimationFrames,
       ...(chat.linkPreview ? { linkPreview: chat.linkPreview } : {}),
@@ -636,7 +687,7 @@ export const parseConfig = (
   }
 
   let resolvedStickerSummaryModel = parsed.stickerPacks.summaryModel
-    ? requireModel(models, parsed.stickerPacks.summaryModel)
+    ? requireLlmModel(models, parsed.stickerPacks.summaryModel, 'stickerPacks.summaryModel')
     : undefined;
   if (!resolvedStickerSummaryModel) {
     for (const chatCfg of chats.values()) {
