@@ -8,12 +8,12 @@
 import { Format, initLogger, LogLevel, useGlobalLogger } from '@guiiai/logg';
 
 import { loadConfig } from '@cahciua/core';
-import { runTelegramImportContacts } from '@cahciua/platform-telegram';
+import { resolveContactsPath, runTelegramImportContacts } from '@cahciua/platform-telegram';
 
 initLogger(LogLevel.Log, Format.Pretty);
 const logger = useGlobalLogger('import-contacts');
 const config = loadConfig();
-const contactsPath = process.argv[2] ?? process.env.CONTACTS_PATH ?? 'contacts.json';
+const contactsPath = resolveContactsPath(process.argv[2] ?? config.telegram.contactsPath);
 
 runTelegramImportContacts({
   contactsPath,

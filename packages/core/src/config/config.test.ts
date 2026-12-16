@@ -2,11 +2,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-import type { Logger } from '@guiiai/logg';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml, stringify } from 'yaml';
 
-import { loadContacts } from '../contacts';
 import { loadConfig, parseConfig } from './config';
 
 const directory = mkdtempSync(join(tmpdir(), 'core-config-'));
@@ -39,23 +37,13 @@ const baseConfig = () => ({
   },
 });
 
-const createMockLogger = () => {
-  const logger = {
-    withFields: vi.fn(),
-    warn: vi.fn(),
-    log: vi.fn(),
-  };
-  logger.withFields.mockReturnValue(logger);
-  return logger;
-};
-
 describe('config schema, profile expansion, and single-pass resolution', () => {
   it('loads YAML from CONFIG_PATH and parses config.example.yaml cleanly', () => {
     vi.stubEnv('CONFIG_PATH', configPath);
     writeFileSync(configPath, stringify(baseConfig()));
     const loaded = loadConfig();
 
-    expect(loaded.contactsPath).toBeUndefined();
+    expect(loaded.telegram.contactsPath).toBeUndefined();
     expect([...loaded.chats.keys()]).toEqual(['-1001']);
     const chat = loaded.chats.get('-1001')!;
     expect(chat.primary).toMatchObject({ kind: 'llm', key: 'primary', endpoint: { model: 'gpt-5', apiFormat: 'responses' } });
@@ -376,10 +364,16 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     ))).toThrow();
   });
 
-  it('accepts optional contactsPath in root config and rejects empty string', () => {
+  it('accepts optional telegram.contactsPath and rejects empty string', () => {
     const contactsFile = join(directory, 'configured-contacts.json');
-    expect(parseConfig({ ...baseConfig(), contactsPath: contactsFile }).contactsPath).toBe(contactsFile);
-    expect(() => parseConfig({ ...baseConfig(), contactsPath: '' })).toThrow();
+    expect(parseConfig({
+      ...baseConfig(),
+      telegram: { ...baseConfig().telegram, contactsPath: contactsFile },
+    }).telegram.contactsPath).toBe(contactsFile);
+    expect(() => parseConfig({
+      ...baseConfig(),
+      telegram: { ...baseConfig().telegram, contactsPath: '' },
+    })).toThrow();
   });
 
   it('enforces per-SDK endpoint fields and rejects cross-SDK options', () => {
@@ -428,64 +422,5 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       ...baseConfig(),
       chats: { '-1001': { linkPreview: { rewriteRules: [['[invalid', 'https://x']] } } },
     })).toThrow();
-  });
-});
-
-describe('loadContacts', () => {
-  it('loads valid contacts from explicit path over CONTACTS_PATH, skipping deleted and nameless users', () => {
-    const envPath = join(directory, 'env-contacts.json');
-    const explicitPath = join(directory, 'explicit-contacts.json');
-    writeFileSync(envPath, JSON.stringify({ users: [{ id: '999', firstName: 'EnvOnly' }] }));
-    writeFileSync(explicitPath, JSON.stringify({
-      className: 'contacts.Contacts',
-      users: [
-        { id: '1', firstName: 'Alice', lastName: 'Smith', accessHash: '12345' },
-        { id: '2', firstName: 'Bob' },
-        { id: '3', firstName: 'Deleted', deleted: true },
-        { id: '4', firstName: '', lastName: '' },
-      ],
-    }));
-    vi.stubEnv('CONTACTS_PATH', envPath);
-
-    const logger = createMockLogger();
-    const contacts = loadContacts(logger as unknown as Logger, explicitPath);
-    expect([...contacts.entries()]).toEqual([
-      ['1', 'Alice Smith'],
-      ['2', 'Bob'],
-    ]);
-
-    const fromEnv = loadContacts(logger as unknown as Logger);
-    expect([...fromEnv.entries()]).toEqual([['999', 'EnvOnly']]);
-  });
-
-  it('returns an empty map when users is omitted or the file does not exist', () => {
-    const emptyUsersPath = join(directory, 'empty-users.json');
-    writeFileSync(emptyUsersPath, JSON.stringify({}));
-    const logger = createMockLogger();
-
-    expect(loadContacts(logger as unknown as Logger, emptyUsersPath).size).toBe(0);
-
-    const missingPath = join(directory, 'does-not-exist.json');
-    expect(loadContacts(logger as unknown as Logger, missingPath).size).toBe(0);
-    expect(logger.warn).toHaveBeenCalledWith('Contacts file not found, skipping');
-  });
-
-  it('throws on malformed JSON, invalid schema, and non-ENOENT read errors', () => {
-    const logger = createMockLogger();
-
-    const badJsonPath = join(directory, 'bad.json');
-    writeFileSync(badJsonPath, '{not valid json');
-    expect(() => loadContacts(logger as unknown as Logger, badJsonPath)).toThrow(SyntaxError);
-
-    const badSchemaPath = join(directory, 'bad-schema.json');
-    writeFileSync(badSchemaPath, JSON.stringify({ users: [{ id: 123, firstName: 'NumericId' }] }));
-    expect(() => loadContacts(logger as unknown as Logger, badSchemaPath)).toThrow();
-
-    const wrongUsersTypePath = join(directory, 'wrong-users-type.json');
-    writeFileSync(wrongUsersTypePath, JSON.stringify({ users: 'not-an-array' }));
-    expect(() => loadContacts(logger as unknown as Logger, wrongUsersTypePath)).toThrow();
-
-    // Passing a directory triggers EISDIR rather than ENOENT and must propagate.
-    expect(() => loadContacts(logger as unknown as Logger, directory)).toThrow();
   });
 });

@@ -31,17 +31,7 @@ import pLimit from 'p-limit';
 import PQueue from 'p-queue';
 import type { StringSession } from 'teleproto/sessions';
 
-import {
-  adaptDelete,
-  adaptEdit,
-  adaptMessage,
-  adaptMessageContent,
-  adaptMessageEnrich,
-  adaptPinnedMessage,
-  adaptReaction,
-  adaptServiceEvent,
-  adaptUser,
-} from './adaptation';
+import { adaptMessageContent, createMessageAdapter } from './adaptation';
 import { createBotClient } from './bot';
 import type { BotClient, SentMessage } from './bot';
 import {
@@ -53,6 +43,7 @@ import {
   withChatPinnedMessage,
   withChatTitle,
 } from './chat-profile-cache';
+import { loadContacts } from './contacts';
 import { captureIngressMetadata } from './ingress-meta';
 import type {
   IngressMetadata,
@@ -195,6 +186,8 @@ export interface TelegramGatewayDeps {
   readFile: (path: string) => Promise<Buffer>;
   configuredChatIds: ReadonlySet<string>;
   moderationEnabledChatIds: ReadonlySet<string>;
+  /** Telegram contacts export path (`{ path }`) or preloaded map; omit to disable contact name stamping. */
+  contacts?: { readonly path?: string } | ReadonlyMap<string, string>;
   logger: Logger;
 }
 
@@ -302,6 +295,10 @@ const withTimeout = <T>(
 export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform => {
   const { bot, userbot } = deps.clients;
   const log = deps.logger.withContext('telegram');
+  const contactNames = deps.contacts
+    ? ('get' in deps.contacts ? deps.contacts : loadContacts(deps.logger, deps.contacts.path))
+    : undefined;
+  const adapter = createMessageAdapter(contactNames);
   const botUserId = bot.botUserId();
   const metadataResolver = createMetadataResolver(userbot.raw());
   const memberCache = createMemberCache({
@@ -397,7 +394,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       const merged = mergeLinkPreviews(existing, [preview]);
       if (!merged.changed) return;
 
-      const event = adaptMessageEnrich(captureIngressMetadata({
+      const event = adapter.adaptMessageEnrich(captureIngressMetadata({
         chatId,
         messageId: messageIdStr,
         linkPreviews: [preview],
@@ -610,7 +607,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
   const adaptRemotePinnedMessage = (chatId: string, msg: TelegramMessage): ChatPinnedMessage => {
     const sender = msg.sender ? memberCache.applyToUser(chatId, msg.sender) : undefined;
-    return adaptPinnedMessage(sender ? { ...msg, sender } : msg);
+    return adapter.adaptPinnedMessage(sender ? { ...msg, sender } : msg);
   };
 
   const runCommitRpc = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
@@ -680,7 +677,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       payload: {
         type: 'chat_profile',
         profile: params.profile,
-        ...(params.actor ? { actor: adaptUser(params.actor) } : {}),
+        ...(params.actor ? { actor: adapter.adaptUser(params.actor) } : {}),
         origin: params.origin,
       },
     };
@@ -898,7 +895,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
         };
       }
 
-      const isServiceMsg = adaptServiceEvent(msg) !== null;
+      const isServiceMsg = adapter.adaptServiceEvent(msg) !== null;
       const avatarSender = !isServiceMsg && msg.sender && msg.sender.id !== botUserId ? msg.sender : undefined;
       const avatarPhotoId = avatarSender?.avatarPhotoId;
       const avatar: InboundAvatarHint | undefined = avatarSender && avatarPhotoId
@@ -984,7 +981,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
         added: applyReactionRoles(prepared.reaction.chatId, prepared.reaction.added),
         removed: applyReactionRoles(prepared.reaction.chatId, prepared.reaction.removed),
       };
-      const event = adaptReaction(enriched);
+      const event = adapter.adaptReaction(enriched);
       const persisted = deps.store.persistEvent(event);
       if (!deps.configuredChatIds.has(enriched.chatId)) return;
       activeHandlers.onEvent(enriched.chatId, persisted.id, event);
@@ -1004,7 +1001,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
             initialReactions: applyReactionRoles(withRoleBase.chatId, withRoleBase.initialReactions),
           }
         : withRoleBase;
-      const serviceEvent = adaptServiceEvent(withRole);
+      const serviceEvent = adapter.adaptServiceEvent(withRole);
       const trackAvatar = isConfigured
         && serviceEvent === null
         && withRole.sender != null
@@ -1012,7 +1009,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       const msg = trackAvatar
         ? resolveSenderAvatar(withRole, prepared.avatarReady)
         : withRole;
-      const event = serviceEvent ?? adaptMessage(msg, prepared.linkPreviews);
+      const event = serviceEvent ?? adapter.adaptMessage(msg, prepared.linkPreviews);
       const persisted = deps.store.persistEvent(event);
       if (persisted.deduplicatedEcho || !isConfigured) return;
       if (trackAvatar && withRole.sender) {
@@ -1029,7 +1026,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     }
 
     const edit = applyMemberRole(prepared.edit);
-    const event = adaptEdit(edit, prepared.linkPreviews);
+    const event = adapter.adaptEdit(edit, prepared.linkPreviews);
     const latest = deps.store.loadLatestEventContent(edit.chatId, String(edit.messageId));
     // Telegram fires edit updates for reactions and link previews with unchanged content and attachments.
     if (
@@ -1048,7 +1045,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
   };
 
   const persistDelete = (del: IngressTelegramMessageDelete): { id: number; event: ChatEvent } => {
-    const event = adaptDelete(del);
+    const event = adapter.adaptDelete(del);
     const persisted = deps.store.persistEvent(event);
     return { id: persisted.id, event };
   };
@@ -1331,7 +1328,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       replyToMessageId,
       attachments,
     });
-    const event = adaptMessage(synthetic);
+    const event = adapter.adaptMessage(synthetic);
     event.payload.isSelfSent = true;
     deps.store.persistEvent(event);
   };

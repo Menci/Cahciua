@@ -46,7 +46,6 @@ export interface SharedToolsDeps {
   readonly blockedUserIds: ReadonlySet<string>;
   readonly lookupCustomEmoji: CustomEmojiLookup;
   readonly lookupMediaBlob: MediaBlobLookup;
-  readonly contactNames?: ReadonlyMap<string, string>;
   readonly downloadPreviewImage?: PreviewImageDownloader;
   readonly logger: Logger;
 }
@@ -168,7 +167,6 @@ const createReadOldMessagesTool = (deps: SharedToolsDeps): ToolDefinition => ({
       blockedUserIds: deps.blockedUserIds,
       lookupCustomEmoji: deps.lookupCustomEmoji,
       lookupMediaBlob: deps.lookupMediaBlob,
-      contactNames: deps.contactNames,
       lookupMessageSnapshot: (msgId, beforeEventId) => deps.eventStore.loadMessageSnapshot(msgId, beforeEventId),
       lookupMessageLinkPreviews: (msgId, beforeEventId) => deps.eventStore.loadMessageLinkPreviews(msgId, beforeEventId),
     });

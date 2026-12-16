@@ -1,3 +1,4 @@
+export { loadContacts, resolveContactsPath } from './contacts';
 export { createTelegramClients, createTelegramGateway } from './gateway';
 export type { TelegramClientOptions, TelegramClients, TelegramGatewayDeps } from './gateway';
 export { runTelegramImportContacts } from './import-contacts';

@@ -476,12 +476,12 @@ const RawConfigSchema = v.strictObject({
     userbotSessionPath: v.optional(nonEmptyString),
     /** Override the bot's local session storage (defaults to data/bot-session). */
     botSessionPath: v.optional(nonEmptyString),
+    /** Override the Telegram contacts export JSON path (defaults to CONTACTS_PATH or contacts.json). */
+    contactsPath: v.optional(nonEmptyString),
   }),
   database: v.optional(v.strictObject({
     path: v.optional(nonEmptyString, './data/cahciua.db'),
   }), () => ({ path: './data/cahciua.db' })),
-  /** Override the contacts export JSON path (defaults to CONTACTS_PATH or contacts.json). */
-  contactsPath: v.optional(nonEmptyString),
   runtime: RuntimeSchema,
   backgroundTasks: BackgroundTasksSchema,
   memory: MemorySchema,
@@ -517,7 +517,6 @@ export interface AppConfig {
   acp: ReadonlyMap<string, AcpEndpoint>;
   telegram: TelegramConfig;
   database: RawConfig['database'];
-  contactsPath?: string;
   runtime: RuntimeConfig;
   backgroundTasks: BackgroundTasksConfig;
   memory: MemoryLimits;
@@ -741,7 +740,6 @@ export const parseConfig = (
     acp,
     telegram: parsed.telegram,
     database: parsed.database,
-    ...(parsed.contactsPath !== undefined ? { contactsPath: parsed.contactsPath } : {}),
     runtime: parsed.runtime,
     backgroundTasks: parsed.backgroundTasks,
     memory: parsed.memory,

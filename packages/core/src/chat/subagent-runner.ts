@@ -277,7 +277,6 @@ export const mountSubagentRunner = async (
     blockedUserIds: env.config.blockedUserIds,
     lookupCustomEmoji: env.stores.lookupCustomEmoji,
     lookupMediaBlob: env.stores.lookupMediaBlob,
-    contactNames: env.services.contactNames,
     downloadPreviewImage: env.services.downloadPreviewImage,
     logger: env.logger,
     allowedInternalTools: record.configSnapshot.toolNames,

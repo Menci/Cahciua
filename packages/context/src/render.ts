@@ -68,11 +68,10 @@ const renderReactionBody = (reaction: ChatReactionKey, lookupCustomEmoji: Custom
 const renderReactionsBlock = (
   reactions: readonly ReactionGroup[],
   lookupCustomEmoji: CustomEmojiLookup,
-  contactNames?: ReadonlyMap<string, string>,
 ): XmlElement =>
   el('reactions', null, reactions.map(group => {
     const from = group.actors.length > 0
-      ? group.actors.map(a => formatSender(a, contactNames)).join(', ')
+      ? group.actors.map(formatSender).join(', ')
       : undefined;
     const count = group.anonymousCount > 0 ? group.actors.length + group.anonymousCount : undefined;
     return el('reaction', { from, count }, renderReactionBody(group.reaction, lookupCustomEmoji));
@@ -85,13 +84,12 @@ const renderPinnedMessageXml = (
   pinned: ChatPinnedMessage,
   quoteInline: boolean,
   utcOffsetMin: number,
-  contactNames?: ReadonlyMap<string, string>,
 ): XmlElement => {
   if (!quoteInline) return el('pinned-message', { id: pinned.messageId });
   const body = nonEmpty(pinned.plainText) ?? '[non-text message]';
   return el('pinned-message', {
     id: pinned.messageId,
-    sender: pinned.sender ? formatSender(pinned.sender, contactNames) : undefined,
+    sender: pinned.sender ? formatSender(pinned.sender) : undefined,
     t: pinned.timestampSec != null ? formatTimestamp(pinned.timestampSec, utcOffsetMin) : undefined,
   }, body);
 };
@@ -173,18 +171,17 @@ const renderTimelineItem = (
     readonly chatId: string;
     readonly lookupCustomEmoji: CustomEmojiLookup;
     readonly lookupMediaBlob: MediaBlobLookup;
-    readonly contactNames?: ReadonlyMap<string, string>;
     readonly memoryLimits?: MemoryLimits;
   },
 ): ContentPart[] => {
-  const { chatId, lookupCustomEmoji, lookupMediaBlob, contactNames } = options;
+  const { chatId, lookupCustomEmoji, lookupMediaBlob } = options;
   const memoryLimits = options.memoryLimits ?? DEFAULT_MEMORY_LIMITS;
 
   switch (item.kind) {
   case 'message_suppressed':
     return renderXmlParts(el('message', {
       id: item.messageId,
-      sender: item.sender ? formatSender(item.sender, contactNames) : undefined,
+      sender: item.sender ? formatSender(item.sender) : undefined,
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
       ...(item.reason === 'blocked' ? { blocked: true } : { deleted: true }),
     }));
@@ -192,11 +189,11 @@ const renderTimelineItem = (
   case 'message': {
     const attrs: XmlAttrs = {
       id: item.messageId,
-      sender: item.sender ? formatSender(item.sender, contactNames) : undefined,
+      sender: item.sender ? formatSender(item.sender) : undefined,
       myself: item.isSelfSent ? true : undefined,
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
       edited: item.edited ? formatTimestamp(item.edited.timestampSec, item.edited.utcOffsetMin) : undefined,
-      'forwarded-from': item.forwardInfo ? formatForwardOrigin(item.forwardInfo, contactNames) : undefined,
+      'forwarded-from': item.forwardInfo ? formatForwardOrigin(item.forwardInfo) : undefined,
       album: nonEmpty(item.mediaGroupId),
     };
 
@@ -217,7 +214,7 @@ const renderTimelineItem = (
         replyChildren = ['[non-text message]'];
       children.push(el('in-reply-to', {
         id: item.replyToMessageId,
-        sender: item.replyTo?.sender ? formatSender(item.replyTo.sender, contactNames) : undefined,
+        sender: item.replyTo?.sender ? formatSender(item.replyTo.sender) : undefined,
         myself: item.replyTo?.isSelfSent ? true : undefined,
         quoted: hasQuote ? true : undefined,
       }, replyChildren));
@@ -230,7 +227,7 @@ const renderTimelineItem = (
         replyChildren = ['[external message text unavailable]'];
       children.push(el('in-reply-to', {
         external: true,
-        sender: formatForwardOrigin(item.externalReply.origin, contactNames),
+        sender: formatForwardOrigin(item.externalReply.origin),
         media: nonEmpty(item.externalReply.mediaType),
       }, replyChildren));
     }
@@ -244,7 +241,7 @@ const renderTimelineItem = (
     for (const lp of item.linkPreviews)
       children.push(renderLinkPreviewXml(lp, item.messageId, lookupMediaBlob));
     if (item.reactions.length > 0)
-      children.push(renderReactionsBlock(item.reactions, lookupCustomEmoji, contactNames));
+      children.push(renderReactionsBlock(item.reactions, lookupCustomEmoji));
 
     return renderXmlParts(el('message', attrs, children, { block: true }));
   }
@@ -262,7 +259,7 @@ const renderTimelineItem = (
 
     return renderXmlParts(el('message-edited', {
       id: item.messageId,
-      sender: item.sender ? formatSender(item.sender, contactNames) : undefined,
+      sender: item.sender ? formatSender(item.sender) : undefined,
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
     }, children, { block: true }));
   }
@@ -280,7 +277,7 @@ const renderTimelineItem = (
   case 'reaction_update': {
     const renderChange = (tag: 'added' | 'removed', change: ChatReactionChange): XmlElement =>
       el(tag, {
-        from: change.actor ? formatSender(change.actor, contactNames) : undefined,
+        from: change.actor ? formatSender(change.actor) : undefined,
         count: change.count,
       }, renderReactionBody(change.reaction, lookupCustomEmoji));
     return renderXmlParts(el('reaction-updated', {
@@ -308,7 +305,7 @@ const renderTimelineItem = (
       }));
     }
     if (item.pinnedMessage)
-      children.push(renderPinnedMessageXml(item.pinnedMessage, true, 0, contactNames));
+      children.push(renderPinnedMessageXml(item.pinnedMessage, true, 0));
     if (item.memory)
       children.push(renderMemoryXml(item.memory, memoryLimits.maxChatChars));
     return renderXmlParts(el('chat-profile', { title: nonEmpty(item.title) }, children, { block: true }));
@@ -316,7 +313,7 @@ const renderTimelineItem = (
 
   case 'chat_profile_updated': {
     const attrs: XmlAttrs = {
-      actor: item.actor ? formatSender(item.actor, contactNames) : undefined,
+      actor: item.actor ? formatSender(item.actor) : undefined,
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
       'from-title': item.titleChange?.from,
       'to-title': item.titleChange?.to,
@@ -336,7 +333,6 @@ const renderTimelineItem = (
         item.pinnedChange.message,
         item.pinnedChange.quoteInline,
         item.utcOffsetMin,
-        contactNames,
       ));
     } else if (item.pinnedChange?.kind === 'unpinned') {
       children.push(el('pinned-message', { removed: true }));
@@ -346,7 +342,7 @@ const renderTimelineItem = (
 
   case 'user_profile_initial': {
     const originalName = resolveOriginalName(item.user);
-    const rawContactName = contactNames?.get(item.user.id);
+    const rawContactName = nonEmpty(item.user.contactName);
     const contactName = rawContactName && rawContactName !== originalName ? rawContactName : undefined;
     const children: XmlChild[] = [];
     if (item.user.avatarPhotoId) {
@@ -380,6 +376,7 @@ const renderTimelineItem = (
       if (next !== undefined) attrs[`to-${key}`] = next;
     };
     diffField('name', resolveOriginalName(item.previous), resolveOriginalName(item.user));
+    diffField('contact-name', nonEmpty(item.previous.contactName), nonEmpty(item.user.contactName));
     diffField('username', nonEmpty(item.previous.username), nonEmpty(item.user.username));
     diffField('tag', nonEmpty(item.previous.tag), nonEmpty(item.user.tag));
     diffField('role', item.previous.role, item.user.role);
@@ -404,15 +401,15 @@ const renderTimelineItem = (
 
   case 'members_joined':
     return renderXmlParts(el('members-joined', {
-      actor: item.actor ? formatSender(item.actor, contactNames) : undefined,
-      members: item.members.map(m => formatSender(m, contactNames)).join(', '),
+      actor: item.actor ? formatSender(item.actor) : undefined,
+      members: item.members.map(formatSender).join(', '),
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
     }));
 
   case 'member_left':
     return renderXmlParts(el('member-left', {
-      actor: item.actor ? formatSender(item.actor, contactNames) : undefined,
-      member: formatSender(item.member, contactNames),
+      actor: item.actor ? formatSender(item.actor) : undefined,
+      member: formatSender(item.member),
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
     }));
 
@@ -485,7 +482,6 @@ export interface RenderPromptOptions {
   readonly chatId: string;
   readonly lookupCustomEmoji: CustomEmojiLookup;
   readonly lookupMediaBlob: MediaBlobLookup;
-  readonly contactNames?: ReadonlyMap<string, string>;
   readonly memoryLimits?: MemoryLimits;
   readonly summary?: string;
   readonly header?: string;
@@ -500,7 +496,6 @@ export type RenderOldMessagesOptions = Pick<
   readonly chatId: string;
   readonly lookupCustomEmoji: CustomEmojiLookup;
   readonly lookupMediaBlob: MediaBlobLookup;
-  readonly contactNames?: ReadonlyMap<string, string>;
 };
 
 /**

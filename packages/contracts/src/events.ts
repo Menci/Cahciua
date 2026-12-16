@@ -6,6 +6,7 @@ export type ChatUserRole = 'creator' | 'admin';
 export interface ChatUser {
   id: string;
   displayName: string;
+  contactName?: string;
   username?: string;
   isBot: boolean;
   tag?: string;

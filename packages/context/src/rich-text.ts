@@ -16,13 +16,13 @@ export const formatTimestamp = (epochSec: number, utcOffsetMin: number): string 
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
 };
 
-export const formatSender = (user: ChatUser, contactNames?: ReadonlyMap<string, string>): string => {
-  const displayName = contactNames?.get(user.id) ?? (user.displayName !== '' ? user.displayName : (user.username ?? user.id));
+export const formatSender = (user: ChatUser): string => {
+  const displayName = nonEmpty(user.contactName) ?? (user.displayName !== '' ? user.displayName : (user.username ?? user.id));
   return user.username && user.username !== displayName ? `${displayName} (@${user.username})` : displayName;
 };
 
-export const formatForwardOrigin = (info: ChatForwardInfo, contactNames?: ReadonlyMap<string, string>): string =>
-  (info.sender ? formatSender(info.sender, contactNames) : undefined)
+export const formatForwardOrigin = (info: ChatForwardInfo): string =>
+  (info.sender ? formatSender(info.sender) : undefined)
   ?? info.senderName
   ?? (info.fromUserId ? `user:${info.fromUserId}` : undefined)
   ?? (info.fromChatId ? `chat:${info.fromChatId}` : undefined)

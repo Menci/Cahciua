@@ -30,7 +30,6 @@ export interface RuntimeServices {
   readonly stickerPacks: StickerPackService;
   readonly createDriver: (ref: BackendRef, scope: DriverScope) => AgentDriver;
   readonly downloadPreviewImage?: PreviewImageDownloader;
-  readonly contactNames?: ReadonlyMap<string, string>;
   readonly logger: Logger;
 }
 

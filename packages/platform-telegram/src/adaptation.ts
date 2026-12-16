@@ -36,11 +36,16 @@ import type {
   TelegramUser,
 } from './message';
 
-export const adaptUser = (user: TelegramUser): ChatUser => {
+export const adaptUser = (
+  user: TelegramUser,
+  contactNames?: ReadonlyMap<string, string>,
+): ChatUser => {
   const name = [user.firstName, user.lastName].filter(Boolean).join(' ');
+  const contactName = contactNames?.get(user.id);
   return {
     id: user.id,
     displayName: name !== '' ? name : (user.username ?? user.id),
+    ...(contactName ? { contactName } : {}),
     ...(user.username ? { username: user.username } : {}),
     isBot: user.isBot,
     ...(user.tag ? { tag: user.tag } : {}),
@@ -82,12 +87,15 @@ const adaptAttachments = (attachments?: Attachment[]): ChatAttachment[] => {
   }));
 };
 
-const adaptForwardInfo = (info?: ForwardInfo): ChatForwardInfo | undefined => {
+const adaptForwardInfo = (
+  info?: ForwardInfo,
+  contactNames?: ReadonlyMap<string, string>,
+): ChatForwardInfo | undefined => {
   if (!info) return undefined;
   return {
     ...(info.fromUserId ? { fromUserId: info.fromUserId } : {}),
     ...(info.fromChatId ? { fromChatId: info.fromChatId } : {}),
-    ...(info.sender ? { sender: adaptUser(info.sender) } : {}),
+    ...(info.sender ? { sender: adaptUser(info.sender, contactNames) } : {}),
     ...(info.senderName ? { senderName: info.senderName } : {}),
   };
 };
@@ -224,9 +232,12 @@ export const adaptMessageContent = (msg: {
   return entitiesToRichText(msg.text, msg.entities);
 };
 
-const adaptExternalReply = (reply?: ExternalReplyInfo): ChatExternalReply | undefined => {
+const adaptExternalReply = (
+  reply?: ExternalReplyInfo,
+  contactNames?: ReadonlyMap<string, string>,
+): ChatExternalReply | undefined => {
   if (!reply) return undefined;
-  const origin = adaptForwardInfo(reply.origin) ?? {};
+  const origin = adaptForwardInfo(reply.origin, contactNames) ?? {};
   const quote = reply.quote ? entitiesToRichText(reply.quote.text, reply.quote.entities).content : [];
   if (Object.keys(origin).length === 0 && quote.length === 0 && !reply.mediaType) return undefined;
   return {
@@ -236,24 +247,28 @@ const adaptExternalReply = (reply?: ExternalReplyInfo): ChatExternalReply | unde
   };
 };
 
-const adaptReactionChanges = (changes: readonly TelegramReactionChange[]): ChatReactionChange[] =>
+const adaptReactionChanges = (
+  changes: readonly TelegramReactionChange[],
+  contactNames?: ReadonlyMap<string, string>,
+): ChatReactionChange[] =>
   changes.map(change => {
     const reaction = change.reaction.kind === 'custom_emoji'
       ? { kind: 'custom_emoji' as const, customEmoji: { ...change.reaction.customEmoji } }
       : { kind: 'emoji' as const, emoji: change.reaction.emoji };
     return change.actor
-      ? { reaction, actor: adaptUser(change.actor) }
+      ? { reaction, actor: adaptUser(change.actor, contactNames) }
       : { reaction, count: change.count };
   });
 
 export const adaptMessage = (
   msg: IngressTelegramMessage,
   linkPreviews?: ChatLinkPreview[],
+  contactNames?: ReadonlyMap<string, string>,
 ): ChatEvent<ChatMessagePayload> => {
   const rendered = adaptMessageContent(msg);
   const replyQuote = msg.replyQuote ? entitiesToRichText(msg.replyQuote.text, msg.replyQuote.entities).content : [];
-  const externalReply = adaptExternalReply(msg.externalReply);
-  const forwardInfo = adaptForwardInfo(msg.forwardInfo);
+  const externalReply = adaptExternalReply(msg.externalReply, contactNames);
+  const forwardInfo = adaptForwardInfo(msg.forwardInfo, contactNames);
 
   return {
     chatId: msg.chatId,
@@ -263,7 +278,7 @@ export const adaptMessage = (
     payload: {
       type: 'message',
       messageId: String(msg.messageId),
-      ...(msg.sender ? { sender: adaptUser(msg.sender) } : {}),
+      ...(msg.sender ? { sender: adaptUser(msg.sender, contactNames) } : {}),
       content: rendered.content,
       plainText: rendered.plainText,
       attachments: adaptAttachments(msg.attachments),
@@ -273,7 +288,7 @@ export const adaptMessage = (
       ...(externalReply ? { externalReply } : {}),
       ...(forwardInfo ? { forwardInfo } : {}),
       ...(msg.mediaGroupId ? { mediaGroupId: msg.mediaGroupId } : {}),
-      ...(msg.initialReactions ? { initialReactions: adaptReactionChanges(msg.initialReactions) } : {}),
+      ...(msg.initialReactions ? { initialReactions: adaptReactionChanges(msg.initialReactions, contactNames) } : {}),
     },
   };
 };
@@ -281,6 +296,7 @@ export const adaptMessage = (
 export const adaptEdit = (
   edit: IngressTelegramMessageEdit,
   linkPreviews?: ChatLinkPreview[],
+  contactNames?: ReadonlyMap<string, string>,
 ): ChatEvent<ChatEditPayload> => {
   const rendered = adaptMessageContent(edit);
   return {
@@ -291,7 +307,7 @@ export const adaptEdit = (
     payload: {
       type: 'edit',
       messageId: String(edit.messageId),
-      ...(edit.sender ? { sender: adaptUser(edit.sender) } : {}),
+      ...(edit.sender ? { sender: adaptUser(edit.sender, contactNames) } : {}),
       content: rendered.content,
       plainText: rendered.plainText,
       attachments: adaptAttachments(edit.attachments),
@@ -313,6 +329,7 @@ export const adaptDelete = (del: IngressTelegramMessageDelete): ChatEvent<ChatDe
 
 export const adaptReaction = (
   update: IngressTelegramReactionUpdate,
+  contactNames?: ReadonlyMap<string, string>,
 ): ChatEvent<ChatReactionPayload> => ({
   chatId: update.chatId,
   receivedAtMs: update.receivedAtMs,
@@ -321,8 +338,8 @@ export const adaptReaction = (
   payload: {
     type: 'reaction',
     messageId: String(update.messageId),
-    added: adaptReactionChanges(update.added),
-    removed: adaptReactionChanges(update.removed),
+    added: adaptReactionChanges(update.added, contactNames),
+    removed: adaptReactionChanges(update.removed, contactNames),
   },
 });
 
@@ -340,22 +357,28 @@ export const adaptMessageEnrich = (
   },
 });
 
-export const adaptPinnedMessage = (msg: TelegramMessage): ChatPinnedMessage => {
+export const adaptPinnedMessage = (
+  msg: TelegramMessage,
+  contactNames?: ReadonlyMap<string, string>,
+): ChatPinnedMessage => {
   const rendered = adaptMessageContent(msg);
   return {
     messageId: String(msg.messageId),
-    ...(msg.sender ? { sender: adaptUser(msg.sender) } : {}),
+    ...(msg.sender ? { sender: adaptUser(msg.sender, contactNames) } : {}),
     plainText: rendered.plainText,
     timestampSec: msg.date,
   };
 };
 
-export const adaptServiceEvent = (msg: IngressTelegramMessage): ChatEvent<ChatServicePayload> | null => {
+export const adaptServiceEvent = (
+  msg: IngressTelegramMessage,
+  contactNames?: ReadonlyMap<string, string>,
+): ChatEvent<ChatServicePayload> | null => {
   let action: ChatServiceAction | null = null;
   if (msg.newChatMembers && msg.newChatMembers.length > 0)
-    action = { action: 'members_joined', members: msg.newChatMembers.map(adaptUser) };
+    action = { action: 'members_joined', members: msg.newChatMembers.map(u => adaptUser(u, contactNames)) };
   else if (msg.leftChatMember)
-    action = { action: 'member_left', member: adaptUser(msg.leftChatMember) };
+    action = { action: 'member_left', member: adaptUser(msg.leftChatMember, contactNames) };
 
   if (!action) return null;
 
@@ -366,8 +389,30 @@ export const adaptServiceEvent = (msg: IngressTelegramMessage): ChatEvent<ChatSe
     utcOffsetMin: msg.utcOffsetMin,
     payload: {
       type: 'service',
-      ...(msg.sender ? { actor: adaptUser(msg.sender) } : {}),
+      ...(msg.sender ? { actor: adaptUser(msg.sender, contactNames) } : {}),
       action,
     },
   };
 };
+
+export interface TelegramMessageAdapter {
+  readonly adaptUser: (user: TelegramUser) => ChatUser;
+  readonly adaptMessage: (msg: IngressTelegramMessage, linkPreviews?: ChatLinkPreview[]) => ChatEvent<ChatMessagePayload>;
+  readonly adaptEdit: (edit: IngressTelegramMessageEdit, linkPreviews?: ChatLinkPreview[]) => ChatEvent<ChatEditPayload>;
+  readonly adaptDelete: (del: IngressTelegramMessageDelete) => ChatEvent<ChatDeletePayload>;
+  readonly adaptReaction: (update: IngressTelegramReactionUpdate) => ChatEvent<ChatReactionPayload>;
+  readonly adaptMessageEnrich: (input: IngressMetadata & { chatId: string; messageId: string; linkPreviews: ChatLinkPreview[] }) => ChatEvent<ChatMessageEnrichPayload>;
+  readonly adaptPinnedMessage: (msg: TelegramMessage) => ChatPinnedMessage;
+  readonly adaptServiceEvent: (msg: IngressTelegramMessage) => ChatEvent<ChatServicePayload> | null;
+}
+
+export const createMessageAdapter = (contactNames?: ReadonlyMap<string, string>): TelegramMessageAdapter => ({
+  adaptUser: user => adaptUser(user, contactNames),
+  adaptMessage: (msg, linkPreviews) => adaptMessage(msg, linkPreviews, contactNames),
+  adaptEdit: (edit, linkPreviews) => adaptEdit(edit, linkPreviews, contactNames),
+  adaptDelete,
+  adaptReaction: update => adaptReaction(update, contactNames),
+  adaptMessageEnrich,
+  adaptPinnedMessage: msg => adaptPinnedMessage(msg, contactNames),
+  adaptServiceEvent: msg => adaptServiceEvent(msg, contactNames),
+});

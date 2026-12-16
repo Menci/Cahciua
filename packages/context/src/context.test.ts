@@ -523,4 +523,41 @@ describe('L3 context engine', () => {
     expect(text).toContain('<sticker-pack-updated id="old_pack" title="Old Pack" changes="pack deleted or no longer available" deleted="true"');
     expect(text).toContain('<sticker-pack-updated id="unfav_pack" title="Unfav Pack" changes="removed from favorites" removed="true"');
   });
+
+  it('renders ChatUser.contactName on profiles, sender labels, and user-updated diffs without external maps', () => {
+    const events: StoredChatEvent[] = [
+      makeEvent(1, {
+        type: 'message',
+        messageId: 'c1',
+        sender: { id: 'u1', displayName: 'Public Alice', contactName: 'Alias A', username: 'alice', isBot: false },
+        plainText: 'hello',
+        content: [{ type: 'text', text: 'hello' }],
+        attachments: [],
+      }),
+      makeEvent(2, {
+        type: 'message',
+        messageId: 'c2',
+        sender: { id: 'u1', displayName: 'Public Alice', contactName: 'Alias B', username: 'alice', isBot: false },
+        plainText: 'again',
+        content: [{ type: 'text', text: 'again' }],
+        attachments: [],
+      }),
+    ];
+    const timeline = reduceChatEvents(events, {
+      botUserId: 'bot',
+      lookupMessageSnapshot: () => undefined,
+      lookupMessageLinkPreviews: () => undefined,
+    });
+    const prompt = renderTimelinePrompt(timeline, {
+      chatId: '-1001',
+      lookupCustomEmoji: () => null,
+      lookupMediaBlob: () => null,
+    });
+    const text = flattenPromptEnvelope(prompt).map(p => (p.kind === 'text' ? p.text : '')).join('');
+    expect(text).toContain('<user-profile uid="u1" name="Public Alice" contact-name="Alias A" username="alice"');
+    expect(text).toContain('<message id="c1" sender="Alias A (@alice)"');
+    expect(text).toContain('<user-updated uid="u1"');
+    expect(text).toContain('from-contact-name="Alias A" to-contact-name="Alias B"');
+    expect(text).toContain('<message id="c2" sender="Alias B (@alice)"');
+  });
 });

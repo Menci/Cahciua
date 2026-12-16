@@ -35,7 +35,6 @@ import type { ChatController } from './chat';
 import { loadConfig } from './config/config';
 import type { AppConfig } from './config/config';
 import { createScopedFieldLogger, formatChatLabel, useLogger } from './config/logger';
-import { loadContacts } from './contacts';
 import type { ChatEnv, DriverScope, RuntimeServices } from './env';
 import { createAvatarEnricher } from './inbound/avatar-stage';
 import {
@@ -60,7 +59,6 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
   const db = createDatabase(config.database.path, logger);
   runMigrations(db, logger);
 
-  const contactNames = loadContacts(logger, config.contactsPath);
   const acp = createAcpRuntime({ logger });
   const tasks = createBackgroundTaskManager({
     maxOutputBytes: config.backgroundTasks.maxOutputBytes,
@@ -153,6 +151,7 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
     readFile: createWorkspaceFileReader(config.runtime),
     configuredChatIds: new Set(config.chats.keys()),
     moderationEnabledChatIds,
+    contacts: { ...(config.telegram.contactsPath ? { path: config.telegram.contactsPath } : {}) },
     logger,
   });
 
@@ -197,7 +196,6 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
     stickerPacks,
     createDriver,
     ...(linkPreviewer ? { downloadPreviewImage: linkPreviewer.downloadPreviewImage } : {}),
-    contactNames,
     logger,
   };
 

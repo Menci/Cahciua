@@ -14,6 +14,7 @@ const normalizeOptionalText = (value?: string): string | undefined =>
 
 const userFieldsEqual = (a: ChatUser, b: ChatUser): boolean =>
   a.displayName === b.displayName
+  && (a.contactName ?? '') === (b.contactName ?? '')
   && (a.username ?? '') === (b.username ?? '')
   && (a.tag ?? '') === (b.tag ?? '')
   && a.role === b.role
