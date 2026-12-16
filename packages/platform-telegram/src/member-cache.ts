@@ -119,3 +119,5 @@ export const createMemberCache = (deps: {
 
   return { warmAll, ensureFresh, applyUpdate, applyToUser };
 };
+
+export type MemberCache = ReturnType<typeof createMemberCache>;
