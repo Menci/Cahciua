@@ -655,7 +655,7 @@ describe('@cahciua/llm', () => {
       loadChunks: () => [],
       toolSchemas: [{ name: 'reply', description: 'reply', parameters: { type: 'object', properties: {} } }],
     });
-    expect(liveRes).toEqual({ ok: false, reason: 'attempted 1 tool call(s)' });
+    expect(liveRes).toEqual({ ok: false, reason: 'attempted 1 tool call(s) (reply)' });
 
     const coldRes = await driver.compactCold({
       systemPrompt: 'compact sys',

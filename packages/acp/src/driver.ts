@@ -1,4 +1,4 @@
-import { plainPrompt } from '@cahciua/contracts';
+import { evaluateLiveCompactionOutput, plainPrompt } from '@cahciua/contracts';
 import type {
   AcpTurnDriver,
   ContentPart,
@@ -71,6 +71,7 @@ export const createAcpDriver = (params: CreateAcpDriverParams): AcpTurnDriver =>
         return {
           stopReason: res.stopReason,
           text: res.text,
+          ...(res.thoughts ? { reasoning: res.thoughts } : {}),
           usage: res.usage,
         };
       } finally {
@@ -141,15 +142,11 @@ export const createAcpDriver = (params: CreateAcpDriverParams): AcpTurnDriver =>
           { signal: req.signal, onSendEntered: req.onSendEntered, refuseAllTools: true },
         );
         req.signal?.throwIfAborted();
-        const summary = res.text.trim();
-        if (res.refusedToolCalls.length === 0 && summary.length > 0)
-          return { ok: true, summary, usage: res.usage };
-        return {
-          ok: false,
-          reason: res.refusedToolCalls.length > 0
-            ? `attempted refused tools (${res.refusedToolCalls.join(', ')})`
-            : 'returned empty text',
-        };
+        return evaluateLiveCompactionOutput({
+          text: res.text,
+          usage: res.usage,
+          rejectedTools: res.refusedToolCalls,
+        });
       } finally {
         if (!reusingHeld) await conv.close({ closeRemote: false });
       }

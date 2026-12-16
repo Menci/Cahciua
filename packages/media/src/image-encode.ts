@@ -1,5 +1,5 @@
 import { ProviderError } from '@cahciua/contracts';
-import type { ModelImageFormat, ModelImagesConfig } from '@cahciua/contracts';
+import type { ContentPart, ModelImageFormat, ModelImagesConfig, PromptEnvelope } from '@cahciua/contracts';
 import sharp from 'sharp';
 
 export interface EncodedOutboundImage {
@@ -108,6 +108,46 @@ export const encodeOutboundImage = async (
   }
 
   return null;
+};
+
+/** Encodes every `image` part in a `ContentPart[]` according to model/protocol image settings. */
+export const encodeContentImages = async (
+  parts: readonly ContentPart[],
+  config?: ModelImagesConfig,
+  options?: EncodeOutboundImageOptions,
+): Promise<ContentPart[]> => {
+  if (!config?.format && !options?.fallbackFormat) return [...parts];
+  const out: ContentPart[] = [];
+  for (const part of parts) {
+    if (part.kind === 'text') {
+      out.push(part);
+      continue;
+    }
+    const encoded = await encodeOutboundImage(part.data, part.mimeType, config, options);
+    out.push(encoded
+      ? { ...part, data: encoded.data, mimeType: encoded.mimeType }
+      : part);
+  }
+  return out;
+};
+
+/** Encodes every `image` part in a `PromptEnvelope` while preserving `stableGroups` and `volatileTail` structure. */
+export const encodePromptImages = async (
+  envelope: PromptEnvelope,
+  config?: ModelImagesConfig,
+  options?: EncodeOutboundImageOptions,
+): Promise<PromptEnvelope> => {
+  if (!config?.format && !options?.fallbackFormat) return envelope;
+  const stableGroups = await Promise.all(
+    envelope.stableGroups.map(group => encodeContentImages(group, config, options)),
+  );
+  const volatileTail = envelope.volatileTail
+    ? await encodeContentImages(envelope.volatileTail, config, options)
+    : undefined;
+  return {
+    stableGroups,
+    ...(volatileTail ? { volatileTail } : {}),
+  };
 };
 
 /** Reads intrinsic format and pixel dimensions of an encoded image buffer. */

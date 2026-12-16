@@ -1,4 +1,4 @@
-import { plainPrompt } from '@cahciua/contracts';
+import { evaluateLiveCompactionOutput, plainPrompt } from '@cahciua/contracts';
 import type {
   AgentSessionRole,
   DriverColdCompactionParams,
@@ -74,15 +74,11 @@ export const createLlmDriver = (params: CreateLlmDriverParams): LlmStepDriver =>
         dumpId: `${chatId}-${role}-compact-live-${Date.now()}`,
       });
       req.signal?.throwIfAborted();
-      const summary = res.text.trim();
-      if (res.toolCalls.length === 0 && summary.length > 0)
-        return { ok: true, summary, usage: res.usage };
-      return {
-        ok: false,
-        reason: res.toolCalls.length > 0
-          ? `attempted ${res.toolCalls.length} tool call(s)`
-          : 'returned empty text',
-      };
+      return evaluateLiveCompactionOutput({
+        text: res.text,
+        usage: res.usage,
+        rejectedTools: res.toolCalls.map(c => c.name),
+      });
     },
 
     async compactCold(req: DriverColdCompactionParams): Promise<{ readonly text: string; readonly usage: TokenUsage }> {

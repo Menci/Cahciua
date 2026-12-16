@@ -19,7 +19,11 @@ import type {
   SessionNotification,
   Usage as SdkUsage,
 } from '@agentclientprotocol/sdk/unstable';
-import { emptyTokenUsage, ProviderError } from '@cahciua/contracts';
+import {
+  classifyProviderErrorMessage,
+  emptyTokenUsage,
+  ProviderError,
+} from '@cahciua/contracts';
 import type { TokenUsage } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
@@ -31,9 +35,6 @@ import type { AcpEndpoint } from './index';
 const CANCEL_GRACE_MS = 5_000;
 const SHUTDOWN_GRACE_MS = 3_000;
 
-const CONTEXT_OVERFLOW_PATTERN = /context[_ -]?length|prompt.*too long|too many tokens|context window|input[_ -]?too[_ -]?long/i;
-const RATE_LIMIT_PATTERN = /quota|rate[_ -]?limit|too many requests|429|capacity|high traffic|exhausted/i;
-const AUTH_ERROR_PATTERN = /auth|unauthenticated|unauthorized|login required|sign in/i;
 // Exact AGY CortexStepErrorMessage alert frame format (`"\n⚠ %s\n"`, U+26A0 with optional U+FE0F).
 const AGY_ALERT_FRAME_PATTERN = /^\n?⚠\uFE0F?\s+([\s\S]+?)\n?$/;
 
@@ -195,12 +196,9 @@ const pickPermissionOption = (
 
 const classifyAlertError = (alerts: readonly string[]): ProviderError => {
   const message = alerts.join(' | ');
-  if (CONTEXT_OVERFLOW_PATTERN.test(message))
-    return new ProviderError('context_overflow', `ACP alert: ${message}`);
-  if (RATE_LIMIT_PATTERN.test(message))
-    return new ProviderError('rate_limited', `ACP alert: ${message}`);
-  if (AUTH_ERROR_PATTERN.test(message))
-    return new ProviderError('auth', `ACP alert: ${message}`);
+  const category = classifyProviderErrorMessage(message);
+  if (category === 'context_overflow' || category === 'rate_limited' || category === 'auth')
+    return new ProviderError(category, `ACP alert: ${message}`);
   return new ProviderError('transient', `ACP alert: ${message}`);
 };
 
@@ -223,17 +221,15 @@ const mapAcpError = (error: unknown): Error => {
       return new ProviderError('session_not_found', fullText, { cause: error });
     if (error.code === -32000)
       return new ProviderError('auth', fullText, { cause: error });
-    if (CONTEXT_OVERFLOW_PATTERN.test(fullText))
-      return new ProviderError('context_overflow', fullText, { cause: error });
-    if (RATE_LIMIT_PATTERN.test(fullText))
-      return new ProviderError('rate_limited', fullText, { cause: error });
+    const category = classifyProviderErrorMessage(fullText);
+    if (category === 'context_overflow' || category === 'rate_limited')
+      return new ProviderError(category, fullText, { cause: error });
     return new ProviderError('fatal', `ACP RPC ${error.code}: ${fullText}`, { cause: error });
   }
   const message = error instanceof Error ? error.message : String(error);
-  if (CONTEXT_OVERFLOW_PATTERN.test(message))
-    return new ProviderError('context_overflow', message, { cause: error });
-  if (RATE_LIMIT_PATTERN.test(message))
-    return new ProviderError('rate_limited', message, { cause: error });
+  const category = classifyProviderErrorMessage(message);
+  if (category === 'context_overflow' || category === 'rate_limited')
+    return new ProviderError(category, message, { cause: error });
   return new ProviderError('transient', message, { cause: error });
 };
 

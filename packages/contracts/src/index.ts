@@ -24,6 +24,7 @@ export type {
   DecisionPredicateCriteria,
   DecisionQuestion,
 } from './decisions';
+export { evaluateLiveCompactionOutput } from './driver';
 export type {
   AcpTurnDriver,
   AgentDriver,
@@ -51,8 +52,17 @@ export type {
   NativeWebPageData,
   NativeWebPageHint,
 } from './enrich';
-export { isProviderError, ProviderError } from './errors';
-export type { ProviderErrorCategory, ProviderErrorOptions } from './errors';
+export {
+  classifyProviderErrorMessage,
+  isAbortError,
+  isProviderError,
+  ProviderError,
+} from './errors';
+export type {
+  MessageClassifiedCategory,
+  ProviderErrorCategory,
+  ProviderErrorOptions,
+} from './errors';
 export {
   appendRichTextNodes,
   chatPinnedMessagesEqual,

@@ -155,9 +155,10 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
           { ...retry, signal, logger: log, label: `${label}:compact-cold` },
         );
         Object.assign(coldUsage, addTokenUsage(coldUsage, res.usage));
-        if (res.text.length === 0)
+        const text = res.text.trim();
+        if (text.length === 0)
           throw new Error('Cold compaction returned an empty summary');
-        return res.text;
+        return text;
       } catch (error) {
         if (signal?.aborted) throw error;
         if (!isProviderError(error, 'context_overflow') || built.itemCount <= 1)

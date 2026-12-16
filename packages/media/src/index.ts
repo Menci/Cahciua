@@ -1,7 +1,13 @@
 export { computeDescriptionCacheKey, createMediaDescriber } from './describer';
 export type { ChatMediaPolicy, MediaDescriberDeps } from './describer';
 export { canExtractFrames, deduplicateFramesWithTimestamps, extractFrames } from './frame-extractor';
-export { encodeOutboundImage, inspectImage, resizeImageToWebp } from './image-encode';
+export {
+  encodeContentImages,
+  encodeOutboundImage,
+  encodePromptImages,
+  inspectImage,
+  resizeImageToWebp,
+} from './image-encode';
 export type {
   EncodedOutboundImage,
   EncodeOutboundImageOptions,

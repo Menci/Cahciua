@@ -1,5 +1,9 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { ProviderError } from '@cahciua/contracts';
+import {
+  classifyProviderErrorMessage,
+  previewForLog,
+  ProviderError,
+} from '@cahciua/contracts';
 import type { TokenUsage, ToolCall } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import {
@@ -22,36 +26,6 @@ const llmHttpAgent = new UndiciAgent({
   headersTimeout: 0,
   bodyTimeout: 0,
 });
-
-const CONTEXT_OVERFLOW_PATTERNS = [
-  /context[_ -]?length/i,
-  /maximum context/i,
-  /prompt is too long/i,
-  /too many tokens/i,
-  /input[_ -]?too[_ -]?long/i,
-  /exceeds the model's maximum/i,
-  /tokens? > \d+/i,
-  /context window/i,
-];
-
-const SESSION_NOT_FOUND_PATTERNS = [
-  /previous_response_id/i,
-  /previous response\b.*\bnot found/i,
-  /response\b.*\bnot found/i,
-  /response[_ ]not[_ ]found/i,
-  /no such response/i,
-];
-
-const PAYLOAD_REJECTED_PATTERNS = [
-  /could not process image/i,
-  /invalid image/i,
-  /unsupported image/i,
-  /image.*too large/i,
-  /content[_ ]?policy/i,
-  /safety/i,
-  /moderation/i,
-  /blocked/i,
-];
 
 export const normalizeRootBaseUrl = (apiBaseUrl: string): string => {
   const trimmed = apiBaseUrl.replace(/\/+$/, '');
@@ -109,9 +83,6 @@ export const createDumpingFetch = (dumpCtx: DumpContext): typeof fetch =>
       headers,
     });
   };
-
-const matchesAny = (text: string, patterns: readonly RegExp[]): boolean =>
-  patterns.some(pattern => pattern.test(text));
 
 const parseRetryAfterMs = (headers?: Headers): number | undefined => {
   if (!headers) return undefined;
@@ -209,10 +180,15 @@ export const classifyLlmError = (error: unknown, signal?: AbortSignal): never =>
   if (isTimeout || status === 408 || status === 504)
     throw new ProviderError('transient', message, { cause: error, status, retryable: true, ...retryOpts });
 
+  const messageCategory = classifyProviderErrorMessage(message, {
+    includePayloadRejected: status === 400 || status === 422,
+    includeAuthAndRateLimit: false,
+  });
+
   if (
     code === 'previous_response_not_found'
     || param === 'previous_response_id'
-    || matchesAny(message, SESSION_NOT_FOUND_PATTERNS)
+    || messageCategory === 'session_not_found'
   ) {
     throw new ProviderError('session_not_found', message, { cause: error, status });
   }
@@ -221,7 +197,7 @@ export const classifyLlmError = (error: unknown, signal?: AbortSignal): never =>
     code === 'context_length_exceeded'
     || type === 'request_too_large'
     || status === 413
-    || matchesAny(message, CONTEXT_OVERFLOW_PATTERNS)
+    || messageCategory === 'context_overflow'
   ) {
     throw new ProviderError('context_overflow', message, { cause: error, status });
   }
@@ -238,7 +214,7 @@ export const classifyLlmError = (error: unknown, signal?: AbortSignal): never =>
   if (isConnection)
     throw new ProviderError('transient', message, { cause: error, status, ...retryOpts });
 
-  if ((status === 400 || status === 422) && matchesAny(message, PAYLOAD_REJECTED_PATTERNS))
+  if (messageCategory === 'payload_rejected')
     throw new ProviderError('payload_rejected', message, { cause: error, status });
 
   throw new ProviderError('fatal', message, { cause: error, status });
@@ -255,12 +231,6 @@ export const makeTokenUsage = (
   cacheReadTokens,
   cacheWriteTokens,
 });
-
-const previewLogText = (value: string, maxChars: number): string => {
-  const collapsed = value.replace(/\s+/g, ' ').trim();
-  if (collapsed.length <= maxChars) return collapsed;
-  return `${collapsed.slice(0, maxChars)}… (${Buffer.byteLength(value, 'utf8')}B)`;
-};
 
 export const logLlmResponse = (
   log: Logger,
@@ -286,7 +256,7 @@ export const logLlmResponse = (
     ...(info.usage.cacheReadTokens > 0 ? { cacheRead: info.usage.cacheReadTokens } : {}),
     ...(info.usage.cacheWriteTokens > 0 ? { cacheWrite: info.usage.cacheWriteTokens } : {}),
     ...(tools && tools.length > 0 ? { tools } : {}),
-    ...(reasoning ? { reasoning: previewLogText(reasoning, 200) } : {}),
-    ...(text ? { text: previewLogText(text, 240) } : {}),
+    ...(reasoning ? { reasoning: previewForLog(reasoning, 200) } : {}),
+    ...(text ? { text: previewForLog(text, 240) } : {}),
   }).log('LLM response');
 };

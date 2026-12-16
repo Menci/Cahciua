@@ -3,11 +3,9 @@ import type {
   ContentPart,
   DecisionAnswer,
   DecisionQuestion,
-  ModelImagesConfig,
   PromptEnvelope,
   TokenUsage,
 } from '@cahciua/contracts';
-import { encodeOutboundImage } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
 import { image, noul, TypeSafeClient, withAssets } from '@typesafe-ai/sdk';
 import type { NoulQuestion, SystemOneResult, TextWithAssets } from '@typesafe-ai/sdk';
@@ -35,28 +33,6 @@ import type {
   OpenAiDecisionsEndpoint,
   SystemOneEndpoint,
 } from './types';
-
-const DECISION_IMAGE_FALLBACK = {
-  passthroughFormats: ['png', 'jpeg'] as const,
-  // Decisions endpoints enforce tight payload limits (~5 MB); JPEG keeps multi-image payloads ~6x smaller than lossless PNG.
-  fallbackFormat: 'jpeg' as const,
-  fallbackQuality: 85,
-};
-
-const encodeDecisionImage = async (
-  data: Buffer,
-  mimeType: string,
-  images?: ModelImagesConfig,
-): Promise<{ readonly format: 'png' | 'jpeg'; readonly mimeType: 'image/png' | 'image/jpeg'; readonly data: Buffer }> => {
-  const encoded = await encodeOutboundImage(data, mimeType, images, DECISION_IMAGE_FALLBACK);
-  if (!encoded || (encoded.format !== 'png' && encoded.format !== 'jpeg'))
-    throw new Error(`Decisions endpoints require png or jpeg images, got "${encoded?.format ?? mimeType}"`);
-  return {
-    format: encoded.format,
-    mimeType: encoded.mimeType as 'image/png' | 'image/jpeg',
-    data: encoded.data,
-  };
-};
 
 const formatAnswersSummary = (answers: ReadonlyMap<string, DecisionAnswer>): string => {
   const parts: string[] = [];
@@ -95,10 +71,7 @@ const logDecisionResponse = (
 
 type OpenAiDecisionUserPart = DecisionInputText | DecisionInputImage;
 
-const buildOpenAiDecisionParts = async (
-  parts: readonly ContentPart[],
-  images?: ModelImagesConfig,
-): Promise<OpenAiDecisionUserPart[]> => {
+const buildOpenAiDecisionParts = (parts: readonly ContentPart[]): OpenAiDecisionUserPart[] => {
   const out: OpenAiDecisionUserPart[] = [];
   let textBuf = '';
 
@@ -114,10 +87,9 @@ const buildOpenAiDecisionParts = async (
       textBuf += part.text;
     } else {
       flushText();
-      const encoded = await encodeDecisionImage(part.data, part.mimeType, images);
       out.push({
         type: 'input_image',
-        image_url: toDataUrl(encoded.data, encoded.mimeType),
+        image_url: toDataUrl(part.data, part.mimeType),
       });
     }
   }
@@ -278,7 +250,7 @@ const callOpenAiDecisions = async (
   if (devContent.length > 0)
     input.push({ role: 'developer', content: devContent });
 
-  const builtUserParts = await buildOpenAiDecisionParts(userParts, endpoint.images);
+  const builtUserParts = buildOpenAiDecisionParts(userParts);
   input.push({
     role: 'user',
     content: builtUserParts.length > 0 ? builtUserParts : [{ type: 'input_text', text: '' }],
@@ -325,11 +297,10 @@ const callOpenAiDecisions = async (
 
 // --- TypeSafe System One API (`POST /v1/systemone` via `@typesafe-ai/sdk`) ---
 
-const buildSystemOneState = async (
+const buildSystemOneState = (
   system: string,
   prompt: PromptEnvelope,
-  images?: ModelImagesConfig,
-): Promise<{ readonly state: string | TextWithAssets; readonly imageCount: number }> => {
+): { readonly state: string | TextWithAssets; readonly imageCount: number } => {
   const flat = flattenPromptEnvelope(prompt);
   const segments: Array<string | ReturnType<typeof image>> = [];
   if (system.trim().length > 0) {
@@ -342,8 +313,7 @@ const buildSystemOneState = async (
     if (part.kind === 'text') {
       segments.push(part.text);
     } else {
-      const encoded = await encodeDecisionImage(part.data, part.mimeType, images);
-      segments.push(image(encoded.data));
+      segments.push(image(part.data));
       imageCount += 1;
     }
   }
@@ -371,7 +341,7 @@ const callSystemOne = async (
     fetch: createDumpingFetch(dumpCtx),
   });
 
-  const { state, imageCount } = await buildSystemOneState(params.system, params.prompt, endpoint.images);
+  const { state, imageCount } = buildSystemOneState(params.system, params.prompt);
   const questions: Record<string, NoulQuestion> = Object.fromEntries(
     params.questions.map(q => [
       q.name,
@@ -433,10 +403,7 @@ const callSystemOne = async (
   return { model: resolvedModel, answers, usage };
 };
 
-/** Evaluates structured typed predicate questions against a prompt envelope via OpenAI Decisions or TypeSafe System One. */
-export const callDecisions = (params: DecisionCallParams): Promise<DecisionCallResult> => {
-  if (params.questions.length === 0)
-    throw new Error('callDecisions requires at least one question');
+export const callDecisionsRaw = (params: DecisionCallParams): Promise<DecisionCallResult> => {
   switch (params.endpoint.apiFormat) {
   case 'decisions':
     return callOpenAiDecisions(params.endpoint, params);

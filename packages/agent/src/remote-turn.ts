@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto';
 
 import {
   countContentImages,
-  countPromptImages,
+  isAbortError,
   isProviderError,
   plainPrompt,
 } from '@cahciua/contracts';
-import type { AcpTurnDriver, ToolCall } from '@cahciua/contracts';
+import type { AcpTurnDriver, TokenUsage, ToolCall } from '@cahciua/contracts';
 
 import { retryProviderCall } from './retry';
 import type { TurnAttemptInput, TurnAttemptOutcome, TurnRuntime } from './turn-context';
@@ -15,10 +15,6 @@ export interface RemoteTurnAttemptInput extends TurnAttemptInput {
   readonly canRetrySessionNotFound: boolean;
 }
 
-const isAbortLike = (error: unknown): boolean =>
-  isProviderError(error, 'aborted')
-  || (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError'));
-
 /** Executes one remote-turn ACP session attempt with send fencing, structured steer draining, and health quarantine. */
 export const runRemoteTurnAttempt = async (
   rt: TurnRuntime,
@@ -26,7 +22,7 @@ export const runRemoteTurnAttempt = async (
   attempt: RemoteTurnAttemptInput,
 ): Promise<TurnAttemptOutcome> => {
   const { row, initialNextCursor, initialNextImages, canRetrySessionNotFound } = attempt;
-  const { ledger, sessionStore, toolExecutor, history, context, log, signal } = rt;
+  const { ledger, sessionStore, toolExecutor, log, signal } = rt;
 
   const session = await driver.acquireSession({
     systemPrompt: rt.systemPrompt,
@@ -57,33 +53,17 @@ export const runRemoteTurnAttempt = async (
     const turnToolCalls: ToolCall[] = [];
     const turnRequestedAt = Date.now();
 
-    const recordTurnStep = (
-      text: string,
-      usage?: {
-        readonly inputTokens: number;
-        readonly outputTokens: number;
-        readonly cacheReadTokens: number;
-        readonly cacheWriteTokens: number;
-      },
-      reasoning?: string,
-    ): void => {
+    const recordTurnStep = (text: string, usage?: TokenUsage, reasoning?: string): void => {
       if (stepRecorded) return;
       stepRecorded = true;
-      const completedAt = Date.now();
-      sessionStore.recordStep({
-        backendKind: driver.kind,
-        modelName: driver.model,
+      rt.recordModelStep({
         requestedAtMs: turnRequestedAt,
-        durationMs: Math.max(0, completedAt - turnRequestedAt),
+        completedAtMs: Date.now(),
         fedUpToCursor: currentFedCursor,
         text,
         ...(reasoning ? { reasoning } : {}),
         toolCalls: turnToolCalls,
-        inputTokens: usage?.inputTokens ?? 0,
-        outputTokens: usage?.outputTokens ?? 0,
-        cacheReadTokens: usage?.cacheReadTokens ?? 0,
-        cacheWriteTokens: usage?.cacheWriteTokens ?? 0,
-        createdAt: completedAt,
+        ...(usage ? { usage } : {}),
       });
     };
 
@@ -98,23 +78,23 @@ export const runRemoteTurnAttempt = async (
         steerQueued = false;
         if (!steerActive || turnAbort.signal.aborted) return;
         seenEventVersion = rt.getEventVersion();
-        const delta = await context.loadDelta(currentFedCursor, 'steer');
-        if (!steerActive || turnAbort.signal.aborted || !delta.hasExternalContent) continue;
-
-        const incomingImgs = countPromptImages(delta.prompt);
-        if (ledger.exceedsWatermark(currentImages, incomingImgs)) {
-          ledger.logReseed('steer', currentImages, incomingImgs);
+        const steer = await rt.prepareSteerDelta({
+          currentFedCursor,
+          currentImages,
+          signal: turnAbort.signal,
+        });
+        if (!steerActive || turnAbort.signal.aborted) return;
+        if (steer.kind === 'none') continue;
+        if (steer.kind === 'reseed') {
           reseedRequested = true;
           turnAbort.abort(new Error('Image watermark exceeded during steer; re-seeding'));
           return;
         }
-        const budgeted = await ledger.budgetDeltaPrompt(delta.prompt, turnAbort.signal);
-        if (!steerActive || turnAbort.signal.aborted) return;
 
-        const steered = await session.steer(budgeted.prompt);
+        const steered = await session.steer(steer.prompt);
         if (steered && steerActive) {
-          currentImages += budgeted.images;
-          currentFedCursor = Math.max(currentFedCursor, delta.cursor);
+          currentImages += steer.addedImages;
+          currentFedCursor = steer.cursor;
           sessionStore.update(row.id, {
             lastFedCursor: currentFedCursor,
             activeImageCount: currentImages,
@@ -132,7 +112,7 @@ export const runRemoteTurnAttempt = async (
       }
       steerPromise = drainSteer()
         .catch(err => {
-          if (!turnAbort.signal.aborted && !isAbortLike(err))
+          if (!turnAbort.signal.aborted && !isAbortError(err))
             log.withError(err).warn('Remote mid-turn steer failed');
         })
         .finally(() => {
@@ -208,14 +188,9 @@ export const runRemoteTurnAttempt = async (
                 signal: effectiveSignal,
                 onToolStart: rt.recordToolStart,
                 onToolEnd: item => {
-                  sessionStore.inTransaction(() => {
-                    rt.recordToolEnd(item);
-                    pendingTools.delete(callId);
-                    sessionStore.update(row.id, {
-                      activeImageCount: currentImages,
-                      stepCount: currentSteps,
-                      turnState: { status: 'running', pendingTools: [...pendingTools.values()] },
-                    });
+                  rt.recordToolCompletion(row.id, pendingTools, item, {
+                    activeImageCount: currentImages,
+                    stepCount: currentSteps,
                   });
                 },
               },
@@ -259,8 +234,7 @@ export const runRemoteTurnAttempt = async (
         return { status: 'aborted' };
       }
 
-      if (res.text.trim().length > 0)
-        history.appendAssistantText?.(res.text);
+      rt.appendAssistantText(res.text);
 
       const reminder = session.isHealthy() ? rt.consumeCompletionReminder() : null;
       if (reminder) {

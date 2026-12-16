@@ -1,4 +1,4 @@
-import { ProviderError, raceWithAbort } from '@cahciua/contracts';
+import { previewForLog, ProviderError, raceWithAbort } from '@cahciua/contracts';
 import type {
   ContentPart,
   ModelImagesConfig,
@@ -285,6 +285,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
           }
         }
 
+        const startedAt = Date.now();
         try {
           const raw = await client.runTurn(
             sessionId,
@@ -292,6 +293,19 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
             openParams.endpoint.turnTimeoutSec * 1000,
             { onSendEntered: options?.onSendEntered },
           );
+          const reasoning = raw.thoughts.trim();
+          const text = raw.text.trim();
+          log.withFields({
+            endpoint: openParams.endpoint.name,
+            model: openParams.endpoint.model ?? openParams.endpoint.name,
+            ms: Date.now() - startedAt,
+            in: raw.usage.inputTokens,
+            out: raw.usage.outputTokens,
+            ...(raw.usage.cacheReadTokens > 0 ? { cacheRead: raw.usage.cacheReadTokens } : {}),
+            ...(raw.usage.cacheWriteTokens > 0 ? { cacheWrite: raw.usage.cacheWriteTokens } : {}),
+            ...(reasoning ? { reasoning: previewForLog(reasoning, 200) } : {}),
+            ...(text ? { text: previewForLog(text, 240) } : {}),
+          }).log('ACP response');
           return {
             stopReason: raw.stopReason,
             text: raw.text,

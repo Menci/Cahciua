@@ -192,6 +192,23 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
       }
     };
 
+    const recordToolEnd = (executed: ExecutedToolCall): void => {
+      lastTool = executed.name;
+      activeTools.delete(executed.callId);
+      if (executed.recordEvent) {
+        history.appendToolCall({
+          callId: executed.callId,
+          name: executed.name,
+          args: executed.args,
+          requestedAtMs: executed.requestedAtMs,
+          result: contentToToolResultParts(executed.content),
+        });
+      }
+      if (activeTools.size > 0) setPhase('running_tools');
+      else if (executed.turnControl !== 'continue') setPhase('yielding');
+      else setPhase('thinking');
+    };
+
     const rt: TurnRuntime = {
       role,
       systemPrompt,
@@ -211,21 +228,53 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
         toolCallCount += 1;
         setPhase('running_tools');
       },
-      recordToolEnd: (executed: ExecutedToolCall) => {
-        lastTool = executed.name;
-        activeTools.delete(executed.callId);
-        if (executed.recordEvent) {
-          history.appendToolCall({
-            callId: executed.callId,
-            name: executed.name,
-            args: executed.args,
-            requestedAtMs: executed.requestedAtMs,
-            result: contentToToolResultParts(executed.content),
+      recordToolCompletion: (rowId, pendingTools, executed, counts) => {
+        sessionStore.inTransaction(() => {
+          recordToolEnd(executed);
+          pendingTools.delete(executed.callId);
+          sessionStore.update(rowId, {
+            activeImageCount: counts.activeImageCount,
+            stepCount: counts.stepCount,
+            turnState: { status: 'running', pendingTools: [...pendingTools.values()] },
           });
+        });
+      },
+      recordModelStep: step => {
+        sessionStore.recordStep({
+          backendKind: driver.kind,
+          modelName: driver.model,
+          requestedAtMs: step.requestedAtMs,
+          durationMs: Math.max(0, step.completedAtMs - step.requestedAtMs),
+          fedUpToCursor: step.fedUpToCursor,
+          text: step.text,
+          ...(step.reasoning ? { reasoning: step.reasoning } : {}),
+          toolCalls: step.toolCalls,
+          inputTokens: step.usage?.inputTokens ?? 0,
+          outputTokens: step.usage?.outputTokens ?? 0,
+          cacheReadTokens: step.usage?.cacheReadTokens ?? 0,
+          cacheWriteTokens: step.usage?.cacheWriteTokens ?? 0,
+          createdAt: step.completedAtMs,
+        });
+      },
+      appendAssistantText: text => {
+        if (text.trim().length > 0)
+          history.appendAssistantText?.(text);
+      },
+      prepareSteerDelta: async ({ currentFedCursor, currentImages, signal: steerSignal }) => {
+        const delta = await context.loadDelta(currentFedCursor, 'steer');
+        if (!delta.hasExternalContent) return { kind: 'none' };
+        const incomingImgs = countPromptImages(delta.prompt);
+        if (ledger.exceedsWatermark(currentImages, incomingImgs)) {
+          ledger.logReseed('steer', currentImages, incomingImgs);
+          return { kind: 'reseed' };
         }
-        if (activeTools.size > 0) setPhase('running_tools');
-        else if (executed.turnControl !== 'continue') setPhase('yielding');
-        else setPhase('thinking');
+        const budgeted = await ledger.budgetDeltaPrompt(delta.prompt, steerSignal);
+        return {
+          kind: 'steered',
+          prompt: budgeted.prompt,
+          cursor: Math.max(currentFedCursor, delta.cursor),
+          addedImages: budgeted.images,
+        };
       },
       addUsage: (usage: TokenUsage) => {
         Object.assign(totalUsage, addTokenUsage(totalUsage, usage));

@@ -1,13 +1,11 @@
 import { flattenPromptEnvelope, ProviderError } from '@cahciua/contracts';
 import type {
   ContentPart,
-  ModelImagesConfig,
   PromptEnvelope,
   TokenUsage,
   ToolCall,
   ToolSchema,
 } from '@cahciua/contracts';
-import { encodeOutboundImage } from '@cahciua/media';
 import OpenAI from 'openai';
 import type {
   ChatCompletion,
@@ -39,26 +37,19 @@ import type {
   ToolResult,
 } from './types';
 
-const partToChatContent = async (
-  part: ContentPart,
-  images?: ModelImagesConfig,
-): Promise<ChatCompletionContentPart> => {
+const partToChatContent = (part: ContentPart): ChatCompletionContentPart => {
   if (part.kind === 'text')
     return { type: 'text', text: part.text };
-  const encoded = await encodeOutboundImage(part.data, part.mimeType, images);
   return {
     type: 'image_url',
     image_url: {
-      url: toDataUrl(encoded?.data ?? part.data, encoded?.mimeType ?? part.mimeType),
+      url: toDataUrl(part.data, part.mimeType),
       detail: part.detail ?? 'auto',
     },
   };
 };
 
-const envelopeToUserMessage = async (
-  envelope: PromptEnvelope,
-  images?: ModelImagesConfig,
-): Promise<ChatCompletionMessageParam> => {
+const envelopeToUserMessage = (envelope: PromptEnvelope): ChatCompletionMessageParam => {
   const parts = flattenPromptEnvelope(envelope);
   if (parts.length === 0) return { role: 'user', content: '' };
   if (parts.every(part => part.kind === 'text')) {
@@ -69,22 +60,18 @@ const envelopeToUserMessage = async (
   }
   return {
     role: 'user',
-    content: await Promise.all(parts.map(part => partToChatContent(part, images))),
+    content: parts.map(partToChatContent),
   };
 };
 
-const toolResultToMessages = async (
-  result: ToolResult,
-  images?: ModelImagesConfig,
-): Promise<ChatCompletionMessageParam[]> => {
+const toolResultToMessages = (result: ToolResult): ChatCompletionMessageParam[] => {
   const textParts: string[] = [];
   const imageParts: ChatCompletionContentPart[] = [];
   for (const part of result.content) {
-    if (part.kind === 'text') {
+    if (part.kind === 'text')
       textParts.push(part.text);
-    } else {
-      imageParts.push(await partToChatContent(part, images));
-    }
+    else
+      imageParts.push(partToChatContent(part));
   }
   const out: ChatCompletionMessageParam[] = [{
     role: 'tool',
@@ -206,7 +193,7 @@ export const callOpenAiChat = async (
   const request = buildRequest({
     endpoint,
     system: params.system,
-    messages: [await envelopeToUserMessage(params.prompt, endpoint.images)],
+    messages: [envelopeToUserMessage(params.prompt)],
     promptCacheKey: params.promptCacheKey,
   });
 
@@ -290,7 +277,7 @@ export const createOpenAiChatConversation = (
       const toolMsgs: ChatCompletionMessageParam[] = [];
       const extraUserImages: ChatCompletionContentPart[] = [];
       for (const result of results) {
-        const msgs = await toolResultToMessages(result, endpoint.images);
+        const msgs = toolResultToMessages(result);
         toolMsgs.push(msgs[0]!);
         const imgMsg = msgs[1];
         if (imgMsg?.role === 'user' && Array.isArray(imgMsg.content))
@@ -302,7 +289,7 @@ export const createOpenAiChatConversation = (
     },
 
     async step(stepParams: LlmStepParams): Promise<LlmStepResult> {
-      const userMsg = stepParams.userPrompt ? await envelopeToUserMessage(stepParams.userPrompt, endpoint.images) : undefined;
+      const userMsg = stepParams.userPrompt ? envelopeToUserMessage(stepParams.userPrompt) : undefined;
       const messages = normalizeChatHistory(userMsg ? [...history, userMsg] : history);
 
       const request = buildRequest({

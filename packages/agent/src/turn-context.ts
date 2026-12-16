@@ -4,6 +4,7 @@ import type {
   AgentSessionStore,
   PromptEnvelope,
   TokenUsage,
+  ToolCall,
   UpdateAgentSessionPatch,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
@@ -13,6 +14,21 @@ import type { SessionLedger } from './session-ledger';
 import type { ToolExecutor } from './tool-executor';
 import type { ExecutedToolCall } from './tool-types';
 import type { AgentHistory, AgentPhase, ContextSource } from './types';
+
+export interface ModelStepRecordInput {
+  readonly requestedAtMs: number;
+  readonly completedAtMs: number;
+  readonly fedUpToCursor: number;
+  readonly text: string;
+  readonly reasoning?: string;
+  readonly toolCalls: readonly ToolCall[];
+  readonly usage?: TokenUsage;
+}
+
+export type SteerDeltaResult =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'reseed' }
+  | { readonly kind: 'steered'; readonly prompt: PromptEnvelope; readonly cursor: number; readonly addedImages: number };
 
 /** Shared per-turn runtime surface passed from `agent.ts` to host-step and remote-turn executors. */
 export interface TurnRuntime {
@@ -30,7 +46,19 @@ export interface TurnRuntime {
   readonly registerRemoteSteerTrigger: (trigger: () => void) => () => void;
   readonly setPhase: (next: AgentPhase) => void;
   readonly recordToolStart: (callId: string, name: string) => void;
-  readonly recordToolEnd: (executed: ExecutedToolCall) => void;
+  readonly recordToolCompletion: (
+    rowId: number,
+    pendingTools: Map<string, ToolCall>,
+    executed: ExecutedToolCall,
+    counts: { readonly activeImageCount: number; readonly stepCount: number },
+  ) => void;
+  readonly recordModelStep: (step: ModelStepRecordInput) => void;
+  readonly appendAssistantText: (text: string) => void;
+  readonly prepareSteerDelta: (params: {
+    readonly currentFedCursor: number;
+    readonly currentImages: number;
+    readonly signal?: AbortSignal;
+  }) => Promise<SteerDeltaResult>;
   readonly addUsage: (usage: TokenUsage) => void;
   readonly consumeCompletionReminder: () => string | null;
   readonly resetSession: () => Promise<void>;

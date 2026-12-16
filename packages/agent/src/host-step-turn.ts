@@ -1,13 +1,5 @@
-import {
-  countContentImages,
-  countPromptImages,
-  plainPrompt,
-} from '@cahciua/contracts';
-import type {
-  LlmStepDriver,
-  PromptEnvelope,
-  ToolCall,
-} from '@cahciua/contracts';
+import { countContentImages, plainPrompt } from '@cahciua/contracts';
+import type { LlmStepDriver, PromptEnvelope, ToolCall } from '@cahciua/contracts';
 
 import { retryProviderCall } from './retry';
 import type { TurnAttemptInput, TurnAttemptOutcome, TurnRuntime } from './turn-context';
@@ -23,7 +15,7 @@ export const runHostStepAttempt = async (
   attempt: HostStepAttemptInput,
 ): Promise<TurnAttemptOutcome> => {
   const { row, isWarmStart } = attempt;
-  const { ledger, sessionStore, toolExecutor, history, context, log, signal } = rt;
+  const { ledger, sessionStore, toolExecutor, log, signal } = rt;
 
   const session = driver.openSession({
     systemPrompt: rt.systemPrompt,
@@ -44,17 +36,11 @@ export const runHostStepAttempt = async (
     const latestEventVersion = rt.getEventVersion();
     if (latestEventVersion === seenEventVersion) return 'none';
     seenEventVersion = latestEventVersion;
-    const steerDelta = await context.loadDelta(currentFedCursor, 'steer');
-    if (!steerDelta.hasExternalContent) return 'none';
-    const incomingImgs = countPromptImages(steerDelta.prompt);
-    if (ledger.exceedsWatermark(currentImages, incomingImgs)) {
-      ledger.logReseed('steer', currentImages, incomingImgs);
-      return 'reseed';
-    }
-    const budgeted = await ledger.budgetDeltaPrompt(steerDelta.prompt, signal);
-    pendingUserPrompt = budgeted.prompt;
-    nextCursor = Math.max(currentFedCursor, steerDelta.cursor);
-    nextImages = currentImages + budgeted.images;
+    const steer = await rt.prepareSteerDelta({ currentFedCursor, currentImages, signal });
+    if (steer.kind !== 'steered') return steer.kind;
+    pendingUserPrompt = steer.prompt;
+    nextCursor = steer.cursor;
+    nextImages = currentImages + steer.addedImages;
     return 'steered';
   };
 
@@ -93,26 +79,19 @@ export const runHostStepAttempt = async (
           turnState: { status: 'running', pendingTools: stepRes.toolCalls },
         });
         if (newChunks.length > 0) sessionStore.appendChunks(row.id, newChunks);
-        sessionStore.recordStep({
-          backendKind: driver.kind,
-          modelName: driver.model,
+        rt.recordModelStep({
           requestedAtMs: stepRequestedAt,
-          durationMs: Math.max(0, stepCompletedAt - stepRequestedAt),
+          completedAtMs: stepCompletedAt,
           fedUpToCursor: currentFedCursor,
           text: stepRes.text,
           ...(stepRes.reasoning ? { reasoning: stepRes.reasoning } : {}),
           toolCalls: stepRes.toolCalls,
-          inputTokens: stepRes.usage.inputTokens,
-          outputTokens: stepRes.usage.outputTokens,
-          cacheReadTokens: stepRes.usage.cacheReadTokens,
-          cacheWriteTokens: stepRes.usage.cacheWriteTokens,
-          createdAt: stepCompletedAt,
+          usage: stepRes.usage,
         });
       });
       hasUnansweredToolCalls = stepRes.toolCalls.length > 0;
 
-      if (stepRes.text.trim().length > 0)
-        history.appendAssistantText?.(stepRes.text);
+      rt.appendAssistantText(stepRes.text);
 
       if (stepRes.toolCalls.length === 0) {
         const reminder = rt.consumeCompletionReminder();
@@ -132,14 +111,9 @@ export const runHostStepAttempt = async (
         signal,
         onToolStart: rt.recordToolStart,
         onToolEnd: item => {
-          sessionStore.inTransaction(() => {
-            rt.recordToolEnd(item);
-            pendingMap.delete(item.callId);
-            sessionStore.update(row.id, {
-              activeImageCount: currentImages,
-              stepCount: currentSteps,
-              turnState: { status: 'running', pendingTools: [...pendingMap.values()] },
-            });
+          rt.recordToolCompletion(row.id, pendingMap, item, {
+            activeImageCount: currentImages,
+            stepCount: currentSteps,
           });
         },
       });

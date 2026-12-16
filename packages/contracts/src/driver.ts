@@ -23,6 +23,24 @@ export type DriverLiveCompactionResult =
   | { readonly ok: true; readonly summary: string; readonly usage: TokenUsage }
   | { readonly ok: false; readonly reason: string };
 
+/** Shared live-compaction output validator ensuring identical empty/tool-refusal semantics across LLM and ACP drivers. */
+export const evaluateLiveCompactionOutput = (params: {
+  readonly text: string;
+  readonly usage: TokenUsage;
+  readonly rejectedTools?: readonly string[];
+}): DriverLiveCompactionResult => {
+  const rejected = params.rejectedTools ?? [];
+  const summary = params.text.trim();
+  if (rejected.length === 0 && summary.length > 0)
+    return { ok: true, summary, usage: params.usage };
+  return {
+    ok: false,
+    reason: rejected.length > 0
+      ? `attempted ${rejected.length} tool call(s) (${rejected.join(', ')})`
+      : 'returned empty text',
+  };
+};
+
 export interface DriverColdCompactionParams {
   readonly systemPrompt: string;
   readonly prompt: PromptEnvelope;
