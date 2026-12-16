@@ -14,6 +14,7 @@ import type {
   ResponseCreateParamsNonStreaming,
   ResponseInputContent,
   ResponseInputItem,
+  ResponseOutputItem,
 } from 'openai/resources/responses/responses';
 
 import { encodeOutboundImage } from './image-encode';
@@ -181,9 +182,8 @@ const assertCompletedResponse = (response: OpenAiResponse): void => {
 // Under `store: false`, OpenAI rejects replayed output items that still carry
 // server-assigned `id`s (`rs_...`, `msg_...`, `fc_...`) with 404. Strip only `id`
 // while preserving `encrypted_content`, `summary`, `call_id`, `content`, etc.
-const sanitizeStatelessOutputItem = (item: unknown): ResponseInputItem => {
-  if (typeof item !== 'object' || item === null) return item as ResponseInputItem;
-  const copy = { ...(item as Record<string, unknown>) };
+const sanitizeStatelessOutputItem = (item: ResponseOutputItem): ResponseInputItem => {
+  const copy = { ...item } as Record<string, unknown>;
   delete copy.id;
   return copy as unknown as ResponseInputItem;
 };

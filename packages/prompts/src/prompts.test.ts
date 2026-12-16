@@ -342,7 +342,7 @@ describe('prompts catalog spam moderation injection', () => {
 
     expect(() => parseDecisionQuestionsXml('<questions><predicate name="a"><instructions>ok</instructions><yes>y</yes></predicate></questions>'))
       .toThrow(/both <yes> and <no>/);
-    expect(() => parseDecisionQuestionsXml('<questions><choice name="a"><instructions>ok</instructions><option value="x">only one</option></choice></questions>'))
-      .toThrow(/at least 2/);
+    expect(() => parseDecisionQuestionsXml('<questions><choice name="a"><instructions>ok</instructions></choice></questions>'))
+      .toThrow(/Unexpected question element <choice>/);
   });
 });

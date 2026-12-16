@@ -29,7 +29,7 @@ import {
   DEFAULT_TIMEOUT_SEC,
   logLlmResponse,
   makeTokenUsage,
-  normalizeAnthropicBaseUrl,
+  normalizeRootBaseUrl,
 } from './shared';
 import type { DumpContext } from './shared';
 import type {
@@ -187,7 +187,7 @@ const extractResponse = (message: Message): { text: string; reasoning: string; t
 const buildClient = (endpoint: AnthropicMessagesEndpoint, dumpCtx: DumpContext): Anthropic =>
   new Anthropic({
     apiKey: endpoint.apiKey,
-    baseURL: normalizeAnthropicBaseUrl(endpoint.apiBaseUrl),
+    baseURL: normalizeRootBaseUrl(endpoint.apiBaseUrl),
     maxRetries: 0,
     timeout: (endpoint.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000,
     fetch: createDumpingFetch(dumpCtx),

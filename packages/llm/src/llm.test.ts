@@ -24,13 +24,55 @@ import type {
   SystemOneEndpoint,
 } from './types';
 
+interface MultipartPart {
+  contentType: string;
+  data: Buffer;
+}
+
 interface RecordedRequest {
   url: string;
   headers: Record<string, string | string[] | undefined>;
   body: Record<string, unknown>;
+  parts?: ReadonlyMap<string, MultipartPart>;
 }
 
 const logger = createLogg('llm-test');
+
+const parseMultipartBody = (
+  raw: Buffer,
+  contentType: string,
+): { body: Record<string, unknown>; parts: Map<string, MultipartPart> } => {
+  const boundaryMatch = /boundary=([^\s;]+)/i.exec(contentType);
+  if (!boundaryMatch) throw new Error(`Missing multipart boundary in "${contentType}"`);
+  const delimiter = Buffer.from(`--${boundaryMatch[1]!}`);
+  const headerSep = Buffer.from('\r\n\r\n');
+  const parts = new Map<string, MultipartPart>();
+  let requestBody: Record<string, unknown> = {};
+
+  let offset = raw.indexOf(delimiter);
+  while (offset !== -1) {
+    offset += delimiter.length;
+    if (raw.subarray(offset, offset + 2).toString('utf8') === '--') break;
+    if (raw.subarray(offset, offset + 2).toString('utf8') === '\r\n') offset += 2;
+    const nextBoundary = raw.indexOf(delimiter, offset);
+    if (nextBoundary === -1) break;
+    const section = raw.subarray(offset, nextBoundary - 2); // strip trailing \r\n before delimiter
+    const headerEnd = section.indexOf(headerSep);
+    if (headerEnd === -1) break;
+    const headerText = section.subarray(0, headerEnd).toString('utf8');
+    const data = section.subarray(headerEnd + headerSep.length);
+    const nameMatch = /name="([^"]+)"/i.exec(headerText);
+    const typeMatch = /content-type:\s*([^\r\n]+)/i.exec(headerText);
+    const name = nameMatch?.[1];
+    const partType = typeMatch?.[1]?.trim() ?? 'application/octet-stream';
+    if (name === 'request')
+      requestBody = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
+    else if (name)
+      parts.set(name, { contentType: partType, data: Buffer.from(data) });
+    offset = nextBoundary;
+  }
+  return { body: requestBody, parts };
+};
 
 const startMockServer = async (
   handler: (req: RecordedRequest) => { status?: number; headers?: Record<string, string>; body: unknown },
@@ -40,11 +82,22 @@ const startMockServer = async (
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
-      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      const raw = Buffer.concat(chunks);
+      const contentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
+      let parsed: Record<string, unknown>;
+      let parts: ReadonlyMap<string, MultipartPart> | undefined;
+      if (contentType.startsWith('multipart/form-data')) {
+        const multi = parseMultipartBody(raw, contentType);
+        parsed = multi.body;
+        parts = multi.parts;
+      } else {
+        parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      }
       const record: RecordedRequest = {
         url: req.url ?? '/',
         headers: req.headers,
         body: parsed,
+        ...(parts ? { parts } : {}),
       };
       requests.push(record);
       const reply = handler(record);
@@ -602,27 +655,14 @@ describe('@cahciua/llm', () => {
         criteria: { yes: 'Mentioned directly', no: 'Not mentioned' },
       },
       {
-        type: 'choice',
-        name: 'responder',
-        instructions: 'Who replies next?',
-        choices: [
-          { value: 'chatbot', description: 'Bot' },
-          { value: 'nobody', description: 'Nobody' },
-        ],
-      },
-      {
-        type: 'score',
-        name: 'value',
-        instructions: 'Chime-in value',
-        levels: [
-          { label: 'none', description: 'None' },
-          { label: 'high', description: 'High' },
-        ],
+        type: 'predicate',
+        name: 'safe_to_reply',
+        instructions: 'Is this safe to reply to?',
       },
     ];
 
     const mock = await startMockServer(req => {
-      if (req.url === '/v1/decisions' && req.body.model === 'err-model') {
+      if ((req.url === '/v1/decisions' || req.url === '/v1/systemone') && req.body.model === 'err-model') {
         return {
           status: 429,
           headers: { 'retry-after': '2' },
@@ -635,13 +675,14 @@ describe('@cahciua/llm', () => {
             model: 'gpt-6-luna',
             answers: [
               { type: 'predicate', name: 'addressed', probability: 0.91 },
-              { type: 'choice', name: 'responder', choice: 'chatbot', confidence: 0.85, probabilities: { chatbot: 0.85, nobody: 0.15 } },
-              { type: 'refusal', name: 'value', reason: 'policy' },
+              { type: 'refusal', name: 'safe_to_reply', reason: 'policy' },
             ],
             usage: {
               input_tokens: 150,
               output_tokens: 0,
               input_tokens_details: { cached_tokens: 100, cache_write_tokens: 50 },
+              output_tokens_details: { reasoning_tokens: 0 },
+              total_tokens: 150,
             },
           },
         };
@@ -652,13 +693,7 @@ describe('@cahciua/llm', () => {
             model: 'microsoft-decision-1-1',
             answers: {
               addressed: { type: 'noul', noul: 0.12 },
-              responder: { type: 'choice', choice: 'nobody', confidence: 0.9, probabilities: { chatbot: 0.1, nobody: 0.9 } },
-              value: {
-                type: 'score',
-                score: 0.1,
-                confidence: 0.9,
-                probabilities: { 0: 0.9, 1: 0.1 },
-              },
+              safe_to_reply: { type: 'noul', noul: 0.88 },
             },
             usage: { input_tokens: 200, output_tokens: 0 },
           },
@@ -677,9 +712,10 @@ describe('@cahciua/llm', () => {
       volatileTail: [{ kind: 'text', text: 'Current time: now' }],
     };
 
+    // Bare baseURL (without /v1) is normalized to /v1/decisions by the OpenAI Decisions adapter.
     const decisionsEndpoint: OpenAiDecisionsEndpoint = {
       apiFormat: 'decisions',
-      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiBaseUrl: mock.baseUrl,
       apiKey: 'k1',
       model: 'gpt-6-luna-decisions',
       enablePromptCacheKey: true,
@@ -705,7 +741,7 @@ describe('@cahciua/llm', () => {
     });
     expect(decRes.usage).toEqual({ inputTokens: 150, outputTokens: 0, cacheReadTokens: 100, cacheWriteTokens: 50 });
     expect(decRes.answers.get('addressed')).toEqual({ type: 'predicate', name: 'addressed', probability: 0.91 });
-    expect(decRes.answers.get('value')).toEqual({ type: 'refusal', name: 'value', reason: 'policy' });
+    expect(decRes.answers.get('safe_to_reply')).toEqual({ type: 'refusal', name: 'safe_to_reply', reason: 'policy' });
 
     const decReq = mock.requests[0]!;
     expect(decReq.url).toBe('/v1/decisions');
@@ -822,16 +858,22 @@ describe('@cahciua/llm', () => {
       label: 'test-sysone',
     });
     expect(sysOneRes.answers.get('addressed')).toEqual({ type: 'predicate', name: 'addressed', probability: 0.12 });
-    expect(sysOneRes.answers.get('value')).toMatchObject({ type: 'score', score: 0.1 });
+    expect(sysOneRes.answers.get('safe_to_reply')).toEqual({ type: 'predicate', name: 'safe_to_reply', probability: 0.88 });
 
     const sysReq = mock.requests[6]!;
     expect(sysReq.url).toBe('/v1/systemone');
     expect(sysReq.headers['typesafe-danger-zone-images']).toBe('true');
     expect(sysReq.headers['typesafe-danger-zone-long-context']).toBe('true');
     expect(typeof sysReq.body.state).toBe('string');
-    expect(sysReq.body.state).toContain('__cahciua_img_0__');
-    const assets = sysReq.body.assets as Record<string, { type: string; format: string; data_base64: string }>;
-    expect(assets.__cahciua_img_0__?.format).toBe('jpeg');
+    expect(sysReq.body.state).toMatch(/<image:[0-9a-f]{32}>/);
+    const sysQuestions = sysReq.body.questions as Record<string, { type: string; criteria?: { true?: string; false?: string } }>;
+    expect(sysQuestions.addressed?.criteria).toEqual({ true: 'Mentioned directly', false: 'Not mentioned' });
+    const sysAssets = sysReq.body.assets as Record<string, { type: string; part: string }>;
+    const assetEntry = Object.values(sysAssets)[0]!;
+    expect(assetEntry.type).toBe('image');
+    const assetPart = sysReq.parts?.get(assetEntry.part);
+    expect(assetPart?.contentType).toBe('image/jpeg');
+    expect((await sharp(assetPart!.data).metadata()).format).toBe('jpeg');
 
     await expect(callDecisions({
       endpoint: { ...decisionsEndpoint, model: 'err-model' },
@@ -839,7 +881,16 @@ describe('@cahciua/llm', () => {
       prompt,
       questions,
       logger,
-      label: 'test-err',
+      label: 'test-err-dec',
+    })).rejects.toSatisfy(err => isProviderError(err, 'rate_limited') && err.retryAfterMs === 2000);
+
+    await expect(callDecisions({
+      endpoint: { ...systemOneEndpoint, model: 'err-model' },
+      system: 'sys',
+      prompt,
+      questions,
+      logger,
+      label: 'test-err-sysone',
     })).rejects.toSatisfy(err => isProviderError(err, 'rate_limited') && err.retryAfterMs === 2000);
   });
 
@@ -1014,8 +1065,10 @@ describe('@cahciua/llm', () => {
       logger,
       label: 'img-systemone',
     });
-    const sysAssets = mock.requests[5]!.body.assets as Record<string, { format: string; data_base64: string }>;
-    expect(sysAssets.__cahciua_img_0__?.format).toBe('png');
-    expect((await sharp(Buffer.from(sysAssets.__cahciua_img_0__!.data_base64, 'base64')).metadata()).format).toBe('png');
+    const sysAssets = mock.requests[5]!.body.assets as Record<string, { type: string; part: string }>;
+    const sysPartName = Object.values(sysAssets)[0]!.part;
+    const sysPart = mock.requests[5]!.parts?.get(sysPartName);
+    expect(sysPart?.contentType).toBe('image/png');
+    expect((await sharp(sysPart!.data).metadata()).format).toBe('png');
   });
 });

@@ -13,6 +13,7 @@ import type {
   ChatCompletionContentPart,
   ChatCompletionCreateParamsNonStreaming,
   ChatCompletionFunctionTool,
+  ChatCompletionMessage,
   ChatCompletionMessageParam,
 } from 'openai/resources/chat/completions/completions';
 
@@ -122,17 +123,16 @@ const extractUsage = (completion: ChatCompletion): TokenUsage => {
   );
 };
 
-const sanitizeAssistantMessageForReplay = (message: unknown): ChatCompletionMessageParam => {
-  const copy = { ...(message as Record<string, unknown>) };
+const sanitizeAssistantMessageForReplay = (message: ChatCompletionMessage): ChatCompletionMessageParam => {
+  const copy = { ...message } as Record<string, unknown>;
   // Strip response-only fields rejected on replay while preserving provider-specific reasoning fields verbatim.
   delete copy.annotations;
   delete copy.audio;
   return copy as unknown as ChatCompletionMessageParam;
 };
 
-const extractReasoningText = (message: unknown): string => {
-  if (typeof message !== 'object' || message === null) return '';
-  const record = message as Record<string, unknown>;
+const extractReasoningText = (message: ChatCompletionMessage): string => {
+  const record = message as unknown as Record<string, unknown>;
   if (typeof record.reasoning_content === 'string') return record.reasoning_content;
   if (typeof record.reasoning === 'string') return record.reasoning;
   return '';

@@ -21,11 +21,8 @@ export type {
 } from './content';
 export type {
   DecisionAnswer,
-  DecisionChoiceOption,
   DecisionPredicateCriteria,
   DecisionQuestion,
-  DecisionScoreLevel,
-  DecisionScoreProbability,
 } from './decisions';
 export type {
   AcpTurnDriver,

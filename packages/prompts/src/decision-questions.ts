@@ -1,8 +1,6 @@
 import type {
-  DecisionChoiceOption,
   DecisionPredicateCriteria,
   DecisionQuestion,
-  DecisionScoreLevel,
 } from '@cahciua/contracts';
 
 interface XmlElementNode {
@@ -194,7 +192,7 @@ const extractTextOnly = (node: XmlElementNode): string => {
   return text;
 };
 
-const parsePredicateQuestion = (node: XmlElementNode): Extract<DecisionQuestion, { type: 'predicate' }> => {
+const parsePredicateQuestion = (node: XmlElementNode): DecisionQuestion => {
   assertAllowedAttrs(node, ['name']);
   const name = requireAttr(node, 'name');
   let instructions: string | undefined;
@@ -233,66 +231,6 @@ const parsePredicateQuestion = (node: XmlElementNode): Extract<DecisionQuestion,
   };
 };
 
-const parseChoiceQuestion = (node: XmlElementNode): Extract<DecisionQuestion, { type: 'choice' }> => {
-  assertAllowedAttrs(node, ['name']);
-  const name = requireAttr(node, 'name');
-  let instructions: string | undefined;
-  const choices: DecisionChoiceOption[] = [];
-  const seenValues = new Set<string>();
-
-  for (const child of extractElementChildren(node)) {
-    if (child.tag === 'instructions') {
-      assertAllowedAttrs(child, []);
-      if (instructions !== undefined) throw new Error(`<choice name="${name}"> has duplicate <instructions>`);
-      instructions = extractTextOnly(child);
-    } else if (child.tag === 'option') {
-      assertAllowedAttrs(child, ['value']);
-      const value = requireAttr(child, 'value');
-      if (seenValues.has(value))
-        throw new Error(`<choice name="${name}"> has duplicate option value "${value}"`);
-      seenValues.add(value);
-      choices.push({ value, description: extractTextOnly(child) });
-    } else {
-      throw new Error(`Unexpected child <${child.tag}> inside <choice name="${name}">`);
-    }
-  }
-
-  if (!instructions) throw new Error(`<choice name="${name}"> requires <instructions>`);
-  if (choices.length < 2) throw new Error(`<choice name="${name}"> requires at least 2 <option> elements`);
-
-  return { type: 'choice', name, instructions, choices };
-};
-
-const parseScoreQuestion = (node: XmlElementNode): Extract<DecisionQuestion, { type: 'score' }> => {
-  assertAllowedAttrs(node, ['name']);
-  const name = requireAttr(node, 'name');
-  let instructions: string | undefined;
-  const levels: DecisionScoreLevel[] = [];
-  const seenLabels = new Set<string>();
-
-  for (const child of extractElementChildren(node)) {
-    if (child.tag === 'instructions') {
-      assertAllowedAttrs(child, []);
-      if (instructions !== undefined) throw new Error(`<score name="${name}"> has duplicate <instructions>`);
-      instructions = extractTextOnly(child);
-    } else if (child.tag === 'level') {
-      assertAllowedAttrs(child, ['label']);
-      const label = requireAttr(child, 'label');
-      if (seenLabels.has(label))
-        throw new Error(`<score name="${name}"> has duplicate level label "${label}"`);
-      seenLabels.add(label);
-      levels.push({ label, description: extractTextOnly(child) });
-    } else {
-      throw new Error(`Unexpected child <${child.tag}> inside <score name="${name}">`);
-    }
-  }
-
-  if (!instructions) throw new Error(`<score name="${name}"> requires <instructions>`);
-  if (levels.length < 2) throw new Error(`<score name="${name}"> requires at least 2 <level> elements`);
-
-  return { type: 'score', name, instructions, levels };
-};
-
 /**
  * Parses a rendered `<questions>` XML document into typed `DecisionQuestion[]`.
  * Fails strictly on malformed XML, unknown tags/attributes, duplicate names,
@@ -311,11 +249,9 @@ export const parseDecisionQuestionsXml = (xml: string): DecisionQuestion[] => {
   const seenNames = new Set<string>();
   const questions: DecisionQuestion[] = [];
   for (const child of children) {
-    let parsed: DecisionQuestion;
-    if (child.tag === 'predicate') parsed = parsePredicateQuestion(child);
-    else if (child.tag === 'choice') parsed = parseChoiceQuestion(child);
-    else if (child.tag === 'score') parsed = parseScoreQuestion(child);
-    else throw new Error(`Unexpected question element <${child.tag}> inside <questions>`);
+    if (child.tag !== 'predicate')
+      throw new Error(`Unexpected question element <${child.tag}> inside <questions>`);
+    const parsed = parsePredicateQuestion(child);
 
     if (seenNames.has(parsed.name))
       throw new Error(`Duplicate decision question name "${parsed.name}"`);

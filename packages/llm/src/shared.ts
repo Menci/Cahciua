@@ -2,6 +2,12 @@ import Anthropic from '@anthropic-ai/sdk';
 import { ProviderError } from '@cahciua/contracts';
 import type { TokenUsage, ToolCall } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
+import {
+  APIConnectionError as TypeSafeConnectionError,
+  APIError as TypeSafeApiError,
+  APITimeoutError as TypeSafeTimeoutError,
+  RateLimitError as TypeSafeRateLimitError,
+} from '@typesafe-ai/sdk';
 import OpenAI from 'openai';
 import { Agent as UndiciAgent, fetch as undiciFetch } from 'undici';
 import type { RequestInfo as UndiciRequestInfo, RequestInit as UndiciRequestInit } from 'undici';
@@ -47,13 +53,18 @@ const PAYLOAD_REJECTED_PATTERNS = [
   /blocked/i,
 ];
 
-export const normalizeAnthropicBaseUrl = (apiBaseUrl: string): string => {
+export const normalizeRootBaseUrl = (apiBaseUrl: string): string => {
   const trimmed = apiBaseUrl.replace(/\/+$/, '');
   return trimmed.endsWith('/v1') ? trimmed.slice(0, -3) : trimmed;
 };
 
 export const normalizeOpenAiBaseUrl = (apiBaseUrl: string): string =>
   apiBaseUrl.replace(/\/+$/, '');
+
+export const normalizeOpenAiV1BaseUrl = (apiBaseUrl: string): string => {
+  const trimmed = normalizeOpenAiBaseUrl(apiBaseUrl);
+  return trimmed.endsWith('/v1') ? trimmed : `${trimmed}/v1`;
+};
 
 export const toDataUrl = (data: Buffer, mimeType: string): string =>
   `data:${mimeType};base64,${data.toString('base64')}`;
@@ -119,28 +130,6 @@ const parseRetryAfterMs = (headers?: Headers): number | undefined => {
   return undefined;
 };
 
-export class HttpApiError extends Error {
-  readonly status: number;
-  readonly code?: string;
-  readonly param?: string;
-  readonly type?: string;
-  readonly headers?: Headers;
-
-  constructor(
-    status: number,
-    message: string,
-    opts?: { code?: string; param?: string; type?: string; headers?: Headers; cause?: unknown },
-  ) {
-    super(message, opts?.cause !== undefined ? { cause: opts.cause } : undefined);
-    this.name = 'HttpApiError';
-    this.status = status;
-    if (opts?.code !== undefined) this.code = opts.code;
-    if (opts?.param !== undefined) this.param = opts.param;
-    if (opts?.type !== undefined) this.type = opts.type;
-    if (opts?.headers !== undefined) this.headers = opts.headers;
-  }
-}
-
 const extractErrorMetadata = (error: unknown): {
   status?: number;
   code?: string;
@@ -151,22 +140,20 @@ const extractErrorMetadata = (error: unknown): {
   isTimeout: boolean;
   isConnection: boolean;
 } => {
-  if (error instanceof HttpApiError) {
-    return {
-      status: error.status,
-      code: error.code,
-      param: error.param,
-      type: error.type,
-      retryAfterMs: parseRetryAfterMs(error.headers),
-      message: error.message,
-      isTimeout: false,
-      isConnection: false,
-    };
-  }
-  if (error instanceof Anthropic.APIConnectionTimeoutError || error instanceof OpenAI.APIConnectionTimeoutError)
+  if (
+    error instanceof Anthropic.APIConnectionTimeoutError
+    || error instanceof OpenAI.APIConnectionTimeoutError
+    || error instanceof TypeSafeTimeoutError
+  ) {
     return { message: error.message, isTimeout: true, isConnection: true };
-  if (error instanceof Anthropic.APIConnectionError || error instanceof OpenAI.APIConnectionError)
+  }
+  if (
+    error instanceof Anthropic.APIConnectionError
+    || error instanceof OpenAI.APIConnectionError
+    || error instanceof TypeSafeConnectionError
+  ) {
     return { message: error.message, isTimeout: false, isConnection: true };
+  }
   if (error instanceof OpenAI.APIError) {
     return {
       status: error.status,
@@ -188,6 +175,18 @@ const extractErrorMetadata = (error: unknown): {
       status: error.status,
       type: nestedType,
       retryAfterMs: parseRetryAfterMs(error.headers),
+      message: error.message,
+      isTimeout: false,
+      isConnection: false,
+    };
+  }
+  if (error instanceof TypeSafeApiError) {
+    const retryAfterMs = error instanceof TypeSafeRateLimitError
+      ? (error.retryAfterMs ?? parseRetryAfterMs(error.headers))
+      : parseRetryAfterMs(error.headers);
+    return {
+      status: error.status,
+      retryAfterMs,
       message: error.message,
       isTimeout: false,
       isConnection: false,
