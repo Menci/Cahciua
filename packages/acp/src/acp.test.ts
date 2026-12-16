@@ -8,7 +8,7 @@ import { encodeOutboundImage, inspectImage } from '@cahciua/media';
 import { createLogg } from '@guiiai/logg';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { buildAcpSubprocessEnv, createAgyProvider, evaluateAcpPermission } from './agy-provider';
+import { buildAcpSubprocessEnv, buildAgySpawnSpec, evaluateAcpPermission, prepareAgyWorkspace } from './agy';
 import { encodePromptForAcp } from './encode-image';
 import { createAcpRuntime } from './index';
 import type { AcpEndpoint } from './index';
@@ -108,7 +108,6 @@ describe('@cahciua/acp', () => {
     const dir = mkdtempSync(join(tmpdir(), 'acp-agy-prep-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
-    const provider = createAgyProvider(join(dir, 'no-auth'));
     const endpoint: AcpEndpoint = {
       name: 'agy-test',
       provider: 'agy',
@@ -119,8 +118,8 @@ describe('@cahciua/acp', () => {
       processPerSession: false,
     };
 
-    const cwd = await provider.prepareWorkspace(endpoint);
-    const spec = provider.buildSpawnSpec(endpoint, cwd);
+    const cwd = await prepareAgyWorkspace(endpoint, join(dir, 'no-auth'));
+    const spec = buildAgySpawnSpec(endpoint, cwd);
     expect(spec.args).not.toContain('--agent');
     expect(spec.args).not.toContain('--dangerously-skip-permissions');
     expect(spec.args).toContain('acp');

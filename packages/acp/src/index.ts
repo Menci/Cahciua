@@ -8,18 +8,23 @@ import type {
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
-import { CAHCIUA_MCP_SERVER_NAME, createAgyProvider } from './agy-provider';
+import {
+  AGY_MAX_PROMPT_BYTES,
+  AGY_MCP_SERVER_META,
+  buildAgyConfigOptions,
+  buildAgyMcpInstructions,
+  buildAgySessionMeta,
+  CAHCIUA_MCP_SERVER_NAME,
+} from './agy';
 import { createAcpClient } from './client';
 import type { AcpClient, AcpMcpServerConfig } from './client';
 import { encodePromptForAcp } from './encode-image';
 import { createLoopbackMcpServer } from './mcp-server';
 import type { RegisteredMcpEndpoint } from './mcp-server';
 
-export type AcpProviderKind = 'agy';
-
 export interface AcpEndpoint {
   name: string;
-  provider: AcpProviderKind;
+  provider: 'agy';
   model?: string;
   thoughtLevel?: string;
   images?: ModelImagesConfig<'jpeg' | 'png'>;
@@ -119,7 +124,6 @@ const serializeRemoteSessionId = (sessionId: string | null): string | null =>
 
 export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => {
   const log = params.logger.withContext('acp:runtime');
-  const agyProvider = createAgyProvider(params.agyAuthSourceDir);
   const mcpServer = createLoopbackMcpServer({ logger: params.logger });
   const clients = new Map<string, AcpClient>();
 
@@ -128,7 +132,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
     if (existing) return existing;
     const created = createAcpClient({
       endpoint,
-      provider: agyProvider,
+      ...(params.agyAuthSourceDir !== undefined ? { authSourceDir: params.agyAuthSourceDir } : {}),
       logger: params.logger,
     });
     clients.set(endpoint.name, created);
@@ -182,7 +186,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
         const mode = openParams.toolMode;
         registeredMcp ??= await raceAcpAbort(mcpServer.register({
           tools: mode.tools,
-          instructions: client.provider.buildMcpInstructions(mode.tools, CAHCIUA_MCP_SERVER_NAME),
+          instructions: buildAgyMcpInstructions(mode.tools, CAHCIUA_MCP_SERVER_NAME),
           ...(openParams.endpoint.images ? { images: openParams.endpoint.images } : {}),
           callTool: async (name, args) => {
             if (closed || !activeTurnAbort)
@@ -211,11 +215,11 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
           name: CAHCIUA_MCP_SERVER_NAME,
           url: registeredMcp.url,
           headers: [],
-          _meta: client.provider.buildMcpServerMeta(),
+          _meta: { ...AGY_MCP_SERVER_META },
         });
       }
 
-      const meta = client.provider.buildSessionMeta(
+      const meta = buildAgySessionMeta(
         openParams.systemPrompt,
         tools,
         CAHCIUA_MCP_SERVER_NAME,
@@ -237,7 +241,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
         );
         registerPermissionPolicy(createdSessionId);
         try {
-          for (const opt of client.provider.buildConfigOptions(openParams.endpoint))
+          for (const opt of buildAgyConfigOptions(openParams.endpoint))
             await raceAcpAbort(client.setConfigOption(createdSessionId, opt.configId, opt.value), signal);
         } catch (error) {
           client.clearSessionPermissions(createdSessionId);
@@ -259,7 +263,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
     return {
       async runTurn(prompt: PromptEnvelope, options?: AcpRunTurnOptions): Promise<AcpPromptResult> {
         options?.signal?.throwIfAborted();
-        const blocks = await encodePromptForAcp(prompt, client.provider.maxPromptBytes, openParams.endpoint.images);
+        const blocks = await encodePromptForAcp(prompt, AGY_MAX_PROMPT_BYTES, openParams.endpoint.images);
         options?.signal?.throwIfAborted();
         const sessionId = await ensureSessionReady(options?.signal);
         options?.signal?.throwIfAborted();
@@ -310,7 +314,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
 
       async steer(prompt: PromptEnvelope): Promise<boolean> {
         if (!isHealthy() || !sessionAttached || !remoteSessionId) return false;
-        const blocks = await encodePromptForAcp(prompt, client.provider.maxPromptBytes, openParams.endpoint.images);
+        const blocks = await encodePromptForAcp(prompt, AGY_MAX_PROMPT_BYTES, openParams.endpoint.images);
         if (!isHealthy() || !sessionAttached || !remoteSessionId) return false;
         return client.steerTurn(remoteSessionId, blocks);
       },
@@ -369,8 +373,8 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
   };
 };
 
-export { evaluateAcpPermission } from './agy-provider';
-export type { PermissionDecision } from './agy-provider';
+export { evaluateAcpPermission } from './agy';
+export type { PermissionDecision } from './agy';
 export type { AcpAgentCapabilities, AcpSessionPermissionPolicy } from './client';
 export { createAcpDriver } from './driver';
 export type { CreateAcpDriverParams } from './driver';

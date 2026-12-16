@@ -11,6 +11,12 @@ import type { AcpEndpoint } from './index';
 export const AGY_MAX_PROMPT_BYTES = 176_000;
 export const CAHCIUA_MCP_SERVER_NAME = 'cahciua';
 
+export const AGY_MCP_SERVER_META: Readonly<Record<string, unknown>> = {
+  antigravity: {
+    forceAllToolsEager: true,
+  },
+};
+
 const AGY_DATA_ROOT_DIR = '.agy-data';
 const AGY_APP_DATA_SUBDIR = 'state';
 const AGY_AUTH_FILES = [
@@ -47,7 +53,7 @@ const SAFE_SUBPROCESS_ENV_KEYS = new Set([
 const SAFE_SUBPROCESS_ENV_PREFIXES = ['LC_', 'XDG_', 'NODE_', 'NVM_'] as const;
 const SECRET_ENV_KEY_PATTERN = /(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|AUTH|CREDENTIAL)/i;
 
-// Managed CLI settings written inside Cahciua's isolated `.agy-data/state/settings.json`.
+// Managed CLI settings written inside isolated `.agy-data/state/settings.json`.
 // Forces AGY out of `auto` mode so native file/command/URL tools always escalate to
 // `session/request_permission` (where Cahciua denies them) while auto-allowing our MCP server.
 const AGY_ISOLATED_SETTINGS_JSON = `${JSON.stringify({
@@ -70,22 +76,6 @@ export interface AcpSpawnSpec {
   readonly command: string;
   readonly args: string[];
   readonly env: NodeJS.ProcessEnv;
-}
-
-export interface AcpProviderAdapter {
-  readonly kind: 'agy';
-  readonly maxPromptBytes: number;
-  prepareWorkspace: (endpoint: AcpEndpoint) => Promise<string>;
-  buildSpawnSpec: (endpoint: AcpEndpoint, cwd: string) => AcpSpawnSpec;
-  buildMcpServerMeta: () => Record<string, unknown>;
-  buildSessionMeta: (
-    systemPrompt: string,
-    tools: readonly ToolSchema[],
-    mcpServerName: string,
-    capabilities: AcpAgentCapabilities,
-  ) => Record<string, unknown> | undefined;
-  buildMcpInstructions: (tools: readonly ToolSchema[], mcpServerName: string) => string;
-  buildConfigOptions: (endpoint: AcpEndpoint) => Array<{ configId: string; value: string }>;
 }
 
 /**
@@ -266,75 +256,64 @@ export const evaluateAcpPermission = (
   };
 };
 
-export const createAgyProvider = (authSourceDir?: string): AcpProviderAdapter => {
+export const prepareAgyWorkspace = async (
+  endpoint: AcpEndpoint,
+  authSourceDir?: string,
+): Promise<string> => {
   const resolvedAuthSource = authSourceDir ?? resolve(homedir(), '.gemini', 'antigravity-cli');
+  const cwd = resolve(process.cwd(), endpoint.workspaceDir);
+  await mkdir(cwd, { recursive: true });
 
-  return {
-    kind: 'agy',
-    maxPromptBytes: AGY_MAX_PROMPT_BYTES,
+  if (!hasExplicitDataDirFlag(endpoint.args)) {
+    const appDataDir = resolve(cwd, AGY_DATA_ROOT_DIR, AGY_APP_DATA_SUBDIR);
+    await mkdir(appDataDir, { recursive: true });
+    await linkUserAuthFiles(appDataDir, resolvedAuthSource);
+    await ensureIsolatedSettings(appDataDir);
+  }
 
-    prepareWorkspace: async (endpoint: AcpEndpoint): Promise<string> => {
-      const cwd = resolve(process.cwd(), endpoint.workspaceDir);
-      await mkdir(cwd, { recursive: true });
+  return cwd;
+};
 
-      if (!hasExplicitDataDirFlag(endpoint.args)) {
-        const appDataDir = resolve(cwd, AGY_DATA_ROOT_DIR, AGY_APP_DATA_SUBDIR);
-        await mkdir(appDataDir, { recursive: true });
-        await linkUserAuthFiles(appDataDir, resolvedAuthSource);
-        await ensureIsolatedSettings(appDataDir);
-      }
+export const buildAgySpawnSpec = (endpoint: AcpEndpoint, cwd: string): AcpSpawnSpec => ({
+  command: endpoint.command,
+  args: [
+    'acp',
+    ...(!hasExplicitDataDirFlag(endpoint.args)
+      ? ['--gemini-dir', resolve(cwd, AGY_DATA_ROOT_DIR), '--app-data-dir', AGY_APP_DATA_SUBDIR]
+      : []),
+    ...(endpoint.processPerSession ? ['--process-per-session'] : []),
+    ...endpoint.args,
+  ],
+  env: buildAcpSubprocessEnv(process.env, endpoint.env),
+});
 
-      return cwd;
-    },
+export const buildAgySessionMeta = (
+  systemPrompt: string,
+  tools: readonly ToolSchema[],
+  mcpServerName: string,
+  capabilities: AcpAgentCapabilities,
+): Record<string, unknown> | undefined => {
+  const antigravity: Record<string, unknown> = {};
+  if (capabilities.supportsSystemPromptAppend) {
+    const trimmed = systemPrompt.trim();
+    const guide = buildToolPolicyGuide(tools, mcpServerName);
+    antigravity.systemPrompt = {
+      append: trimmed.length > 0 ? `${trimmed}\n\n${guide}` : guide,
+    };
+  }
+  if (tools.length > 0)
+    antigravity.eagerMcpServers = [mcpServerName];
+  return Object.keys(antigravity).length > 0 ? { antigravity } : undefined;
+};
 
-    buildSpawnSpec: (endpoint: AcpEndpoint, cwd: string): AcpSpawnSpec => ({
-      command: endpoint.command,
-      args: [
-        'acp',
-        ...(!hasExplicitDataDirFlag(endpoint.args)
-          ? ['--gemini-dir', resolve(cwd, AGY_DATA_ROOT_DIR), '--app-data-dir', AGY_APP_DATA_SUBDIR]
-          : []),
-        ...(endpoint.processPerSession ? ['--process-per-session'] : []),
-        ...endpoint.args,
-      ],
-      env: buildAcpSubprocessEnv(process.env, endpoint.env),
-    }),
+export const buildAgyMcpInstructions = (tools: readonly ToolSchema[], mcpServerName: string): string => {
+  const names = tools.map(t => `mcp_${mcpServerName}_${t.name}`).join(', ');
+  return `Use ONLY these direct Cahciua MCP tools: ${names}. Never invoke Antigravity built-in host tools.`;
+};
 
-    buildMcpServerMeta: (): Record<string, unknown> => ({
-      antigravity: {
-        forceAllToolsEager: true,
-      },
-    }),
-
-    buildSessionMeta: (
-      systemPrompt: string,
-      tools: readonly ToolSchema[],
-      mcpServerName: string,
-      capabilities: AcpAgentCapabilities,
-    ): Record<string, unknown> | undefined => {
-      const antigravity: Record<string, unknown> = {};
-      if (capabilities.supportsSystemPromptAppend) {
-        const trimmed = systemPrompt.trim();
-        const guide = buildToolPolicyGuide(tools, mcpServerName);
-        antigravity.systemPrompt = {
-          append: trimmed.length > 0 ? `${trimmed}\n\n${guide}` : guide,
-        };
-      }
-      if (tools.length > 0)
-        antigravity.eagerMcpServers = [mcpServerName];
-      return Object.keys(antigravity).length > 0 ? { antigravity } : undefined;
-    },
-
-    buildMcpInstructions: (tools: readonly ToolSchema[], mcpServerName: string): string => {
-      const names = tools.map(t => `mcp_${mcpServerName}_${t.name}`).join(', ');
-      return `Use ONLY these direct Cahciua MCP tools: ${names}. Never invoke Antigravity built-in host tools.`;
-    },
-
-    buildConfigOptions: (endpoint: AcpEndpoint): Array<{ configId: string; value: string }> => {
-      const optionsList: Array<{ configId: string; value: string }> = [];
-      if (endpoint.model) optionsList.push({ configId: 'model', value: endpoint.model });
-      if (endpoint.thoughtLevel) optionsList.push({ configId: 'thought_level', value: endpoint.thoughtLevel });
-      return optionsList;
-    },
-  };
+export const buildAgyConfigOptions = (endpoint: AcpEndpoint): Array<{ configId: string; value: string }> => {
+  const optionsList: Array<{ configId: string; value: string }> = [];
+  if (endpoint.model) optionsList.push({ configId: 'model', value: endpoint.model });
+  if (endpoint.thoughtLevel) optionsList.push({ configId: 'thought_level', value: endpoint.thoughtLevel });
+  return optionsList;
 };

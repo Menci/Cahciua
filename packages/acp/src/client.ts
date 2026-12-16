@@ -23,8 +23,8 @@ import { emptyTokenUsage, ProviderError } from '@cahciua/contracts';
 import type { TokenUsage } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
-import { evaluateAcpPermission } from './agy-provider';
-import type { AcpProviderAdapter, AcpSpawnSpec } from './agy-provider';
+import { buildAgySpawnSpec, evaluateAcpPermission, prepareAgyWorkspace } from './agy';
+import type { AcpSpawnSpec } from './agy';
 import type { AcpContentBlock } from './encode-image';
 import type { AcpEndpoint } from './index';
 
@@ -66,7 +66,7 @@ export interface AcpSessionPermissionPolicy {
 
 export interface AcpClientDeps {
   endpoint: AcpEndpoint;
-  provider: AcpProviderAdapter;
+  authSourceDir?: string;
   logger: Logger;
   spawnProcess?: (spec: AcpSpawnSpec, cwd: string) => ChildProcessWithoutNullStreams;
 }
@@ -412,7 +412,7 @@ export const createAcpClient = (deps: AcpClientDeps) => {
   };
 
   const ensureWorkspace = async (): Promise<string> => {
-    resolvedWorkspaceCwd ??= await deps.provider.prepareWorkspace(deps.endpoint);
+    resolvedWorkspaceCwd ??= await prepareAgyWorkspace(deps.endpoint, deps.authSourceDir);
     return resolvedWorkspaceCwd;
   };
 
@@ -433,7 +433,7 @@ export const createAcpClient = (deps: AcpClientDeps) => {
         const cwd = await ensureWorkspace();
         if (disposed) throw new ProviderError('fatal', `ACP client ${deps.endpoint.name} has been disposed`);
 
-        const spec = deps.provider.buildSpawnSpec(deps.endpoint, cwd);
+        const spec = buildAgySpawnSpec(deps.endpoint, cwd);
         log.withFields({ command: spec.command, args: spec.args, cwd }).log('Starting ACP subprocess');
 
         const spawned = spawnFn(spec, cwd);
@@ -802,7 +802,6 @@ export const createAcpClient = (deps: AcpClientDeps) => {
   };
 
   return {
-    provider: deps.provider,
     endpoint: deps.endpoint,
     ensureWorkspace,
     getCapabilities,

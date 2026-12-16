@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { loadEnvFile } from 'node:process';
 
-import type { AcpEndpoint, AcpProviderKind } from '@cahciua/acp';
+import type { AcpEndpoint } from '@cahciua/acp';
 import { DEFAULT_MEMORY_LIMITS, SUBAGENT_INTERNAL_TOOL_NAMES } from '@cahciua/contracts';
 import type {
   ChatToolsConfig,
@@ -79,7 +79,7 @@ export interface ResolvedSubagentsConfig {
   presets: ReadonlyMap<string, ResolvedSubagentPresetConfig>;
 }
 
-export type { AcpEndpoint, AcpProviderKind };
+export type { AcpEndpoint };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
