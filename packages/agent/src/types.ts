@@ -117,6 +117,7 @@ export interface AgentHistory {
     readonly nextCursor: number;
     readonly summary: string;
     readonly usage: TokenUsage;
+    readonly modelName: string;
   }) => void;
 }
 

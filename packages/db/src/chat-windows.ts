@@ -17,6 +17,7 @@ export interface ChatWindowStore {
     cursorEventId: number;
     summary: string;
     usage: TokenUsage;
+    modelName: string;
   }) => ChatWindowRecord;
   /** Advances `windowEpochId`, sets `cursorEventId = nextCursorEventId`, advances `lastProcessedEventId >= nextCursorEventId - 1`, clears `summary`, and preserves `offline`. */
   clearWindow: (nextCursorEventId: number) => ChatWindowRecord;
@@ -101,7 +102,7 @@ export const createChatWindowStore = (db: DB, chatId: string): ChatWindowStore =
       });
     },
 
-    advanceWindow({ cursorEventId, summary, usage }): ChatWindowRecord {
+    advanceWindow({ cursorEventId, summary, usage, modelName }): ChatWindowRecord {
       return inTransaction(db, () => {
         const current = load();
         const now = Date.now();
@@ -120,6 +121,7 @@ export const createChatWindowStore = (db: DB, chatId: string): ChatWindowStore =
           oldCursorEventId: current.cursorEventId,
           newCursorEventId: cursorEventId,
           summary,
+          modelName,
           inputTokens: usage.inputTokens,
           outputTokens: usage.outputTokens,
           cacheReadTokens: usage.cacheReadTokens,

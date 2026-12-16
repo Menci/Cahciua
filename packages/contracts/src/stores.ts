@@ -9,6 +9,7 @@ import type {
 import type {
   AgentSessionRecord,
   AgentSessionTurnState,
+  AgentStepLogInput,
   SessionBackendKind,
 } from './records';
 
@@ -43,6 +44,8 @@ export interface AgentSessionStore {
   update: (sessionId: number, patch: UpdateAgentSessionPatch) => void;
   loadChunks: (sessionId: number) => string[];
   appendChunks: (sessionId: number, chunks: readonly string[]) => void;
+  /** Appends an immutable step/turn audit row that survives session resets, compactions, and model switches. */
+  recordStep: (input: AgentStepLogInput) => void;
   inTransaction: <T>(fn: () => T) => T;
 }
 

@@ -392,7 +392,7 @@ export const createAnthropicConversation = (
         reasoning,
         toolCalls,
       });
-      return { text, toolCalls, usage };
+      return { text, ...(reasoning ? { reasoning } : {}), toolCalls, usage };
     },
 
     getState(): string | null {

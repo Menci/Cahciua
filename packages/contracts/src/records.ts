@@ -54,6 +54,23 @@ export interface AgentSessionRecord {
   updatedAt: number;
 }
 
+/** Append-only durable audit record for one agent model step (`host_step`) or remote turn (`remote_turn`). */
+export interface AgentStepLogInput {
+  readonly backendKind: SessionBackendKind;
+  readonly modelName: string;
+  readonly requestedAtMs: number;
+  readonly durationMs: number;
+  readonly fedUpToCursor: number;
+  readonly text: string;
+  readonly reasoning?: string;
+  readonly toolCalls: readonly ToolCall[];
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly createdAt: number;
+}
+
 export type ProbeDecisionKind = 'act' | 'no_action' | 'invalid';
 
 export interface ProbeLogRecord {

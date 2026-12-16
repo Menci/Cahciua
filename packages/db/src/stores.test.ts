@@ -48,6 +48,7 @@ describe('@cahciua/db stores and migrations', () => {
     const afterCompact = stores.window.advanceWindow({
       cursorEventId: 8,
       summary: 'prior summary',
+      modelName: 'gpt-test',
       usage: { inputTokens: 1000, outputTokens: 100, cacheReadTokens: 800, cacheWriteTokens: 0 },
     });
     expect(afterCompact).toMatchObject({
@@ -56,6 +57,8 @@ describe('@cahciua/db stores and migrations', () => {
       summary: 'prior summary',
       lastProcessedEventId: 10,
     });
+    const compactionRow = db.select().from(schema.compactions).all()[0];
+    expect(compactionRow?.modelName).toBe('gpt-test');
 
     stores.window.setOffline();
     expect(stores.window.load().offline).toBe(true);
@@ -88,6 +91,22 @@ describe('@cahciua/db stores and migrations', () => {
     primary.update(sess1.id, { lastFedCursor: 50, stepCount: 2, turnState: { status: 'idle' } });
     expect(primary.load()).toMatchObject({ lastFedCursor: 50, stepCount: 2, turnState: { status: 'idle' } });
 
+    primary.recordStep({
+      backendKind: 'llm:anthropic-messages',
+      modelName: 'claude-test',
+      requestedAtMs: 1000,
+      durationMs: 250,
+      fedUpToCursor: 50,
+      text: 'hello',
+      reasoning: 'thinking',
+      toolCalls: [{ callId: 'c1', name: 'bash', args: '{}' }],
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheReadTokens: 50,
+      cacheWriteTokens: 10,
+      createdAt: 1250,
+    });
+
     const sess2 = primary.replace({
       backendKind: 'llm:responses',
       modelName: 'gpt-test',
@@ -96,6 +115,18 @@ describe('@cahciua/db stores and migrations', () => {
     });
     expect(primary.loadChunks(sess1.id)).toEqual([]);
     expect(primary.load()?.id).toBe(sess2.id);
+    // Durable step audit rows survive session replace/clear.
+    const stepRows = db.select().from(schema.agentSteps).all();
+    expect(stepRows).toHaveLength(1);
+    expect(stepRows[0]).toMatchObject({
+      chatId: '-1001',
+      role: 'primary',
+      backendKind: 'llm:anthropic-messages',
+      modelName: 'claude-test',
+      durationMs: 250,
+      fedUpToCursor: 50,
+      reasoning: 'thinking',
+    });
 
     // ProbeStore + loadMaxFrozenEventId
     stores.probe.persistLog({
@@ -402,6 +433,7 @@ describe('@cahciua/db stores and migrations', () => {
       chat.window.advanceWindow({
         cursorEventId: 10,
         summary: 'compacted',
+        modelName: 'gpt-test',
         usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
       });
       expect(chat.window.load().stickerPacksSnapshot).toBeNull();

@@ -31,6 +31,7 @@ export interface DriverColdCompactionParams {
 
 export interface HostStepResult {
   readonly text: string;
+  readonly reasoning?: string;
   readonly toolCalls: readonly ToolCall[];
   readonly usage: TokenUsage;
 }
@@ -67,6 +68,7 @@ export interface RemoteTurnRunOptions {
 export interface RemoteTurnResult {
   readonly stopReason: string;
   readonly text: string;
+  readonly reasoning?: string;
   readonly usage: TokenUsage;
 }
 

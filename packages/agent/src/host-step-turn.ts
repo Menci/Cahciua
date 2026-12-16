@@ -64,6 +64,7 @@ export const runHostStepAttempt = async (
       rt.setPhase('thinking');
 
       const promptToSend = pendingUserPrompt;
+      const stepRequestedAt = Date.now();
       const stepRes = await retryProviderCall(
         () => session.step({
           ...(promptToSend ? { userPrompt: promptToSend } : {}),
@@ -72,6 +73,7 @@ export const runHostStepAttempt = async (
         }),
         { ...rt.retry, signal, logger: log, label: rt.role },
       );
+      const stepCompletedAt = Date.now();
 
       pendingUserPrompt = undefined;
       currentFedCursor = Math.max(currentFedCursor, nextCursor);
@@ -91,6 +93,21 @@ export const runHostStepAttempt = async (
           turnState: { status: 'running', pendingTools: stepRes.toolCalls },
         });
         if (newChunks.length > 0) sessionStore.appendChunks(row.id, newChunks);
+        sessionStore.recordStep({
+          backendKind: driver.kind,
+          modelName: driver.model,
+          requestedAtMs: stepRequestedAt,
+          durationMs: Math.max(0, stepCompletedAt - stepRequestedAt),
+          fedUpToCursor: currentFedCursor,
+          text: stepRes.text,
+          ...(stepRes.reasoning ? { reasoning: stepRes.reasoning } : {}),
+          toolCalls: stepRes.toolCalls,
+          inputTokens: stepRes.usage.inputTokens,
+          outputTokens: stepRes.usage.outputTokens,
+          cacheReadTokens: stepRes.usage.cacheReadTokens,
+          cacheWriteTokens: stepRes.usage.cacheWriteTokens,
+          createdAt: stepCompletedAt,
+        });
       });
       hasUnansweredToolCalls = stepRes.toolCalls.length > 0;
 

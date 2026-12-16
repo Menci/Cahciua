@@ -194,8 +194,8 @@ export const createChatController = (env: ChatEnv): ChatController => {
       };
     },
 
-    commitCompaction: ({ nextCursor, summary, usage }) => {
-      stores.window.advanceWindow({ cursorEventId: nextCursor, summary, usage });
+    commitCompaction: ({ nextCursor, summary, usage, modelName }) => {
+      stores.window.advanceWindow({ cursorEventId: nextCursor, summary, usage, modelName });
     },
   };
 

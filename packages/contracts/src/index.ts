@@ -140,6 +140,7 @@ export type {
   AgentSessionRecord,
   AgentSessionRole,
   AgentSessionTurnState,
+  AgentStepLogInput,
   BackendRef,
   ChatWindowRecord,
   ProbeDecisionKind,

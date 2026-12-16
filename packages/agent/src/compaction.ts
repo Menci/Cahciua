@@ -194,6 +194,7 @@ export const compactAgentWindow = async (params: CompactAgentWindowParams): Prom
       nextCursor: selection.nextCursor,
       summary,
       usage,
+      modelName: driver.model,
     });
   });
   await driver.terminateContinuation?.(oldRemoteState);

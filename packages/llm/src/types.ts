@@ -151,6 +151,7 @@ export interface LlmStepParams {
 
 export interface LlmStepResult {
   readonly text: string;
+  readonly reasoning?: string;
   readonly toolCalls: readonly ToolCall[];
   readonly usage: TokenUsage;
 }

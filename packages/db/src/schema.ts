@@ -9,6 +9,7 @@ import type {
   SubagentConfigSnapshot,
   SubagentEventPayload,
   SubagentStatus,
+  ToolCall,
   WindowStickerPacksSnapshot,
 } from '@cahciua/contracts';
 import { index, integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
@@ -102,6 +103,29 @@ export const agentSessionChunks = sqliteTable('agent_session_chunks', {
   index('agent_session_chunks_session_id_idx').on(table.sessionId, table.id),
 ]);
 
+/** Append-only durable audit log of every agent model invocation (LLM step or ACP remote turn). */
+export const agentSteps = sqliteTable('agent_steps', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: text('chat_id').notNull(),
+  role: text('role').notNull().default('primary').$type<AgentSessionRole>(),
+  backendKind: text('backend_kind').notNull().default(''),
+  modelName: text('model_name').notNull().default(''),
+  requestedAtMs: integer('requested_at').notNull(),
+  durationMs: integer('duration_ms').notNull().default(0),
+  fedUpToCursor: integer('fed_up_to_cursor').notNull().default(0),
+  text: text('text').notNull().default(''),
+  reasoning: text('reasoning'),
+  toolCalls: text('tool_calls', { mode: 'json' }).notNull().$type<ToolCall[]>(),
+  inputTokens: integer('input_tokens').notNull().default(0),
+  outputTokens: integer('output_tokens').notNull().default(0),
+  cacheReadTokens: integer('cache_read_tokens').notNull().default(0),
+  cacheWriteTokens: integer('cache_write_tokens').notNull().default(0),
+  createdAt: integer('created_at').notNull(),
+}, table => [
+  index('agent_steps_chat_role_requested_idx').on(table.chatId, table.role, table.requestedAtMs),
+  index('agent_steps_model_requested_idx').on(table.modelName, table.requestedAtMs),
+]);
+
 /** Audit log of real chat window compactions (written atomically by `ChatWindowStore.advanceWindow`). */
 export const compactions = sqliteTable('compactions', {
   id: integer('id').primaryKey({ autoIncrement: true }),
@@ -110,6 +134,7 @@ export const compactions = sqliteTable('compactions', {
   oldCursorEventId: integer('old_cursor_event_id').notNull(),
   newCursorEventId: integer('new_cursor_event_id').notNull(),
   summary: text('summary').notNull(),
+  modelName: text('model_name').notNull().default(''),
   inputTokens: integer('input_tokens').notNull().default(0),
   outputTokens: integer('output_tokens').notNull().default(0),
   cacheReadTokens: integer('cache_read_tokens').notNull().default(0),

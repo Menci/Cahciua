@@ -341,7 +341,12 @@ export const createOpenAiChatConversation = (
         reasoning: extracted.reasoning,
         toolCalls: extracted.toolCalls,
       });
-      return { text: extracted.text, toolCalls: extracted.toolCalls, usage };
+      return {
+        text: extracted.text,
+        ...(extracted.reasoning ? { reasoning: extracted.reasoning } : {}),
+        toolCalls: extracted.toolCalls,
+        usage,
+      };
     },
 
     getState(): string | null {

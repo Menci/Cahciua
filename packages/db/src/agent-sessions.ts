@@ -2,6 +2,7 @@ import type {
   AgentSessionRecord,
   AgentSessionRole,
   AgentSessionStore,
+  AgentStepLogInput,
   CreateAgentSessionInput,
   UpdateAgentSessionPatch,
 } from '@cahciua/contracts';
@@ -9,7 +10,7 @@ import { and, asc, eq } from 'drizzle-orm';
 
 import { inTransaction } from './client';
 import type { DB } from './client';
-import { agentSessionChunks, agentSessions } from './schema';
+import { agentSessionChunks, agentSessions, agentSteps } from './schema';
 
 export type { AgentSessionStore, CreateAgentSessionInput, UpdateAgentSessionPatch };
 
@@ -116,6 +117,26 @@ export const createAgentSessionStore = (
         }).run();
       }
     });
+  },
+
+  recordStep(input: AgentStepLogInput): void {
+    db.insert(agentSteps).values({
+      chatId,
+      role,
+      backendKind: input.backendKind,
+      modelName: input.modelName,
+      requestedAtMs: input.requestedAtMs,
+      durationMs: input.durationMs,
+      fedUpToCursor: input.fedUpToCursor,
+      text: input.text,
+      reasoning: input.reasoning ?? null,
+      toolCalls: [...input.toolCalls],
+      inputTokens: input.inputTokens,
+      outputTokens: input.outputTokens,
+      cacheReadTokens: input.cacheReadTokens,
+      cacheWriteTokens: input.cacheWriteTokens,
+      createdAt: input.createdAt,
+    }).run();
   },
 
   inTransaction: fn => inTransaction(db, fn),

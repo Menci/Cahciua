@@ -52,7 +52,40 @@ export const runRemoteTurnAttempt = async (
     let sendEntered = false;
     let terminatedByTool = false;
     let reseedRequested = false;
+    let stepRecorded = false;
     const pendingTools = new Map<string, ToolCall>();
+    const turnToolCalls: ToolCall[] = [];
+    const turnRequestedAt = Date.now();
+
+    const recordTurnStep = (
+      text: string,
+      usage?: {
+        readonly inputTokens: number;
+        readonly outputTokens: number;
+        readonly cacheReadTokens: number;
+        readonly cacheWriteTokens: number;
+      },
+      reasoning?: string,
+    ): void => {
+      if (stepRecorded) return;
+      stepRecorded = true;
+      const completedAt = Date.now();
+      sessionStore.recordStep({
+        backendKind: driver.kind,
+        modelName: driver.model,
+        requestedAtMs: turnRequestedAt,
+        durationMs: Math.max(0, completedAt - turnRequestedAt),
+        fedUpToCursor: currentFedCursor,
+        text,
+        ...(reasoning ? { reasoning } : {}),
+        toolCalls: turnToolCalls,
+        inputTokens: usage?.inputTokens ?? 0,
+        outputTokens: usage?.outputTokens ?? 0,
+        cacheReadTokens: usage?.cacheReadTokens ?? 0,
+        cacheWriteTokens: usage?.cacheWriteTokens ?? 0,
+        createdAt: completedAt,
+      });
+    };
 
     // Structured steer runner: always stopped and awaited before any turn commit or teardown.
     let steerActive = true;
@@ -160,7 +193,9 @@ export const runRemoteTurnAttempt = async (
           onToolCall: async ({ name, args, signal: callSignal }) => {
             const callId = `acp-${randomUUID()}`;
             currentSteps += 1;
-            pendingTools.set(callId, { callId, name, args: JSON.stringify(args) });
+            const callRecord: ToolCall = { callId, name, args: JSON.stringify(args) };
+            pendingTools.set(callId, callRecord);
+            turnToolCalls.push(callRecord);
             sessionStore.update(row.id, {
               stepCount: currentSteps,
               turnState: { status: 'running', pendingTools: [...pendingTools.values()] },
@@ -215,6 +250,7 @@ export const runRemoteTurnAttempt = async (
 
       await stopAndDrainSteer();
       rt.addUsage(res.usage);
+      recordTurnStep(res.text, res.usage, res.reasoning);
 
       if (terminatedByTool) return await finalizeRemoteIdle(res.usage.inputTokens);
       if (reseedRequested) return { status: 'reseed' };
@@ -244,7 +280,10 @@ export const runRemoteTurnAttempt = async (
       return await finalizeRemoteIdle(res.usage.inputTokens);
     } catch (error) {
       await stopAndDrainSteer();
-      if (terminatedByTool) return await finalizeRemoteIdle();
+      if (terminatedByTool) {
+        recordTurnStep('');
+        return await finalizeRemoteIdle();
+      }
       if (reseedRequested) return { status: 'reseed' };
       if (signal?.aborted) {
         if (!session.isHealthy()) await rt.resetSession();

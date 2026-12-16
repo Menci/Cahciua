@@ -64,6 +64,13 @@
       "when": 1797355364166,
       "tag": "0008_sticker_packs",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1797435081674,
+      "tag": "0009_agent_steps",
+      "breakpoints": true
     }
   ]
 }

@@ -9,6 +9,7 @@ import type {
   ChatServiceAction,
   ChatUser,
   RichTextNode,
+  ToolCall,
   ToolCallResultPart,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
@@ -16,6 +17,7 @@ import Database from 'better-sqlite3';
 
 import { createDatabase, runMigrations } from './client';
 import {
+  agentSteps,
   chatWindows,
   compactions,
   events,
@@ -71,7 +73,28 @@ interface LegacyToolCallPart {
   args: string;
 }
 
-type LegacyOutputPart = LegacyToolCallPart | { kind: 'text' | 'reasoning' | 'textGroup' };
+type LegacyOutputPart =
+  | LegacyToolCallPart
+  | { kind: 'text'; text?: string }
+  | { kind: 'textGroup'; texts?: string[] }
+  | { kind: 'reasoning'; text?: string; data?: unknown };
+
+const extractLegacyReasoningText = (part: Extract<LegacyOutputPart, { kind: 'reasoning' }>): string => {
+  if (typeof part.text === 'string' && part.text.trim().length > 0) return part.text.trim();
+  const data = part.data as { text?: unknown; data?: { summary?: Array<{ text?: unknown }>; thinking?: unknown } } | undefined;
+  if (!data || typeof data !== 'object') return '';
+  if (typeof data.text === 'string' && data.text.trim().length > 0) return data.text.trim();
+  if (typeof data.data?.thinking === 'string' && data.data.thinking.trim().length > 0)
+    return data.data.thinking.trim();
+  if (Array.isArray(data.data?.summary)) {
+    const joined = data.data.summary
+      .map(s => (typeof s?.text === 'string' ? s.text.trim() : ''))
+      .filter(Boolean)
+      .join('\n');
+    if (joined.length > 0) return joined;
+  }
+  return '';
+};
 
 type LegacyToolResultPart = { kind: 'text'; text: string } | { kind: 'image' };
 
@@ -264,6 +287,7 @@ export interface MigrationStats {
   messages: number;
   events: number;
   toolCallEvents: number;
+  agentSteps: number;
   compactions: number;
   probeLogs: number;
   mediaDescriptions: number;
@@ -308,6 +332,7 @@ export const migrateV2ToV3 = (
     messages: 0,
     events: 0,
     toolCallEvents: 0,
+    agentSteps: 0,
     compactions: 0,
     probeLogs: 0,
     mediaDescriptions: 0,
@@ -570,6 +595,19 @@ export const migrateV2ToV3 = (
       }
     }
 
+    const migratedSteps: Array<{
+      chatId: string;
+      modelName: string;
+      requestedAtMs: number;
+      text: string;
+      reasoning: string | null;
+      toolCalls: ToolCall[];
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+    }> = [];
+
     if (tableExists(src, 'turn_responses_v2')) {
       const rows = src.prepare('SELECT * FROM turn_responses_v2 ORDER BY requested_at ASC, id ASC').iterate() as Iterable<Record<string, unknown>>;
       let toolSeq = 0;
@@ -584,10 +622,30 @@ export const migrateV2ToV3 = (
         }
 
         const utcOffsetMin = -new Date(requestedAt).getTimezoneOffset();
+        const stepTexts: string[] = [];
+        const stepReasonings: string[] = [];
+        const stepToolCalls: ToolCall[] = [];
         for (const e of parsed) {
           if (e.kind !== 'message' || e.role !== 'assistant') continue;
           for (const part of e.parts) {
-            if (part.kind !== 'toolCall' || part.name === 'send_message') continue;
+            if (part.kind === 'text' && typeof part.text === 'string' && part.text.length > 0) {
+              stepTexts.push(part.text);
+              continue;
+            }
+            if (part.kind === 'textGroup' && Array.isArray(part.texts)) {
+              for (const t of part.texts) {
+                if (typeof t === 'string' && t.length > 0) stepTexts.push(t);
+              }
+              continue;
+            }
+            if (part.kind === 'reasoning') {
+              const reasoningText = extractLegacyReasoningText(part);
+              if (reasoningText.length > 0) stepReasonings.push(reasoningText);
+              continue;
+            }
+            if (part.kind !== 'toolCall') continue;
+            stepToolCalls.push({ callId: part.callId, name: part.name, args: part.args });
+            if (part.name === 'send_message') continue;
             const res = results.get(part.callId);
             combinedEvents.push({
               sourceKind: 1,
@@ -610,6 +668,18 @@ export const migrateV2ToV3 = (
             });
           }
         }
+        migratedSteps.push({
+          chatId,
+          modelName: String(r.model_name ?? ''),
+          requestedAtMs: requestedAt,
+          text: stepTexts.join('\n'),
+          reasoning: stepReasonings.length > 0 ? stepReasonings.join('\n') : null,
+          toolCalls: stepToolCalls,
+          inputTokens: requireNumber(r.input_tokens ?? 0, 'turn_responses_v2.input_tokens'),
+          outputTokens: requireNumber(r.output_tokens ?? 0, 'turn_responses_v2.output_tokens'),
+          cacheReadTokens: requireNumber(r.cache_read_tokens ?? 0, 'turn_responses_v2.cache_read_tokens'),
+          cacheWriteTokens: requireNumber(r.cache_write_tokens ?? 0, 'turn_responses_v2.cache_write_tokens'),
+        });
       }
     }
 
@@ -650,6 +720,31 @@ export const migrateV2ToV3 = (
         }
       }
     })();
+
+    if (migratedSteps.length > 0) {
+      dst.$client.transaction(() => {
+        for (const step of migratedSteps) {
+          dst.insert(agentSteps).values({
+            chatId: step.chatId,
+            role: 'primary',
+            backendKind: '',
+            modelName: step.modelName,
+            requestedAtMs: step.requestedAtMs,
+            durationMs: 0,
+            fedUpToCursor: findMaxEventIdAtOrBefore(chatEventTimeline.get(step.chatId), step.requestedAtMs),
+            text: step.text,
+            reasoning: step.reasoning,
+            toolCalls: step.toolCalls,
+            inputTokens: step.inputTokens,
+            outputTokens: step.outputTokens,
+            cacheReadTokens: step.cacheReadTokens,
+            cacheWriteTokens: step.cacheWriteTokens,
+            createdAt: step.requestedAtMs,
+          }).run();
+          stats.agentSteps++;
+        }
+      })();
+    }
 
     const latestCompactionByChat = new Map<string, { cursorMs: number; summary: string; createdAt: number }>();
     const compactionTimesByChat = new Map<string, number[]>();
