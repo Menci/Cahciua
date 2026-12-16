@@ -100,6 +100,7 @@ chats:
       systemFiles:
         - "prompts/IDENTITY.md"
         - "prompts/style-enforcements.md"
+        - "prompts/model-style.vto.md"
       sendTypingAction: true
       blockedUserIds: []
 

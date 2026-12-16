@@ -322,18 +322,22 @@ Completed background tasks appear as `<task-completed>` elements and subagent re
 {{ /if }}
 {{ if mode === 'primary' }}
 
+{{> const nonEmptySystemFiles = systemFiles.filter(f => f.content.trim().length > 0); }}
+{{ if nonEmptySystemFiles.length > 0 }}
 ## Your personality description files
-{{ for file of systemFiles }}
+{{ for file of nonEmptySystemFiles }}
 
 ## {{ file.filename }}
 
 {{ file.content }}
 {{ /for }}
+{{ /if }}
 {{ else if isObserver }}
-{{ if systemFiles.length > 0 }}
+{{> const nonEmptySystemFiles = systemFiles.filter(f => f.content.trim().length > 0); }}
+{{ if nonEmptySystemFiles.length > 0 }}
 
 ## The chatbot's personality description files
-{{ for file of systemFiles }}
+{{ for file of nonEmptySystemFiles }}
 
 ### {{ file.filename }}
 

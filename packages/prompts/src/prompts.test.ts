@@ -125,6 +125,88 @@ describe('prompts catalog spam moderation injection', () => {
     expect(guard).toContain('primary=deepseek-v4.1-flash|probe=none|guard=gpt-6-luna-decisions');
   });
 
+  it('dispatches model-style.vto.md per model family for primary/send-guard and omits it cleanly during probe', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const modelStyleFile = {
+      filename: 'prompts/model-style.vto.md',
+      content: readFileSync(resolve(process.cwd(), 'prompts/model-style.vto.md'), 'utf8'),
+    };
+
+    const dsPrimary = await renderPrimarySystemPrompt({
+      ...base,
+      model: 'deepseek-v4.1-flash',
+      systemFiles: [modelStyleFile],
+      hasSubagents: false,
+    });
+    expect(dsPrimary).toContain('### Model calibration (DeepSeek)');
+    expect(dsPrimary).toContain('Rhythm anchors');
+    expect(dsPrimary).not.toContain('### Model calibration (Gemini');
+    // Zero Pink-Elephant cliché terms in the DeepSeek calibration section.
+    expect(dsPrimary).not.toContain('鱼八股');
+    expect(dsPrimary).not.toContain('认栽');
+
+    const carbonPrimary = await renderPrimarySystemPrompt({
+      ...base,
+      model: 'gemini-4-carbon',
+      systemFiles: [modelStyleFile],
+      hasSubagents: false,
+    });
+    expect(carbonPrimary).toContain('### Model calibration (Gemini Carbon)');
+    expect(carbonPrimary).not.toContain('### Model calibration (DeepSeek)');
+
+    const neonPrimary = await renderPrimarySystemPrompt({
+      ...base,
+      model: 'gemini-4-neon',
+      systemFiles: [modelStyleFile],
+      hasSubagents: false,
+    });
+    expect(neonPrimary).toContain('### Model calibration (Gemini Neon)');
+
+    const hydrogenPrimary = await renderPrimarySystemPrompt({
+      ...base,
+      model: 'gemini-4-hydrogen',
+      systemFiles: [modelStyleFile],
+      hasSubagents: false,
+    });
+    expect(hydrogenPrimary).toContain('### Model calibration (Gemini Hydrogen)');
+
+    const kimiPrimary = await renderPrimarySystemPrompt({
+      ...base,
+      model: 'kimi-k3.1-pro',
+      systemFiles: [modelStyleFile],
+      hasSubagents: false,
+    });
+    expect(kimiPrimary).toContain('### Model calibration (Kimi Pro)');
+
+    const minimaxPrimary = await renderPrimarySystemPrompt({
+      ...base,
+      model: 'minimax-m4',
+      systemFiles: [modelStyleFile],
+      hasSubagents: false,
+    });
+    expect(minimaxPrimary).toContain('### Model calibration (MiniMax)');
+
+    const probe = await renderProbeSystemPrompt({
+      ...base,
+      model: 'deepseek-v4.1-flash',
+      probeModel: 'gpt-6-luna-decisions',
+      systemFiles: [modelStyleFile],
+      mode: 'decisions',
+    });
+    expect(probe).not.toContain('prompts/model-style.vto.md');
+    expect(probe).not.toContain('### Model calibration');
+
+    const guard = await renderSendGuardSystemPrompt({
+      ...base,
+      model: 'deepseek-v4.1-flash',
+      guardModel: 'gpt-6-luna-decisions',
+      systemFiles: [modelStyleFile],
+      mode: 'decisions',
+    });
+    expect(guard).toContain('### Model calibration (DeepSeek)');
+  });
+
   it('interpolates sticker pack metadata into eager summary and contact-sheet image-to-text prompts', async () => {
     const summaryPrompt = await renderStickerPackSummarySystemPrompt({
       model: 'vision-test',
