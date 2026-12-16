@@ -82,10 +82,10 @@ export const resolveSender = (
     if (fromKey && entities) resolved = entityToTelegramSender(entities.get(fromKey), fromKey);
   }
   if (!resolved || !(message instanceof Api.Message)) return resolved;
-  // `teleproto` deserializes `Message.fromRank` at runtime (`tl/generated/schema.js`),
-  // while `CustomMessage` in `tl/custom/message.d.ts` omits it from `Api.Message`'s types.
+  // `teleproto` deserializes Telegram's member tag as `Message.fromRank` at runtime
+  // (`tl/generated/schema.js`), while `CustomMessage` in `tl/custom/message.d.ts` omits it.
   const fromRank = (message as { fromRank?: unknown }).fromRank;
-  return typeof fromRank === 'string' && fromRank !== '' ? { ...resolved, rank: fromRank } : resolved;
+  return typeof fromRank === 'string' && fromRank !== '' ? { ...resolved, tag: fromRank } : resolved;
 };
 
 const resolvePeerUser = (peer: Api.TypePeer | undefined): TelegramUser | undefined => {

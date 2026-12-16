@@ -43,7 +43,7 @@ export const adaptUser = (user: TelegramUser): ChatUser => {
     displayName: name !== '' ? name : (user.username ?? user.id),
     ...(user.username ? { username: user.username } : {}),
     isBot: user.isBot,
-    ...(user.rank ? { rank: user.rank } : {}),
+    ...(user.tag ? { tag: user.tag } : {}),
     ...(user.role ? { role: user.role } : {}),
     ...(user.avatarPhotoId ? { avatarPhotoId: user.avatarPhotoId } : {}),
   };

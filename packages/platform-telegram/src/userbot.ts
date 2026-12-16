@@ -46,7 +46,7 @@ import { isTypingLikeAction } from './typing-action';
 export interface ChannelAdminEntry {
   userId: string;
   role: TelegramMemberRole;
-  rank?: string;
+  tag?: string;
 }
 
 export type ParticipantUpdateEvent =
@@ -55,14 +55,14 @@ export type ParticipantUpdateEvent =
     chatId: string;
     userId: string;
     role?: TelegramMemberRole;
-    rank?: string;
+    tag?: string;
     removed: boolean;
   }
   | {
-    kind: 'rank';
+    kind: 'tag';
     chatId: string;
     userId: string;
-    rank?: string;
+    tag?: string;
   };
 
 const extractChannelAdmins = (
@@ -74,13 +74,13 @@ const extractChannelAdmins = (
       admins.push({
         userId: String(participant.userId),
         role: 'creator',
-        ...(participant.rank ? { rank: participant.rank } : {}),
+        ...(participant.rank ? { tag: participant.rank } : {}),
       });
     } else if (participant instanceof Api.ChannelParticipantAdmin) {
       admins.push({
         userId: String(participant.userId),
         role: 'admin',
-        ...(participant.rank ? { rank: participant.rank } : {}),
+        ...(participant.rank ? { tag: participant.rank } : {}),
       });
     }
   }
@@ -105,7 +105,7 @@ const classifyParticipant = (
     chatId,
     userId,
     ...(role ? { role } : {}),
-    ...(next.rank ? { rank: next.rank } : {}),
+    ...(next.rank ? { tag: next.rank } : {}),
     removed: false,
   };
 };
@@ -119,10 +119,10 @@ const fromTeleprotoParticipantUpdate = (
     return classifyParticipant(`-${update.chatId}`, String(update.userId), update.newParticipant);
   if (update instanceof Api.UpdateChatParticipantRank) {
     return {
-      kind: 'rank',
+      kind: 'tag',
       chatId: `-${update.chatId}`,
       userId: String(update.userId),
-      ...(update.rank ? { rank: update.rank } : {}),
+      ...(update.rank ? { tag: update.rank } : {}),
     };
   }
   return null;

@@ -346,7 +346,7 @@ const renderTimelineItem = (
       name: originalName,
       'contact-name': contactName,
       username: nonEmpty(item.user.username),
-      rank: nonEmpty(item.user.rank),
+      tag: nonEmpty(item.user.tag),
       role: item.user.role,
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
     }, children, { block: true }));
@@ -364,7 +364,7 @@ const renderTimelineItem = (
     };
     diffField('name', resolveOriginalName(item.previous), resolveOriginalName(item.user));
     diffField('username', nonEmpty(item.previous.username), nonEmpty(item.user.username));
-    diffField('rank', nonEmpty(item.previous.rank), nonEmpty(item.user.rank));
+    diffField('tag', nonEmpty(item.previous.tag), nonEmpty(item.user.tag));
     diffField('role', item.previous.role, item.user.role);
 
     const children: XmlChild[] = [];

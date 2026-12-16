@@ -186,7 +186,7 @@ describe('teleproto message adaptation', () => {
       firstName: 'Alice',
       lastName: 'Chen',
       username: 'alice',
-      rank: '群宠',
+      tag: '群宠',
       avatarPhotoId: '9876543210123456789',
     });
 
@@ -202,7 +202,7 @@ describe('teleproto message adaptation', () => {
     const adaptedEdit = fromTeleprotoEdit(editMsg, entities);
     expect(adaptedEdit?.sender).toMatchObject({
       id: '42',
-      rank: '核心成员',
+      tag: '核心成员',
       avatarPhotoId: '9876543210123456789',
     });
 
@@ -216,7 +216,7 @@ describe('teleproto message adaptation', () => {
     Object.assign(noPhotoMsg, { fromRank: '' });
     const adaptedNoPhoto = fromTeleprotoMessage(noPhotoMsg, 'userbot', entities);
     expect(adaptedNoPhoto?.sender?.avatarPhotoId).toBeUndefined();
-    expect(adaptedNoPhoto?.sender?.rank).toBeUndefined();
+    expect(adaptedNoPhoto?.sender?.tag).toBeUndefined();
   });
 
   it('extracts newChatPhotoId on MessageActionChatEditPhoto when photo is Api.Photo', () => {

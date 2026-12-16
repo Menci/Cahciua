@@ -111,7 +111,7 @@ export interface TelegramUser {
   lastName?: string;
   username?: string;
   isBot: boolean;
-  rank?: string;
+  tag?: string;
   role?: TelegramMemberRole;
   avatarPhotoId?: string;
   /**

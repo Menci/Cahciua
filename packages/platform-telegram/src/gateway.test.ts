@@ -885,7 +885,7 @@ describe('createTelegramGateway', () => {
     const mem = createMemoryPlatformStore();
     const avatarDownloads: Array<{ userId: string; photoId?: string }> = [];
     const fake = createFakeClients({
-      channelAdmins: new Map([[chatId, [{ userId: 'u1', role: 'creator', rank: '群主' }]]]),
+      channelAdmins: new Map([[chatId, [{ userId: 'u1', role: 'creator', tag: '群主' }]]]),
       downloadUserProfilePhoto: async (userId, options) => {
         avatarDownloads.push({ userId, photoId: options.photoId });
         return Buffer.from('full-res-avatar');
@@ -925,7 +925,7 @@ describe('createTelegramGateway', () => {
       chatId,
       userId: 'u2',
       role: 'admin',
-      rank: '风纪委员',
+      tag: '风纪委员',
       removed: false,
     });
 
@@ -936,7 +936,7 @@ describe('createTelegramGateway', () => {
     await new Promise(resolve => setTimeout(resolve, 25));
     expect(delivered[0]?.payload).toMatchObject({
       type: 'message',
-      sender: { id: 'u1', displayName: 'Alice', role: 'creator', rank: '群主', avatarPhotoId: 'p1' },
+      sender: { id: 'u1', displayName: 'Alice', role: 'creator', tag: '群主', avatarPhotoId: 'p1' },
     });
 
     failAvatar = true;
@@ -947,7 +947,7 @@ describe('createTelegramGateway', () => {
     await new Promise(resolve => setTimeout(resolve, 25));
     expect(delivered[1]?.payload).toMatchObject({
       type: 'message',
-      sender: { id: 'u2', displayName: 'Bob', role: 'admin', rank: '风纪委员' },
+      sender: { id: 'u2', displayName: 'Bob', role: 'admin', tag: '风纪委员' },
     });
     expect(delivered[1]?.payload.type === 'message' ? delivered[1].payload.sender?.avatarPhotoId : 'bad').toBeUndefined();
 
@@ -1828,7 +1828,7 @@ describe('createTelegramGateway', () => {
     const mem = createMemoryPlatformStore();
     const pollingCalls: Array<[string, boolean]> = [];
     const fake = createFakeClients({
-      channelAdmins: new Map([[chatId, [{ userId: 'u2', role: 'admin', rank: 'Mod' }]]]),
+      channelAdmins: new Map([[chatId, [{ userId: 'u2', role: 'admin', tag: 'Mod' }]]]),
       onSetTypingPolling: (cid, active) => { pollingCalls.push([cid, active]); },
       onSend: () => [
         { messageId: 910, date: 1_700_002_000, text: 'chunk 1' },
@@ -1927,7 +1927,7 @@ describe('createTelegramGateway', () => {
       messageId: '1',
       added: [{
         reaction: { kind: 'custom_emoji', customEmoji: { id: '7777', pack: 'CatPack', packId: 'catpack', fallback: '🐱' } },
-        actor: { id: 'u2', displayName: 'Bob', username: 'bob', isBot: false, role: 'admin', rank: 'Mod' },
+        actor: { id: 'u2', displayName: 'Bob', username: 'bob', isBot: false, role: 'admin', tag: 'Mod' },
       }],
       removed: [{
         reaction: { kind: 'emoji', emoji: '👍' },

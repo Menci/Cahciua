@@ -248,13 +248,13 @@ Chat profile, user profiles, and membership events:
 <chat-updated actor="Alice (@alice)" t="..." from-title="Engineering Lounge" to-title="Backend Lounge">
 <pinned-message id="99"/>
 </chat-updated>
-<user-profile uid="123" name="Alice" contact-name="Alicia" username="alice" rank="VIP" role="admin" t="...">
+<user-profile uid="123" name="Alice" contact-name="Alicia" username="alice" tag="VIP" role="admin" t="...">
 <avatar><image file-id="user-avatar:123:987654321" size="320x320">...</image></avatar>
 <memory chars="63" max-chars="2000">
 [2025-02-20] Backend engineer writing Rust; owns an orange cat.
 </memory>
 </user-profile>
-<user-updated uid="123" t="..." from-name="Alice" to-name="Alicia" from-rank="VIP" to-rank="MVP">
+<user-updated uid="123" t="..." from-name="Alice" to-name="Alicia" from-tag="VIP" to-tag="MVP">
 <memory removed="true"/>
 </user-updated>
 <members-joined actor="Alice (@alice)" members="Bob (@bob), Carol" t="..."/>

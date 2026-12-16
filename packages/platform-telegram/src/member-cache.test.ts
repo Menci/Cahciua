@@ -15,7 +15,7 @@ initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('member-cache-test');
 
 describe('member-cache', () => {
-  it('extracts creator and admin roles with ranks from ChannelParticipant entries', () => {
+  it('extracts creator and admin roles with tags from ChannelParticipant entries', () => {
     const admins = extractChannelAdminsForTesting([
       new Api.ChannelParticipantCreator({
         userId: bigInt(1),
@@ -44,8 +44,8 @@ describe('member-cache', () => {
     ]);
 
     expect(admins).toEqual([
-      { userId: '1', role: 'creator', rank: '群主' },
-      { userId: '2', role: 'admin', rank: '风纪委员' },
+      { userId: '1', role: 'creator', tag: '群主' },
+      { userId: '2', role: 'admin', tag: '风纪委员' },
       { userId: '3', role: 'admin' },
     ]);
   });
@@ -70,7 +70,7 @@ describe('member-cache', () => {
       chatId: '-10012345',
       userId: '2',
       role: 'admin',
-      rank: 'Mod',
+      tag: 'Mod',
       removed: false,
     });
 
@@ -90,7 +90,7 @@ describe('member-cache', () => {
       kind: 'participant',
       chatId: '-10012345',
       userId: '2',
-      rank: 'Alumni',
+      tag: 'Alumni',
       removed: false,
     });
 
@@ -109,17 +109,17 @@ describe('member-cache', () => {
       removed: true,
     });
 
-    const basicRank = fromTeleprotoParticipantUpdateForTesting(new Api.UpdateChatParticipantRank({
+    const basicTag = fromTeleprotoParticipantUpdateForTesting(new Api.UpdateChatParticipantRank({
       chatId: bigInt(777),
       userId: bigInt(9),
       rank: '群宠',
       version: 5,
     }));
-    expect(basicRank).toEqual({
-      kind: 'rank',
+    expect(basicTag).toEqual({
+      kind: 'tag',
       chatId: '-777',
       userId: '9',
-      rank: '群宠',
+      tag: '群宠',
     });
 
     const basicAdmin = fromTeleprotoParticipantUpdateForTesting(new Api.UpdateChatParticipant({
@@ -140,7 +140,7 @@ describe('member-cache', () => {
       chatId: '-777',
       userId: '9',
       role: 'admin',
-      rank: 'Helper',
+      tag: 'Helper',
       removed: false,
     });
   });
@@ -150,8 +150,8 @@ describe('member-cache', () => {
     const fetchChannelAdmins = vi.fn(async (chatId: string) => {
       if (chatId === '-1001') {
         return [
-          { userId: 'u1', role: 'creator' as const, rank: 'Owner' },
-          { userId: 'u2', role: 'admin' as const, rank: 'Mod' },
+          { userId: 'u1', role: 'creator' as const, tag: 'Owner' },
+          { userId: 'u2', role: 'admin' as const, tag: 'Mod' },
         ];
       }
       if (chatId === '-1002') throw new Error('CHAT_ADMIN_REQUIRED');
@@ -168,22 +168,22 @@ describe('member-cache', () => {
     expect(fetchChannelAdmins).toHaveBeenCalledTimes(2);
     expect(cache.applyToUser('-1001', { id: 'u2', firstName: 'Bob', isBot: false })).toMatchObject({
       role: 'admin',
-      rank: 'Mod',
+      tag: 'Mod',
     });
 
     const enrichedWithFromRank = cache.applyToUser('-1001', {
       id: 'u2',
       firstName: 'Bob',
       isBot: false,
-      rank: 'SuperMod',
+      tag: 'SuperMod',
     });
-    expect(enrichedWithFromRank).toMatchObject({ role: 'admin', rank: 'SuperMod' });
+    expect(enrichedWithFromRank).toMatchObject({ role: 'admin', tag: 'SuperMod' });
 
     clock += ONE_HOUR_MS - 1;
     await cache.ensureFresh('-1001');
     expect(fetchChannelAdmins).toHaveBeenCalledTimes(2);
 
-    fetchChannelAdmins.mockResolvedValueOnce([{ userId: 'u1', role: 'creator', rank: 'Owner' }]);
+    fetchChannelAdmins.mockResolvedValueOnce([{ userId: 'u1', role: 'creator', tag: 'Owner' }]);
     clock += 1;
     await cache.ensureFresh('-1001');
     expect(fetchChannelAdmins).toHaveBeenCalledTimes(3);
@@ -194,15 +194,15 @@ describe('member-cache', () => {
     });
 
     cache.applyUpdate({ kind: 'participant', chatId: '-555', userId: 'u9', role: 'admin', removed: false });
-    cache.applyUpdate({ kind: 'rank', chatId: '-555', userId: 'u9', rank: '群宠' });
+    cache.applyUpdate({ kind: 'tag', chatId: '-555', userId: 'u9', tag: '群宠' });
     expect(cache.applyToUser('-555', { id: 'u9', firstName: 'Eve', isBot: false })).toEqual({
       id: 'u9',
       firstName: 'Eve',
       isBot: false,
       role: 'admin',
-      rank: '群宠',
+      tag: '群宠',
     });
-    cache.applyUpdate({ kind: 'rank', chatId: '-555', userId: 'u9' });
+    cache.applyUpdate({ kind: 'tag', chatId: '-555', userId: 'u9' });
     expect(cache.applyToUser('-555', { id: 'u9', firstName: 'Eve', isBot: false })).toEqual({
       id: 'u9',
       firstName: 'Eve',

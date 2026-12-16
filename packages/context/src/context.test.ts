@@ -288,7 +288,7 @@ describe('L3 context engine', () => {
       makeEvent(1, {
         type: 'message',
         messageId: 'm1',
-        sender: { ...alice, memoryRevisionId: 1 },
+        sender: { ...alice, tag: 'VIP', memoryRevisionId: 1 },
         plainText: 'first',
         content: [{ type: 'text', text: 'first' }],
         attachments: [],
@@ -306,7 +306,7 @@ describe('L3 context engine', () => {
       makeEvent(3, {
         type: 'message',
         messageId: 'm3',
-        sender: { ...alice, memoryRevisionId: 2 },
+        sender: { ...alice, tag: 'MVP', memoryRevisionId: 2 },
         plainText: 'second',
         content: [{ type: 'text', text: 'second' }],
         attachments: [],
@@ -315,7 +315,7 @@ describe('L3 context engine', () => {
       makeEvent(4, {
         type: 'message',
         messageId: 'm4',
-        sender: { ...alice, memoryRevisionId: 3 },
+        sender: { ...alice, tag: 'MVP', memoryRevisionId: 3 },
         plainText: 'third',
         content: [{ type: 'text', text: 'third' }],
         attachments: [],
@@ -347,9 +347,10 @@ describe('L3 context engine', () => {
     const text = flattenPromptEnvelope(prompt).map(p => (p.kind === 'text' ? p.text : '')).join('');
 
     expect(text).toContain('<chat-profile>\n<memory chars="37" max-chars="6000">\n[2026-12-10] Weekly standup on Monday\n</memory>\n</chat-profile>');
-    expect(text).toContain('<user-profile uid="u1"');
+    expect(text).toContain('<user-profile uid="u1" name="Alice" username="alice" tag="VIP"');
     expect(text).toContain('<memory chars="40" max-chars="1500">\n[2026-12-01] Writes Rust &amp; TypeScript &lt;3\n</memory>');
     expect(text).toContain('<user-updated uid="u1"');
+    expect(text).toContain('from-tag="VIP" to-tag="MVP"');
     expect(text).toContain('[2026-12-16] Flying to Tokyo');
     expect(text).toContain('<memory removed="true"/>');
     expect(text).not.toContain('<user-updated uid="u2"');

@@ -8,7 +8,7 @@ export interface ChatUser {
   displayName: string;
   username?: string;
   isBot: boolean;
-  rank?: string;
+  tag?: string;
   role?: ChatUserRole;
   avatarPhotoId?: string;
   memoryRevisionId?: number;

@@ -276,7 +276,7 @@ describe('Telegram event adaptation', () => {
     });
   });
 
-  it('preserves monitored sender metadata (rank, role, avatarPhotoId) in adapted message and edit events', () => {
+  it('preserves monitored sender metadata (tag, role, avatarPhotoId) in adapted message and edit events', () => {
     const msg = adaptMessage(captureIngressMetadata({
       source: 'userbot',
       chatId: '-1001',
@@ -287,7 +287,7 @@ describe('Telegram event adaptation', () => {
         lastName: 'Lin',
         username: 'alice',
         isBot: false,
-        rank: '群宠',
+        tag: '群宠',
         role: 'admin',
         avatarPhotoId: '987654321',
       },
@@ -302,7 +302,7 @@ describe('Telegram event adaptation', () => {
       displayName: 'Alice Lin',
       username: 'alice',
       isBot: false,
-      rank: '群宠',
+      tag: '群宠',
       role: 'admin',
       avatarPhotoId: '987654321',
     });

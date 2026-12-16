@@ -10,7 +10,7 @@ const ADMIN_ERROR_BACKOFF_MS = 5 * 60 * 1000;
 
 interface CachedMemberMeta {
   role?: TelegramMemberRole;
-  rank?: string;
+  tag?: string;
 }
 
 export const createMemberCache = (deps: {
@@ -61,7 +61,7 @@ export const createMemberCache = (deps: {
           for (const admin of admins) {
             chatMap.set(admin.userId, {
               role: admin.role,
-              ...(admin.rank ? { rank: admin.rank } : {}),
+              ...(admin.tag ? { tag: admin.tag } : {}),
             });
           }
         }
@@ -93,26 +93,26 @@ export const createMemberCache = (deps: {
     const nextRole = event.kind === 'participant'
       ? (event.removed ? undefined : event.role)
       : membersByChat.get(event.chatId)?.get(event.userId)?.role;
-    const nextRank = event.kind === 'participant' && event.removed ? undefined : event.rank;
+    const nextTag = event.kind === 'participant' && event.removed ? undefined : event.tag;
 
-    if (!nextRole && !nextRank) {
+    if (!nextRole && !nextTag) {
       membersByChat.get(event.chatId)?.delete(event.userId);
       return;
     }
     getOrCreateChatMap(event.chatId).set(event.userId, {
       ...(nextRole ? { role: nextRole } : {}),
-      ...(nextRank ? { rank: nextRank } : {}),
+      ...(nextTag ? { tag: nextTag } : {}),
     });
   };
 
   const applyToUser = (chatId: string, user: TelegramUser): TelegramUser => {
     const cached = membersByChat.get(chatId)?.get(user.id);
     if (!cached) return user;
-    const rank = user.rank ?? cached.rank;
-    if (rank === user.rank && !cached.role) return user;
+    const tag = user.tag ?? cached.tag;
+    if (tag === user.tag && !cached.role) return user;
     return {
       ...user,
-      ...(rank ? { rank } : {}),
+      ...(tag ? { tag } : {}),
       ...(cached.role ? { role: cached.role } : {}),
     };
   };

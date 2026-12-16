@@ -458,4 +458,125 @@ describe('@cahciua/db stores and migrations', () => {
       vi.useRealTimers();
     }
   });
+
+  it('migrates legacy ChatUser rank fields to tag across all nested event payload paths in 0010_user_tag.sql', () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+
+    const insertRaw = (id: number, type: string, payload: unknown) => {
+      db.$client.prepare(
+        'INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, is_self_sent, payload) VALUES (?, ?, ?, ?, ?, ?, 0, ?)',
+      ).run(id, '-1001', type, id * 1000, id, 480, JSON.stringify(payload));
+    };
+
+    insertRaw(1, 'message', {
+      type: 'message',
+      messageId: '1',
+      sender: { id: 'u1', displayName: 'Alice', isBot: false, rank: '群主', role: 'creator' },
+      content: [],
+      plainText: 'hi',
+      attachments: [],
+      forwardInfo: { sender: { id: 'u2', displayName: 'Bob', isBot: false, rank: '转发者' } },
+      externalReply: { origin: { sender: { id: 'u3', displayName: 'Carol', isBot: false, rank: '外群' } } },
+      initialReactions: [
+        { reaction: { kind: 'emoji', emoji: '👍' }, actor: { id: 'u4', displayName: 'Dave', isBot: false, rank: '点赞人' } },
+        { reaction: { kind: 'emoji', emoji: '🔥' }, count: 2 },
+      ],
+    });
+    insertRaw(2, 'edit', {
+      type: 'edit',
+      messageId: '1',
+      sender: { id: 'u1', displayName: 'Alice', isBot: false, rank: '编辑者' },
+      content: [],
+      plainText: 'edited',
+      attachments: [],
+    });
+    insertRaw(3, 'chat_profile', {
+      type: 'chat_profile',
+      origin: 'live',
+      actor: { id: 'u1', displayName: 'Alice', isBot: false, rank: '操作者' },
+      profile: {
+        title: 'Group',
+        pinnedMessage: {
+          messageId: '1',
+          sender: { id: 'u5', displayName: 'Eve', isBot: false, rank: '置顶作者' },
+          plainText: 'pinned',
+        },
+      },
+    });
+    insertRaw(4, 'service', {
+      type: 'service',
+      actor: { id: 'u1', displayName: 'Alice', isBot: false, rank: '邀请人' },
+      action: {
+        action: 'members_joined',
+        members: [
+          { id: 'u6', displayName: 'Frank', isBot: false },
+          { id: 'u7', displayName: 'Grace', isBot: false, rank: '新人' },
+        ],
+      },
+    });
+    insertRaw(5, 'service', {
+      type: 'service',
+      action: {
+        action: 'member_left',
+        member: { id: 'u8', displayName: 'Heidi', isBot: false, rank: '老成员' },
+      },
+    });
+    insertRaw(6, 'reaction', {
+      type: 'reaction',
+      messageId: '1',
+      added: [
+        { reaction: { kind: 'emoji', emoji: '❤️' }, actor: { id: 'u9', displayName: 'Ivan', isBot: false, rank: '加反应' } },
+        { reaction: { kind: 'emoji', emoji: '🎉' }, actor: { id: 'u10', displayName: 'Judy', isBot: false } },
+      ],
+      removed: [
+        { reaction: { kind: 'emoji', emoji: '👎' }, actor: { id: 'u11', displayName: 'Ken', isBot: false, rank: '删反应' } },
+      ],
+    });
+
+    runSqlFile(db.$client, '0010_user_tag.sql');
+    // Re-running must be a lossless no-op.
+    runSqlFile(db.$client, '0010_user_tag.sql');
+
+    const rows = db.$client.prepare('SELECT id, payload FROM events ORDER BY id').all() as Array<{ id: number; payload: string }>;
+    for (const row of rows) {
+      expect(row.payload).not.toContain('"rank"');
+    }
+
+    const byId = new Map(rows.map(r => [r.id, JSON.parse(r.payload) as Record<string, unknown>]));
+    expect(byId.get(1)).toMatchObject({
+      sender: { id: 'u1', tag: '群主', role: 'creator' },
+      forwardInfo: { sender: { id: 'u2', tag: '转发者' } },
+      externalReply: { origin: { sender: { id: 'u3', tag: '外群' } } },
+      initialReactions: [
+        { reaction: { kind: 'emoji', emoji: '👍' }, actor: { id: 'u4', tag: '点赞人' } },
+        { reaction: { kind: 'emoji', emoji: '🔥' }, count: 2 },
+      ],
+    });
+    expect(byId.get(2)).toMatchObject({ sender: { id: 'u1', tag: '编辑者' } });
+    expect(byId.get(3)).toMatchObject({
+      actor: { id: 'u1', tag: '操作者' },
+      profile: { pinnedMessage: { sender: { id: 'u5', tag: '置顶作者' } } },
+    });
+    expect(byId.get(4)).toMatchObject({
+      actor: { id: 'u1', tag: '邀请人' },
+      action: {
+        action: 'members_joined',
+        members: [
+          { id: 'u6', displayName: 'Frank', isBot: false },
+          { id: 'u7', displayName: 'Grace', isBot: false, tag: '新人' },
+        ],
+      },
+    });
+    expect(byId.get(5)).toMatchObject({
+      action: { action: 'member_left', member: { id: 'u8', tag: '老成员' } },
+    });
+    expect(byId.get(6)).toMatchObject({
+      added: [
+        { actor: { id: 'u9', tag: '加反应' } },
+        { actor: { id: 'u10', displayName: 'Judy' } },
+      ],
+      removed: [{ actor: { id: 'u11', tag: '删反应' } }],
+    });
+  });
 });
