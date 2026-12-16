@@ -107,6 +107,7 @@ export type TimelineItem =
   | {
     readonly kind: 'chat_profile_initial';
     readonly cacheGroup: number;
+    readonly utcOffsetMin?: number;
     readonly title?: string;
     readonly avatarPhotoId?: string;
     readonly avatar?: ProfileAvatar | null;

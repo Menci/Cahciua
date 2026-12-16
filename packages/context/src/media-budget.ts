@@ -5,7 +5,7 @@ import type {
   PromptEnvelope,
 } from '@cahciua/contracts';
 
-import { escapeXml } from './xml';
+import { escapeTextContent } from './xml';
 
 /**
  * Image-count downgrade policy:
@@ -70,40 +70,6 @@ const describePrefixImages = async (
       })),
   );
 
-/**
- * Single image-budget engine for the entire codebase. Replaces the oldest
- * excess `ImageContentPart`s in-place with XML-escaped descriptions and
- * coalesces adjacent text blocks without touching surrounding tags.
- */
-export const applyContentImageBudget = async (
-  parts: readonly ContentPart[],
-  options: MediaBudgetOptions,
-): Promise<ContentPart[]> => {
-  const images: ImageContentPart[] = [];
-  for (const part of parts) {
-    if (part.kind === 'image') images.push(part);
-  }
-  const downgradeCount = computeDowngradeCount(images.length, options.maxImagesAllowed, options.strategy);
-  if (downgradeCount === 0) return [...parts];
-
-  const descriptions = await describePrefixImages(images, downgradeCount, options);
-  let imageIdx = 0;
-  const replaced: ContentPart[] = [];
-  for (const part of parts) {
-    if (part.kind === 'image') {
-      const idx = imageIdx++;
-      if (idx < downgradeCount) {
-        replaced.push({ kind: 'text', text: escapeXml(descriptions[idx]!) });
-      } else {
-        replaced.push(part);
-      }
-    } else {
-      replaced.push(part);
-    }
-  }
-  return coalesceText(replaced);
-};
-
 /** Applies the single image-budget invariant across all groups of a `PromptEnvelope` in chronological order. */
 export const applyPromptMediaBudget = async (
   envelope: PromptEnvelope,
@@ -133,7 +99,7 @@ export const applyPromptMediaBudget = async (
       if (part.kind === 'image') {
         const idx = imageIdx++;
         if (idx < downgradeCount)
-          out.push({ kind: 'text', text: escapeXml(descriptions[idx]!) });
+          out.push({ kind: 'text', text: escapeTextContent(descriptions[idx]!) });
         else
           out.push(part);
       } else {
@@ -147,4 +113,17 @@ export const applyPromptMediaBudget = async (
     stableGroups: envelope.stableGroups.map(rewriteGroup),
     ...(envelope.volatileTail ? { volatileTail: rewriteGroup(envelope.volatileTail) } : {}),
   };
+};
+
+/**
+ * Single image-budget engine for the entire codebase. Replaces the oldest
+ * excess `ImageContentPart`s in-place with XML-escaped descriptions and
+ * coalesces adjacent text blocks without touching surrounding tags.
+ */
+export const applyContentImageBudget = async (
+  parts: readonly ContentPart[],
+  options: MediaBudgetOptions,
+): Promise<ContentPart[]> => {
+  const budgeted = await applyPromptMediaBudget({ stableGroups: [parts] }, options);
+  return [...(budgeted.stableGroups[0] ?? [])];
 };

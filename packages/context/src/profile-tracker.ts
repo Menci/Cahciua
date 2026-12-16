@@ -8,9 +8,7 @@ import type {
   TimelineBase,
   TimelineItem,
 } from './timeline-types';
-
-const normalizeOptionalText = (value?: string): string | undefined =>
-  value !== undefined && value !== '' ? value : undefined;
+import { nonEmpty } from './visual';
 
 const userFieldsEqual = (a: ChatUser, b: ChatUser): boolean =>
   a.displayName === b.displayName
@@ -21,7 +19,7 @@ const userFieldsEqual = (a: ChatUser, b: ChatUser): boolean =>
   && a.avatarPhotoId === b.avatarPhotoId;
 
 const hasChatProfileContent = (profile: ChatProfile): boolean =>
-  normalizeOptionalText(profile.title) !== undefined
+  nonEmpty(profile.title) !== undefined
   || profile.avatarPhotoId !== undefined
   || profile.pinnedMessage !== undefined;
 
@@ -46,16 +44,17 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
     return deps.lookupUserMemory(revisionId) ?? '';
   };
 
-  const buildInitialChatProfileItem = (): TimelineItem | undefined => {
+  const buildInitialChatProfileItem = (utcOffsetMin?: number): TimelineItem | undefined => {
     if (!deps.enabled) return undefined;
     const p = deps.initialChatProfile;
-    const memory = normalizeOptionalText(deps.initialChatMemory);
+    const memory = nonEmpty(deps.initialChatMemory);
     if ((!p || !hasChatProfileContent(p)) && memory === undefined)
       return undefined;
     currentChatProfile = p ?? {};
     return {
       kind: 'chat_profile_initial',
       cacheGroup: 0,
+      ...(utcOffsetMin !== undefined ? { utcOffsetMin } : {}),
       ...(p?.title ? { title: p.title } : {}),
       ...(p?.avatarPhotoId ? { avatarPhotoId: p.avatarPhotoId, avatar: resolveAvatar(p.avatarPhotoId) } : {}),
       ...(p?.pinnedMessage ? { pinnedMessage: p.pinnedMessage } : {}),
@@ -118,6 +117,7 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
       return {
         kind: 'chat_profile_initial',
         cacheGroup: base.cacheGroup,
+        utcOffsetMin: base.utcOffsetMin,
         ...(payload.profile.title ? { title: payload.profile.title } : {}),
         ...(payload.profile.avatarPhotoId
           ? { avatarPhotoId: payload.profile.avatarPhotoId, avatar: resolveAvatar(payload.profile.avatarPhotoId) }
@@ -126,8 +126,8 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
       };
     }
 
-    const prevTitle = normalizeOptionalText(prev.title);
-    const nextTitle = normalizeOptionalText(payload.profile.title);
+    const prevTitle = nonEmpty(prev.title);
+    const nextTitle = nonEmpty(payload.profile.title);
     const titleChange = prevTitle !== nextTitle ? { from: prevTitle, to: nextTitle } : undefined;
 
     let avatarChange: AvatarChange | undefined;

@@ -1,6 +1,8 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 
+import { raceWithAbort } from '@cahciua/contracts';
+
 export type DnsLookupFn = (hostname: string) => Promise<ReadonlyArray<{ address: string; family: number }>>;
 
 const defaultLookup: DnsLookupFn = async hostname =>
@@ -173,7 +175,8 @@ export const isBlockedHostname = (rawHost: string): boolean => {
   return false;
 };
 
-const assertSafeUrl = async (rawUrl: string, lookup: DnsLookupFn): Promise<URL> => {
+const assertSafeUrl = async (rawUrl: string, lookup: DnsLookupFn, signal?: AbortSignal): Promise<URL> => {
+  signal?.throwIfAborted();
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
     throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
@@ -181,7 +184,8 @@ const assertSafeUrl = async (rawUrl: string, lookup: DnsLookupFn): Promise<URL> 
   if (isBlockedHostname(hostname))
     throw new Error(`Blocked host: ${hostname}`);
   if (isIP(hostname) === 0) {
-    const records = await lookup(hostname);
+    const records = await raceWithAbort(lookup(hostname), signal);
+    signal?.throwIfAborted();
     if (records.length === 0) throw new Error(`DNS lookup returned no addresses for ${hostname}`);
     for (const record of records) {
       if (isBlockedIp(record.address))
@@ -221,7 +225,8 @@ export const guardedFetch = async (
 
   let currentUrl = initialUrl;
   for (let hop = 0; ; hop++) {
-    const safeUrl = await assertSafeUrl(currentUrl, lookup);
+    options.signal?.throwIfAborted();
+    const safeUrl = await assertSafeUrl(currentUrl, lookup, options.signal);
     const res = await fetchFn(safeUrl.href, {
       method: 'GET',
       headers: options.headers,

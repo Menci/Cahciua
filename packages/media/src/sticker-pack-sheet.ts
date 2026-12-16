@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 
-import { isNonRetriableEnrichmentError } from '@cahciua/contracts';
+import { isNonRetriableEnrichmentError, raceWithAbort } from '@cahciua/contracts';
 import type {
   RemoteStickerPack,
   StickerMediaFormat,
@@ -319,7 +319,7 @@ export const renderStickerPackSheets = async (
   const decoded: DecodedSticker[] = await Promise.all(
     pack.stickers.map(item => limit(async (): Promise<DecodedSticker> => {
       signal?.throwIfAborted();
-      const raw = await item.download(signal);
+      const raw = await raceWithAbort(item.download(signal), signal);
       signal?.throwIfAborted();
       const emoji = extractFirstEmojiGrapheme(item.emoji);
       if (item.format === 'static') {
@@ -355,36 +355,64 @@ export const renderStickerPackSheets = async (
     })),
   );
 
-  let iconBuf: Buffer | undefined;
+  const renderIconCandidate = async (
+    candidate: Buffer,
+    source: string,
+  ): Promise<{ data: Buffer; info: sharp.OutputInfo } | undefined> => {
+    try {
+      return await sharp(candidate)
+        .resize(60, 60, { fit: 'inside', withoutEnlargement: false })
+        .png()
+        .toBuffer({ resolveWithObject: true });
+    } catch (error) {
+      if (signal?.aborted || isFatalImageDecodeError(error)) throw error;
+      params.logger?.withError(error)
+        .withFields({ packId: pack.packId, source })
+        .warn('Sticker pack icon resize failed; trying next fallback');
+      return undefined;
+    }
+  };
+
+  let iconPng: { data: Buffer; info: sharp.OutputInfo } | undefined;
   if (pack.downloadThumb) {
-    const thumb = await pack.downloadThumb(signal);
+    const thumb = await raceWithAbort(pack.downloadThumb(signal), signal);
+    signal?.throwIfAborted();
     if (thumb) {
+      let thumbBuf: Buffer | undefined;
       if (thumb.format === 'static') {
-        iconBuf = thumb.buffer;
+        thumbBuf = thumb.buffer;
       } else {
         try {
           const thumbAnim = await decodeAnimatedMedia(thumb.buffer, thumb.format, maxAnimFrames, undefined, signal);
-          iconBuf = await pickMostVisibleFrame(thumbAnim.frames);
+          thumbBuf = await pickMostVisibleFrame(thumbAnim.frames);
         } catch (error) {
           if (signal?.aborted || !isNonRetriableEnrichmentError(error)) throw error;
           params.logger?.withError(error)
             .withFields({ packId: pack.packId })
-            .warn('Animated sticker pack thumbnail decode failed; falling back to first sticker');
+            .warn('Animated sticker pack thumbnail decode failed; falling back to stickers');
         }
       }
+      if (thumbBuf) iconPng = await renderIconCandidate(thumbBuf, 'pack_thumb');
     }
   }
-  if (!iconBuf) {
-    const firstWithFrames = decoded.find(d => d.frames.length > 0);
-    if (firstWithFrames) iconBuf = await pickMostVisibleFrame(firstWithFrames.frames);
+  if (!iconPng) {
+    for (const item of decoded) {
+      if (item.frames.length === 0) continue;
+      signal?.throwIfAborted();
+      let candidate: Buffer;
+      try {
+        candidate = await pickMostVisibleFrame(item.frames);
+      } catch (error) {
+        if (signal?.aborted || isFatalImageDecodeError(error)) throw error;
+        params.logger?.withError(error)
+          .withFields({ packId: pack.packId, index: item.index })
+          .warn('Sticker icon candidate decode failed; trying next sticker');
+        continue;
+      }
+      iconPng = await renderIconCandidate(candidate, `sticker:${item.index}`);
+      if (iconPng) break;
+    }
   }
-
-  const iconPng = iconBuf
-    ? await sharp(iconBuf)
-      .resize(60, 60, { fit: 'inside', withoutEnlargement: false })
-      .png()
-      .toBuffer({ resolveWithObject: true })
-    : undefined;
 
   const staticCount = decoded.filter(d => !d.isAnimated).length;
   const animCount = decoded.length - staticCount;

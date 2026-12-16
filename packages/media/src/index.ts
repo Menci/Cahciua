@@ -18,5 +18,6 @@ export { renderStickerPackSheets } from './sticker-pack-sheet';
 export type { RenderStickerPackSheetsParams } from './sticker-pack-sheet';
 export { summarizeStickerPack } from './sticker-pack-summarizer';
 export type { SummarizeStickerPackParams } from './sticker-pack-summarizer';
-export { generateThumbnail, stitchFrameStrip } from './thumbnail';
+export { generateThumbnail, generateThumbnailIfAtLeast, stitchFrameStrip } from './thumbnail';
+export type { ThumbnailResult } from './thumbnail';
 export type { VisionModelCaller } from './vision';

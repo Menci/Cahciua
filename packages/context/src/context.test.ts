@@ -9,7 +9,7 @@ import type {
 } from '@cahciua/contracts';
 import { describe, expect, it } from 'vitest';
 
-import { applyPromptMediaBudget, computeDowngradeCount } from './media-budget';
+import { applyContentImageBudget, applyPromptMediaBudget, computeDowngradeCount } from './media-budget';
 import { renderOldMessages, renderTimelinePrompt, renderVisualXml } from './render';
 import { reduceChatEvents } from './timeline';
 import { renderXmlParts } from './xml';
@@ -125,7 +125,7 @@ describe('L3 context engine', () => {
     }
     // 4 images: alice avatar, body ce-1, sticker strip, reaction ce-1
     expect(seenMetas).toHaveLength(4);
-    expect(seenMetas[0]).toMatchObject({ kind: 'avatar', subject: 'Alice' });
+    expect(seenMetas[0]).toMatchObject({ kind: 'avatar' });
     expect(seenMetas[1]).toMatchObject({ kind: 'custom_emoji', pack: 'BlobCats', emoji: '🔥' });
     expect(seenMetas[2]).toMatchObject({ kind: 'sticker', pack: 'CatMeme', emoji: '👏' });
 
@@ -559,5 +559,74 @@ describe('L3 context engine', () => {
     expect(text).toContain('<user-updated uid="u1"');
     expect(text).toContain('from-contact-name="Alias A" to-contact-name="Alias B"');
     expect(text).toContain('<message id="c2" sender="Alias B (@alice)"');
+  });
+
+  it('suppresses message_enrich for blocked/deleted messages, preserves utcOffsetMin on initial pinned messages, and preserves quotes in downgraded alt text', async () => {
+    const blockedMsg = makeEvent(1, {
+      type: 'message',
+      messageId: 'b1',
+      sender: { id: 'bad-user', displayName: 'Spammer', isBot: false },
+      plainText: 'https://spam.example',
+      content: [{ type: 'text', text: 'https://spam.example' }],
+      attachments: [],
+    });
+    const deletedMsg = makeEvent(2, {
+      type: 'message',
+      messageId: 'd1',
+      sender: { id: 'u1', displayName: 'Alice', isBot: false },
+      plainText: 'https://gone.example',
+      content: [{ type: 'text', text: 'https://gone.example' }],
+      attachments: [],
+    });
+    const delEvent = makeEvent(3, { type: 'delete', messageIds: ['d1'] });
+    const enrichBlocked = makeEvent(4, {
+      type: 'message_enrich',
+      messageId: 'b1',
+      linkPreviews: [{ url: 'https://spam.example', title: 'Leaked Spam Title' }],
+    });
+    const enrichDeleted = makeEvent(5, {
+      type: 'message_enrich',
+      messageId: 'd1',
+      linkPreviews: [{ url: 'https://gone.example', title: 'Leaked Deleted Title' }],
+    });
+    const enrichPreWindowBlocked = makeEvent(6, {
+      type: 'message_enrich',
+      messageId: 'old-blocked',
+      linkPreviews: [{ url: 'https://old.example', title: 'Leaked Archived Title' }],
+    });
+
+    const timeline = reduceChatEvents(
+      [blockedMsg, deletedMsg, delEvent, enrichBlocked, enrichDeleted, enrichPreWindowBlocked],
+      {
+        botUserId: 'bot',
+        blockedUserIds: new Set(['bad-user']),
+        frozenCheckpoints: [3],
+        initialChatProfile: {
+          title: 'Dev',
+          pinnedMessage: { messageId: '10', plainText: 'Pinned note', timestampSec: 1_700_000_000 },
+        },
+        lookupMessageSnapshot: id => (id === 'old-blocked'
+          ? { messageId: id, sender: { id: 'bad-user', displayName: 'Spammer', isBot: false }, plainText: '', content: [] }
+          : undefined),
+        lookupMessageLinkPreviews: () => undefined,
+      },
+    );
+
+    const prompt = renderTimelinePrompt(timeline, {
+      chatId: '-1001',
+      lookupCustomEmoji: () => null,
+      lookupMediaBlob: () => null,
+    });
+    const text = flattenPromptEnvelope(prompt).map(p => (p.kind === 'text' ? p.text : '')).join('');
+    expect(text).not.toContain('Leaked Spam Title');
+    expect(text).not.toContain('Leaked Deleted Title');
+    expect(text).not.toContain('Leaked Archived Title');
+    expect(text).toContain('t="2023-11-15T06:13:20+08:00"');
+
+    const budgeted = await applyContentImageBudget(
+      [{ kind: 'image', data: Buffer.from('x'), mimeType: 'image/webp' }],
+      { maxImagesAllowed: 0, strategy: 'exact', describeImage: async () => 'Sign reads "Hello" & <ok>' },
+    );
+    expect(budgeted).toEqual([{ kind: 'text', text: 'Sign reads "Hello" &amp; &lt;ok&gt;' }]);
   });
 });

@@ -9,10 +9,6 @@ const durationNote = strip?.durationSec ? ` (${strip.durationSec}s total)` : '';
 const pack = (meta && 'pack' in meta) ? meta.pack : undefined;
 const packId = (meta && 'packId' in meta) ? meta.packId : undefined;
 const emoji = (meta && 'emoji' in meta) ? meta.emoji : undefined;
-const caption = (meta && 'caption' in meta) ? meta.caption : undefined;
-const subject = meta?.kind === 'avatar' ? meta.subject : undefined;
-const lpTitle = meta?.kind === 'link_preview' ? meta.title : undefined;
-const lpDesc = meta?.kind === 'link_preview' ? meta.description : undefined;
 const sheetTitle = meta?.kind === 'sticker_pack' ? meta.title : undefined;
 const sheetPage = meta?.kind === 'sticker_pack' ? meta.page : undefined;
 const sheetPageCount = meta?.kind === 'sticker_pack' ? meta.pageCount : undefined;
@@ -60,18 +56,6 @@ Its fallback Unicode emoji is {{ emoji }}, which may not match its actual visual
 {{ else }}
 Its associated emoji is {{ emoji }}.
 {{ /if }}
-{{ /if }}
-{{ if subject }}
-
-This is the profile avatar for "{{ subject }}".
-{{ /if }}
-{{ if lpTitle || lpDesc }}
-
-This is the cover image for a webpage preview{{ if lpTitle }} titled "{{ lpTitle }}"{{ /if }}{{ if lpDesc }}: {{ lpDesc }}{{ /if }}.
-{{ /if }}
-{{ if caption }}
-
-Accompanying message caption: {{ caption }}
 {{ /if }}
 
 If the image contains text, preserve all text verbatim in the same language as the text — do not translate it.

@@ -23,16 +23,15 @@ export interface ImageFrameStrip {
  * and cache keying; never serialized on provider wire formats.
  */
 export type ImageMeta =
-  | { readonly kind: 'photo'; readonly caption?: string }
+  | { readonly kind: 'photo' }
   | {
     readonly kind: 'sticker';
     readonly pack?: string;
     readonly packId?: string;
     readonly emoji?: string;
     readonly strip?: ImageFrameStrip;
-    readonly caption?: string;
   }
-  | { readonly kind: 'animation'; readonly strip?: ImageFrameStrip; readonly caption?: string }
+  | { readonly kind: 'animation'; readonly strip?: ImageFrameStrip }
   | {
     readonly kind: 'custom_emoji';
     readonly pack?: string;
@@ -40,8 +39,8 @@ export type ImageMeta =
     readonly emoji?: string;
     readonly strip?: ImageFrameStrip;
   }
-  | { readonly kind: 'avatar'; readonly subject?: string }
-  | { readonly kind: 'link_preview'; readonly title?: string; readonly description?: string }
+  | { readonly kind: 'avatar' }
+  | { readonly kind: 'link_preview' }
   | {
     readonly kind: 'sticker_pack';
     readonly packId: string;

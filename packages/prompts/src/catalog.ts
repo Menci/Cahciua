@@ -156,7 +156,7 @@ export interface StickerPackSummarySystemPromptParams {
 
 /** First kept verbatim message metadata used to anchor primary live cache-friendly compaction. */
 export interface CompactionAnchor {
-  readonly messageId?: string;
+  readonly messageId: string;
   readonly timestampIso: string;
   readonly senderName?: string;
   readonly snippet: string;
@@ -240,15 +240,36 @@ export const renderSpamModerationPrompt = (params: SpamModerationPromptParams): 
     ...(params.guardModel !== undefined ? { guardModel: params.guardModel } : {}),
   });
 
-export const renderPrimarySystemPrompt = async (params: PrimarySystemPromptParams): Promise<string> => {
+const renderChatSystemPrompt = async (params: {
+  readonly mode: SpamModerationPromptMode;
+  readonly platform: string;
+  readonly chatId: string;
+  readonly model: string;
+  readonly probeModel?: string;
+  readonly guardModel?: string;
+  readonly botUserId: string;
+  readonly botUsername?: string;
+  readonly systemFiles: readonly SystemPromptFile[];
+  readonly hasSubagents: boolean;
+  readonly hasModeration?: boolean;
+  readonly bashDefaultWaitMs?: number;
+  readonly messageLinkPrefix?: string;
+}): Promise<string> => {
   const moderationPrompt = params.hasModeration
-    ? await renderSpamModerationPrompt({ mode: 'primary', model: params.model })
+    ? await renderSpamModerationPrompt({
+      mode: params.mode,
+      model: params.model,
+      ...(params.probeModel !== undefined ? { probeModel: params.probeModel } : {}),
+      ...(params.guardModel !== undefined ? { guardModel: params.guardModel } : {}),
+    })
     : undefined;
   const templateData = {
-    mode: 'primary',
+    mode: params.mode,
     platform: params.platform,
     chatId: params.chatId,
     model: params.model,
+    ...(params.probeModel !== undefined ? { probeModel: params.probeModel } : {}),
+    ...(params.guardModel !== undefined ? { guardModel: params.guardModel } : {}),
     botUserId: params.botUserId,
     botUsername: params.botUsername,
   };
@@ -257,11 +278,14 @@ export const renderPrimarySystemPrompt = async (params: PrimarySystemPromptParam
     ...templateData,
     systemFiles,
     hasSubagents: params.hasSubagents,
-    bashDefaultWaitMs: params.bashDefaultWaitMs,
-    messageLinkPrefix: params.messageLinkPrefix,
+    ...(params.bashDefaultWaitMs !== undefined ? { bashDefaultWaitMs: params.bashDefaultWaitMs } : {}),
+    ...(params.messageLinkPrefix !== undefined ? { messageLinkPrefix: params.messageLinkPrefix } : {}),
     moderationPrompt,
   });
 };
+
+export const renderPrimarySystemPrompt = (params: PrimarySystemPromptParams): Promise<string> =>
+  renderChatSystemPrompt({ ...params, mode: 'primary' });
 
 export const renderPrimaryVolatileTail = (params: PrimaryVolatileTailParams): Promise<string> =>
   lateBindingTemplate({
@@ -319,28 +343,12 @@ export const renderCandidateOutgoingMessageXml = (draft: OutgoingSendDraft): str
   ));
 };
 
-export const renderProbeSystemPrompt = async (params: ProbeSystemPromptParams): Promise<string> => {
-  const templateMode = params.mode === 'decisions' ? 'probe_decisions' : 'probe';
-  const moderationPrompt = params.hasModeration
-    ? await renderSpamModerationPrompt({ mode: templateMode, model: params.model, probeModel: params.probeModel })
-    : undefined;
-  const templateData = {
-    mode: templateMode,
-    platform: params.platform,
-    chatId: params.chatId,
-    model: params.model,
-    probeModel: params.probeModel,
-    botUserId: params.botUserId,
-    botUsername: params.botUsername,
-  };
-  const systemFiles = await renderSystemFiles(params.systemFiles, templateData);
-  return await systemTemplate({
-    ...templateData,
-    systemFiles,
+export const renderProbeSystemPrompt = (params: ProbeSystemPromptParams): Promise<string> =>
+  renderChatSystemPrompt({
+    ...params,
+    mode: params.mode === 'decisions' ? 'probe_decisions' : 'probe',
     hasSubagents: false,
-    moderationPrompt,
   });
-};
 
 export const renderProbeVolatileTail = (params: ProbeVolatileTailParams): Promise<string> =>
   lateBindingTemplate({
@@ -364,28 +372,12 @@ export const renderProbeDecisionQuestions = async (
   return parseDecisionQuestionsXml(xml);
 };
 
-export const renderSendGuardSystemPrompt = async (params: SendGuardSystemPromptParams): Promise<string> => {
-  const templateMode = params.mode === 'decisions' ? 'send_guard_decisions' : 'send_guard';
-  const moderationPrompt = params.hasModeration
-    ? await renderSpamModerationPrompt({ mode: templateMode, model: params.model, guardModel: params.guardModel })
-    : undefined;
-  const templateData = {
-    mode: templateMode,
-    platform: params.platform,
-    chatId: params.chatId,
-    model: params.model,
-    guardModel: params.guardModel,
-    botUserId: params.botUserId,
-    botUsername: params.botUsername,
-  };
-  const systemFiles = await renderSystemFiles(params.systemFiles, templateData);
-  return await systemTemplate({
-    ...templateData,
-    systemFiles,
+export const renderSendGuardSystemPrompt = (params: SendGuardSystemPromptParams): Promise<string> =>
+  renderChatSystemPrompt({
+    ...params,
+    mode: params.mode === 'decisions' ? 'send_guard_decisions' : 'send_guard',
     hasSubagents: false,
-    moderationPrompt,
   });
-};
 
 export const renderSendGuardVolatileTail = (params: SendGuardVolatileTailParams): Promise<string> =>
   lateBindingTemplate({

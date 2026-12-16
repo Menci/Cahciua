@@ -175,7 +175,6 @@ export const renderAttachmentXml = (
   messageId: string,
   index: number,
   lookupMediaBlob: MediaBlobLookup,
-  caption?: string,
 ): XmlElement => {
   const fileId = formatFileRef({ kind: 'attachment', messageId, index });
   const size = formatSize(att.width, att.height);
@@ -190,7 +189,7 @@ export const renderAttachmentXml = (
 
   if (att.type === 'photo' || att.type === 'sticker' || att.type === 'animation') {
     const meta: ImageMeta = att.type === 'photo'
-      ? { kind: 'photo', ...(caption ? { caption } : {}) }
+      ? { kind: 'photo' }
       : att.type === 'sticker'
         ? {
             kind: 'sticker',
@@ -198,12 +197,10 @@ export const renderAttachmentXml = (
             ...(nonEmpty(att.stickerSetShortName) ? { packId: att.stickerSetShortName } : {}),
             ...(nonEmpty(att.emoji) ? { emoji: att.emoji } : {}),
             ...(strip ? { strip } : {}),
-            ...(caption ? { caption } : {}),
           }
         : {
             kind: 'animation',
             ...(strip ? { strip } : {}),
-            ...(caption ? { caption } : {}),
           };
 
     const blob = att.thumbnailHash ? lookupMediaBlob(att.thumbnailHash) : null;
@@ -255,11 +252,7 @@ export const renderLinkPreviewXml = (
   if (lp.image) {
     const fileId = formatFileRef({ kind: 'link_preview', messageId, index: entry.index });
     const size = formatSize(lp.image.width, lp.image.height);
-    const meta: ImageMeta = {
-      kind: 'link_preview',
-      ...(title ? { title } : {}),
-      ...(desc ? { description: desc } : {}),
-    };
+    const meta: ImageMeta = { kind: 'link_preview' };
     const blob = lp.image.thumbnailHash ? lookupMediaBlob(lp.image.thumbnailHash) : null;
     imageNode = blob
       ? renderVisualXml({
@@ -293,7 +286,6 @@ export const renderLinkPreviewXml = (
 export const renderAvatarXml = (params: {
   fileId: string;
   avatar: { thumbnailWebp: string; width: number; height: number } | null;
-  subject?: string;
 }): XmlElement =>
   params.avatar
     ? renderVisualXml({
@@ -301,11 +293,11 @@ export const renderAvatarXml = (params: {
         status: 'image',
         data: Buffer.from(params.avatar.thumbnailWebp, 'base64'),
         mimeType: 'image/webp',
-        meta: { kind: 'avatar', ...(params.subject ? { subject: params.subject } : {}) },
+        meta: { kind: 'avatar' },
       })
     : renderVisualXml({
         ref: { fileId: params.fileId },
         status: 'error',
         error: 'avatar unavailable',
-        meta: { kind: 'avatar', ...(params.subject ? { subject: params.subject } : {}) },
+        meta: { kind: 'avatar' },
       });

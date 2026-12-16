@@ -214,6 +214,11 @@ describe('URL and HTML metadata parsing', () => {
 
     expect(isShellOrBlockPage({ title: '验证码_哔哩哔哩' }, 'https://www.bilibili.com/video/BV1')).toBe(true);
     expect(isShellOrBlockPage({ title: '小红书 - 你的生活兴趣社区' }, 'https://www.xiaohongshu.com/explore/1')).toBe(true);
+
+    // Ignore <title> nested inside <svg> and fall through <br>-only og:title values.
+    const svgHtml = '<html><head><meta property="og:title" content="<br>"></head><body><svg><title>Icon Title</title></svg><h1>Real Heading</h1></body></html>';
+    expect(parseHtmlMetadata(Buffer.from(svgHtml, 'utf8'), 'https://example.com/svg', 'text/html').title)
+      .toBe('Real Heading');
   });
 });
 
@@ -545,5 +550,51 @@ describe('createLinkPreviewer', () => {
     const promise = previewer.enrichTarget(abortTarget, abortController.signal);
     abortController.abort();
     await expect(promise).rejects.toThrow();
+  });
+
+  it('isolates concurrent inflight aborts across callers and computes resolvedUrl per caller', async () => {
+    let finishFetch!: () => void;
+    const fetchGate = new Promise<void>(resolve => { finishFetch = resolve; });
+
+    const fetchFn = vi.fn<typeof fetch>(async () => {
+      await fetchGate;
+      return new Response(
+        '<meta property="og:title" content="Shared Page"><link rel="canonical" href="https://example.com/shared">',
+        { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
+      );
+    });
+
+    const previewer = createLinkPreviewer({
+      configs: new Map([['chat-1', DEFAULT_LINK_PREVIEW_CONFIG]]),
+      persistMediaBlob: persistBlob,
+      logger,
+      lookup: publicLookup,
+      fetchFn,
+    });
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const t1: InboundBestEffortEnrichTarget = {
+      chatId: 'chat-1',
+      messageId: '50',
+      content: [{ type: 'link', href: 'https://example.com/shared', children: [{ type: 'text', text: 'a' }] }],
+      linkPreviews: [],
+    };
+    const t2: InboundBestEffortEnrichTarget = {
+      chatId: 'chat-1',
+      messageId: '51',
+      content: [{ type: 'link', href: 'https://example.com/shared', children: [{ type: 'text', text: 'b' }] }],
+      linkPreviews: [],
+    };
+
+    const p1 = previewer.enrichTarget(t1, c1.signal);
+    const p2 = previewer.enrichTarget(t2, c2.signal);
+    c1.abort();
+    await expect(p1).rejects.toThrow();
+
+    finishFetch();
+    await p2;
+    expect(t2.linkPreviews).toEqual([{ url: 'https://example.com/shared', title: 'Shared Page' }]);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 });

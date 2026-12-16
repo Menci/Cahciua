@@ -91,7 +91,7 @@ export const reduceChatEvents = (
     lookupUserMemory: options.lookupUserMemory,
   });
 
-  const initialProfile = profiles.buildInitialChatProfileItem();
+  const initialProfile = profiles.buildInitialChatProfileItem(events[0]?.event.utcOffsetMin);
   if (initialProfile && afterEventId === undefined)
     working.push({ kind: 'static', emit: true, item: initialProfile });
 

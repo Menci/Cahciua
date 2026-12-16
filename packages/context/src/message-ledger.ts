@@ -476,6 +476,13 @@ export const createMessageLedger = (deps: MessageLedgerDeps) => {
       const { eventId, base, inSlice, payload } = params;
       if (!payload.linkPreviews || payload.linkPreviews.length === 0) return undefined;
       const existing = seen.get(payload.messageId);
+      if (existing) {
+        if (existing.blocked || existing.workingMessage?.deleted) return undefined;
+      } else if (deps.blockedUserIds && deps.blockedUserIds.size > 0) {
+        const archived = deps.lookupMessageSnapshot(payload.messageId, eventId);
+        if (archived?.sender?.id && deps.blockedUserIds.has(archived.sender.id))
+          return undefined;
+      }
       const basePreviews = existing?.linkPreviews
         ?? deps.lookupMessageLinkPreviews(payload.messageId, eventId);
       const merged = mergeLinkPreviews(basePreviews, payload.linkPreviews);

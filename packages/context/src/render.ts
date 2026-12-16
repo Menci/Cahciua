@@ -14,7 +14,6 @@ import type {
 } from '@cahciua/contracts';
 
 import {
-  extractPlainText,
   formatForwardOrigin,
   formatSender,
   formatTimestamp,
@@ -94,6 +93,21 @@ const renderPinnedMessageXml = (
   }, body);
 };
 
+const appendSeparator = (target: ContentPart[], sep: string): void => {
+  if (target.length === 0 || sep.length === 0) return;
+  appendParts(target, [{ kind: 'text', text: sep }]);
+};
+
+const appendParts = (target: ContentPart[], incoming: readonly ContentPart[]): void => {
+  for (const part of incoming) {
+    const prev = target.at(-1);
+    if (part.kind === 'text' && prev?.kind === 'text')
+      target[target.length - 1] = { kind: 'text', text: prev.text + part.text };
+    else
+      target.push(part);
+  }
+};
+
 const renderToolCallParts = (
   name: string,
   args: string,
@@ -113,56 +127,22 @@ const renderToolCallParts = (
   const parts: ContentPart[] = [{ kind: 'text', text: `${openTag}\nArgs: ${args}\nResult:\n` }];
   for (const item of result) {
     if (item.type === 'text') {
-      const prev = parts.at(-1);
-      if (prev?.kind === 'text')
-        parts[parts.length - 1] = { kind: 'text', text: prev.text + item.text };
-      else
-        parts.push({ kind: 'text', text: item.text });
+      appendParts(parts, [{ kind: 'text', text: item.text }]);
     } else {
       const data = lookupMediaBlob(item.thumbnailHash);
-      if (data) {
-        parts.push({
-          kind: 'image',
-          data,
-          mimeType: 'image/webp',
-          ...(item.detail ? { detail: item.detail } : {}),
-          ...(item.meta ? { meta: item.meta } : {}),
-        });
-      } else {
-        const prev = parts.at(-1);
-        if (prev?.kind === 'text')
-          parts[parts.length - 1] = { kind: 'text', text: `${prev.text}[image unavailable]` };
-        else
-          parts.push({ kind: 'text', text: '[image unavailable]' });
-      }
+      appendParts(parts, [data
+        ? {
+            kind: 'image',
+            data,
+            mimeType: 'image/webp',
+            ...(item.detail ? { detail: item.detail } : {}),
+            ...(item.meta ? { meta: item.meta } : {}),
+          }
+        : { kind: 'text', text: '[image unavailable]' }]);
     }
   }
-  const prev = parts.at(-1);
-  if (prev?.kind === 'text')
-    parts[parts.length - 1] = { kind: 'text', text: `${prev.text}\n${closeTag}` };
-  else
-    parts.push({ kind: 'text', text: `\n${closeTag}` });
-
+  appendParts(parts, [{ kind: 'text', text: `\n${closeTag}` }]);
   return parts;
-};
-
-const appendSeparator = (target: ContentPart[], sep: string): void => {
-  if (target.length === 0 || sep.length === 0) return;
-  const prev = target.at(-1);
-  if (prev?.kind === 'text')
-    target[target.length - 1] = { kind: 'text', text: prev.text + sep };
-  else
-    target.push({ kind: 'text', text: sep });
-};
-
-const appendParts = (target: ContentPart[], incoming: readonly ContentPart[]): void => {
-  for (const part of incoming) {
-    const prev = target.at(-1);
-    if (part.kind === 'text' && prev?.kind === 'text')
-      target[target.length - 1] = { kind: 'text', text: prev.text + part.text };
-    else
-      target.push(part);
-  }
 };
 
 const renderTimelineItem = (
@@ -235,9 +215,8 @@ const renderTimelineItem = (
     const bodyNodes = richTextToXml(item.content, lookupCustomEmoji);
     if (bodyNodes.length > 0) children.push(frag(bodyNodes));
 
-    const caption = nonEmpty(extractPlainText(item.content));
     for (let i = 0; i < item.attachments.length; i++)
-      children.push(renderAttachmentXml(item.attachments[i]!, item.messageId, i, lookupMediaBlob, caption));
+      children.push(renderAttachmentXml(item.attachments[i]!, item.messageId, i, lookupMediaBlob));
     for (const lp of item.linkPreviews)
       children.push(renderLinkPreviewXml(lp, item.messageId, lookupMediaBlob));
     if (item.reactions.length > 0)
@@ -251,9 +230,8 @@ const renderTimelineItem = (
     const bodyNodes = richTextToXml(item.content, lookupCustomEmoji);
     if (bodyNodes.length > 0) children.push(frag(bodyNodes));
 
-    const caption = nonEmpty(extractPlainText(item.content));
     for (let i = 0; i < item.attachments.length; i++)
-      children.push(renderAttachmentXml(item.attachments[i]!, item.messageId, i, lookupMediaBlob, caption));
+      children.push(renderAttachmentXml(item.attachments[i]!, item.messageId, i, lookupMediaBlob));
     for (const lp of item.linkPreviews)
       children.push(renderLinkPreviewXml(lp, item.messageId, lookupMediaBlob));
 
@@ -301,11 +279,10 @@ const renderTimelineItem = (
       children.push(renderAvatarXml({
         fileId: formatFileRef({ kind: 'chat_avatar', chatId, photoId: item.avatarPhotoId }),
         avatar: item.avatar ?? null,
-        subject: item.title,
       }));
     }
     if (item.pinnedMessage)
-      children.push(renderPinnedMessageXml(item.pinnedMessage, true, 0));
+      children.push(renderPinnedMessageXml(item.pinnedMessage, true, item.utcOffsetMin ?? 0));
     if (item.memory)
       children.push(renderMemoryXml(item.memory, memoryLimits.maxChatChars));
     return renderXmlParts(el('chat-profile', { title: nonEmpty(item.title) }, children, { block: true }));
@@ -323,7 +300,6 @@ const renderTimelineItem = (
       children.push(renderAvatarXml({
         fileId: formatFileRef({ kind: 'chat_avatar', chatId, photoId: item.avatarChange.photoId }),
         avatar: item.avatarChange.avatar,
-        subject: item.titleChange?.to,
       }));
     } else if (item.avatarChange?.kind === 'cleared') {
       children.push(el('avatar', { removed: true }));
@@ -349,7 +325,6 @@ const renderTimelineItem = (
       children.push(renderAvatarXml({
         fileId: formatFileRef({ kind: 'user_avatar', userId: item.user.id, photoId: item.user.avatarPhotoId }),
         avatar: item.avatar ?? null,
-        subject: originalName,
       }));
     }
     if (item.memory)
@@ -386,7 +361,6 @@ const renderTimelineItem = (
       children.push(renderAvatarXml({
         fileId: formatFileRef({ kind: 'user_avatar', userId: item.user.id, photoId: item.avatarChange.photoId }),
         avatar: item.avatarChange.avatar,
-        subject: resolveOriginalName(item.user),
       }));
     } else if (item.avatarChange?.kind === 'cleared') {
       children.push(el('avatar', { removed: true }));

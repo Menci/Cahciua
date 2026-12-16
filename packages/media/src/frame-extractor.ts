@@ -12,6 +12,8 @@ import { gunzipSync } from 'node:zlib';
 import { NonRetriableEnrichmentError } from '@cahciua/contracts';
 import sharp from 'sharp';
 
+import { isFatalImageDecodeError } from './thumbnail';
+
 const execFileAsync = promisify(execFile);
 
 const FRAME_MAX_EDGE = 512;
@@ -24,8 +26,9 @@ const getFfmpegPath = async (): Promise<string> =>
 const getFfprobePath = async (): Promise<string> =>
   (await import('ffprobe-static')).default.path;
 
-const toDecodeError = (message: string, error: unknown, signal?: AbortSignal): NonRetriableEnrichmentError => {
+const toDecodeError = (message: string, error: unknown, signal?: AbortSignal): unknown => {
   signal?.throwIfAborted();
+  if (isFatalImageDecodeError(error)) return error;
   return new NonRetriableEnrichmentError(message, { cause: error });
 };
 
@@ -56,12 +59,8 @@ export const deduplicateFramesWithTimestamps = (
   };
 };
 
-export const deduplicateFrames = (frames: Buffer[]): Buffer[] =>
-  deduplicateFramesWithTimestamps(frames).frames;
-
 export interface FrameExtractionResult {
   frames: Buffer[];
-  cacheKey: string;
   frameTimestamps?: number[];
 }
 
@@ -85,15 +84,15 @@ export const canExtractFrames = <T extends FrameCandidate>(att: T): att is T & F
 
 /** Pick equidistant frame indices: ≤MAX keep all, >MAX pick MAX equidistant. */
 const pickFrameIndices = (totalFrames: number, maxFrames = DEFAULT_MAX_FRAMES): number[] => {
-  if (totalFrames <= 0) return [0];
+  if (totalFrames <= 0 || maxFrames <= 1) return [0];
   if (totalFrames <= maxFrames) return Array.from({ length: totalFrames }, (_, i) => i);
   // Equidistant: include first and last frame
   return Array.from({ length: maxFrames }, (_, i) =>
     Math.round(i * (totalFrames - 1) / (maxFrames - 1)));
 };
 
-const resizeFrame = (buffer: Buffer): Promise<Buffer> =>
-  sharp(buffer)
+const resizeSharpToPng = (pipeline: sharp.Sharp): Promise<Buffer> =>
+  pipeline
     .resize(FRAME_MAX_EDGE, FRAME_MAX_EDGE, { fit: 'inside', withoutEnlargement: true })
     .flatten({ background: '#ffffff' })
     .png()
@@ -114,9 +113,7 @@ const extractGifFrames = async (
     const indices = pickFrameIndices(totalFrames, maxFrames);
     const frames = await Promise.all(indices.map(async idx => {
       signal?.throwIfAborted();
-      const raw = await sharp(buffer, { page: idx }).png().toBuffer();
-      signal?.throwIfAborted();
-      return await resizeFrame(raw);
+      return await resizeSharpToPng(sharp(buffer, { page: idx }));
     }));
     let frameTimestamps: number[] | undefined;
     if (totalFrames > 1) {
@@ -208,9 +205,7 @@ const extractVideoFrames = async (
     for (let i = 1; i <= indices.length; i++) {
       signal?.throwIfAborted();
       try {
-        const raw = await sharp(join(dir, `frame_${i}.png`)).png().toBuffer();
-        signal?.throwIfAborted();
-        frames.push(await resizeFrame(raw));
+        frames.push(await resizeSharpToPng(sharp(join(dir, `frame_${i}.png`))));
       } catch (error) {
         throw toDecodeError(`Failed to decode extracted video frame ${i}`, error, signal);
       }
@@ -281,7 +276,7 @@ const extractTgsFrames = async (
         quality: 80,
       });
       signal?.throwIfAborted();
-      return await resizeFrame(png);
+      return await resizeSharpToPng(sharp(png));
     }));
   } catch (error) {
     throw toDecodeError('Failed to render TGS frames', error, signal);
@@ -300,8 +295,6 @@ export const extractFrames = async (
   signal?.throwIfAborted();
   if (buffer.length > MAX_FILE_SIZE)
     throw new NonRetriableEnrichmentError(`Animation file too large: ${buffer.length} bytes (max ${MAX_FILE_SIZE})`);
-
-  const cacheKey = hashBuffer(buffer);
 
   // Detect TGS by gzip magic bytes rather than relying solely on sticker flags.
   const isGzip = buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b;
@@ -322,5 +315,5 @@ export const extractFrames = async (
   if (result.frames.length === 0)
     throw new NonRetriableEnrichmentError('No frames extracted from animation');
 
-  return { frames: result.frames, cacheKey, frameTimestamps: result.frameTimestamps };
+  return { frames: result.frames, frameTimestamps: result.frameTimestamps };
 };

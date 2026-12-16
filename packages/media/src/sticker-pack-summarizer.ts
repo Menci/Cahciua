@@ -2,7 +2,6 @@ import { plainPrompt, retryTransient } from '@cahciua/contracts';
 import type { ContentPart, StickerPackSheet } from '@cahciua/contracts';
 import { renderStickerPackSummarySystemPrompt } from '@cahciua/prompts';
 import type { Logger } from '@guiiai/logg';
-import sharp from 'sharp';
 
 import type { VisionModelCaller } from './vision';
 
@@ -51,10 +50,7 @@ export const summarizeStickerPack = async (
   const parts: ContentPart[] = [];
   for (const sheet of selected) {
     signal?.throwIfAborted();
-    const png = await sharp(Buffer.from(sheet.imageWebp, 'base64'))
-      .png()
-      .toBuffer();
-    parts.push({ kind: 'image', data: png, mimeType: 'image/png' });
+    parts.push({ kind: 'image', data: Buffer.from(sheet.imageWebp, 'base64'), mimeType: 'image/webp' });
   }
   parts.push({
     kind: 'text',

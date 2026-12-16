@@ -52,7 +52,7 @@ Subagents:
 - {{ item.prefix }}{{ item.taskPreview }}
 {{ /for }}
 {{ /if }}
-{{ else if mode === 'probe' }}
+{{ else if mode === 'probe' || mode === 'probe_decisions' || mode === 'send_guard' || mode === 'send_guard_decisions' }}
 Current time: {{ timeNow }}
 {{ if backgroundTaskItems.length > 0 }}
 
@@ -68,62 +68,18 @@ Subagents:
 - {{ item.prefix }}{{ item.taskPreview }}
 {{ /for }}
 {{ /if }}
+{{ if mode === 'probe' }}
 
 Decide whether the chatbot should act now. Respond ONLY with a raw JSON object: {"act": true | false, "reason": "<brief reason>"}
-{{ else if mode === 'probe_decisions' }}
-Current time: {{ timeNow }}
-{{ if backgroundTaskItems.length > 0 }}
-
-Background tasks:
-{{ for item of backgroundTaskItems }}
-- {{ item.prefix }}`{{ item.cmdPreview }}`
-{{ /for }}
-{{ /if }}
-{{ if subagentItems.length > 0 }}
-
-Subagents:
-{{ for item of subagentItems }}
-- {{ item.prefix }}{{ item.taskPreview }}
-{{ /for }}
-{{ /if }}
 {{ else if mode === 'send_guard' }}
-Current time: {{ timeNow }}
-{{ if backgroundTaskItems.length > 0 }}
-
-Background tasks:
-{{ for item of backgroundTaskItems }}
-- {{ item.prefix }}`{{ item.cmdPreview }}`
-{{ /for }}
-{{ /if }}
-{{ if subagentItems.length > 0 }}
-
-Subagents:
-{{ for item of subagentItems }}
-- {{ item.prefix }}{{ item.taskPreview }}
-{{ /for }}
-{{ /if }}
 
 {{ candidateMessageXml }}
 
 Review the candidate outgoing message above. Respond ONLY with a raw JSON object: {"allow": true} or {"allow": false, "reason": "<concise problem>", "suggestion": "<optional fix>"}
 {{ else if mode === 'send_guard_decisions' }}
-Current time: {{ timeNow }}
-{{ if backgroundTaskItems.length > 0 }}
-
-Background tasks:
-{{ for item of backgroundTaskItems }}
-- {{ item.prefix }}`{{ item.cmdPreview }}`
-{{ /for }}
-{{ /if }}
-{{ if subagentItems.length > 0 }}
-
-Subagents:
-{{ for item of subagentItems }}
-- {{ item.prefix }}{{ item.taskPreview }}
-{{ /for }}
-{{ /if }}
 
 {{ candidateMessageXml }}
+{{ /if }}
 {{ else if mode === 'subagent' }}
 [{{ timeNow }}]
 {{ if backgroundTaskItems.length > 0 }}

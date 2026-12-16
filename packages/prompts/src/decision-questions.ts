@@ -17,16 +17,19 @@ const XML_ENTITY_MAP: Readonly<Record<string, string>> = {
   apos: '\'',
 };
 
+const isValidXmlCodePoint = (code: number): boolean =>
+  code <= 0x10FFFF && (code < 0xD800 || code > 0xDFFF);
+
 const unescapeXmlEntities = (raw: string): string =>
   raw.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z]+);/g, (match, ref: string) => {
     if (ref.startsWith('#x')) {
       const code = Number.parseInt(ref.slice(2), 16);
-      if (Number.isNaN(code)) throw new Error(`Invalid XML hex entity: ${match}`);
+      if (!isValidXmlCodePoint(code)) throw new Error(`Invalid XML hex entity: ${match}`);
       return String.fromCodePoint(code);
     }
     if (ref.startsWith('#')) {
       const code = Number.parseInt(ref.slice(1), 10);
-      if (Number.isNaN(code)) throw new Error(`Invalid XML numeric entity: ${match}`);
+      if (!isValidXmlCodePoint(code)) throw new Error(`Invalid XML numeric entity: ${match}`);
       return String.fromCodePoint(code);
     }
     const mapped = XML_ENTITY_MAP[ref];

@@ -49,14 +49,30 @@ const formatMediaError = (error: unknown): string => {
   return msg.length > 0 ? msg.slice(0, 160) : 'unknown media error';
 };
 
-const toPng = async (buffer: Buffer, maxEdge = IMAGE_TO_TEXT_LOW_EDGE): Promise<Buffer> => {
+const SUPPORTED_VISION_FORMATS: Readonly<Record<string, 'image/webp' | 'image/jpeg' | 'image/png'>> = {
+  webp: 'image/webp',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+};
+
+const prepareVisionImage = async (
+  buffer: Buffer,
+  maxEdge = IMAGE_TO_TEXT_LOW_EDGE,
+): Promise<{ readonly data: Buffer; readonly mimeType: 'image/webp' | 'image/jpeg' | 'image/png' }> => {
   try {
-    return await sharp(buffer)
+    const meta = await sharp(buffer).metadata();
+    if (meta.width == null || meta.height == null || meta.width <= 0 || meta.height <= 0)
+      throw new NonRetriableEnrichmentError('Vision image has no raster dimensions');
+    const nativeMime = meta.format ? SUPPORTED_VISION_FORMATS[meta.format] : undefined;
+    if (nativeMime && Math.max(meta.width, meta.height) <= maxEdge)
+      return { data: buffer, mimeType: nativeMime };
+    const data = await sharp(buffer)
       .resize(maxEdge, maxEdge, { fit: 'inside', withoutEnlargement: true })
-      .png()
+      .webp({ quality: 85 })
       .toBuffer();
+    return { data, mimeType: 'image/webp' };
   } catch (error) {
-    if (isFatalImageDecodeError(error)) throw error;
+    if (isNonRetriableEnrichmentError(error) || isFatalImageDecodeError(error)) throw error;
     throw new NonRetriableEnrichmentError('Failed to decode image for vision model', { cause: error });
   }
 };
@@ -186,7 +202,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
         if (recheck) return recheck;
         controller.signal.throwIfAborted();
 
-        const png = await toPng(imageBuffer, maxEdge);
+        const prepared = await prepareVisionImage(imageBuffer, maxEdge);
         controller.signal.throwIfAborted();
 
         let altText = '';
@@ -195,7 +211,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
             () => caller.call({
               system,
               prompt: plainPrompt([
-                { kind: 'image', data: png, mimeType: 'image/png', ...(detail ? { detail } : {}) },
+                { kind: 'image', data: prepared.data, mimeType: prepared.mimeType, ...(detail ? { detail } : {}) },
                 { kind: 'text', text: 'Describe this image.' },
               ]),
               signal: controller.signal,

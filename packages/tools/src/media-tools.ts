@@ -112,14 +112,7 @@ const downloadByFileId = async (
     }
     if (!buffer) throw new Error(`Link preview image "${fileId}" is unavailable.`);
 
-    return {
-      buffer,
-      meta: {
-        kind: 'link_preview',
-        ...(lp.title ? { title: lp.title } : {}),
-        ...(lp.description ? { description: lp.description } : {}),
-      },
-    };
+    return { buffer, meta: { kind: 'link_preview' } };
   }
 
   case 'user_avatar': {

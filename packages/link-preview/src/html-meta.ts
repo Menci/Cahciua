@@ -61,6 +61,8 @@ const parsePass = (html: string): RawExtract => {
   let titleTag = '';
   let h1Tag = '';
   let inTitle = false;
+  let capturedTitle = false;
+  let svgDepth = 0;
   let inH1 = false;
   let capturedH1 = false;
 
@@ -92,7 +94,11 @@ const parsePass = (html: string): RawExtract => {
           canonical = attribs.href.trim();
         return;
       }
-      if (name === 'title' && titleTag === '') {
+      if (name === 'svg') {
+        svgDepth++;
+        return;
+      }
+      if (name === 'title' && svgDepth === 0 && !capturedTitle) {
         inTitle = true;
         return;
       }
@@ -104,8 +110,12 @@ const parsePass = (html: string): RawExtract => {
       else if (inH1) h1Tag += text;
     },
     onclosetag(name) {
-      if (name === 'title') inTitle = false;
-      else if (name === 'h1' && inH1) {
+      if (name === 'svg' && svgDepth > 0) {
+        svgDepth--;
+      } else if (name === 'title' && inTitle) {
+        inTitle = false;
+        capturedTitle = true;
+      } else if (name === 'h1' && inH1) {
         inH1 = false;
         capturedH1 = true;
       }
@@ -120,7 +130,9 @@ const parsePass = (html: string): RawExtract => {
 
 const firstNonEmpty = (...values: Array<string | undefined>): string | undefined => {
   for (const v of values) {
-    if (v && v.trim() !== '') return normalizeMetaText(v);
+    if (!v) continue;
+    const normalized = normalizeMetaText(v);
+    if (normalized !== '') return normalized;
   }
   return undefined;
 };

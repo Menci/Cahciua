@@ -192,19 +192,14 @@ describe('@cahciua/media unified pipeline', () => {
       pack: 'CatMeme',
       emoji: '👏',
       strip: { durationSec: 2.4, timestampsSec: [0, 0.8, 1.6, 2.4] },
-      caption: 'first message caption',
-    };
-    const meta2 = {
-      ...meta1,
-      caption: 'completely different message caption',
     };
 
-    // Cache key must ignore message-specific captions while incorporating intrinsic sticker/strip metadata.
-    expect(computeDescriptionCacheKey(png, 'low', meta1)).toBe(computeDescriptionCacheKey(png, 'low', meta2));
+    // Cache key incorporates requested detail and intrinsic sticker/strip metadata.
+    expect(computeDescriptionCacheKey(png, 'low', meta1)).toBe(computeDescriptionCacheKey(png, 'low', { ...meta1 }));
     expect(computeDescriptionCacheKey(png, 'low', meta1)).not.toBe(computeDescriptionCacheKey(png, 'high', meta1));
 
     const alt1 = await describer.describeImage({ chatId: '-1001', buffer: png, meta: meta1 });
-    const alt2 = await describer.describeImage({ chatId: '-1001', buffer: png, meta: meta2 });
+    const alt2 = await describer.describeImage({ chatId: '-1001', buffer: png, meta: meta1 });
     expect(alt1).toBe('A blue square sticker waving enthusiastically.');
     expect(alt2).toBe(alt1);
     expect(callVisionMock).toHaveBeenCalledTimes(1);
@@ -212,7 +207,6 @@ describe('@cahciua/media unified pipeline', () => {
     const calledParams = callVisionMock.mock.calls[0]![0] as { system: string };
     expect(calledParams.system).toContain('CatMeme');
     expect(calledParams.system).toContain('0.0s, 0.8s, 1.6s, 2.4s');
-    expect(calledParams.system).toContain('first message caption');
 
     // Permanent vision rejection returns explicit error notice without crashing.
     const rejectedImg = await makeSolidPng(1, 2, 3, 64);

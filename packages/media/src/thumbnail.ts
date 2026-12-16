@@ -1,4 +1,4 @@
-import { NonRetriableEnrichmentError } from '@cahciua/contracts';
+import { isNonRetriableEnrichmentError, NonRetriableEnrichmentError } from '@cahciua/contracts';
 import sharp from 'sharp';
 
 // Target ~100 tokens per static thumbnail under Claude's formula: tokens = ceil(w*h / 750).
@@ -11,6 +11,13 @@ const STRIP_BORDER_COLOR = { r: 136, g: 136, b: 136, alpha: 1 };
 const STRIP_FRAME_BG = { r: 255, g: 255, b: 255, alpha: 1 };
 const OOM_MESSAGE_PATTERN = /out of memory|cannot allocate memory/i;
 
+export interface ThumbnailResult {
+  readonly data: Buffer;
+  readonly thumbnailWebp: string;
+  readonly width: number;
+  readonly height: number;
+}
+
 export const isFatalImageDecodeError = (error: unknown): boolean => {
   if (error instanceof TypeError || error instanceof RangeError || error instanceof ReferenceError)
     return true;
@@ -19,26 +26,28 @@ export const isFatalImageDecodeError = (error: unknown): boolean => {
   return error instanceof Error && OOM_MESSAGE_PATTERN.test(error.message);
 };
 
-export const generateThumbnail = async (
-  buffer: Buffer,
-  options: { maxPixels?: number; maxEdge?: number } = {},
-): Promise<{ data: Buffer; thumbnailWebp: string; width: number; height: number }> => {
+const readRasterDimensions = async (buffer: Buffer, sourceLabel: string): Promise<{ width: number; height: number }> => {
   let meta: sharp.Metadata;
   try {
     meta = await sharp(buffer).metadata();
   } catch (error) {
     if (isFatalImageDecodeError(error)) throw error;
-    throw new NonRetriableEnrichmentError('Failed to decode thumbnail source', { cause: error });
+    throw new NonRetriableEnrichmentError(`Failed to decode ${sourceLabel}`, { cause: error });
   }
-
   if (meta.width == null || meta.height == null || meta.width <= 0 || meta.height <= 0)
-    throw new NonRetriableEnrichmentError('Thumbnail source has no raster dimensions');
-  const w = meta.width;
-  const h = meta.height;
+    throw new NonRetriableEnrichmentError(`${sourceLabel} has no raster dimensions`);
+  return { width: meta.width, height: meta.height };
+};
 
+const encodeThumbnailWebp = async (
+  buffer: Buffer,
+  width: number,
+  height: number,
+  options: { maxPixels?: number; maxEdge?: number },
+): Promise<ThumbnailResult> => {
   const maxPixels = options.maxPixels ?? THUMBNAIL_MAX_PIXELS;
-  const longEdge = Math.max(w, h);
-  const shortEdge = Math.min(w, h);
+  const longEdge = Math.max(width, height);
+  const shortEdge = Math.min(width, height);
   const ratio = longEdge / shortEdge;
   const pixelEdge = Math.floor(Math.sqrt(maxPixels * ratio));
   const maxLongEdge = options.maxEdge !== undefined ? Math.min(options.maxEdge, pixelEdge) : pixelEdge;
@@ -48,11 +57,29 @@ export const generateThumbnail = async (
       .resize(maxLongEdge, maxLongEdge, { fit: 'inside', withoutEnlargement: true })
       .webp({ quality: 80 })
       .toBuffer();
-    return { data: webp, thumbnailWebp: webp.toString('base64'), width: w, height: h };
+    return { data: webp, thumbnailWebp: webp.toString('base64'), width, height };
   } catch (error) {
     if (isFatalImageDecodeError(error)) throw error;
     throw new NonRetriableEnrichmentError('Failed to encode thumbnail WebP', { cause: error });
   }
+};
+
+export const generateThumbnail = async (
+  buffer: Buffer,
+  options: { maxPixels?: number; maxEdge?: number } = {},
+): Promise<ThumbnailResult> => {
+  const { width, height } = await readRasterDimensions(buffer, 'thumbnail source');
+  return await encodeThumbnailWebp(buffer, width, height, options);
+};
+
+export const generateThumbnailIfAtLeast = async (
+  buffer: Buffer,
+  options: { minShortEdge: number; minLongEdge: number; maxPixels?: number; maxEdge?: number },
+): Promise<ThumbnailResult | null> => {
+  const { width, height } = await readRasterDimensions(buffer, 'thumbnail source');
+  if (Math.min(width, height) < options.minShortEdge || Math.max(width, height) < options.minLongEdge)
+    return null;
+  return await encodeThumbnailWebp(buffer, width, height, options);
 };
 
 /**
@@ -64,7 +91,7 @@ export const generateThumbnail = async (
 export const stitchFrameStrip = async (
   frames: readonly Buffer[],
   options: { frameMaxEdge?: number } = {},
-): Promise<{ data: Buffer; thumbnailWebp: string; width: number; height: number }> => {
+): Promise<ThumbnailResult> => {
   if (frames.length === 0)
     throw new NonRetriableEnrichmentError('Cannot stitch an empty frame list');
 
@@ -72,11 +99,9 @@ export const stitchFrameStrip = async (
   if (frames.length === 1)
     return await generateThumbnail(frames[0]!, { maxEdge: frameMaxEdge });
 
-  try {
-    const firstMeta = await sharp(frames[0]!).metadata();
-    const origWidth = firstMeta.width ?? frameMaxEdge;
-    const origHeight = firstMeta.height ?? frameMaxEdge;
+  const { width: origWidth, height: origHeight } = await readRasterDimensions(frames[0]!, 'animation frame');
 
+  try {
     const prepared = await Promise.all(frames.map(async frame => {
       const rendered = await sharp(frame)
         .resize(frameMaxEdge, frameMaxEdge, { fit: 'inside', withoutEnlargement: true })
@@ -124,7 +149,7 @@ export const stitchFrameStrip = async (
       height: origHeight,
     };
   } catch (error) {
-    if (isFatalImageDecodeError(error)) throw error;
+    if (isNonRetriableEnrichmentError(error) || isFatalImageDecodeError(error)) throw error;
     throw new NonRetriableEnrichmentError('Failed to stitch animation frame strip', { cause: error });
   }
 };

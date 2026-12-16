@@ -39,8 +39,11 @@ describe('extractFrames', () => {
     const tgs = gzipSync(Buffer.from(JSON.stringify(lottie)));
     const result = await extractFrames(tgs, { type: 'sticker', isAnimatedSticker: true } as FrameCandidate);
     expect(result.frames).toHaveLength(3);
-    expect(result.cacheKey).toHaveLength(64); // sha256 hex
     for (const f of result.frames) expect(f.length).toBeGreaterThan(0);
+
+    const single = await extractFrames(tgs, { type: 'sticker', isAnimatedSticker: true } as FrameCandidate, 1);
+    expect(single.frames).toHaveLength(1);
+    expect(single.frameTimestamps).toEqual([0]);
   });
 
   it('TGS: >5 frames → equidistant 5', async () => {
@@ -70,7 +73,6 @@ describe('extractFrames', () => {
       const buf = await readFile(videoPath);
       const result = await extractFrames(buf, { type: 'animation', mimeType: 'video/mp4' } as FrameCandidate);
       expect(result.frames.length).toBe(5);
-      expect(result.cacheKey).toHaveLength(64);
       for (const f of result.frames) expect(f.length).toBeGreaterThan(0);
       // Video should have frameTimestamps
       expect(result.frameTimestamps).toBeDefined();
