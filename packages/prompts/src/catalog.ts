@@ -26,7 +26,8 @@ export interface PrimarySystemPromptParams {
   /** Platform identifier such as `'telegram'`. */
   readonly platform: string;
   readonly chatId: string;
-  readonly modelName: string;
+  /** Primary agent model identifier. */
+  readonly model: string;
   readonly botUserId: string;
   readonly botUsername?: string;
   readonly systemFiles: readonly SystemPromptFile[];
@@ -42,6 +43,7 @@ export type PrimaryTurnTrigger =
   | { readonly kind: 'restart' };
 
 export interface PrimaryVolatileTailParams {
+  readonly model: string;
   readonly nowMs: number;
   readonly utcOffsetMin: number;
   readonly activeTasks: readonly RunningBackgroundTaskSummary[];
@@ -49,11 +51,28 @@ export interface PrimaryVolatileTailParams {
   readonly trigger?: PrimaryTurnTrigger;
 }
 
+export interface PrimaryCompactionSystemPromptParams {
+  readonly model: string;
+}
+
+export interface PrimaryLiveCompactionPromptParams {
+  readonly model: string;
+  readonly anchor?: CompactionAnchor;
+}
+
+export interface PrimaryColdCompactionPromptParams {
+  readonly model: string;
+}
+
 export type ObserverPromptMode = 'llm' | 'decisions';
 
 export interface ProbeSystemPromptParams {
   readonly platform: string;
   readonly chatId: string;
+  /** Primary agent model identifier. */
+  readonly model: string;
+  /** Probe model identifier. */
+  readonly probeModel: string;
   readonly botUserId: string;
   readonly botUsername?: string;
   readonly systemFiles: readonly SystemPromptFile[];
@@ -62,6 +81,8 @@ export interface ProbeSystemPromptParams {
 }
 
 export interface ProbeVolatileTailParams {
+  readonly model: string;
+  readonly probeModel: string;
   readonly nowMs: number;
   readonly utcOffsetMin: number;
   readonly activeTasks: readonly RunningBackgroundTaskSummary[];
@@ -69,9 +90,19 @@ export interface ProbeVolatileTailParams {
   readonly mode?: ObserverPromptMode;
 }
 
+export interface ProbeDecisionQuestionsPromptParams {
+  readonly model: string;
+  readonly probeModel: string;
+  readonly hasModeration?: boolean;
+}
+
 export interface SendGuardSystemPromptParams {
   readonly platform: string;
   readonly chatId: string;
+  /** Primary agent model identifier whose outgoing message is being reviewed. */
+  readonly model: string;
+  /** Outbound send-guard model identifier. */
+  readonly guardModel: string;
   readonly botUserId: string;
   readonly botUsername?: string;
   readonly systemFiles: readonly SystemPromptFile[];
@@ -80,6 +111,8 @@ export interface SendGuardSystemPromptParams {
 }
 
 export interface SendGuardVolatileTailParams {
+  readonly model: string;
+  readonly guardModel: string;
   readonly nowMs: number;
   readonly utcOffsetMin: number;
   readonly activeTasks: readonly RunningBackgroundTaskSummary[];
@@ -88,28 +121,33 @@ export interface SendGuardVolatileTailParams {
   readonly mode?: ObserverPromptMode;
 }
 
-export interface DecisionQuestionsPromptParams {
+export interface SendGuardDecisionQuestionsPromptParams {
+  readonly model: string;
+  readonly guardModel: string;
   readonly hasModeration?: boolean;
 }
 
 export interface SubagentSystemPromptParams {
   readonly subagentId: string;
-  readonly modelName: string;
+  readonly model: string;
   readonly preset?: string;
 }
 
 export interface SubagentVolatileTailParams {
+  readonly model: string;
   readonly nowMs: number;
   readonly utcOffsetMin: number;
   readonly activeTasks: readonly RunningBackgroundTaskSummary[];
 }
 
 export interface ImageToTextSystemPromptParams {
+  readonly model: string;
   readonly detail?: ImageDetail;
   readonly meta?: ImageMeta;
 }
 
 export interface StickerPackSummarySystemPromptParams {
+  readonly model: string;
   readonly packId: string;
   readonly title: string;
   readonly stickerCount: number;
@@ -154,6 +192,7 @@ const compileTemplate = (file: string) => {
 const systemTemplate = compileTemplate('system.vto.md');
 const lateBindingTemplate = compileTemplate('late-binding.vto.md');
 const subagentSystemTemplate = compileTemplate('subagent-system.vto.md');
+const compactionSystemTemplate = compileTemplate('compaction-system.vto.md');
 const compactionLateBindingTemplate = compileTemplate('compaction-late-binding.vto.md');
 const imageToTextSystemTemplate = compileTemplate('image-to-text-system.vto.md');
 const stickerPackSummaryTemplate = compileTemplate('sticker-pack-summary.vto.md');
@@ -161,10 +200,23 @@ const spamModerationTemplate = compileTemplate('spam-moderation.vto.md');
 const probeDecisionsTemplate = compileTemplate('probe-decisions.vto.xml');
 const sendGuardDecisionsTemplate = compileTemplate('send-guard-decisions.vto.xml');
 
-export const PRIMARY_COMPACTION_SYSTEM_PROMPT = readFileSync(
-  resolve(promptsDir, 'compaction-system.vto.md'),
-  'utf-8',
-).trim();
+const VENTO_FILE_PATTERN = /\.vto(?:\.[^./]+)?$/i;
+
+/**
+ * Renders any `.vto` / `.vto.*` systemFiles through Vento with the caller's
+ * template data (`mode`, `model`, and role-specific `probeModel`/`guardModel`),
+ * while leaving plain Markdown files untouched so literal `{{ ... }}` cannot break.
+ */
+const renderSystemFiles = async (
+  files: readonly SystemPromptFile[],
+  data: Record<string, unknown>,
+): Promise<SystemPromptFile[]> =>
+  await Promise.all(files.map(async file => {
+    if (!VENTO_FILE_PATTERN.test(file.filename)) return file;
+    const compiled = promptEnv.compile(file.content, file.filename);
+    const rendered = (await compiled(data)).content.trim();
+    return { filename: file.filename, content: rendered };
+  }));
 
 export type SpamModerationPromptMode =
   | 'primary'
@@ -173,19 +225,37 @@ export type SpamModerationPromptMode =
   | 'send_guard'
   | 'send_guard_decisions';
 
-export const renderSpamModerationPrompt = (mode: SpamModerationPromptMode): Promise<string> =>
-  spamModerationTemplate({ mode });
+export interface SpamModerationPromptParams {
+  readonly mode: SpamModerationPromptMode;
+  readonly model: string;
+  readonly probeModel?: string;
+  readonly guardModel?: string;
+}
+
+export const renderSpamModerationPrompt = (params: SpamModerationPromptParams): Promise<string> =>
+  spamModerationTemplate({
+    mode: params.mode,
+    model: params.model,
+    ...(params.probeModel !== undefined ? { probeModel: params.probeModel } : {}),
+    ...(params.guardModel !== undefined ? { guardModel: params.guardModel } : {}),
+  });
 
 export const renderPrimarySystemPrompt = async (params: PrimarySystemPromptParams): Promise<string> => {
-  const moderationPrompt = params.hasModeration ? await renderSpamModerationPrompt('primary') : undefined;
-  return await systemTemplate({
+  const moderationPrompt = params.hasModeration
+    ? await renderSpamModerationPrompt({ mode: 'primary', model: params.model })
+    : undefined;
+  const templateData = {
     mode: 'primary',
     platform: params.platform,
     chatId: params.chatId,
-    modelName: params.modelName,
+    model: params.model,
     botUserId: params.botUserId,
     botUsername: params.botUsername,
-    systemFiles: params.systemFiles,
+  };
+  const systemFiles = await renderSystemFiles(params.systemFiles, templateData);
+  return await systemTemplate({
+    ...templateData,
+    systemFiles,
     hasSubagents: params.hasSubagents,
     bashDefaultWaitMs: params.bashDefaultWaitMs,
     messageLinkPrefix: params.messageLinkPrefix,
@@ -196,6 +266,7 @@ export const renderPrimarySystemPrompt = async (params: PrimarySystemPromptParam
 export const renderPrimaryVolatileTail = (params: PrimaryVolatileTailParams): Promise<string> =>
   lateBindingTemplate({
     mode: 'primary',
+    model: params.model,
     timeNow: formatTimestamp(Math.floor(params.nowMs / 1000), params.utcOffsetMin),
     nowMs: params.nowMs,
     activeTasks: params.activeTasks,
@@ -203,11 +274,20 @@ export const renderPrimaryVolatileTail = (params: PrimaryVolatileTailParams): Pr
     trigger: params.trigger,
   });
 
-export const renderPrimaryLiveCompactionPrompt = (anchor?: CompactionAnchor): Promise<string> =>
-  compactionLateBindingTemplate({ mode: 'live', anchor });
+export const renderPrimaryCompactionSystemPrompt = (
+  params: PrimaryCompactionSystemPromptParams,
+): Promise<string> =>
+  compactionSystemTemplate({ model: params.model });
 
-export const renderPrimaryColdCompactionPrompt = (): Promise<string> =>
-  compactionLateBindingTemplate({ mode: 'cold' });
+export const renderPrimaryLiveCompactionPrompt = (
+  params: PrimaryLiveCompactionPromptParams,
+): Promise<string> =>
+  compactionLateBindingTemplate({ mode: 'live', model: params.model, anchor: params.anchor });
+
+export const renderPrimaryColdCompactionPrompt = (
+  params: PrimaryColdCompactionPromptParams,
+): Promise<string> =>
+  compactionLateBindingTemplate({ mode: 'cold', model: params.model });
 
 export const renderCandidateOutgoingMessageXml = (draft: OutgoingSendDraft): string => {
   const children: XmlChild[] = [draft.text];
@@ -241,15 +321,22 @@ export const renderCandidateOutgoingMessageXml = (draft: OutgoingSendDraft): str
 
 export const renderProbeSystemPrompt = async (params: ProbeSystemPromptParams): Promise<string> => {
   const templateMode = params.mode === 'decisions' ? 'probe_decisions' : 'probe';
-  const moderationPrompt = params.hasModeration ? await renderSpamModerationPrompt(templateMode) : undefined;
-  return await systemTemplate({
+  const moderationPrompt = params.hasModeration
+    ? await renderSpamModerationPrompt({ mode: templateMode, model: params.model, probeModel: params.probeModel })
+    : undefined;
+  const templateData = {
     mode: templateMode,
     platform: params.platform,
     chatId: params.chatId,
-    modelName: '',
+    model: params.model,
+    probeModel: params.probeModel,
     botUserId: params.botUserId,
     botUsername: params.botUsername,
-    systemFiles: params.systemFiles,
+  };
+  const systemFiles = await renderSystemFiles(params.systemFiles, templateData);
+  return await systemTemplate({
+    ...templateData,
+    systemFiles,
     hasSubagents: false,
     moderationPrompt,
   });
@@ -258,6 +345,8 @@ export const renderProbeSystemPrompt = async (params: ProbeSystemPromptParams): 
 export const renderProbeVolatileTail = (params: ProbeVolatileTailParams): Promise<string> =>
   lateBindingTemplate({
     mode: params.mode === 'decisions' ? 'probe_decisions' : 'probe',
+    model: params.model,
+    probeModel: params.probeModel,
     timeNow: formatTimestamp(Math.floor(params.nowMs / 1000), params.utcOffsetMin),
     nowMs: params.nowMs,
     activeTasks: params.activeTasks,
@@ -265,23 +354,34 @@ export const renderProbeVolatileTail = (params: ProbeVolatileTailParams): Promis
   });
 
 export const renderProbeDecisionQuestions = async (
-  params: DecisionQuestionsPromptParams = {},
+  params: ProbeDecisionQuestionsPromptParams,
 ): Promise<DecisionQuestion[]> => {
-  const xml = await probeDecisionsTemplate({ hasModeration: params.hasModeration ?? false });
+  const xml = await probeDecisionsTemplate({
+    model: params.model,
+    probeModel: params.probeModel,
+    hasModeration: params.hasModeration ?? false,
+  });
   return parseDecisionQuestionsXml(xml);
 };
 
 export const renderSendGuardSystemPrompt = async (params: SendGuardSystemPromptParams): Promise<string> => {
   const templateMode = params.mode === 'decisions' ? 'send_guard_decisions' : 'send_guard';
-  const moderationPrompt = params.hasModeration ? await renderSpamModerationPrompt(templateMode) : undefined;
-  return await systemTemplate({
+  const moderationPrompt = params.hasModeration
+    ? await renderSpamModerationPrompt({ mode: templateMode, model: params.model, guardModel: params.guardModel })
+    : undefined;
+  const templateData = {
     mode: templateMode,
     platform: params.platform,
     chatId: params.chatId,
-    modelName: '',
+    model: params.model,
+    guardModel: params.guardModel,
     botUserId: params.botUserId,
     botUsername: params.botUsername,
-    systemFiles: params.systemFiles,
+  };
+  const systemFiles = await renderSystemFiles(params.systemFiles, templateData);
+  return await systemTemplate({
+    ...templateData,
+    systemFiles,
     hasSubagents: false,
     moderationPrompt,
   });
@@ -290,6 +390,8 @@ export const renderSendGuardSystemPrompt = async (params: SendGuardSystemPromptP
 export const renderSendGuardVolatileTail = (params: SendGuardVolatileTailParams): Promise<string> =>
   lateBindingTemplate({
     mode: params.mode === 'decisions' ? 'send_guard_decisions' : 'send_guard',
+    model: params.model,
+    guardModel: params.guardModel,
     timeNow: formatTimestamp(Math.floor(params.nowMs / 1000), params.utcOffsetMin),
     nowMs: params.nowMs,
     activeTasks: params.activeTasks,
@@ -298,22 +400,27 @@ export const renderSendGuardVolatileTail = (params: SendGuardVolatileTailParams)
   });
 
 export const renderSendGuardDecisionQuestions = async (
-  params: DecisionQuestionsPromptParams = {},
+  params: SendGuardDecisionQuestionsPromptParams,
 ): Promise<DecisionQuestion[]> => {
-  const xml = await sendGuardDecisionsTemplate({ hasModeration: params.hasModeration ?? false });
+  const xml = await sendGuardDecisionsTemplate({
+    model: params.model,
+    guardModel: params.guardModel,
+    hasModeration: params.hasModeration ?? false,
+  });
   return parseDecisionQuestionsXml(xml);
 };
 
 export const renderSubagentSystemPrompt = (params: SubagentSystemPromptParams): Promise<string> =>
   subagentSystemTemplate({
     subagentId: params.subagentId,
-    modelName: params.modelName,
+    model: params.model,
     preset: params.preset,
   });
 
 export const renderSubagentVolatileTail = (params: SubagentVolatileTailParams): Promise<string> =>
   lateBindingTemplate({
     mode: 'subagent',
+    model: params.model,
     timeNow: formatTimestamp(Math.floor(params.nowMs / 1000), params.utcOffsetMin),
     nowMs: params.nowMs,
     activeTasks: params.activeTasks,
@@ -322,6 +429,7 @@ export const renderSubagentVolatileTail = (params: SubagentVolatileTailParams): 
 
 export const renderImageToTextSystemPrompt = (params: ImageToTextSystemPromptParams): Promise<string> =>
   imageToTextSystemTemplate({
+    model: params.model,
     detail: params.detail,
     meta: params.meta,
   });
@@ -330,6 +438,7 @@ export const renderStickerPackSummarySystemPrompt = (
   params: StickerPackSummarySystemPromptParams,
 ): Promise<string> =>
   stickerPackSummaryTemplate({
+    model: params.model,
     packId: params.packId,
     title: params.title,
     stickerCount: params.stickerCount,

@@ -15,6 +15,7 @@ import type { ChatEnv } from '../env';
 
 export interface RunProbeParams {
   readonly env: ChatEnv;
+  readonly primaryModel: string;
   readonly systemPrompt: string;
   readonly window: ChatWindowRecord;
   readonly activeTasks: readonly RunningBackgroundTaskSummary[];
@@ -245,13 +246,15 @@ export const evaluateProbeDecisions = (
  * (`DecisionEndpoint`) over the shared observer window prompt.
  */
 export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> => {
-  const { env, systemPrompt, window, activeTasks, activeSubagents, signal } = params;
+  const { env, primaryModel, systemPrompt, window, activeTasks, activeSubagents, signal } = params;
   const log = env.logger.withContext('probe');
   const requestedAtMs = Date.now();
   const probeModel = env.config.probe.model;
   const isDecisions = isDecisionEndpoint(probeModel);
 
   const volatileTail = await renderProbeVolatileTail({
+    model: primaryModel,
+    probeModel: probeModel.model,
     nowMs: requestedAtMs,
     utcOffsetMin: -new Date(requestedAtMs).getTimezoneOffset(),
     activeTasks,
@@ -275,6 +278,8 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
 
   if (isDecisions) {
     const questions = await renderProbeDecisionQuestions({
+      model: primaryModel,
+      probeModel: probeModel.model,
       hasModeration: env.config.tools.banSpammer,
     });
     const res = await retryProviderCall(

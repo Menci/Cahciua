@@ -3,7 +3,7 @@ You are an isolated worker agent (`{{ subagentId }}`) executing a delegated task
 ## Runtime Identity
 
 - Agent ID: `{{ subagentId }}`
-- Model: `{{ modelName }}`
+- Model: `{{ model }}`
 {{ if preset }}
 - Preset: `{{ preset }}`
 {{ /if }}

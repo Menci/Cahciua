@@ -12,8 +12,8 @@ import type {
 import type { ChatEvent, RunningBackgroundTaskSummary } from '@cahciua/contracts';
 import { isDecisionEndpoint } from '@cahciua/llm';
 import {
-  PRIMARY_COMPACTION_SYSTEM_PROMPT,
   renderPrimaryColdCompactionPrompt,
+  renderPrimaryCompactionSystemPrompt,
   renderPrimaryLiveCompactionPrompt,
   renderPrimarySystemPrompt,
   renderPrimaryVolatileTail,
@@ -83,6 +83,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
 
   // Initialized once inside `rehydrateOnStart()` after `platform.start()` populates bot identity.
   let primary: Agent | null = null;
+  let primaryModel = '';
   let probeSystemPrompt = '';
   let sendGuardController: SendMessageGuardController | undefined;
 
@@ -176,7 +177,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
         nextCursor: bp.nextCursorEventId,
         // Partial-window live compaction requires an explicit anchor so kept messages are not duplicated into summary.
         allowLive: !hasUnseenExternal && (bp.nextCursorEventId > lastFedCursor || anchor !== undefined),
-        livePrompt: await renderPrimaryLiveCompactionPrompt(anchor),
+        livePrompt: await renderPrimaryLiveCompactionPrompt({ model: primaryModel, anchor }),
         buildFallbackSlice: (sliceOpts?: FallbackSliceOptions) => {
           const timeline = getEvictedTimeline();
           const sliceItems = sliceOpts?.range
@@ -207,6 +208,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
       );
       const nowMs = Date.now();
       const volatileTail = await renderPrimaryVolatileTail({
+        model: primaryModel,
         nowMs,
         utcOffsetMin: -new Date(nowMs).getTimezoneOffset(),
         activeTasks: getRunningTasks(),
@@ -232,6 +234,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
       });
       const nowMs = Date.now();
       const volatileTail = await renderPrimaryVolatileTail({
+        model: primaryModel,
         nowMs,
         utcOffsetMin: -new Date(nowMs).getTimezoneOffset(),
         activeTasks: getRunningTasks(),
@@ -423,6 +426,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
             logger: env.logger,
             run: () => runProbe({
               env,
+              primaryModel,
               systemPrompt: probeSystemPrompt,
               window: stores.window.load(),
               activeTasks: getRunningTasks(),
@@ -563,16 +567,18 @@ export const createChatController = (env: ChatEnv): ChatController => {
     );
 
     // All static prompt invariants (model, botUsername, messageLinkPrefix) are now finalized.
+    primaryModel = primaryDriver.model;
     const [
       primarySystemPrompt,
       renderedProbeSystemPrompt,
       renderedSendGuardSystemPrompt,
+      primaryCompactionSystemPrompt,
       primaryColdCompactionPrompt,
     ] = await Promise.all([
       renderPrimarySystemPrompt({
         platform: services.platform.channelName,
         chatId,
-        modelName: primaryDriver.model,
+        model: primaryModel,
         botUserId: services.platform.botUserId,
         botUsername: services.platform.botUsername,
         systemFiles: config.systemFiles,
@@ -584,6 +590,8 @@ export const createChatController = (env: ChatEnv): ChatController => {
       renderProbeSystemPrompt({
         platform: services.platform.channelName,
         chatId,
+        model: primaryModel,
+        probeModel: config.probe.model.model,
         botUserId: services.platform.botUserId,
         botUsername: services.platform.botUsername,
         systemFiles: config.systemFiles,
@@ -594,6 +602,8 @@ export const createChatController = (env: ChatEnv): ChatController => {
         ? renderSendGuardSystemPrompt({
             platform: services.platform.channelName,
             chatId,
+            model: primaryModel,
+            guardModel: config.sendGuard.model.model,
             botUserId: services.platform.botUserId,
             botUsername: services.platform.botUsername,
             systemFiles: config.systemFiles,
@@ -601,7 +611,8 @@ export const createChatController = (env: ChatEnv): ChatController => {
             mode: isDecisionEndpoint(config.sendGuard.model) ? 'decisions' : 'llm',
           })
         : Promise.resolve(undefined),
-      renderPrimaryColdCompactionPrompt(),
+      renderPrimaryCompactionSystemPrompt({ model: primaryModel }),
+      renderPrimaryColdCompactionPrompt({ model: primaryModel }),
     ]);
 
     if (disposed) {
@@ -613,6 +624,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
     sendGuardController = config.sendGuard && renderedSendGuardSystemPrompt !== undefined
       ? createSendMessageGuard({
           env,
+          primaryModel,
           systemPrompt: renderedSendGuardSystemPrompt,
           model: config.sendGuard.model,
           maxRejectionsPerTurn: config.sendGuard.maxRejectionsPerTurn,
@@ -647,7 +659,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
         compaction: {
           maxContextTokens: config.compaction.maxContextTokens,
           eager: true,
-          fallbackSystemPrompt: PRIMARY_COMPACTION_SYSTEM_PROMPT,
+          fallbackSystemPrompt: primaryCompactionSystemPrompt,
           fallbackInstruction: primaryColdCompactionPrompt,
         },
       },

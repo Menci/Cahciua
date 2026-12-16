@@ -519,7 +519,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
       : isStrip
         ? (detail === 'high' ? STRIP_TO_TEXT_HIGH_EDGE : STRIP_TO_TEXT_LOW_EDGE)
         : (detail === 'high' ? IMAGE_TO_TEXT_HIGH_EDGE : IMAGE_TO_TEXT_LOW_EDGE);
-    const system = await renderImageToTextSystemPrompt({ detail, meta });
+    const system = await renderImageToTextSystemPrompt({ model: cfg.model.model, detail, meta });
 
     try {
       const record = await describeWithCache(cacheKey, cfg.limit, cfg.model, system, buffer, detail, maxEdge, signal);

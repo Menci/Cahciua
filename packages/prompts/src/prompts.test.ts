@@ -4,6 +4,7 @@ import {
   renderCandidateOutgoingMessageXml,
   renderImageToTextSystemPrompt,
   renderPrimaryColdCompactionPrompt,
+  renderPrimaryCompactionSystemPrompt,
   renderPrimaryLiveCompactionPrompt,
   renderPrimarySystemPrompt,
   renderProbeDecisionQuestions,
@@ -20,14 +21,17 @@ describe('prompts catalog spam moderation injection', () => {
   const base = {
     platform: 'telegram',
     chatId: '-100123',
+    model: 'gpt-test',
     botUserId: '100',
     botUsername: 'testbot',
     systemFiles: [],
   };
+  const probeBase = { ...base, probeModel: 'probe-test' };
+  const guardBase = { ...base, guardModel: 'guard-test' };
 
   it('omits spam moderation instructions unless hasModeration is enabled', async () => {
-    const primary = await renderPrimarySystemPrompt({ ...base, modelName: 'gpt-test', hasSubagents: false });
-    const probe = await renderProbeSystemPrompt(base);
+    const primary = await renderPrimarySystemPrompt({ ...base, hasSubagents: false });
+    const probe = await renderProbeSystemPrompt(probeBase);
     expect(primary).not.toContain('Group Spam Moderation');
     expect(probe).not.toContain('Group Spam Moderation');
   });
@@ -35,11 +39,10 @@ describe('prompts catalog spam moderation injection', () => {
   it('injects mode-specific, group-agnostic moderation instructions when hasModeration is true', async () => {
     const primary = await renderPrimarySystemPrompt({
       ...base,
-      modelName: 'gpt-test',
       hasSubagents: false,
       hasModeration: true,
     });
-    const probe = await renderProbeSystemPrompt({ ...base, hasModeration: true });
+    const probe = await renderProbeSystemPrompt({ ...probeBase, hasModeration: true });
 
     expect(primary).toContain('## Group Spam Moderation');
     expect(primary).toContain('### Executing `ban_spammer` And Silent Cleanup');
@@ -53,24 +56,30 @@ describe('prompts catalog spam moderation injection', () => {
   });
 
   it('renders cold and live primary compaction instructions distinctly via template', async () => {
-    const cold = await renderPrimaryColdCompactionPrompt();
+    const compSys = await renderPrimaryCompactionSystemPrompt({ model: 'gpt-test' });
+    expect(compSys).toContain('conversation context compressor');
+
+    const cold = await renderPrimaryColdCompactionPrompt({ model: 'gpt-test' });
     expect(cold).toContain('Summarize the conversation above.');
     expect(cold).not.toContain('Suspend normal chat roleplay');
     expect(cold).not.toContain('DO NOT call any tools');
 
     const liveAnchored = await renderPrimaryLiveCompactionPrompt({
-      messageId: '42',
-      timestampIso: '2026-12-16 00:00:00+08:00',
-      senderName: 'Alice',
-      snippet: 'next topic',
+      model: 'gpt-test',
+      anchor: {
+        messageId: '42',
+        timestampIso: '2026-12-16 00:00:00+08:00',
+        senderName: 'Alice',
+        snippet: 'next topic',
+      },
     });
     expect(liveAnchored).toContain('Suspend normal chat roleplay and DO NOT call any tools.');
     expect(liveAnchored).toContain('strictly BEFORE message id=42');
   });
 
   it('includes dated memory guidance and ASAP stale cleanup in primary prompt while exposing memory XML to probe', async () => {
-    const primary = await renderPrimarySystemPrompt({ ...base, modelName: 'gpt-test', hasSubagents: false });
-    const probe = await renderProbeSystemPrompt(base);
+    const primary = await renderPrimarySystemPrompt({ ...base, hasSubagents: false });
+    const probe = await renderProbeSystemPrompt(probeBase);
 
     expect(primary).toContain('## Memory');
     expect(primary).toContain('edit_memory');
@@ -81,8 +90,44 @@ describe('prompts catalog spam moderation injection', () => {
     expect(probe).not.toContain('## Memory');
   });
 
+  it('exposes model to all prompts and probeModel/guardModel only to observer prompts, rendering .vto systemFiles while leaving plain .md verbatim', async () => {
+    const systemFiles = [
+      {
+        filename: 'prompts/style.vto.md',
+        content: 'primary={{ model }}|probe={{ probeModel ?? "none" }}|guard={{ guardModel ?? "none" }}',
+      },
+      {
+        filename: 'prompts/literal.md',
+        content: 'Keep literal {{ not_vento }} untouched.',
+      },
+    ];
+
+    const primary = await renderPrimarySystemPrompt({ ...base, model: 'deepseek-v4.1-flash', systemFiles, hasSubagents: false });
+    expect(primary).toContain('primary=deepseek-v4.1-flash|probe=none|guard=none');
+    expect(primary).toContain('Keep literal {{ not_vento }} untouched.');
+
+    const probe = await renderProbeSystemPrompt({
+      ...base,
+      model: 'deepseek-v4.1-flash',
+      probeModel: 'gpt-6-luna-decisions',
+      systemFiles,
+      mode: 'decisions',
+    });
+    expect(probe).toContain('primary=deepseek-v4.1-flash|probe=gpt-6-luna-decisions|guard=none');
+
+    const guard = await renderSendGuardSystemPrompt({
+      ...base,
+      model: 'deepseek-v4.1-flash',
+      guardModel: 'gpt-6-luna-decisions',
+      systemFiles,
+      mode: 'decisions',
+    });
+    expect(guard).toContain('primary=deepseek-v4.1-flash|probe=none|guard=gpt-6-luna-decisions');
+  });
+
   it('interpolates sticker pack metadata into eager summary and contact-sheet image-to-text prompts', async () => {
     const summaryPrompt = await renderStickerPackSummarySystemPrompt({
+      model: 'vision-test',
       packId: 'cat_pack',
       title: 'Cute Cats',
       stickerCount: 26,
@@ -90,12 +135,13 @@ describe('prompts catalog spam moderation injection', () => {
     });
     expect(summaryPrompt).toContain('Cute Cats');
 
-    const probe = await renderProbeSystemPrompt(base);
+    const probe = await renderProbeSystemPrompt(probeBase);
     expect(probe).toContain('<sticker-packs ');
     expect(probe).toContain('<sticker-pack-updated ');
     expect(probe).not.toContain('view_sticker_pack');
 
     const sheetPrompt = await renderImageToTextSystemPrompt({
+      model: 'vision-test',
       meta: {
         kind: 'sticker_pack',
         packId: 'cat_pack',
@@ -110,7 +156,11 @@ describe('prompts catalog spam moderation injection', () => {
   });
 
   it('parses probe and send-guard XML decision questions and renders observer modes cleanly', async () => {
-    const probeWithoutMod = await renderProbeDecisionQuestions({ hasModeration: false });
+    const probeWithoutMod = await renderProbeDecisionQuestions({
+      model: 'gpt-test',
+      probeModel: 'probe-test',
+      hasModeration: false,
+    });
     expect(probeWithoutMod.map(q => q.name)).toEqual([
       'directly_addressed',
       'continuing_bot_thread',
@@ -121,10 +171,18 @@ describe('prompts catalog spam moderation injection', () => {
       'should_stay_silent',
     ]);
     expect(probeWithoutMod.every(q => q.type === 'predicate')).toBe(true);
-    const probeWithMod = await renderProbeDecisionQuestions({ hasModeration: true });
+    const probeWithMod = await renderProbeDecisionQuestions({
+      model: 'gpt-test',
+      probeModel: 'probe-test',
+      hasModeration: true,
+    });
     expect(probeWithMod.map(q => q.name)).toContain('spam_moderation_needed');
 
-    const guardQuestions = await renderSendGuardDecisionQuestions({ hasModeration: true });
+    const guardQuestions = await renderSendGuardDecisionQuestions({
+      model: 'gpt-test',
+      guardModel: 'guard-test',
+      hasModeration: true,
+    });
     expect(guardQuestions.map(q => q.name)).toEqual([
       'prohibited_or_unsafe_content',
       'defensive_writing_or_hedging',
@@ -135,11 +193,13 @@ describe('prompts catalog spam moderation injection', () => {
     ]);
     expect(guardQuestions.every(q => q.type === 'predicate')).toBe(true);
 
-    const probeDecSys = await renderProbeSystemPrompt({ ...base, mode: 'decisions', hasModeration: true });
+    const probeDecSys = await renderProbeSystemPrompt({ ...probeBase, mode: 'decisions', hasModeration: true });
     expect(probeDecSys).not.toContain('Respond with ONLY a raw JSON object');
     expect(probeDecSys).toContain('spam_moderation_needed');
 
     const probeDecTail = await renderProbeVolatileTail({
+      model: 'gpt-test',
+      probeModel: 'probe-test',
       nowMs: 1_700_000_000_000,
       utcOffsetMin: 480,
       activeTasks: [],
@@ -148,12 +208,14 @@ describe('prompts catalog spam moderation injection', () => {
     });
     expect(probeDecTail).not.toContain('raw JSON object');
 
-    const guardLlmSys = await renderSendGuardSystemPrompt({ ...base, mode: 'llm', hasModeration: true });
+    const guardLlmSys = await renderSendGuardSystemPrompt({ ...guardBase, mode: 'llm', hasModeration: true });
     expect(guardLlmSys).toContain('<candidate-outgoing-message>');
     expect(guardLlmSys).toContain('"allow": true');
     expect(guardLlmSys).toContain('Send Guard Rules For Spam Moderation');
 
     const guardDecTail = await renderSendGuardVolatileTail({
+      model: 'gpt-test',
+      guardModel: 'guard-test',
       nowMs: 1_700_000_000_000,
       utcOffsetMin: 480,
       activeTasks: [],

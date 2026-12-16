@@ -128,7 +128,7 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
       const missionHeader = renderMissionHeader(record);
       const systemPrompt = await renderSubagentSystemPrompt({
         subagentId: record.subagentId,
-        modelName: driver.model,
+        model: driver.model,
         ...(record.preset ? { preset: record.preset } : {}),
       });
 
@@ -320,6 +320,7 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
 
       const buildVolatileTail = (): Promise<string> =>
         renderSubagentVolatileTail({
+          model: driver.model,
           nowMs: Date.now(),
           utcOffsetMin: -new Date().getTimezoneOffset(),
           activeTasks: getRunningTasks(),

@@ -40,6 +40,7 @@ export const summarizeStickerPack = async (
   const log = logger.withContext('media');
 
   const system = await renderStickerPackSummarySystemPrompt({
+    model: endpoint.model,
     packId,
     title,
     stickerCount,

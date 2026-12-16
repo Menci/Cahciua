@@ -159,6 +159,7 @@ export const evaluateSendGuardDecisions = (
 
 export interface CreateSendMessageGuardParams {
   readonly env: ChatEnv;
+  readonly primaryModel: string;
   readonly systemPrompt: string;
   readonly model: ModelEndpoint;
   readonly maxRejectionsPerTurn: number;
@@ -179,7 +180,7 @@ export interface SendMessageGuardController {
 export const createSendMessageGuard = (
   params: CreateSendMessageGuardParams,
 ): SendMessageGuardController => {
-  const { env, systemPrompt, model, maxRejectionsPerTurn, getActiveTasks, getActiveSubagents } = params;
+  const { env, primaryModel, systemPrompt, model, maxRejectionsPerTurn, getActiveTasks, getActiveSubagents } = params;
   const log = env.logger.withContext('send-guard');
   const isDecisions = isDecisionEndpoint(model);
   let rejectionsThisTurn = 0;
@@ -196,6 +197,8 @@ export const createSendMessageGuard = (
 
     const requestedAtMs = Date.now();
     const volatileTail = await renderSendGuardVolatileTail({
+      model: primaryModel,
+      guardModel: model.model,
       nowMs: requestedAtMs,
       utcOffsetMin: -new Date(requestedAtMs).getTimezoneOffset(),
       activeTasks: getActiveTasks(),
@@ -220,6 +223,8 @@ export const createSendMessageGuard = (
 
     if (isDecisions) {
       const questions = await renderSendGuardDecisionQuestions({
+        model: primaryModel,
+        guardModel: model.model,
         hasModeration: env.config.tools.banSpammer,
       });
       const res = await retryProviderCall(
