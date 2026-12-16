@@ -34,8 +34,8 @@ const subagentItems = (activeSubagents ?? []).map((s) => {
 }}
 {{ if mode === 'primary' }}
 [{{ timeNow }}]
-{{ if trigger?.kind === 'probe' && trigger.reason }}
-Hint: {{ trigger.reason }}
+{{ if trigger?.kind === 'probe' && trigger.encourageSticker }}
+Note: This is a playful moment where replying with a fitting sticker (standalone or with a short line) would land well.
 {{ /if }}
 {{ if trigger?.kind === 'restart' }}
 Note: process restarted mid-turn; any tool call marked interrupted has unknown outcome. Inspect current state before retrying.

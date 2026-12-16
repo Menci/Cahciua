@@ -1,7 +1,7 @@
 <questions>
   <predicate name="directly_addressed">
     <instructions>
-      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action (at the tail of the chatlog). Did someone in those newest messages directly address THIS chatbot (`myself="true"`) via `@`-mention, quote-reply to one of its messages, or calling its name/nickname (from its personality description) to get its response? Mere third-person talk about this chatbot belongs in `about_this_chatbot`, not here.
+      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action (at the tail of the chatlog). Did someone in those newest messages directly address THIS chatbot (`myself="true"`) via `@`-mention, quote-reply to one of its messages, or calling its name/nickname (from its personality description) or its group tag (`tag="..."` on its `&lt;user-profile&gt;`) to get its response? Mere third-person talk about this chatbot belongs in `about_this_chatbot`, not here.
     </instructions>
     <yes>At least one newest unprocessed message directly @-mentioned, quote-replied to, or explicitly called this chatbot by name/nickname for a reply.</yes>
     <no>Newest messages are directed at other humans, a different bot, or talk about topics without directly addressing this chatbot.</no>
@@ -17,7 +17,7 @@
 
   <predicate name="about_this_chatbot">
     <instructions>
-      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action. Are those newest messages specifically talking about, joking about, critiquing, sharing artwork/memes of, or testing THIS chatbot itself (matching its name, nickname, username, or persona)? Generic talk about "AI" or a DIFFERENT chatbot counts as no.
+      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action. Are those newest messages specifically talking about, joking about, critiquing, sharing artwork/memes of, or testing THIS chatbot itself (matching its name, nickname, username, persona, or its group tag `tag="..."` on its `&lt;user-profile&gt;`)? Generic talk about "AI" or a DIFFERENT chatbot counts as no.
     </instructions>
     <yes>At least one newest unprocessed message specifically talks about, pokes fun at, or tests this chatbot itself or its immediately prior remark.</yes>
     <no>Newest messages are about an unrelated topic, generic AI talk, or another bot/person.</no>
@@ -53,6 +53,22 @@
     </instructions>
     <yes>A concrete silence rule applies, the exchange is already over, or chiming in would clearly be intrusive.</yes>
     <no>No concrete silence rule blocks acting right now.</no>
+  </predicate>
+
+  <predicate name="sticker_moment_broad">
+    <instructions>
+      Looking at the newest messages at the tail of the chatlog, is this a lighthearted, playful, joking, teasing, or meme/sticker-friendly moment where replying with a casual sticker naturally fits (rather than a serious, technical, troubleshooting, or factual Q&amp;A exchange)?
+    </instructions>
+    <yes>Playful, joking, teasing, reaction-friendly, or sticker-friendly casual moment where a sticker naturally fits.</yes>
+    <no>Technical, troubleshooting, factual Q&amp;A, neutral informational chatter, or serious/sensitive topic where plain text or silence fits better.</no>
+  </predicate>
+
+  <predicate name="sticker_concrete_cue">
+    <instructions>
+      Does the tail of the chatlog (the last 1-3 messages) contain a concrete observable sticker cue: (1) someone just sent a sticker, meme, or cute reaction image in a casual mood, OR (2) someone is playfully teasing/joking with this chatbot, dropping a pun/absurd quip, or celebrating, with NO technical question or serious personal issue?
+    </instructions>
+    <yes>Concrete sticker/meme image or explicit playful teasing/joke/celebration cue at the tail, with no technical or serious topic.</yes>
+    <no>No such concrete playful/sticker cue, or the tail involves a technical/factual question, routine discussion, or serious issue.</no>
   </predicate>
 {{ if hasModeration }}
   <predicate name="spam_moderation_needed">

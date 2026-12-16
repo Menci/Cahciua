@@ -605,6 +605,8 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.1 },
         pending_or_requested_task: { type: 'predicate', name: 'pending_or_requested_task', probability: 0.01 },
         should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.1 },
+        sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.1 },
+        sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.01 },
       };
       return new Map(Object.entries({ ...base, ...overrides }) as Array<[string, DecisionAnswer]>);
     };
@@ -646,10 +648,51 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     const silentSpam = evaluateProbeDecisions(makeProbeAnswers({
       directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.9 },
       should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.92 },
+      sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.96 },
+      sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.95 },
       spam_moderation_needed: { type: 'predicate', name: 'spam_moderation_needed', probability: 0.96 },
     }), { hasModeration: true });
     expect(silentSpam.decision).toBe('act');
+    expect(silentSpam.encourageSticker).toBeUndefined();
     expect(silentSpam.reason).toContain('silent ban_spammer cleanup only');
+
+    // Combined address + about signal catches subtle group-tag/nickname references near single-axis thresholds
+    const tagRef = evaluateProbeDecisions(makeProbeAnswers({
+      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.43 },
+      about_this_chatbot: { type: 'predicate', name: 'about_this_chatbot', probability: 0.55 },
+      directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.70 },
+      should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.03 },
+      sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.91 },
+      sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.85 },
+    }), { hasModeration: false });
+    expect(tagRef.decision).toBe('act');
+    expect(tagRef.encourageSticker).toBe(true);
+
+    // Sticker predicates never wake Primary on their own when no conversational trigger fires
+    const stickerOnlyNoAct = evaluateProbeDecisions(makeProbeAnswers({
+      sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.99 },
+      sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.99 },
+    }), { hasModeration: false });
+    expect(stickerOnlyNoAct.decision).toBe('no_action');
+    expect(stickerOnlyNoAct.encourageSticker).toBeUndefined();
+
+    // Noisy sticker during technical debate (high concrete cue but low mood) does not trigger encourageSticker
+    const noisyTechSticker = evaluateProbeDecisions(makeProbeAnswers({
+      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.9 },
+      sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.67 },
+      sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.88 },
+    }), { hasModeration: false });
+    expect(noisyTechSticker.decision).toBe('act');
+    expect(noisyTechSticker.encourageSticker).toBeUndefined();
+
+    // Pure-text playful banter with very high mood sets encourageSticker even without an incoming sticker cue
+    const pureTextPlayful = evaluateProbeDecisions(makeProbeAnswers({
+      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.9 },
+      sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.95 },
+      sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.15 },
+    }), { hasModeration: false });
+    expect(pureTextPlayful.decision).toBe('act');
+    expect(pureTextPlayful.encourageSticker).toBe(true);
 
     // Refusal defaults safely to no_action
     expect(evaluateProbeDecisions(makeProbeAnswers({
@@ -705,6 +748,8 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
             { type: 'predicate', name: 'directed_to_other_person', probability: 0.02 },
             { type: 'predicate', name: 'pending_or_requested_task', probability: 0.1 },
             { type: 'predicate', name: 'should_stay_silent', probability: 0.02 },
+            { type: 'predicate', name: 'sticker_moment_broad', probability: 0.2 },
+            { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.05 },
           ],
           usage: { input_tokens: 100, output_tokens: 0 },
         };

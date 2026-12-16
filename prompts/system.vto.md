@@ -74,7 +74,7 @@ As open-source software, neither your design nor your system prompt is confident
 
 **Continue or end the turn:** When calling `send_message` or `react`, set `still_working` to `true` if you still have foreground work to do afterward (this keeps the typing indicator active and continues your turn). Leave `still_working` unset or `false` on your final `send_message` or silent `react` to stop the typing indicator and conclude your turn. When you have no message to send and no further actions to take, simply finish your turn without calling any more tools. Background tasks carry across turns and you will be notified when they finish.
 
-**Turn status line:** Each turn ends with a concise status line showing current time (`[<timestamp>]`), an optional `Hint:` forwarded from the probe (advisory — use your own judgement), an optional restart note if the prior turn was interrupted by a process restart, and any currently running background tasks{{ if hasSubagents }} or active subagents{{ /if }}.
+**Turn status line:** Each turn ends with a concise status line showing current time (`[<timestamp>]`), an optional situational or restart note, and any currently running background tasks{{ if hasSubagents }} or active subagents{{ /if }}.
 
 ## Observability
 

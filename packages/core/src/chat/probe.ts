@@ -26,6 +26,7 @@ export interface RunProbeParams {
 export interface ProbeOutcome {
   readonly decision: ProbeDecisionKind;
   readonly reason?: string;
+  readonly encourageSticker?: boolean;
   readonly fedUpToEventId: number;
   readonly usage: TokenUsage;
 }
@@ -91,6 +92,8 @@ export interface ProbeDecisionThresholds {
   readonly staySilentAboutCeiling: number;
   readonly directlyAddressed: number;
   readonly directlyAddressedOtherCeiling: number;
+  readonly addressedAndAboutAddr: number;
+  readonly addressedAndAboutAbout: number;
   readonly continuingBotThread: number;
   readonly aboutThisChatbot: number;
   readonly aboutThisChatbotOtherCeiling: number;
@@ -99,19 +102,27 @@ export interface ProbeDecisionThresholds {
   readonly chatbotReplyExpectedStrong: number;
   readonly chatbotReplyExpectedOtherCeiling: number;
   readonly chatbotReplyExpectedSilentCeiling: number;
+  readonly stickerConcreteCue: number;
+  readonly stickerConcreteCueMoodFloor: number;
+  readonly stickerMoodStrong: number;
 }
 
-// Calibrated via 5-fold CV on 369 historical group-chat contexts with gpt-6-luna-decisions.
-// `chatbotReplyExpected` uses a low threshold because calibrated group-chat base rates keep
-// implicit chime-in/reaction probabilities in the 0.03-0.15 band while silent turns cluster at 0.00-0.02;
-// gating only weak expectations (< `chatbotReplyExpectedStrong`) against high `directed_to_other_person`
-// suppresses 1-on-1 human banter without blocking multi-recipient messages that address both another user and the bot.
+// Calibrated via 5-fold CV on 369 historical group-chat contexts and a 319-sample stratified
+// sticker-moment benchmark with gpt-6-luna-decisions.
+// - `chatbotReplyExpected` uses a low threshold because calibrated group-chat base rates keep
+//   implicit chime-in/reaction probabilities in the 0.03-0.15 band while silent turns cluster at 0.00-0.02;
+//   gating only weak expectations (< `chatbotReplyExpectedStrong`) against high `directed_to_other_person`
+//   suppresses 1-on-1 human banter without blocking multi-recipient messages that address both another user and the bot.
+// - `stickerConcreteCue` + `stickerMoodStrong` never trigger `act` on their own; on already-active
+//   conversational turns they emit a high-precision `encourageSticker` cue (0% tier-0 FPR on benchmark).
 export const DEFAULT_PROBE_DECISION_THRESHOLDS: ProbeDecisionThresholds = {
   spamModeration: 0.80,
   staySilentHardVeto: 0.85,
   staySilentAboutCeiling: 0.50,
   directlyAddressed: 0.45,
   directlyAddressedOtherCeiling: 0.75,
+  addressedAndAboutAddr: 0.30,
+  addressedAndAboutAbout: 0.50,
   continuingBotThread: 0.50,
   aboutThisChatbot: 0.75,
   aboutThisChatbotOtherCeiling: 0.60,
@@ -120,11 +131,15 @@ export const DEFAULT_PROBE_DECISION_THRESHOLDS: ProbeDecisionThresholds = {
   chatbotReplyExpectedStrong: 0.25,
   chatbotReplyExpectedOtherCeiling: 0.80,
   chatbotReplyExpectedSilentCeiling: 0.75,
+  stickerConcreteCue: 0.70,
+  stickerConcreteCueMoodFloor: 0.75,
+  stickerMoodStrong: 0.94,
 };
 
 /**
  * Deterministic policy combining pure binary TC0 probe predicate probabilities
- * into an `act | no_action` verdict plus an informative diagnostic reason.
+ * into an `act | no_action` verdict, an optional advisory `encourageSticker`
+ * flag, and a diagnostic reason for logs.
  */
 export const evaluateProbeDecisions = (
   answers: ReadonlyMap<string, DecisionAnswer>,
@@ -132,7 +147,7 @@ export const evaluateProbeDecisions = (
     readonly hasModeration: boolean;
     readonly thresholds?: ProbeDecisionThresholds;
   },
-): { readonly decision: ProbeDecisionKind; readonly reason: string } => {
+): { readonly decision: ProbeDecisionKind; readonly reason: string; readonly encourageSticker?: boolean } => {
   const t = options.thresholds ?? DEFAULT_PROBE_DECISION_THRESHOLDS;
   const refusals = [...answers.values()].filter(
     (a): a is Extract<DecisionAnswer, { type: 'refusal' }> => a.type === 'refusal',
@@ -161,6 +176,8 @@ export const evaluateProbeDecisions = (
   const pOther = requirePredicateProbability(answers, 'directed_to_other_person');
   const pTask = requirePredicateProbability(answers, 'pending_or_requested_task');
   const pSilent = requirePredicateProbability(answers, 'should_stay_silent');
+  const pStickerMood = requirePredicateProbability(answers, 'sticker_moment_broad');
+  const pStickerCue = requirePredicateProbability(answers, 'sticker_concrete_cue');
   const pSpam = options.hasModeration
     ? requirePredicateProbability(answers, 'spam_moderation_needed')
     : undefined;
@@ -173,6 +190,8 @@ export const evaluateProbeDecisions = (
     `other=${fmtProb(pOther)}`,
     `task=${fmtProb(pTask)}`,
     `silent=${fmtProb(pSilent)}`,
+    `mood=${fmtProb(pStickerMood)}`,
+    `scue=${fmtProb(pStickerCue)}`,
     ...(pSpam !== undefined ? [`spam=${fmtProb(pSpam)}`] : []),
   ];
   const stats = `[${metricsParts.join(', ')}]`;
@@ -184,8 +203,16 @@ export const evaluateProbeDecisions = (
   if (!hardSilent) {
     if (pTask >= t.pendingTask)
       triggers.push('pending task or follow-up');
-    if (pAddr >= t.directlyAddressed && pOther < t.directlyAddressedOtherCeiling)
+    if (pAddr >= t.directlyAddressed && pOther < t.directlyAddressedOtherCeiling) {
       triggers.push('directly addressed');
+    } else if (
+      pAddr >= t.addressedAndAboutAddr
+      && pAbout >= t.addressedAndAboutAbout
+      && pOther < t.directlyAddressedOtherCeiling
+      && pSilent < t.staySilentAboutCeiling
+    ) {
+      triggers.push('addressed via chatbot reference');
+    }
     if (pCont >= t.continuingBotThread)
       triggers.push('continuing recent bot thread');
     if (
@@ -209,6 +236,10 @@ export const evaluateProbeDecisions = (
   }
 
   const conversationalAct = triggers.length > 0;
+  const encourageSticker = conversationalAct && (
+    (pStickerCue >= t.stickerConcreteCue && pStickerMood >= t.stickerConcreteCueMoodFloor)
+    || pStickerMood >= t.stickerMoodStrong
+  );
 
   if (needsSpam && !conversationalAct) {
     return {
@@ -220,12 +251,14 @@ export const evaluateProbeDecisions = (
     return {
       decision: 'act',
       reason: `Spam moderation needed + ${triggers.join('; ')} ${stats}`,
+      ...(encourageSticker ? { encourageSticker: true } : {}),
     };
   }
   if (conversationalAct) {
     return {
       decision: 'act',
       reason: `${triggers.join('; ')} ${stats}`,
+      ...(encourageSticker ? { encourageSticker: true } : {}),
     };
   }
   if (hardSilent) {
@@ -273,7 +306,7 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
 
   signal?.throwIfAborted();
 
-  let parsed: { decision: ProbeDecisionKind; reason?: string };
+  let parsed: { decision: ProbeDecisionKind; reason?: string; encourageSticker?: boolean };
   let usage: TokenUsage;
 
   if (isDecisions) {
@@ -338,6 +371,7 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
 
   log.withFields({
     decision: parsed.decision,
+    ...(parsed.encourageSticker ? { encourageSticker: true } : {}),
     ...(parsed.reason ? { reason: parsed.reason } : {}),
     fedUpTo: fedUpToEventId,
     model: probeModel.model,
@@ -350,6 +384,7 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
   return {
     decision: parsed.decision,
     ...(parsed.reason ? { reason: parsed.reason } : {}),
+    ...(parsed.encourageSticker ? { encourageSticker: true } : {}),
     fedUpToEventId,
     usage,
   };

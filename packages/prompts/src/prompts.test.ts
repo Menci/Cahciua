@@ -7,6 +7,7 @@ import {
   renderPrimaryCompactionSystemPrompt,
   renderPrimaryLiveCompactionPrompt,
   renderPrimarySystemPrompt,
+  renderPrimaryVolatileTail,
   renderProbeDecisionQuestions,
   renderProbeSystemPrompt,
   renderProbeVolatileTail,
@@ -251,6 +252,8 @@ describe('prompts catalog spam moderation injection', () => {
       'directed_to_other_person',
       'pending_or_requested_task',
       'should_stay_silent',
+      'sticker_moment_broad',
+      'sticker_concrete_cue',
     ]);
     expect(probeWithoutMod.every(q => q.type === 'predicate')).toBe(true);
     const probeWithMod = await renderProbeDecisionQuestions({
@@ -289,6 +292,28 @@ describe('prompts catalog spam moderation injection', () => {
       mode: 'decisions',
     });
     expect(probeDecTail).not.toContain('raw JSON object');
+
+    const primaryPlainTail = await renderPrimaryVolatileTail({
+      model: 'gpt-test',
+      nowMs: 1_700_000_000_000,
+      utcOffsetMin: 480,
+      activeTasks: [],
+      activeSubagents: [],
+      trigger: { kind: 'probe' },
+    });
+    expect(primaryPlainTail).not.toContain('Hint:');
+    expect(primaryPlainTail).not.toContain('playful moment');
+
+    const primaryStickerTail = await renderPrimaryVolatileTail({
+      model: 'gpt-test',
+      nowMs: 1_700_000_000_000,
+      utcOffsetMin: 480,
+      activeTasks: [],
+      activeSubagents: [],
+      trigger: { kind: 'probe', encourageSticker: true },
+    });
+    expect(primaryStickerTail).not.toContain('Hint:');
+    expect(primaryStickerTail).toContain('playful moment where replying with a fitting sticker');
 
     const guardLlmSys = await renderSendGuardSystemPrompt({ ...guardBase, mode: 'llm', hasModeration: true });
     expect(guardLlmSys).toContain('<candidate-outgoing-message>');

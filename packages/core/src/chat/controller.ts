@@ -456,7 +456,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
           }
 
           await runPrimaryTurn(
-            { kind: 'probe', ...(probeRes.reason ? { reason: probeRes.reason } : {}) },
+            { kind: 'probe', ...(probeRes.encourageSticker ? { encourageSticker: true } : {}) },
             signal,
           );
           failedAtEventId = 0;
