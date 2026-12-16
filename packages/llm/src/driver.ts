@@ -25,7 +25,7 @@ export const createLlmDriver = (params: CreateLlmDriverParams): LlmStepDriver =>
   const { endpoint, chatId, role, logger } = params;
   const kind = getLlmBackendKind(endpoint);
   const model = endpoint.model;
-  const maxImagesAllowed = endpoint.maxImagesAllowed;
+  const maxImagesAllowed = endpoint.images?.maxCount;
   const promptCacheKey = `${chatId}:${role}`;
 
   return {

@@ -122,13 +122,13 @@ describe('ACP primary config parsing and resolution', () => {
     })).toThrow(/Unknown ACP backend "missing"/);
   });
 
-  it('supports maxImagesAllowed on ACP endpoints and requires imageToText when set', () => {
+  it('supports images config on ACP endpoints, requires imageToText when maxCount is set, and rejects webp format', () => {
     const rawWithCap = {
       ...baseRaw,
       acp: {
         agy: {
           ...baseRaw.acp.agy,
-          maxImagesAllowed: 8,
+          images: { maxCount: 8, format: 'jpeg', quality: 80 },
         },
       },
     };
@@ -148,8 +148,18 @@ describe('ACP primary config parsing and resolution', () => {
     expect(valid.chats.get('-1002')?.primary).toMatchObject({
       kind: 'acp',
       key: 'agy',
-      endpoint: { maxImagesAllowed: 8 },
+      endpoint: { images: { maxCount: 8, format: 'jpeg', quality: 80 } },
     });
+
+    expect(() => parseConfig({
+      ...baseRaw,
+      acp: {
+        agy: {
+          ...baseRaw.acp.agy,
+          images: { format: 'webp', quality: 80 },
+        },
+      },
+    })).toThrow();
   });
 
   it('supports optional explicit env overrides on ACP endpoints', () => {

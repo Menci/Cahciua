@@ -72,7 +72,15 @@ describe('decisions / systemone and sendGuard config validation', () => {
     expect(() => parseConfig(badSummary)).toThrow(/only supports decision roles/);
 
     const cappedGuard = baseConfig();
-    (cappedGuard.models.sysone as Record<string, unknown>).maxImagesAllowed = 4;
+    (cappedGuard.models.sysone as Record<string, unknown>).images = { maxCount: 4, format: 'jpeg', quality: 85 };
     expect(() => parseConfig(cappedGuard)).toThrow(/imageToText must be configured.*sendGuard/);
+
+    const badWebpDec = baseConfig();
+    (badWebpDec.models.dec as Record<string, unknown>).images = { format: 'webp', quality: 80 };
+    expect(() => parseConfig(badWebpDec)).toThrow();
+
+    const badWebpSysOne = baseConfig();
+    (badWebpSysOne.models.sysone as Record<string, unknown>).images = { format: 'webp' };
+    expect(() => parseConfig(badWebpSysOne)).toThrow();
   });
 });

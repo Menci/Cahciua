@@ -10,7 +10,11 @@ models:
       apiKey: "${OPENAI_API_KEY}"
       apiFormat: "responses" # openai-chat | responses | anthropic-messages
       timeoutSec: 120
-      maxImagesAllowed: 100
+      images:
+        maxCount: 100
+        # Optional outbound image wire encoding:
+        # format: "jpeg" # webp | jpeg | png (decisions/systemone/acp allow jpeg | png)
+        # quality: 85    # 1–100 (only with jpeg or webp)
       # OpenAI Responses SDK native options (`stateful` defaults to true: sends previous_response_id with automatic single-step full-replay fallback on not-found):
       # stateful: true
       # reasoning:
@@ -23,7 +27,8 @@ models:
       apiKey: "${ANTHROPIC_API_KEY}"
       apiFormat: "anthropic-messages"
       timeoutSec: 60
-      maxImagesAllowed: 10
+      images:
+        maxCount: 10
 
   entries:
     primary:
@@ -45,7 +50,7 @@ models:
 #     provider: "agy"
 #     model: "gemini-4-neon-high"
 #     # thoughtLevel: "high"
-#     # maxImagesAllowed: 10
+#     # images: { maxCount: 10, format: "jpeg", quality: 85 }
 #     # command: "agy"
 #     # args: []
 #     # workspaceDir: "./data/acp-workspace"
@@ -110,8 +115,8 @@ chats:
         keepMaxChars: 64000
 
       # Fallback vision model used lazily when images exceed a referenced
-      # endpoint's `maxImagesAllowed` (including `0`). Required whenever an
-      # endpoint referenced by `primary`, `probe`, or `subagents` sets `maxImagesAllowed`.
+      # endpoint's `images.maxCount` (including `0`). Required whenever an
+      # endpoint referenced by `primary`, `probe`, `sendGuard`, or `subagents` sets `images.maxCount`.
       imageToText:
         model: "primary"
         maxConcurrency: 3

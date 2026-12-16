@@ -208,7 +208,7 @@ export const createSendMessageGuard = (
       env,
       window: env.stores.window.load(),
       volatileTail,
-      maxImagesAllowed: model.maxImagesAllowed,
+      maxImagesAllowed: model.images?.maxCount,
       roleLabel: 'sendGuard',
       signal,
     });

@@ -3,12 +3,13 @@ import type {
   DecisionAnswer,
   DecisionQuestion,
   DecisionScoreProbability,
+  ModelImagesConfig,
   PromptEnvelope,
   TokenUsage,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
-import sharp from 'sharp';
 
+import { encodeOutboundImage } from './image-encode';
 import {
   classifyLlmError,
   createDumpingFetch,
@@ -25,20 +26,26 @@ import type {
   SystemOneEndpoint,
 } from './types';
 
-interface EncodedDecisionImage {
-  readonly format: 'png' | 'jpeg';
-  readonly mimeType: 'image/png' | 'image/jpeg';
-  readonly base64: string;
-}
+const DECISION_IMAGE_FALLBACK = {
+  passthroughFormats: ['png', 'jpeg'] as const,
+  // Decisions endpoints enforce tight JSON body limits (~5 MB); JPEG keeps multi-image payloads ~6x smaller than lossless PNG.
+  fallbackFormat: 'jpeg' as const,
+  fallbackQuality: 85,
+};
 
-const encodeImageForDecision = async (data: Buffer, mimeType: string): Promise<EncodedDecisionImage> => {
-  const lower = mimeType.toLowerCase();
-  if (lower === 'image/png')
-    return { format: 'png', mimeType: 'image/png', base64: data.toString('base64') };
-  if (lower === 'image/jpeg' || lower === 'image/jpg')
-    return { format: 'jpeg', mimeType: 'image/jpeg', base64: data.toString('base64') };
-  const png = await sharp(data).png().toBuffer();
-  return { format: 'png', mimeType: 'image/png', base64: png.toString('base64') };
+const encodeDecisionImage = async (
+  data: Buffer,
+  mimeType: string,
+  images?: ModelImagesConfig,
+): Promise<{ readonly format: 'png' | 'jpeg'; readonly mimeType: 'image/png' | 'image/jpeg'; readonly data: Buffer }> => {
+  const encoded = await encodeOutboundImage(data, mimeType, images, DECISION_IMAGE_FALLBACK);
+  if (!encoded || (encoded.format !== 'png' && encoded.format !== 'jpeg'))
+    throw new Error(`Decisions endpoints require png or jpeg images, got "${encoded?.format ?? mimeType}"`);
+  return {
+    format: encoded.format,
+    mimeType: encoded.mimeType as 'image/png' | 'image/jpeg',
+    data: encoded.data,
+  };
 };
 
 const resolveDecisionUrl = (apiBaseUrl: string, apiFormat: 'decisions' | 'systemone'): string => {
@@ -187,6 +194,7 @@ type OpenAiDecisionInputPart =
 
 const buildOpenAiDecisionUserParts = async (
   prompt: PromptEnvelope,
+  images?: ModelImagesConfig,
 ): Promise<OpenAiDecisionInputPart[]> => {
   const flat = flattenPromptEnvelope(prompt);
   const parts: OpenAiDecisionInputPart[] = [];
@@ -204,10 +212,10 @@ const buildOpenAiDecisionUserParts = async (
       textBuf += part.text;
     } else {
       flushText();
-      const encoded = await encodeImageForDecision(part.data, part.mimeType);
+      const encoded = await encodeDecisionImage(part.data, part.mimeType, images);
       parts.push({
         type: 'input_image',
-        image_url: toDataUrl(Buffer.from(encoded.base64, 'base64'), encoded.mimeType),
+        image_url: toDataUrl(encoded.data, encoded.mimeType),
       });
     }
   }
@@ -331,7 +339,7 @@ const callOpenAiDecisions = async (
 ): Promise<DecisionCallResult> => {
   const log = params.logger.withContext('llm:decisions');
   const startMs = Date.now();
-  const userParts = await buildOpenAiDecisionUserParts(params.prompt);
+  const userParts = await buildOpenAiDecisionUserParts(params.prompt, endpoint.images);
   const input: Array<{ role: 'developer' | 'user'; content: string | OpenAiDecisionInputPart[] }> = [];
   if (params.system.trim().length > 0)
     input.push({ role: 'developer', content: params.system });
@@ -387,6 +395,7 @@ interface SystemOneAsset {
 const buildSystemOneState = async (
   system: string,
   prompt: PromptEnvelope,
+  images?: ModelImagesConfig,
 ): Promise<{ state: string; assets: Record<string, SystemOneAsset> }> => {
   const flat = flattenPromptEnvelope(prompt);
   const chunks: string[] = [];
@@ -402,11 +411,11 @@ const buildSystemOneState = async (
       chunks.push(part.text);
     } else {
       const placeholder = `__cahciua_img_${imageSeq++}__`;
-      const encoded = await encodeImageForDecision(part.data, part.mimeType);
+      const encoded = await encodeDecisionImage(part.data, part.mimeType, images);
       assets[placeholder] = {
         type: 'image',
         format: encoded.format,
-        data_base64: encoded.base64,
+        data_base64: encoded.data.toString('base64'),
       };
       chunks.push(placeholder);
     }
@@ -514,7 +523,7 @@ const callSystemOne = async (
 ): Promise<DecisionCallResult> => {
   const log = params.logger.withContext('llm:systemone');
   const startMs = Date.now();
-  const { state, assets } = await buildSystemOneState(params.system, params.prompt);
+  const { state, assets } = await buildSystemOneState(params.system, params.prompt, endpoint.images);
   const hasAssets = Object.keys(assets).length > 0;
 
   const body: Record<string, unknown> = {

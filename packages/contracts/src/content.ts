@@ -1,5 +1,17 @@
 export type ImageDetail = 'low' | 'high';
 
+export type ModelImageFormat = 'webp' | 'jpeg' | 'png';
+
+/** Per-model outbound image cap and wire encoding configuration. */
+export interface ModelImagesConfig<F extends ModelImageFormat = ModelImageFormat> {
+  /** Maximum inline images kept in context; excess oldest images are downgraded via image-to-text (`0` = text-only). */
+  readonly maxCount?: number;
+  /** Target wire encoding format for outbound images. When omitted, transports preserve supported input MIME or apply their protocol default. */
+  readonly format?: F;
+  /** Lossy compression quality (`1`–`100`) for `jpeg` and `webp` encoding. */
+  readonly quality?: number;
+}
+
 export interface ImageFrameStrip {
   readonly timestampsSec: readonly number[];
   readonly durationSec?: number;

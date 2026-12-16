@@ -37,7 +37,7 @@ export const createAcpDriver = (params: CreateAcpDriverParams): AcpTurnDriver =>
   const { endpoint, acp } = params;
   const kind = `acp:${endpoint.name}` as const;
   const model = endpoint.model ?? endpoint.name;
-  const maxImagesAllowed = endpoint.maxImagesAllowed;
+  const maxImagesAllowed = endpoint.images?.maxCount;
 
   let held: HeldConversation | null = null;
   let activeToolHandler: ((req: RemoteToolCallRequest) => Promise<readonly ContentPart[]>) | null = null;

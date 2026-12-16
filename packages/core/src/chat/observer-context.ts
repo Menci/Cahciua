@@ -48,7 +48,7 @@ export const buildObserverPrompt = async (
 
   if (maxImagesAllowed !== undefined && countPromptImages(prompt) > 0) {
     if (!env.describeImage)
-      throw new Error(`Chat ${env.chatId}: describeImage is required when ${roleLabel}.model sets maxImagesAllowed`);
+      throw new Error(`Chat ${env.chatId}: describeImage is required when ${roleLabel}.model sets images.maxCount`);
     prompt = await applyPromptMediaBudget(prompt, {
       maxImagesAllowed,
       strategy: 'batch',

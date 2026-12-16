@@ -149,7 +149,7 @@ export const runHostStepAttempt = async (
         return { status: 'reseed' };
       }
 
-      session.recordToolResults(budgetedResults);
+      await session.recordToolResults(budgetedResults);
       hasUnansweredToolCalls = false;
       currentImages += toolImages;
       nextImages = currentImages;

@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import type { ContentPart, ToolSchema } from '@cahciua/contracts';
+import type { ContentPart, ModelImagesConfig, ToolSchema } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -18,6 +18,7 @@ const STREAMABLE_HTTP_ACCEPT = 'application/json, text/event-stream';
 export interface McpEndpointBinding {
   readonly tools: readonly ToolSchema[];
   readonly instructions?: string;
+  readonly images?: ModelImagesConfig<'jpeg' | 'png'>;
   readonly callTool: (name: string, args: Record<string, unknown>) => Promise<readonly ContentPart[]>;
 }
 
@@ -135,7 +136,7 @@ export const createLoopbackMcpServer = (deps: { logger: Logger }) => {
       const toolName = request.params.name;
       const toolArgs = request.params.arguments ?? {};
       const parts = await entry.binding.callTool(toolName, toolArgs);
-      return { content: await encodePartsForMcp(parts) };
+      return { content: await encodePartsForMcp(parts, entry.binding.images) };
     });
 
     const transport = new StreamableHTTPServerTransport({

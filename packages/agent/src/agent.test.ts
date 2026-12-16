@@ -63,7 +63,7 @@ const createFakeLlmDriver = (options: FakeLlmDriverOptions): {
           pendingChunks.push(JSON.stringify({ step: steps, toolCalls: res.toolCalls.length }));
           return res;
         },
-        recordToolResults(results) {
+        async recordToolResults(results) {
           pendingChunks.push(JSON.stringify({ toolResults: results.length }));
         },
         getState: () => currentState,

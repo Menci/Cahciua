@@ -27,7 +27,7 @@ describe('@cahciua/acp', () => {
     while (cleanups.length > 0) await cleanups.pop()!();
   });
 
-  it('converts WebP to PNG in order and enforces maxPromptBytes as context_overflow', async () => {
+  it('converts WebP to PNG by default, honors images.{format,quality}, and enforces maxPromptBytes as context_overflow', async () => {
     const webp = await makeTinyWebp();
     const blocks = await encodePromptForAcp(
       plainPrompt([
@@ -42,6 +42,18 @@ describe('@cahciua/acp', () => {
     expect(blocks[0]).toEqual({ type: 'text', text: '<image>' });
     expect(blocks[1]).toMatchObject({ type: 'image', mimeType: 'image/png' });
     expect(blocks[2]).toEqual({ type: 'text', text: '</image>' });
+
+    const jpegBlocks = await encodePromptForAcp(
+      plainPrompt([{ kind: 'image', data: webp, mimeType: 'image/webp' }]),
+      1024,
+      { format: 'jpeg', quality: 80 },
+    );
+    expect(jpegBlocks).toHaveLength(1);
+    expect(jpegBlocks[0]).toMatchObject({ type: 'image', mimeType: 'image/jpeg' });
+    if (jpegBlocks[0]?.type === 'image') {
+      const meta = await sharp(Buffer.from(jpegBlocks[0].data, 'base64')).metadata();
+      expect(meta.format).toBe('jpeg');
+    }
 
     await expect(encodePromptForAcp(
       plainPrompt([{ kind: 'text', text: 'x'.repeat(200) }]),
@@ -147,7 +159,8 @@ describe('@cahciua/acp', () => {
     });
     const ep2 = await mcp.register({
       tools: [{ name: 'other', description: 'other', parameters: { type: 'object' } }],
-      callTool: async () => [{ kind: 'text', text: 'ep2' }],
+      images: { format: 'jpeg', quality: 80 },
+      callTool: async () => [{ kind: 'image', data: webp, mimeType: 'image/webp' }],
     });
     expect(ep1.url).not.toBe(ep2.url);
 
@@ -172,6 +185,22 @@ describe('@cahciua/acp', () => {
     expect(payload.result.content[0]).toEqual({ type: 'text', text: '<image>' });
     expect(payload.result.content[1]).toMatchObject({ type: 'image', mimeType: 'image/png' });
     expect(payload.result.content[2]).toEqual({ type: 'text', text: `</image>${longText}` });
+
+    const callRes2 = await fetch(ep2.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'other', arguments: {} },
+      }),
+    });
+    expect(callRes2.status).toBe(200);
+    const payload2 = await callRes2.json() as {
+      result: { content: Array<{ type: string; mimeType?: string; data?: string }> };
+    };
+    expect(payload2.result.content[0]).toMatchObject({ type: 'image', mimeType: 'image/jpeg' });
 
     ep1.unregister();
     ep2.unregister();

@@ -1,6 +1,7 @@
 import { flattenPromptEnvelope, isProviderError, ProviderError } from '@cahciua/contracts';
 import type {
   ContentPart,
+  ModelImagesConfig,
   PromptEnvelope,
   TokenUsage,
   ToolCall,
@@ -15,6 +16,7 @@ import type {
   ResponseInputItem,
 } from 'openai/resources/responses/responses';
 
+import { encodeOutboundImage } from './image-encode';
 import {
   classifyLlmError,
   createDumpingFetch,
@@ -62,20 +64,27 @@ const parseResponsesState = (raw: string | null | undefined, historyLength: numb
   return { previousResponseId, syncedHistoryCount };
 };
 
-const partToResponsesContent = (part: ContentPart): ResponseInputContent => {
+const partToResponsesContent = async (
+  part: ContentPart,
+  images?: ModelImagesConfig,
+): Promise<ResponseInputContent> => {
   if (part.kind === 'text')
     return { type: 'input_text', text: part.text };
+  const encoded = await encodeOutboundImage(part.data, part.mimeType, images);
   return {
     type: 'input_image',
-    image_url: toDataUrl(part.data, part.mimeType),
+    image_url: toDataUrl(encoded?.data ?? part.data, encoded?.mimeType ?? part.mimeType),
     detail: part.detail ?? 'auto',
   };
 };
 
-const envelopeToUserItem = (envelope: PromptEnvelope): ResponseInputItem => {
+const envelopeToUserItem = async (
+  envelope: PromptEnvelope,
+  images?: ModelImagesConfig,
+): Promise<ResponseInputItem> => {
   const parts = flattenPromptEnvelope(envelope);
   const content: ResponseInputContent[] = parts.length > 0
-    ? parts.map(partToResponsesContent)
+    ? await Promise.all(parts.map(part => partToResponsesContent(part, images)))
     : [{ type: 'input_text', text: '' }];
   return {
     type: 'message',
@@ -84,7 +93,10 @@ const envelopeToUserItem = (envelope: PromptEnvelope): ResponseInputItem => {
   };
 };
 
-const toolResultToInputItem = (result: ToolResult): ResponseInputItem.FunctionCallOutput => {
+const toolResultToInputItem = async (
+  result: ToolResult,
+  images?: ModelImagesConfig,
+): Promise<ResponseInputItem.FunctionCallOutput> => {
   const hasImage = result.content.some(part => part.kind === 'image');
   if (!hasImage) {
     const text = result.content
@@ -100,14 +112,7 @@ const toolResultToInputItem = (result: ToolResult): ResponseInputItem.FunctionCa
   return {
     type: 'function_call_output',
     call_id: result.callId,
-    output: result.content.map(part =>
-      part.kind === 'text'
-        ? { type: 'input_text' as const, text: part.text }
-        : {
-            type: 'input_image' as const,
-            image_url: toDataUrl(part.data, part.mimeType),
-            detail: part.detail ?? 'auto',
-          }),
+    output: await Promise.all(result.content.map(part => partToResponsesContent(part, images))),
   };
 };
 
@@ -259,7 +264,7 @@ export const callOpenAiResponses = async (
   const request = buildRequest({
     endpoint,
     system: params.system,
-    input: [envelopeToUserItem(params.prompt)],
+    input: [await envelopeToUserItem(params.prompt, endpoint.images)],
     store: false,
     promptCacheKey: params.promptCacheKey,
   });
@@ -333,13 +338,13 @@ export const createOpenAiResponsesConversation = (
   };
 
   return {
-    recordToolResults(results: readonly ToolResult[]): void {
+    async recordToolResults(results: readonly ToolResult[]): Promise<void> {
       for (const result of results)
-        pushItem(toolResultToInputItem(result));
+        pushItem(await toolResultToInputItem(result, endpoint.images));
     },
 
     async step(stepParams: LlmStepParams): Promise<LlmStepResult> {
-      const userItem = stepParams.userPrompt ? envelopeToUserItem(stepParams.userPrompt) : undefined;
+      const userItem = stepParams.userPrompt ? await envelopeToUserItem(stepParams.userPrompt, endpoint.images) : undefined;
       const fullInput = userItem ? [...history, userItem] : [...history];
       const startedAt = Date.now();
 

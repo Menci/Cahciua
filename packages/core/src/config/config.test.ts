@@ -265,7 +265,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     })).toThrow(/web\.tavily\.apiKey is required/);
   });
 
-  it('requires imageToText whenever primary or probe sets maxImagesAllowed, rejects maxImagesAllowed=0 on imageToText.model, and rejects removed compaction.model', () => {
+  it('requires imageToText whenever primary or probe sets images.maxCount, validates images encoding options, and rejects removed keys', () => {
     const withModels = (overrides: Record<string, unknown>, chatOverride: Record<string, unknown> = {}) => ({
       ...baseConfig(),
       models: {
@@ -276,13 +276,18 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     });
 
     expect(() => parseConfig(withModels(
-      { primary: { ...baseConfig().models.primary, maxImagesAllowed: 0 } },
+      { primary: { ...baseConfig().models.primary, images: { maxCount: 0 } } },
       { probe: { model: 'vision' } },
     ))).toThrow();
 
     expect(() => parseConfig(withModels(
-      { cappedProbe: { ...baseConfig().models.vision, maxImagesAllowed: 5 } },
+      { cappedProbe: { ...baseConfig().models.vision, images: { maxCount: 5 } } },
       { probe: { model: 'cappedProbe' } },
+    ))).toThrow();
+
+    // Removed flat maxImagesAllowed key is rejected in strict mode.
+    expect(() => parseConfig(withModels(
+      { primary: { ...baseConfig().models.primary, maxImagesAllowed: 10 } },
     ))).toThrow();
 
     expect(() => parseConfig(withModels(
@@ -292,8 +297,8 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
 
     const valid = parseConfig(withModels(
       {
-        primary: { ...baseConfig().models.primary, maxImagesAllowed: 0 },
-        cappedProbe: { ...baseConfig().models.vision, maxImagesAllowed: 5 },
+        primary: { ...baseConfig().models.primary, images: { maxCount: 0 } },
+        cappedProbe: { ...baseConfig().models.vision, images: { maxCount: 5, format: 'webp', quality: 80 } },
       },
       {
         probe: { model: 'cappedProbe' },
@@ -301,9 +306,54 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       },
     ));
     expect(valid.chats.get('-1001')?.imageToText?.model.model).toBe('gpt-5-vision');
+    expect(valid.models.get('cappedProbe')?.images).toEqual({ maxCount: 5, format: 'webp', quality: 80 });
+
+    // Format-only images config without maxCount does not require imageToText.
+    const formatOnly = parseConfig(withModels(
+      { primary: { ...baseConfig().models.primary, images: { format: 'jpeg', quality: 85 } } },
+    ));
+    expect(formatOnly.models.get('primary')?.images).toEqual({ format: 'jpeg', quality: 85 });
+
+    // Profile inheritance deep-merges images sub-fields cleanly.
+    const mergedProfile = parseConfig({
+      ...baseConfig(),
+      models: {
+        profiles: {
+          base: {
+            apiBaseUrl: 'https://llm.example/v1',
+            apiKey: 'k1',
+            apiFormat: 'responses',
+            images: { format: 'jpeg', quality: 85 },
+          },
+        },
+        entries: {
+          primary: { use: ['base'], model: 'gpt-5', images: { maxCount: 20 } },
+          vision: { use: ['base'], model: 'gpt-5-vision' },
+        },
+      },
+      chats: { '-1001': { imageToText: { model: 'vision' } } },
+    });
+    expect(mergedProfile.models.get('primary')?.images).toEqual({ maxCount: 20, format: 'jpeg', quality: 85 });
+
+    // Invalid images combinations: quality without format, quality with png, quality out of 1..100, text-only imageToText.
+    expect(() => parseConfig(withModels(
+      { primary: { ...baseConfig().models.primary, images: { quality: 85 } } },
+    ))).toThrow(/images\.quality requires images\.format/);
 
     expect(() => parseConfig(withModels(
-      { textOnly: { ...baseConfig().models.vision, maxImagesAllowed: 0 } },
+      { primary: { ...baseConfig().models.primary, images: { format: 'png', quality: 85 } } },
+    ))).toThrow(/images\.quality cannot be used with images\.format="png"/);
+
+    expect(() => parseConfig(withModels(
+      { primary: { ...baseConfig().models.primary, images: { format: 'jpeg', quality: 0 } } },
+    ))).toThrow();
+
+    expect(() => parseConfig(withModels(
+      { primary: { ...baseConfig().models.primary, images: { format: 'jpeg', quality: 101 } } },
+    ))).toThrow();
+
+    expect(() => parseConfig(withModels(
+      { textOnly: { ...baseConfig().models.vision, images: { maxCount: 0 } } },
       { imageToText: { model: 'textOnly' } },
     ))).toThrow();
   });

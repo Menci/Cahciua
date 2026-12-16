@@ -15,12 +15,14 @@ import type {
 import { ProviderError } from '@cahciua/contracts';
 import type {
   ContentPart,
+  ModelImagesConfig,
   PromptEnvelope,
   TokenUsage,
   ToolCall,
   ToolSchema,
 } from '@cahciua/contracts';
 
+import { encodeOutboundImage } from './image-encode';
 import {
   classifyLlmError,
   createDumpingFetch,
@@ -61,15 +63,19 @@ const toAnthropicMediaType = (mimeType: string): AnthropicImageMediaType => {
   return mimeType as AnthropicImageMediaType;
 };
 
-const partToBlock = (part: ContentPart): TextBlockParam | ImageBlockParam | null => {
+const partToBlock = async (
+  part: ContentPart,
+  images?: ModelImagesConfig,
+): Promise<TextBlockParam | ImageBlockParam | null> => {
   if (part.kind === 'text')
     return part.text.length > 0 ? { type: 'text', text: part.text } : null;
+  const encoded = await encodeOutboundImage(part.data, part.mimeType, images);
   return {
     type: 'image',
     source: {
       type: 'base64',
-      media_type: toAnthropicMediaType(part.mimeType),
-      data: part.data.toString('base64'),
+      media_type: toAnthropicMediaType(encoded?.mimeType ?? part.mimeType),
+      data: (encoded?.data ?? part.data).toString('base64'),
     },
   };
 };
@@ -79,14 +85,17 @@ interface BuiltPromptBlocks {
   readonly stableBreakpointIndices: number[];
 }
 
-const buildPromptBlocks = (envelope: PromptEnvelope): BuiltPromptBlocks => {
+const buildPromptBlocks = async (
+  envelope: PromptEnvelope,
+  images?: ModelImagesConfig,
+): Promise<BuiltPromptBlocks> => {
   const blocks: ContentBlockParam[] = [];
   const stableBreakpointIndices: number[] = [];
 
   for (const group of envelope.stableGroups) {
     const before = blocks.length;
     for (const part of group) {
-      const block = partToBlock(part);
+      const block = await partToBlock(part, images);
       if (block) blocks.push(block);
     }
     if (blocks.length > before)
@@ -94,7 +103,7 @@ const buildPromptBlocks = (envelope: PromptEnvelope): BuiltPromptBlocks => {
   }
   if (envelope.volatileTail) {
     for (const part of envelope.volatileTail) {
-      const block = partToBlock(part);
+      const block = await partToBlock(part, images);
       if (block) blocks.push(block);
     }
   }
@@ -207,7 +216,10 @@ const buildRequestParams = (
   };
 };
 
-const toToolResultBlock = (result: ToolResult): ToolResultBlockParam => {
+const toToolResultBlock = async (
+  result: ToolResult,
+  images?: ModelImagesConfig,
+): Promise<ToolResultBlockParam> => {
   const hasImage = result.content.some(part => part.kind === 'image');
   if (!hasImage) {
     const text = result.content
@@ -220,8 +232,7 @@ const toToolResultBlock = (result: ToolResult): ToolResultBlockParam => {
       content: text,
     };
   }
-  const blocks = result.content
-    .map(partToBlock)
+  const blocks = (await Promise.all(result.content.map(part => partToBlock(part, images))))
     .filter((b): b is TextBlockParam | ImageBlockParam => b !== null);
   return {
     type: 'tool_result',
@@ -284,7 +295,7 @@ export const callAnthropic = async (
 ): Promise<LlmCallResult> => {
   const dumpCtx: DumpContext = { dumpId: params.dumpId };
   const client = buildClient(endpoint, dumpCtx);
-  const { blocks, stableBreakpointIndices } = buildPromptBlocks(params.prompt);
+  const { blocks, stableBreakpointIndices } = await buildPromptBlocks(params.prompt, endpoint.images);
   const messages = prepareWireMessages([{ role: 'user', content: blocks }], stableBreakpointIndices);
   const request = buildRequestParams(endpoint, params.system, messages);
 
@@ -327,9 +338,9 @@ export const createAnthropicConversation = (
   };
 
   return {
-    recordToolResults(results: readonly ToolResult[]): void {
+    async recordToolResults(results: readonly ToolResult[]): Promise<void> {
       if (results.length === 0) return;
-      const blocks = results.map(toToolResultBlock);
+      const blocks = await Promise.all(results.map(result => toToolResultBlock(result, endpoint.images)));
       pushChunk({ role: 'user', content: blocks });
     },
 
@@ -338,7 +349,7 @@ export const createAnthropicConversation = (
       let userMessageToPersist: StoredAnthropicMessage | undefined;
 
       if (stepParams.userPrompt) {
-        const built = buildPromptBlocks(stepParams.userPrompt);
+        const built = await buildPromptBlocks(stepParams.userPrompt, endpoint.images);
         userMessageToPersist = { role: 'user', content: built.blocks };
         // Sum all contiguous trailing `user` chunks coalesced into the final wire message.
         let offset = 0;

@@ -7,6 +7,7 @@ import { DEFAULT_MEMORY_LIMITS, SUBAGENT_INTERNAL_TOOL_NAMES } from '@cahciua/co
 import type {
   ChatToolsConfig,
   MemoryLimits,
+  ModelImageFormat,
   RuntimeConfig,
   SubagentInternalToolName,
   WebFetchConfig,
@@ -206,11 +207,34 @@ const integerOrNumericString = v.union([
   v.pipe(v.string(), v.regex(/^\d+$/), v.transform(Number)),
 ]);
 
+const imageQuality = v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(100));
+
+const makeModelImagesSchema = <const F extends readonly ModelImageFormat[]>(allowedFormats: F) => {
+  const lossyList = allowedFormats.filter(f => f !== 'png').map(f => `"${f}"`).join(' or ');
+  return v.pipe(
+    v.strictObject({
+      maxCount: v.optional(nonNegativeInt),
+      format: v.optional(v.picklist(allowedFormats)),
+      quality: v.optional(imageQuality),
+    }),
+    v.check(
+      img => !(img.quality !== undefined && img.format === undefined),
+      `images.quality requires images.format (${lossyList})`,
+    ),
+    v.check(
+      img => !(img.format === 'png' && img.quality !== undefined),
+      'images.quality cannot be used with images.format="png"',
+    ),
+  );
+};
+
+const LlmImagesSchema = makeModelImagesSchema(['webp', 'jpeg', 'png']);
+const NonWebpImagesSchema = makeModelImagesSchema(['jpeg', 'png']);
+
 const commonLlmEntries = {
   apiBaseUrl: nonEmptyString,
   apiKey: v.string(),
   model: nonEmptyString,
-  maxImagesAllowed: v.optional(nonNegativeInt),
   timeoutSec: v.optional(v.pipe(v.number(), v.minValue(1))),
 };
 
@@ -229,6 +253,7 @@ const ModelEndpointSchema = v.variant('apiFormat', [
   v.strictObject({
     ...commonLlmEntries,
     apiFormat: v.literal('responses'),
+    images: v.optional(LlmImagesSchema),
     stateful: v.optional(v.boolean()),
     reasoning: v.optional(OpenAiResponsesReasoningSchema),
     enablePromptCacheKey: v.optional(v.boolean()),
@@ -236,6 +261,7 @@ const ModelEndpointSchema = v.variant('apiFormat', [
   v.strictObject({
     ...commonLlmEntries,
     apiFormat: v.literal('anthropic-messages'),
+    images: v.optional(LlmImagesSchema),
     maxTokens: v.optional(positiveInt),
     betas: v.optional(v.array(nonEmptyString)),
     thinking: v.optional(AnthropicThinkingSchema),
@@ -244,17 +270,20 @@ const ModelEndpointSchema = v.variant('apiFormat', [
   v.strictObject({
     ...commonLlmEntries,
     apiFormat: v.literal('openai-chat'),
+    images: v.optional(LlmImagesSchema),
     reasoningEffort: v.optional(nonEmptyString),
     enablePromptCacheKey: v.optional(v.boolean()),
   }),
   v.strictObject({
     ...commonLlmEntries,
     apiFormat: v.literal('decisions'),
+    images: v.optional(NonWebpImagesSchema),
     enablePromptCacheKey: v.optional(v.boolean()),
   }),
   v.strictObject({
     ...commonLlmEntries,
     apiFormat: v.literal('systemone'),
+    images: v.optional(NonWebpImagesSchema),
     enableLongContext: v.optional(v.boolean()),
   }),
 ]);
@@ -263,7 +292,7 @@ const AcpEndpointSchema = v.strictObject({
   provider: v.picklist(['agy']),
   model: v.optional(nonEmptyString),
   thoughtLevel: v.optional(nonEmptyString),
-  maxImagesAllowed: v.optional(nonNegativeInt),
+  images: v.optional(NonWebpImagesSchema),
   command: v.optional(nonEmptyString, 'agy'),
   args: v.optional(v.array(v.string()), () => []),
   workspaceDir: v.optional(nonEmptyString, './data/acp-workspace'),
@@ -633,9 +662,9 @@ export const parseConfig = (
         }
       : undefined;
 
-    if (imageToText?.model.maxImagesAllowed === 0) {
+    if (imageToText?.model.images?.maxCount === 0) {
       throw new Error(
-        `Chat ${chatId}: imageToText.model "${chat.imageToText!.model}" cannot have maxImagesAllowed=0`,
+        `Chat ${chatId}: imageToText.model "${chat.imageToText!.model}" cannot have images.maxCount=0`,
       );
     }
 
@@ -643,22 +672,22 @@ export const parseConfig = (
     const subagents = resolveSubagentsConfig(chat.subagents, primary, models, acp);
 
     const cappedRoles: string[] = [];
-    const primaryMaxImages = primary.endpoint.maxImagesAllowed;
-    if (primaryMaxImages !== undefined) cappedRoles.push(`primary (maxImagesAllowed=${primaryMaxImages})`);
-    if (probeModel.maxImagesAllowed !== undefined) cappedRoles.push(`probe (maxImagesAllowed=${probeModel.maxImagesAllowed})`);
-    if (sendGuard?.model.maxImagesAllowed !== undefined)
-      cappedRoles.push(`sendGuard (maxImagesAllowed=${sendGuard.model.maxImagesAllowed})`);
+    const primaryMaxImages = primary.endpoint.images?.maxCount;
+    if (primaryMaxImages !== undefined) cappedRoles.push(`primary (images.maxCount=${primaryMaxImages})`);
+    if (probeModel.images?.maxCount !== undefined) cappedRoles.push(`probe (images.maxCount=${probeModel.images.maxCount})`);
+    if (sendGuard?.model.images?.maxCount !== undefined)
+      cappedRoles.push(`sendGuard (images.maxCount=${sendGuard.model.images.maxCount})`);
     if (subagents) {
-      const subagentMaxImages = subagents.backend.endpoint.maxImagesAllowed;
-      if (subagentMaxImages !== undefined) cappedRoles.push(`subagents.backend (maxImagesAllowed=${subagentMaxImages})`);
+      const subagentMaxImages = subagents.backend.endpoint.images?.maxCount;
+      if (subagentMaxImages !== undefined) cappedRoles.push(`subagents.backend (images.maxCount=${subagentMaxImages})`);
       for (const preset of subagents.presets.values()) {
-        const presetMaxImages = preset.backend.endpoint.maxImagesAllowed;
-        if (presetMaxImages !== undefined) cappedRoles.push(`subagents.presets.${preset.name} (maxImagesAllowed=${presetMaxImages})`);
+        const presetMaxImages = preset.backend.endpoint.images?.maxCount;
+        if (presetMaxImages !== undefined) cappedRoles.push(`subagents.presets.${preset.name} (images.maxCount=${presetMaxImages})`);
       }
     }
     if (cappedRoles.length > 0 && !imageToText) {
       throw new Error(
-        `Chat ${chatId}: imageToText must be configured when referenced endpoints set maxImagesAllowed (${cappedRoles.join(', ')})`,
+        `Chat ${chatId}: imageToText must be configured when referenced endpoints set images.maxCount (${cappedRoles.join(', ')})`,
       );
     }
 
@@ -697,8 +726,8 @@ export const parseConfig = (
       }
     }
   }
-  if (resolvedStickerSummaryModel?.maxImagesAllowed === 0)
-    throw new Error('stickerPacks.summaryModel cannot have maxImagesAllowed=0');
+  if (resolvedStickerSummaryModel?.images?.maxCount === 0)
+    throw new Error('stickerPacks.summaryModel cannot have images.maxCount=0');
 
   return {
     models,

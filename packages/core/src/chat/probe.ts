@@ -263,7 +263,7 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
     env,
     window,
     volatileTail,
-    maxImagesAllowed: probeModel.maxImagesAllowed,
+    maxImagesAllowed: probeModel.images?.maxCount,
     roleLabel: 'probe',
     signal,
   });

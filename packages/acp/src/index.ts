@@ -1,6 +1,7 @@
 import { ProviderError } from '@cahciua/contracts';
 import type {
   ContentPart,
+  ModelImagesConfig,
   PromptEnvelope,
   TokenUsage,
   ToolSchema,
@@ -21,7 +22,7 @@ export interface AcpEndpoint {
   provider: AcpProviderKind;
   model?: string;
   thoughtLevel?: string;
-  maxImagesAllowed?: number;
+  images?: ModelImagesConfig<'jpeg' | 'png'>;
   command: string;
   args: string[];
   workspaceDir: string;
@@ -197,6 +198,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
         registeredMcp ??= await raceWithAbort(mcpServer.register({
           tools: mode.tools,
           instructions: client.provider.buildMcpInstructions(mode.tools, CAHCIUA_MCP_SERVER_NAME),
+          ...(openParams.endpoint.images ? { images: openParams.endpoint.images } : {}),
           callTool: async (name, args) => {
             if (closed || !activeTurnAbort)
               throw new Error(`ACP conversation is not accepting tool calls ("${name}")`);
@@ -272,7 +274,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
     return {
       async runTurn(prompt: PromptEnvelope, options?: AcpRunTurnOptions): Promise<AcpPromptResult> {
         options?.signal?.throwIfAborted();
-        const blocks = await encodePromptForAcp(prompt, client.provider.maxPromptBytes);
+        const blocks = await encodePromptForAcp(prompt, client.provider.maxPromptBytes, openParams.endpoint.images);
         options?.signal?.throwIfAborted();
         const sessionId = await ensureSessionReady(options?.signal);
         options?.signal?.throwIfAborted();
@@ -323,7 +325,7 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
 
       async steer(prompt: PromptEnvelope): Promise<boolean> {
         if (!isHealthy() || !sessionAttached || !remoteSessionId) return false;
-        const blocks = await encodePromptForAcp(prompt, client.provider.maxPromptBytes);
+        const blocks = await encodePromptForAcp(prompt, client.provider.maxPromptBytes, openParams.endpoint.images);
         if (!isHealthy() || !sessionAttached || !remoteSessionId) return false;
         return client.steerTurn(remoteSessionId, blocks);
       },

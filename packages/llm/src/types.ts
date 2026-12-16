@@ -2,6 +2,8 @@ import type {
   ContentPart,
   DecisionAnswer,
   DecisionQuestion,
+  ModelImageFormat,
+  ModelImagesConfig,
   PromptEnvelope,
   TokenUsage,
   ToolCall,
@@ -9,11 +11,11 @@ import type {
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
-interface BaseLlmEndpoint {
+interface BaseLlmEndpoint<F extends ModelImageFormat = ModelImageFormat> {
   apiBaseUrl: string;
   apiKey: string;
   model: string;
-  maxImagesAllowed?: number;
+  images?: ModelImagesConfig<F>;
   timeoutSec?: number;
 }
 
@@ -59,13 +61,13 @@ export interface OpenAiChatEndpoint extends BaseLlmEndpoint {
 }
 
 /** OpenAI-compatible Decisions API (`POST /v1/decisions`) endpoint configuration. */
-export interface OpenAiDecisionsEndpoint extends BaseLlmEndpoint {
+export interface OpenAiDecisionsEndpoint extends BaseLlmEndpoint<'jpeg' | 'png'> {
   apiFormat: 'decisions';
   enablePromptCacheKey?: boolean;
 }
 
 /** TypeSafe AI System One API (`POST /v1/systemone`) endpoint configuration. */
-export interface SystemOneEndpoint extends BaseLlmEndpoint {
+export interface SystemOneEndpoint extends BaseLlmEndpoint<'jpeg' | 'png'> {
   apiFormat: 'systemone';
   enableLongContext?: boolean;
 }
@@ -165,7 +167,7 @@ export interface LlmStepResult {
  *   so `(agent_sessions + agent_session_chunks)` commit atomically.
  */
 export interface LlmConversation {
-  recordToolResults: (results: readonly ToolResult[]) => void;
+  recordToolResults: (results: readonly ToolResult[]) => Promise<void>;
   step: (params: LlmStepParams) => Promise<LlmStepResult>;
   getState: () => string | null;
   drainPendingChunks: () => string[];

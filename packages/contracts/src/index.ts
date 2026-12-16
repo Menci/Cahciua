@@ -12,6 +12,8 @@ export type {
   ImageDetail,
   ImageFrameStrip,
   ImageMeta,
+  ModelImageFormat,
+  ModelImagesConfig,
   PromptEnvelope,
   TokenUsage,
   ToolCall,

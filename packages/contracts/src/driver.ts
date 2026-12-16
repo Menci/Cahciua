@@ -46,7 +46,7 @@ export interface HostStepSession {
     readonly tools: readonly ToolSchema[];
     readonly signal?: AbortSignal;
   }) => Promise<HostStepResult>;
-  readonly recordToolResults: (results: readonly HostToolResult[]) => void;
+  readonly recordToolResults: (results: readonly HostToolResult[]) => Promise<void>;
   readonly getState: () => string | null;
   readonly drainPendingChunks: () => string[];
 }

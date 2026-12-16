@@ -155,7 +155,7 @@ describe('@cahciua/llm', () => {
     expect(step1.usage).toEqual({ inputTokens: 120, outputTokens: 20, cacheReadTokens: 50, cacheWriteTokens: 0 });
 
     // Early-stop: record tool result with image, persist both chunks and state, and restore across restart.
-    conv.recordToolResults([{
+    await conv.recordToolResults([{
       callId: 'call_1',
       content: [
         { kind: 'text', text: 'ok' },
@@ -327,7 +327,7 @@ describe('@cahciua/llm', () => {
     expect(wireMsgs1[0]!.content.at(-1)!.cache_control).toBeUndefined();
 
     // Incremental tool results coalesce cleanly and echo raw thinking signature back verbatim.
-    conv.recordToolResults([{ callId: 'tu_1', content: [{ kind: 'text', text: 'out' }] }]);
+    await conv.recordToolResults([{ callId: 'tu_1', content: [{ kind: 'text', text: 'out' }] }]);
     const chunksAfter1 = conv.drainPendingChunks();
     expect(chunksAfter1).toHaveLength(3);
 
@@ -589,7 +589,7 @@ describe('@cahciua/llm', () => {
     })).rejects.toSatisfy(err => isProviderError(err, 'rate_limited') && err.retryAfterMs === 3000);
   });
 
-  it('calls OpenAI /v1/decisions and TypeSafe /v1/systemone, converts WebP images to PNG, handles refusals, and classifies HTTP errors', async () => {
+  it('calls OpenAI /v1/decisions and TypeSafe /v1/systemone, converts WebP images to JPEG, handles refusals, and classifies HTTP errors', async () => {
     const webpBuf = await sharp({
       create: { width: 8, height: 8, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } },
     }).webp().toBuffer();
@@ -713,7 +713,7 @@ describe('@cahciua/llm', () => {
     const decInput = decReq.body.input as Array<{ role: string; content: unknown }>;
     expect(decInput[0]).toEqual({ role: 'developer', content: 'sys prompt' });
     const decUserParts = decInput[1]!.content as Array<{ type: string; image_url?: string }>;
-    expect(decUserParts.find(p => p.type === 'input_image')?.image_url).toMatch(/^data:image\/png;base64,/);
+    expect(decUserParts.find(p => p.type === 'input_image')?.image_url).toMatch(/^data:image\/jpeg;base64,/);
     const decQuestions = decReq.body.questions as Array<Record<string, unknown>>;
     expect(decQuestions[0]!.criteria).toBeUndefined();
     expect(String(decQuestions[0]!.instructions)).toContain('Yes: Mentioned directly');
@@ -736,7 +736,7 @@ describe('@cahciua/llm', () => {
     expect(typeof sysReq.body.state).toBe('string');
     expect(sysReq.body.state).toContain('__cahciua_img_0__');
     const assets = sysReq.body.assets as Record<string, { type: string; format: string; data_base64: string }>;
-    expect(assets.__cahciua_img_0__?.format).toBe('png');
+    expect(assets.__cahciua_img_0__?.format).toBe('jpeg');
 
     await expect(callDecisions({
       endpoint: { ...decisionsEndpoint, model: 'err-model' },
@@ -747,4 +747,180 @@ describe('@cahciua/llm', () => {
       label: 'test-err',
     })).rejects.toSatisfy(err => isProviderError(err, 'rate_limited') && err.retryAfterMs === 2000);
   });
+  it('encodes outbound prompt and tool-result images according to per-endpoint images.{format,quality}', async () => {
+    const webpBuf = await sharp({
+      create: { width: 8, height: 8, channels: 4, background: { r: 20, g: 120, b: 200, alpha: 0.5 } },
+    }).webp().toBuffer();
+    const pngBuf = await sharp({
+      create: { width: 8, height: 8, channels: 4, background: { r: 200, g: 60, b: 40, alpha: 1 } },
+    }).png().toBuffer();
+
+    let responsesStep = 0;
+    const mock = await startMockServer(req => {
+      if (req.url === '/v1/responses') {
+        responsesStep += 1;
+        return {
+          body: {
+            id: `resp_img_${responsesStep}`,
+            object: 'response',
+            status: 'completed',
+            output: responsesStep === 1
+              ? [{ type: 'function_call', id: 'fc_img', call_id: 'call_img', name: 'view', arguments: '{}' }]
+              : [{ type: 'message', id: 'm_img', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok', annotations: [] }] }],
+            usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+          },
+        };
+      }
+      if (req.url === '/v1/messages') {
+        return {
+          body: {
+            id: 'msg_img',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-img',
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: 'ok' }],
+            usage: { input_tokens: 10, output_tokens: 2 },
+          },
+        };
+      }
+      if (req.url === '/v1/chat/completions') {
+        return {
+          body: {
+            id: 'chatcmpl_img',
+            object: 'chat.completion',
+            created: 1,
+            model: 'chat-img',
+            choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
+            usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+          },
+        };
+      }
+      if (req.url === '/v1/decisions') {
+        return {
+          body: {
+            model: 'gpt-6-luna',
+            answers: [{ type: 'predicate', name: 'q', probability: 0.5 }],
+            usage: { input_tokens: 10, output_tokens: 0 },
+          },
+        };
+      }
+      return {
+        body: {
+          model: 'microsoft-decision-1-1',
+          answers: { q: { type: 'noul', noul: 0.5 } },
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      };
+    });
+    cleanups.push(mock.close);
+
+    // 1. OpenAI Responses: WebP prompt image + PNG tool-result image both encode to JPEG.
+    const responsesEp: OpenAiResponsesEndpoint = {
+      apiFormat: 'responses',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'gpt-img',
+      stateful: false,
+      images: { format: 'jpeg', quality: 80 },
+    };
+    const conv = createLlmConversation({ endpoint: responsesEp, system: 'sys', logger });
+    await conv.step({
+      userPrompt: plainPrompt([{ kind: 'image', data: webpBuf, mimeType: 'image/webp' }]),
+      tools: [{ name: 'view', description: 'view', parameters: { type: 'object', properties: {} } }],
+      label: 'img-responses-1',
+    });
+    await conv.recordToolResults([{
+      callId: 'call_img',
+      content: [{ kind: 'image', data: pngBuf, mimeType: 'image/png' }],
+    }]);
+    await conv.step({ label: 'img-responses-2' });
+
+    const respInput1 = mock.requests[0]!.body.input as Array<{ content: Array<{ type: string; image_url?: string }> }>;
+    const respUrl1 = respInput1[0]!.content[0]!.image_url!;
+    expect(respUrl1).toMatch(/^data:image\/jpeg;base64,/);
+    expect((await sharp(Buffer.from(respUrl1.split(',')[1]!, 'base64')).metadata()).format).toBe('jpeg');
+
+    const respInput2 = mock.requests[1]!.body.input as Array<{ type?: string; output?: Array<{ type: string; image_url?: string }> }>;
+    const toolOut = respInput2.find(i => i.type === 'function_call_output')!.output!;
+    expect(toolOut[0]!.image_url).toMatch(/^data:image\/jpeg;base64,/);
+    expect((await sharp(Buffer.from(toolOut[0]!.image_url!.split(',')[1]!, 'base64')).metadata()).format).toBe('jpeg');
+
+    // 2. Anthropic Messages: explicit format='png' converts WebP to PNG.
+    const anthropicEp: AnthropicMessagesEndpoint = {
+      apiFormat: 'anthropic-messages',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'claude-img',
+      images: { format: 'png' },
+    };
+    await callLlm({
+      endpoint: anthropicEp,
+      system: 'sys',
+      prompt: plainPrompt([{ kind: 'image', data: webpBuf, mimeType: 'image/webp' }]),
+      logger,
+      label: 'img-anthropic',
+    });
+    const antMsgs = mock.requests[2]!.body.messages as Array<{ content: Array<{ source: { media_type: string; data: string } }> }>;
+    expect(antMsgs[0]!.content[0]!.source.media_type).toBe('image/png');
+    expect((await sharp(Buffer.from(antMsgs[0]!.content[0]!.source.data, 'base64')).metadata()).format).toBe('png');
+
+    // 3. OpenAI Chat Completions: explicit format='webp' + quality converts PNG to WebP.
+    const chatEp: OpenAiChatEndpoint = {
+      apiFormat: 'openai-chat',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'chat-img',
+      images: { format: 'webp', quality: 75 },
+    };
+    await callLlm({
+      endpoint: chatEp,
+      system: 'sys',
+      prompt: plainPrompt([{ kind: 'image', data: pngBuf, mimeType: 'image/png' }]),
+      logger,
+      label: 'img-chat',
+    });
+    const chatMsgs = mock.requests[3]!.body.messages as Array<{ content: Array<{ image_url?: { url: string } }> }>;
+    const chatUrl = chatMsgs[1]!.content[0]!.image_url!.url;
+    expect(chatUrl).toMatch(/^data:image\/webp;base64,/);
+    expect((await sharp(Buffer.from(chatUrl.split(',')[1]!, 'base64')).metadata()).format).toBe('webp');
+
+    // 4. Decisions & SystemOne: explicit format='png' overrides default JPEG fallback.
+    const question: DecisionQuestion[] = [{ type: 'predicate', name: 'q', instructions: 'Check?' }];
+    await callDecisions({
+      endpoint: {
+        apiFormat: 'decisions',
+        apiBaseUrl: `${mock.baseUrl}/v1`,
+        apiKey: 'k',
+        model: 'gpt-6-luna',
+        images: { format: 'png' },
+      },
+      system: 'sys',
+      prompt: plainPrompt([{ kind: 'image', data: webpBuf, mimeType: 'image/webp' }]),
+      questions: question,
+      logger,
+      label: 'img-decisions',
+    });
+    const decInput = mock.requests[4]!.body.input as Array<{ content: Array<{ type: string; image_url?: string }> }>;
+    expect(decInput[1]!.content[0]!.image_url).toMatch(/^data:image\/png;base64,/);
+
+    await callDecisions({
+      endpoint: {
+        apiFormat: 'systemone',
+        apiBaseUrl: `${mock.baseUrl}/v1`,
+        apiKey: 'k',
+        model: 'microsoft-decision-1-1',
+        images: { format: 'png' },
+      },
+      system: 'sys',
+      prompt: plainPrompt([{ kind: 'image', data: webpBuf, mimeType: 'image/webp' }]),
+      questions: question,
+      logger,
+      label: 'img-systemone',
+    });
+    const sysAssets = mock.requests[5]!.body.assets as Record<string, { format: string; data_base64: string }>;
+    expect(sysAssets.__cahciua_img_0__?.format).toBe('png');
+    expect((await sharp(Buffer.from(sysAssets.__cahciua_img_0__!.data_base64, 'base64')).metadata()).format).toBe('png');
+  });
+}
 });

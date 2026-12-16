@@ -214,13 +214,13 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
     })).toThrow();
   });
 
-  it('requires imageToText when subagent default or preset backends set maxImagesAllowed', () => {
+  it('requires imageToText when subagent default or preset backends set images.maxCount', () => {
     const raw = baseRaw();
     const withCappedSubagent = {
       ...raw,
       models: {
         ...raw.models,
-        fast: { ...raw.models.fast, maxImagesAllowed: 2 },
+        fast: { ...raw.models.fast, images: { maxCount: 2 } },
       },
       chats: {
         '-1001': {
@@ -246,7 +246,7 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
     expect(valid.chats.get('-1001')?.subagents?.presets.get('research')?.backend).toMatchObject({
       kind: 'llm',
       key: 'fast',
-      endpoint: { maxImagesAllowed: 2 },
+      endpoint: { images: { maxCount: 2 } },
     });
   });
 });
