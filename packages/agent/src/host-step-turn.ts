@@ -98,10 +98,6 @@ export const runHostStepAttempt = async (
         history.appendAssistantText?.(stepRes.text);
 
       if (stepRes.toolCalls.length === 0) {
-        const steer = await tryQueueSteer();
-        if (steer === 'steered') continue;
-        if (steer === 'reseed') return { status: 'reseed' };
-
         const reminder = rt.consumeCompletionReminder();
         if (reminder) {
           pendingUserPrompt = plainPrompt([{ kind: 'text', text: reminder }]);
@@ -110,6 +106,7 @@ export const runHostStepAttempt = async (
           continue;
         }
 
+        // Do not steer on clean turn exit: leave trailing events to the outer scheduler (e.g. Probe gating).
         rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
         return { status: 'completed', lastFedCursor: currentFedCursor, terminated: false };
       }
@@ -163,19 +160,14 @@ export const runHostStepAttempt = async (
         if (resultChunks.length > 0) sessionStore.appendChunks(row.id, resultChunks);
       });
 
-      if (shouldTerminate) {
+      if (shouldTerminate || shouldYield) {
         rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
-        return { status: 'completed', lastFedCursor: currentFedCursor, terminated: true };
+        return { status: 'completed', lastFedCursor: currentFedCursor, terminated: shouldTerminate };
       }
 
       const steer = await tryQueueSteer();
       if (steer === 'steered') continue;
       if (steer === 'reseed') return { status: 'reseed' };
-
-      if (shouldYield) {
-        rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
-        return { status: 'completed', lastFedCursor: currentFedCursor, terminated: false };
-      }
     }
   } catch (error) {
     if (signal?.aborted) return { status: 'aborted' };

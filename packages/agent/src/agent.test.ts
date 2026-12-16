@@ -719,4 +719,106 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     expect(liveCalls).toBe(1);
     expect(coldCalls).toBe(0);
   });
+
+  it('steers trailing events only during continuing tool work, never on silent exit or yield', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1009');
+
+    let latestEvent = 1;
+    let deltaLoads = 0;
+
+    const workTool: ToolDefinition = {
+      name: 'work',
+      description: 'continuing tool',
+      schema: v.object({}),
+      meta: { concurrency: 'exclusive', recordEvent: false, truncateOutput: false },
+      execute: () => {
+        latestEvent += 1;
+        agent.notifyNewEvents();
+        return { content: 'worked', turnControl: 'continue' };
+      },
+    };
+    const replyTool: ToolDefinition = {
+      name: 'reply',
+      description: 'yielding tool',
+      schema: v.object({}),
+      meta: { concurrency: 'exclusive', recordEvent: false, truncateOutput: false },
+      execute: () => {
+        latestEvent += 1;
+        agent.notifyNewEvents();
+        return { content: 'sent', turnControl: 'yield' };
+      },
+    };
+
+    const fake = createFakeLlmDriver({
+      onStep: ({ stepNumber }) => {
+        if (stepNumber === 1) {
+          // Silent step while a new external event arrives mid-inference -> must exit without steering.
+          latestEvent += 1;
+          agent.notifyNewEvents();
+          return { text: 'silent', toolCalls: [], usage: usageOf(100) };
+        }
+        if (stepNumber === 2) {
+          // Continuing tool triggers an external event -> must steer into step 3.
+          return { text: '', toolCalls: [{ callId: 'c1', name: 'work', args: '{}' }], usage: usageOf(120) };
+        }
+        // Step 3 receives steered delta and calls yielding tool while another event arrives -> must exit without step 4.
+        return { text: '', toolCalls: [{ callId: 'c2', name: 'reply', args: '{}' }], usage: usageOf(140) };
+      },
+    });
+
+    const agent = createAgent(
+      {
+        role: 'primary',
+        systemPrompt: 'sys',
+        tools: [workTool, replyTool],
+        compaction: {
+          maxContextTokens: 100_000,
+          eager: false,
+          fallbackSystemPrompt: 'compact sys',
+          fallbackInstruction: 'summarize cold',
+        },
+        retry: { maxRetries: 0 },
+      },
+      {
+        driver: fake.driver,
+        sessionStore: stores.session('primary'),
+        toolOutputStore: stores.toolOutputs,
+        history: {
+          getEpoch: () => 1,
+          advanceCursor: () => {},
+          appendToolCall: () => {},
+          commitCompaction: () => {},
+          selectCompaction: () => null,
+        },
+        logger,
+      },
+    );
+
+    const ctx = {
+      loadFullWindow: () => ({ cursor: 1, prompt: plainPrompt([{ kind: 'text', text: 'initial' }]) }),
+      loadDelta: (afterCursor: number, reason: 'turn_start' | 'steer') => {
+        deltaLoads += 1;
+        return {
+          cursor: latestEvent,
+          prompt: plainPrompt([{ kind: 'text', text: `${reason}:${afterCursor}->${latestEvent}` }]),
+          hasExternalContent: latestEvent > afterCursor,
+        };
+      },
+    };
+
+    // Turn 1: silent exit must stop at step 1 without consuming event 2.
+    const t1 = await agent.runTurn({ context: ctx });
+    expect(t1).toMatchObject({ status: 'completed', lastFedCursor: 1, terminated: false });
+    expect(fake.stepCount()).toBe(1);
+    expect(deltaLoads).toBe(0);
+
+    // Turn 2: turn_start loads event 2 -> step 2 calls continuing `work` (event 3 arrives) -> steers into step 3
+    // -> step 3 calls yielding `reply` (event 4 arrives) -> exits immediately without step 4 or consuming event 4.
+    const t2 = await agent.runTurn({ context: ctx });
+    expect(t2).toMatchObject({ status: 'completed', lastFedCursor: 3, terminated: false });
+    expect(fake.stepCount()).toBe(3);
+    expect(deltaLoads).toBe(2);
+  });
 });
