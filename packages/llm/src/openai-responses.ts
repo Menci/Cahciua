@@ -7,6 +7,7 @@ import type {
   ToolCall,
   ToolSchema,
 } from '@cahciua/contracts';
+import { encodeOutboundImage } from '@cahciua/media';
 import OpenAI from 'openai';
 import type {
   FunctionTool,
@@ -17,7 +18,6 @@ import type {
   ResponseOutputItem,
 } from 'openai/resources/responses/responses';
 
-import { encodeOutboundImage } from './image-encode';
 import {
   classifyLlmError,
   createDumpingFetch,

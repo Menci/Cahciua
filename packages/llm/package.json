@@ -15,10 +15,10 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^1.21.0",
     "@cahciua/contracts": "workspace:*",
+    "@cahciua/media": "workspace:*",
     "@guiiai/logg": "^1.2.11",
     "@typesafe-ai/sdk": "^0.7.0",
     "openai": "^7.74.1",
-    "sharp": "^0.34.5",
     "undici": "^8.14.1"
   }
 }

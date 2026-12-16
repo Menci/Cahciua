@@ -12,9 +12,8 @@ import type {
   PreviewImageDownloader,
   RuntimeConfig,
 } from '@cahciua/contracts';
-import { deduplicateFramesWithTimestamps, extractFrames, stitchFrameStrip } from '@cahciua/media';
+import { deduplicateFramesWithTimestamps, extractFrames, resizeImageToWebp, stitchFrameStrip } from '@cahciua/media';
 import { ExecaError, execa } from 'execa';
-import sharp from 'sharp';
 import * as v from 'valibot';
 
 import { createWorkspaceFileReader } from './runtime-file';
@@ -299,13 +298,10 @@ export const createReadImageTool = (deps: MediaToolsDeps): ToolDefinition => {
         if (frameStrip && (finalMeta.kind === 'sticker' || finalMeta.kind === 'animation' || finalMeta.kind === 'custom_emoji'))
           finalMeta = { ...finalMeta, strip: frameStrip };
       } else {
-        const imageMeta = await sharp(downloaded.buffer).metadata();
-        width = imageMeta.width;
-        height = imageMeta.height;
-        webpBuffer = await sharp(downloaded.buffer)
-          .resize(maxEdge, maxEdge, { fit: 'inside', withoutEnlargement: true })
-          .webp({ quality: 85 })
-          .toBuffer();
+        const resized = await resizeImageToWebp(downloaded.buffer, { maxEdge, quality: 85 });
+        width = resized.width;
+        height = resized.height;
+        webpBuffer = resized.data;
       }
 
       const size = width != null && height != null ? `${width}x${height}` : undefined;

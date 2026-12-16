@@ -1,10 +1,10 @@
 import { plainPrompt, retryTransient } from '@cahciua/contracts';
 import type { ContentPart, StickerPackSheet } from '@cahciua/contracts';
-import { callLlm } from '@cahciua/llm';
-import type { LlmEndpoint } from '@cahciua/llm';
 import { renderStickerPackSummarySystemPrompt } from '@cahciua/prompts';
 import type { Logger } from '@guiiai/logg';
 import sharp from 'sharp';
+
+import type { VisionModelCaller } from './vision';
 
 const MAX_SUMMARY_PAGES = 4;
 const SUMMARY_MAX_ATTEMPTS = 2;
@@ -22,7 +22,7 @@ const selectRepresentativeSheets = (
 };
 
 export interface SummarizeStickerPackParams {
-  readonly endpoint: LlmEndpoint;
+  readonly caller: VisionModelCaller;
   readonly packId: string;
   readonly title: string;
   readonly stickerCount: number;
@@ -35,12 +35,12 @@ export interface SummarizeStickerPackParams {
 export const summarizeStickerPack = async (
   params: SummarizeStickerPackParams,
 ): Promise<string> => {
-  const { endpoint, packId, title, stickerCount, animatedCount, sheets, signal, logger } = params;
+  const { caller, packId, title, stickerCount, animatedCount, sheets, signal, logger } = params;
   signal?.throwIfAborted();
   const log = logger.withContext('media');
 
   const system = await renderStickerPackSummarySystemPrompt({
-    model: endpoint.model,
+    model: caller.model,
     packId,
     title,
     stickerCount,
@@ -65,13 +65,11 @@ export const summarizeStickerPack = async (
 
   let summary = '';
   for (let attempt = 1; attempt <= SUMMARY_MAX_ATTEMPTS; attempt++) {
-    const result = await retryTransient(
-      () => callLlm({
-        endpoint,
+    const text = await retryTransient(
+      () => caller.call({
         system,
         prompt: plainPrompt(parts),
         signal,
-        logger,
         label: 'sticker-pack-summary',
       }),
       {
@@ -86,7 +84,7 @@ export const summarizeStickerPack = async (
         },
       },
     );
-    summary = result.text.trim();
+    summary = text.trim();
     if (summary.length > 0) break;
     log.withFields({ packId, attempt }).warn('Sticker pack summarizer returned empty summary');
   }

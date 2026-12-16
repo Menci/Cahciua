@@ -2,27 +2,20 @@ import { gzipSync } from 'node:zlib';
 
 import { NonRetriableEnrichmentError, ProviderError } from '@cahciua/contracts';
 import type { CustomEmojiAsset, MediaDescription } from '@cahciua/contracts';
-import type { LlmEndpoint } from '@cahciua/llm';
 import { createLogg } from '@guiiai/logg';
 import sharp from 'sharp';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { computeDescriptionCacheKey, createMediaDescriber } from './describer';
 import { stitchFrameStrip } from './thumbnail';
+import type { VisionModelCaller } from './vision';
 
-const callLlmMock = vi.fn();
-
-vi.mock('@cahciua/llm', () => ({
-  callLlm: (...args: unknown[]) => callLlmMock(...args),
-}));
-
+const callVisionMock = vi.fn();
 const logger = createLogg('media-test');
 
-const visionEndpoint: LlmEndpoint = {
-  apiFormat: 'openai-chat',
-  apiBaseUrl: 'https://llm.example/v1',
-  apiKey: 'test-key',
+const visionCaller: VisionModelCaller = {
   model: 'vision-1',
+  call: params => callVisionMock(params) as Promise<string>,
 };
 
 const makeSolidPng = (r: number, g: number, b: number, size = 64): Promise<Buffer> =>
@@ -79,7 +72,7 @@ const makeTgs = (frameCount: number): Buffer => {
 
 describe('@cahciua/media unified pipeline', () => {
   beforeEach(() => {
-    callLlmMock.mockReset();
+    callVisionMock.mockReset();
   });
 
   it('stitches multi-frame strips horizontally with borders and gaps, and delegates single frames without gaps', async () => {
@@ -166,20 +159,17 @@ describe('@cahciua/media unified pipeline', () => {
       },
     });
     expect(errRes).toEqual([{ mediaError: 'file reference expired' }]);
-    expect(callLlmMock).not.toHaveBeenCalled();
+    expect(callVisionMock).not.toHaveBeenCalled();
   });
 
   it('passes typed ImageMeta into the single image-to-text prompt, caches strictly by intrinsic metadata, and returns explicit error text on rejection', async () => {
     const descCache = new Map<string, MediaDescription>();
     const png = await makeSolidPng(100, 150, 200, 128);
 
-    callLlmMock.mockResolvedValue({
-      text: 'A blue square sticker waving enthusiastically.',
-      usage: { inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
-    });
+    callVisionMock.mockResolvedValue('A blue square sticker waving enthusiastically.');
 
     const describer = createMediaDescriber({
-      policies: new Map([['-1001', { imageToText: { model: visionEndpoint, maxConcurrency: 2 } }]]),
+      policies: new Map([['-1001', { imageToText: { caller: visionCaller, maxConcurrency: 2 } }]]),
       lookupDescription: hash => descCache.get(hash) ?? null,
       persistDescription: r => { descCache.set(r.hash, r); },
       lookupCustomEmoji: () => null,
@@ -208,16 +198,16 @@ describe('@cahciua/media unified pipeline', () => {
     const alt2 = await describer.describeImage({ chatId: '-1001', buffer: png, meta: meta2 });
     expect(alt1).toBe('A blue square sticker waving enthusiastically.');
     expect(alt2).toBe(alt1);
-    expect(callLlmMock).toHaveBeenCalledTimes(1);
+    expect(callVisionMock).toHaveBeenCalledTimes(1);
 
-    const calledParams = callLlmMock.mock.calls[0]![0] as { system: string };
+    const calledParams = callVisionMock.mock.calls[0]![0] as { system: string };
     expect(calledParams.system).toContain('CatMeme');
     expect(calledParams.system).toContain('0.0s, 0.8s, 1.6s, 2.4s');
     expect(calledParams.system).toContain('first message caption');
 
     // Permanent vision rejection returns explicit error notice without crashing.
     const rejectedImg = await makeSolidPng(1, 2, 3, 64);
-    callLlmMock.mockRejectedValueOnce(new ProviderError('payload_rejected', 'safety policy violation'));
+    callVisionMock.mockRejectedValueOnce(new ProviderError('payload_rejected', 'safety policy violation'));
     const rejectedAlt = await describer.describeImage({ chatId: '-1001', buffer: rejectedImg });
     expect(rejectedAlt).toBe('[image description unavailable: safety policy violation]');
   });

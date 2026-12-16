@@ -21,8 +21,8 @@ import type {
   ToolCall,
   ToolSchema,
 } from '@cahciua/contracts';
+import { encodeOutboundImage } from '@cahciua/media';
 
-import { encodeOutboundImage } from './image-encode';
 import {
   classifyLlmError,
   createDumpingFetch,

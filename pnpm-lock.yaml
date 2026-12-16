@@ -80,15 +80,15 @@ importers:
       '@cahciua/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@cahciua/media':
+        specifier: workspace:*
+        version: link:../media
       '@guiiai/logg':
         specifier: ^1.2.11
         version: 1.2.11
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.2
         version: 1.32.2(@cfworker/json-schema@4.1.1)(zod@4.6.7)
-      sharp:
-        specifier: ^0.34.5
-        version: 0.34.5
 
   packages/agent:
     dependencies:
@@ -196,9 +196,6 @@ importers:
       p-limit:
         specifier: ^7.3.3
         version: 7.3.3
-      sharp:
-        specifier: ^0.34.5
-        version: 0.34.5
 
   packages/llm:
     dependencies:
@@ -208,6 +205,9 @@ importers:
       '@cahciua/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@cahciua/media':
+        specifier: workspace:*
+        version: link:../media
       '@guiiai/logg':
         specifier: ^1.2.11
         version: 1.2.11
@@ -217,9 +217,6 @@ importers:
       openai:
         specifier: ^7.74.1
         version: 7.74.1(undici@8.14.1)(zod@4.6.7)
-      sharp:
-        specifier: ^0.34.5
-        version: 0.34.5
       undici:
         specifier: ^8.14.1
         version: 8.14.1
@@ -229,9 +226,6 @@ importers:
       '@cahciua/contracts':
         specifier: workspace:*
         version: link:../contracts
-      '@cahciua/llm':
-        specifier: workspace:*
-        version: link:../llm
       '@cahciua/prompts':
         specifier: workspace:*
         version: link:../prompts
@@ -316,9 +310,6 @@ importers:
       execa:
         specifier: ^10.2.1
         version: 10.2.1
-      sharp:
-        specifier: ^0.34.5
-        version: 0.34.5
       valibot:
         specifier: ^1.6.0
         version: 1.6.0(typescript@5.9.3)

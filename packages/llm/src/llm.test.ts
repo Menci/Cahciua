@@ -1,11 +1,12 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { crc32, deflateSync } from 'node:zlib';
 
 import { isProviderError, plainPrompt } from '@cahciua/contracts';
 import type { DecisionQuestion, PromptEnvelope } from '@cahciua/contracts';
+import { encodeOutboundImage, inspectImage } from '@cahciua/media';
 import { createLogg } from '@guiiai/logg';
-import sharp from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
@@ -37,6 +38,35 @@ interface RecordedRequest {
 }
 
 const logger = createLogg('llm-test');
+
+const makePng = (width: number, height: number): Buffer => {
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body) >>> 0, 0);
+    return Buffer.concat([len, body, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const row = Buffer.alloc(1 + width * 4);
+  row.fill(128, 1);
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+};
+
+const makeWebp = async (width: number, height: number): Promise<Buffer> => {
+  const encoded = await encodeOutboundImage(makePng(width, height), 'image/png', { format: 'webp' });
+  return encoded!.data;
+};
 
 const parseMultipartBody = (
   raw: Buffer,
@@ -643,9 +673,7 @@ describe('@cahciua/llm', () => {
   });
 
   it('calls OpenAI /v1/decisions and TypeSafe /v1/systemone, converts WebP images to JPEG, handles refusals, and classifies HTTP errors', async () => {
-    const webpBuf = await sharp({
-      create: { width: 8, height: 8, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } },
-    }).webp().toBuffer();
+    const webpBuf = await makeWebp(8, 8);
 
     const questions: DecisionQuestion[] = [
       {
@@ -873,7 +901,7 @@ describe('@cahciua/llm', () => {
     expect(assetEntry.type).toBe('image');
     const assetPart = sysReq.parts?.get(assetEntry.part);
     expect(assetPart?.contentType).toBe('image/jpeg');
-    expect((await sharp(assetPart!.data).metadata()).format).toBe('jpeg');
+    expect((await inspectImage(assetPart!.data)).format).toBe('jpeg');
 
     await expect(callDecisions({
       endpoint: { ...decisionsEndpoint, model: 'err-model' },
@@ -895,12 +923,8 @@ describe('@cahciua/llm', () => {
   });
 
   it('encodes outbound prompt and tool-result images according to per-endpoint images.{format,quality}', async () => {
-    const webpBuf = await sharp({
-      create: { width: 8, height: 8, channels: 4, background: { r: 20, g: 120, b: 200, alpha: 0.5 } },
-    }).webp().toBuffer();
-    const pngBuf = await sharp({
-      create: { width: 8, height: 8, channels: 4, background: { r: 200, g: 60, b: 40, alpha: 1 } },
-    }).png().toBuffer();
+    const webpBuf = await makeWebp(8, 8);
+    const pngBuf = makePng(8, 8);
 
     let responsesStep = 0;
     const mock = await startMockServer(req => {
@@ -986,12 +1010,12 @@ describe('@cahciua/llm', () => {
     const respInput1 = mock.requests[0]!.body.input as Array<{ content: Array<{ type: string; image_url?: string }> }>;
     const respUrl1 = respInput1[0]!.content[0]!.image_url!;
     expect(respUrl1).toMatch(/^data:image\/jpeg;base64,/);
-    expect((await sharp(Buffer.from(respUrl1.split(',')[1]!, 'base64')).metadata()).format).toBe('jpeg');
+    expect((await inspectImage(Buffer.from(respUrl1.split(',')[1]!, 'base64'))).format).toBe('jpeg');
 
     const respInput2 = mock.requests[1]!.body.input as Array<{ type?: string; output?: Array<{ type: string; image_url?: string }> }>;
     const toolOut = respInput2.find(i => i.type === 'function_call_output')!.output!;
     expect(toolOut[0]!.image_url).toMatch(/^data:image\/jpeg;base64,/);
-    expect((await sharp(Buffer.from(toolOut[0]!.image_url!.split(',')[1]!, 'base64')).metadata()).format).toBe('jpeg');
+    expect((await inspectImage(Buffer.from(toolOut[0]!.image_url!.split(',')[1]!, 'base64'))).format).toBe('jpeg');
 
     // 2. Anthropic Messages: explicit format='png' converts WebP to PNG.
     const anthropicEp: AnthropicMessagesEndpoint = {
@@ -1010,7 +1034,7 @@ describe('@cahciua/llm', () => {
     });
     const antMsgs = mock.requests[2]!.body.messages as Array<{ content: Array<{ source: { media_type: string; data: string } }> }>;
     expect(antMsgs[0]!.content[0]!.source.media_type).toBe('image/png');
-    expect((await sharp(Buffer.from(antMsgs[0]!.content[0]!.source.data, 'base64')).metadata()).format).toBe('png');
+    expect((await inspectImage(Buffer.from(antMsgs[0]!.content[0]!.source.data, 'base64'))).format).toBe('png');
 
     // 3. OpenAI Chat Completions: explicit format='webp' + quality converts PNG to WebP.
     const chatEp: OpenAiChatEndpoint = {
@@ -1030,7 +1054,7 @@ describe('@cahciua/llm', () => {
     const chatMsgs = mock.requests[3]!.body.messages as Array<{ content: Array<{ image_url?: { url: string } }> }>;
     const chatUrl = chatMsgs[1]!.content[0]!.image_url!.url;
     expect(chatUrl).toMatch(/^data:image\/webp;base64,/);
-    expect((await sharp(Buffer.from(chatUrl.split(',')[1]!, 'base64')).metadata()).format).toBe('webp');
+    expect((await inspectImage(Buffer.from(chatUrl.split(',')[1]!, 'base64'))).format).toBe('webp');
 
     // 4. Decisions & SystemOne: explicit format='png' overrides default JPEG fallback.
     const question: DecisionQuestion[] = [{ type: 'predicate', name: 'q', instructions: 'Check?' }];
@@ -1069,6 +1093,6 @@ describe('@cahciua/llm', () => {
     const sysPartName = Object.values(sysAssets)[0]!.part;
     const sysPart = mock.requests[5]!.parts?.get(sysPartName);
     expect(sysPart?.contentType).toBe('image/png');
-    expect((await sharp(sysPart!.data).metadata()).format).toBe('png');
+    expect((await inspectImage(sysPart!.data)).format).toBe('png');
   });
 });

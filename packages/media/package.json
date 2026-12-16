@@ -14,7 +14,6 @@
   },
   "dependencies": {
     "@cahciua/contracts": "workspace:*",
-    "@cahciua/llm": "workspace:*",
     "@cahciua/prompts": "workspace:*",
     "@fontpkg/noto-sans-cjk-sc": "^2.4.0",
     "@guiiai/logg": "^1.2.11",

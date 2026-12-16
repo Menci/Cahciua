@@ -165,3 +165,36 @@ export const retryTransient = async <T>(
     }
   }
 };
+
+/**
+ * Races an operation promise against an optional `AbortSignal`, suppressing
+ * unhandled rejections if the underlying promise settles after cancellation.
+ */
+export const raceWithAbort = <T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+  mapAbortError?: (reason: unknown) => unknown,
+): Promise<T> => {
+  if (!signal) return promise;
+  const toAbortError = (): unknown => (mapAbortError ? mapAbortError(signal.reason) : signal.reason);
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(toAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(toAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+};

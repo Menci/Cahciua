@@ -1,15 +1,40 @@
+import { crc32, deflateSync } from 'node:zlib';
+
 import { createBackgroundTaskManager, createToolExecutor } from '@cahciua/agent';
 import type { ToolDefinition } from '@cahciua/agent';
 import type { BackgroundTaskCompletion, ChatPlatform, StickerPackControl } from '@cahciua/contracts';
 import { createChatStores, createDatabase, runMigrations } from '@cahciua/db';
 import { createLogg } from '@guiiai/logg';
-import sharp from 'sharp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createBashTool } from './bash';
 import { createPrimaryTools, createSubagentTools } from './catalog';
 
 const logger = createLogg('tools-test');
+
+const makePng = (width: number, height: number): Buffer => {
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body) >>> 0, 0);
+    return Buffer.concat([len, body, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const row = Buffer.alloc(1 + width * 4);
+  row.fill(100, 1);
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+};
 
 const makeStubPlatform = (): ChatPlatform => ({
   channelName: 'telegram',
@@ -210,9 +235,7 @@ describe('L4 tools and background tasks', () => {
     const stores = createChatStores(db, '-1001');
     const platform = makeStubPlatform();
 
-    const png = await sharp({ create: { width: 32, height: 32, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } } })
-      .png()
-      .toBuffer();
+    const png = makePng(32, 32);
     platform.getCustomEmojiInfo = vi.fn(async (ids: string[]) => ids.map(id => ({
       customEmojiId: id,
       format: 'static' as const,
@@ -605,9 +628,7 @@ describe('L4 tools and background tasks', () => {
     });
     expect(usedPacks).toEqual(['cat_pack', 'cat_pack']);
 
-    const pngBuf = await sharp({
-      create: { width: 32, height: 32, channels: 4, background: { r: 20, g: 120, b: 200, alpha: 1 } },
-    }).png().toBuffer();
+    const pngBuf = makePng(32, 32);
     vi.mocked(platform.downloadMessageMedia).mockResolvedValueOnce(pngBuf);
     const readSticker = await exec.execute({
       callId: 'sp5b',

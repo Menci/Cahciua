@@ -1,57 +1,25 @@
 import { flattenPromptEnvelope, ProviderError } from '@cahciua/contracts';
 import type { ContentPart, ModelImagesConfig, PromptEnvelope } from '@cahciua/contracts';
-import sharp from 'sharp';
+import { encodeOutboundImage } from '@cahciua/media';
 
 export type AcpContentBlock =
   | { type: 'text'; text: string }
   | { type: 'image'; mimeType: string; data: string };
 
-const PASSTHROUGH_MIME_TYPES = new Set(['image/png', 'image/jpeg']);
+const ACP_IMAGE_FALLBACK = {
+  passthroughFormats: ['png', 'jpeg'] as const,
+  fallbackFormat: 'png' as const,
+};
 
 export const encodeImageForAcp = async (
   data: Buffer,
   mimeType: string,
   images?: ModelImagesConfig<'jpeg' | 'png'>,
 ): Promise<{ mimeType: string; data: string }> => {
-  const lower = mimeType.toLowerCase();
-  const targetFormat = images?.format;
-  const quality = images?.quality;
-
-  if (targetFormat === 'jpeg') {
-    if ((lower === 'image/jpeg' || lower === 'image/jpg') && quality === undefined)
-      return { mimeType: 'image/jpeg', data: data.toString('base64') };
-    try {
-      const jpeg = await sharp(data)
-        .flatten({ background: '#ffffff' })
-        .jpeg(quality !== undefined ? { quality } : {})
-        .toBuffer();
-      return { mimeType: 'image/jpeg', data: jpeg.toString('base64') };
-    } catch (error) {
-      throw new ProviderError(
-        'payload_rejected',
-        `Failed to encode image (${mimeType} -> jpeg) for ACP: ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error },
-      );
-    }
-  }
-
-  if (targetFormat === 'png') {
-    if (lower === 'image/png')
-      return { mimeType: 'image/png', data: data.toString('base64') };
-  } else if (targetFormat === undefined && PASSTHROUGH_MIME_TYPES.has(lower)) {
-    return { mimeType: lower, data: data.toString('base64') };
-  }
-
-  try {
-    const png = await sharp(data).png().toBuffer();
-    return { mimeType: 'image/png', data: png.toString('base64') };
-  } catch (error) {
-    throw new ProviderError(
-      'payload_rejected',
-      `Failed to encode image (${mimeType}) for ACP: ${error instanceof Error ? error.message : String(error)}`,
-      { cause: error },
-    );
-  }
+  const encoded = await encodeOutboundImage(data, mimeType, images, ACP_IMAGE_FALLBACK);
+  if (!encoded || (encoded.format !== 'png' && encoded.format !== 'jpeg'))
+    throw new ProviderError('payload_rejected', `ACP requires png or jpeg images, got "${encoded?.format ?? mimeType}"`);
+  return { mimeType: encoded.mimeType, data: encoded.data.toString('base64') };
 };
 
 export const encodePromptForAcp = async (

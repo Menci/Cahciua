@@ -6,10 +6,9 @@ import type {
   NativeWebPageData,
   NativeWebPageHint,
 } from '@cahciua/contracts';
-import { generateThumbnail } from '@cahciua/media';
+import { generateThumbnail, inspectImage } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
 import pLimit from 'p-limit';
-import sharp from 'sharp';
 
 import { isShellOrBlockPage, normalizeMetaText, parseHtmlMetadata } from './html-meta';
 import type { ParsedHtmlMeta } from './html-meta';
@@ -430,7 +429,7 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
   ): Promise<ChatLinkPreviewImage | undefined> => {
     try {
       signal?.throwIfAborted();
-      const dims = await sharp(buffer).metadata();
+      const dims = await inspectImage(buffer);
       signal?.throwIfAborted();
       if (dims.width == null || dims.height == null || !isImageAcceptable(dims.width, dims.height))
         return undefined;

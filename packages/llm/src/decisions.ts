@@ -7,6 +7,7 @@ import type {
   PromptEnvelope,
   TokenUsage,
 } from '@cahciua/contracts';
+import { encodeOutboundImage } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
 import { image, noul, TypeSafeClient, withAssets } from '@typesafe-ai/sdk';
 import type { NoulQuestion, SystemOneResult, TextWithAssets } from '@typesafe-ai/sdk';
@@ -18,7 +19,6 @@ import type {
   DecisionInputText,
 } from 'openai/resources/decisions';
 
-import { encodeOutboundImage } from './image-encode';
 import {
   classifyLlmError,
   createDumpingFetch,

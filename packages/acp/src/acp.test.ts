@@ -1,10 +1,11 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { crc32, deflateSync } from 'node:zlib';
 
 import { isProviderError, plainPrompt } from '@cahciua/contracts';
+import { encodeOutboundImage, inspectImage } from '@cahciua/media';
 import { createLogg } from '@guiiai/logg';
-import sharp from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { buildAcpSubprocessEnv, createAgyProvider, evaluateAcpPermission } from './agy-provider';
@@ -15,10 +16,31 @@ import { createLoopbackMcpServer } from './mcp-server';
 
 const logger = createLogg('acp-test');
 
-const makeTinyWebp = (): Promise<Buffer> =>
-  sharp({ create: { width: 4, height: 4, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } } })
-    .webp()
-    .toBuffer();
+const makeTinyWebp = async (): Promise<Buffer> => {
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body) >>> 0, 0);
+    return Buffer.concat([len, body, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(4, 0);
+  ihdr.writeUInt32BE(4, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const row = Buffer.alloc(1 + 4 * 4);
+  row.fill(255, 1);
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(Buffer.concat(Array.from({ length: 4 }, () => row)))),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+  const encoded = await encodeOutboundImage(png, 'image/png', { format: 'webp' });
+  return encoded!.data;
+};
 
 describe('@cahciua/acp', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -51,7 +73,7 @@ describe('@cahciua/acp', () => {
     expect(jpegBlocks).toHaveLength(1);
     expect(jpegBlocks[0]).toMatchObject({ type: 'image', mimeType: 'image/jpeg' });
     if (jpegBlocks[0]?.type === 'image') {
-      const meta = await sharp(Buffer.from(jpegBlocks[0].data, 'base64')).metadata();
+      const meta = await inspectImage(Buffer.from(jpegBlocks[0].data, 'base64'));
       expect(meta.format).toBe('jpeg');
     }
 

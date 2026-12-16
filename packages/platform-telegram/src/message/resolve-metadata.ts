@@ -1,4 +1,4 @@
-import { mapRichText, mergeCustomEmoji, walkRichText } from '@cahciua/contracts';
+import { mapRichText, mergeCustomEmoji, raceWithAbort, walkRichText } from '@cahciua/contracts';
 import type { RichTextNode } from '@cahciua/contracts';
 import bigInt from 'big-integer';
 import { Api, type TelegramClient } from 'teleproto';
@@ -42,30 +42,6 @@ interface ResolvedStickerSet {
 }
 
 const UNKNOWN_STICKER_SET: ResolvedStickerSet = { title: 'unknown' };
-
-const raceWithAbort = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    void promise.catch(() => undefined);
-    return Promise.reject(signal.reason);
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(signal.reason);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      value => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      error => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
-};
 
 const collectPendingCustomEmojiIds = (entities: MessageEntity[] | undefined): string[] =>
   (entities ?? [])

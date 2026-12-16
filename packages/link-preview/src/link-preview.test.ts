@@ -1,10 +1,11 @@
+import { crc32, deflateSync } from 'node:zlib';
+
 import { mergeLinkPreviews, normalizeUrlKey } from '@cahciua/contracts';
 import type {
   InboundBestEffortEnrichTarget,
   NativeWebPageData,
 } from '@cahciua/contracts';
 import { Format, initLogger, LogLevel, useLogger } from '@guiiai/logg';
-import sharp from 'sharp';
 import { describe, expect, it, vi } from 'vitest';
 
 import { isShellOrBlockPage, parseHtmlMetadata } from './html-meta';
@@ -18,10 +19,29 @@ const logger = useLogger('link-preview-test');
 
 const publicLookup: DnsLookupFn = async () => [{ address: '93.184.216.34', family: 4 }];
 
-const makePng = async (width: number, height: number): Promise<Buffer> =>
-  await sharp({
-    create: { width, height, channels: 4, background: { r: 20, g: 120, b: 220, alpha: 1 } },
-  }).png().toBuffer();
+const makePng = async (width: number, height: number): Promise<Buffer> => {
+  const chunk = (type: string, data: Buffer): Buffer => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body) >>> 0, 0);
+    return Buffer.concat([len, body, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const row = Buffer.alloc(1 + width * 4);
+  row.fill(120, 1);
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+};
 
 describe('SSRF protection', () => {
   it('blocks private, loopback, link-local, CGNAT, ULA, and IPv6 special/embedded addresses', () => {

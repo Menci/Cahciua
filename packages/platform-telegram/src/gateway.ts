@@ -4,6 +4,7 @@ import {
   isTransientError,
   mergeLinkPreviews,
   NonRetriableEnrichmentError,
+  raceWithAbort,
   retryTransient,
   walkRichText,
 } from '@cahciua/contracts';
@@ -282,29 +283,6 @@ const mergeAttachmentEnrichments = (
       ...(enrichment.mediaError !== undefined ? { mediaError: enrichment.mediaError } : {}),
     };
   });
-
-const raceWithAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> => {
-  if (signal.aborted) {
-    void promise.catch(() => undefined);
-    return Promise.reject(signal.reason);
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(signal.reason);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      value => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      error => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
-};
 
 const withTimeout = <T>(
   promise: Promise<T>,

@@ -7,6 +7,7 @@ import type {
   ToolCall,
   ToolSchema,
 } from '@cahciua/contracts';
+import { encodeOutboundImage } from '@cahciua/media';
 import OpenAI from 'openai';
 import type {
   ChatCompletion,
@@ -17,7 +18,6 @@ import type {
   ChatCompletionMessageParam,
 } from 'openai/resources/chat/completions/completions';
 
-import { encodeOutboundImage } from './image-encode';
 import {
   classifyLlmError,
   createDumpingFetch,

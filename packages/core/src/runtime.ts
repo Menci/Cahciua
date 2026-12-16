@@ -16,9 +16,10 @@ import {
 } from '@cahciua/db';
 import { createLinkPreviewer } from '@cahciua/link-preview';
 import type { LinkPreviewConfig } from '@cahciua/link-preview';
-import { createLlmDriver, isDecisionEndpoint } from '@cahciua/llm';
+import { callLlm, createLlmDriver, isDecisionEndpoint } from '@cahciua/llm';
+import type { LlmEndpoint } from '@cahciua/llm';
 import { createMediaDescriber } from '@cahciua/media';
-import type { ChatMediaPolicy } from '@cahciua/media';
+import type { ChatMediaPolicy, VisionModelCaller } from '@cahciua/media';
 import {
   createTelegramClients,
   createTelegramGateway,
@@ -84,10 +85,25 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
   const linkPreviewConfigs = new Map<string, LinkPreviewConfig>();
   const moderationEnabledChatIds = new Set<string>();
 
+  const createVisionCaller = (endpoint: LlmEndpoint): VisionModelCaller => ({
+    model: endpoint.model,
+    call: async ({ system, prompt, signal, label }) => {
+      const result = await callLlm({ endpoint, system, prompt, signal, logger, label });
+      return result.text;
+    },
+  });
+
   for (const [chatId, chatCfg] of config.chats) {
     mediaPolicies.set(chatId, {
       maxAnimationFrames: chatCfg.maxAnimationFrames,
-      ...(chatCfg.imageToText ? { imageToText: chatCfg.imageToText } : {}),
+      ...(chatCfg.imageToText
+        ? {
+            imageToText: {
+              caller: createVisionCaller(chatCfg.imageToText.model),
+              maxConcurrency: chatCfg.imageToText.maxConcurrency,
+            },
+          }
+        : {}),
     });
     if (chatCfg.linkPreview) linkPreviewConfigs.set(chatId, chatCfg.linkPreview);
     if (chatCfg.tools.banSpammer) moderationEnabledChatIds.add(chatId);

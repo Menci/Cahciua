@@ -10,6 +10,7 @@ import type {
 } from '@cahciua/contracts';
 import { toStickerPackSummaryEntry } from '@cahciua/db';
 import type { StickerPackStore, StoredStickerPack } from '@cahciua/db';
+import { callLlm } from '@cahciua/llm';
 import type { LlmEndpoint } from '@cahciua/llm';
 import { renderStickerPackSheets, summarizeStickerPack } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
@@ -207,7 +208,20 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
     const stickers = toStickerPackRecordList(pack);
     const animatedCount = stickers.filter(s => s.format !== 'static').length;
     const summary = await summarizeStickerPack({
-      endpoint: summaryModel,
+      caller: {
+        model: summaryModel.model,
+        call: async ({ system, prompt, signal, label }) => {
+          const result = await callLlm({
+            endpoint: summaryModel,
+            system,
+            prompt,
+            signal,
+            logger: deps.logger,
+            label,
+          });
+          return result.text;
+        },
+      },
       packId: pack.packId,
       title: pack.title,
       stickerCount: stickers.length,

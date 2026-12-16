@@ -160,6 +160,7 @@ export {
   DEFAULT_RETRY_MAX_DELAY_MS,
   isProgrammerError,
   isTransientError,
+  raceWithAbort,
   retryTransient,
 } from './retry';
 export type {

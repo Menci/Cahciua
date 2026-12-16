@@ -1,4 +1,4 @@
-import { ProviderError } from '@cahciua/contracts';
+import { ProviderError, raceWithAbort } from '@cahciua/contracts';
 import type {
   ContentPart,
   ModelImagesConfig,
@@ -107,27 +107,12 @@ const parseRemoteSessionId = (state?: string | null): string | null => {
   return sessionId;
 };
 
-const raceWithAbort = async <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
-  if (!signal) return await promise;
-  if (signal.aborted)
-    throw new ProviderError('aborted', 'ACP operation aborted', { cause: signal.reason });
-  return await new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(new ProviderError('aborted', 'ACP operation aborted', { cause: signal.reason }));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      value => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      error => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
-};
+const raceAcpAbort = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> =>
+  raceWithAbort(
+    promise,
+    signal,
+    reason => new ProviderError('aborted', 'ACP operation aborted', { cause: reason }),
+  );
 
 const serializeRemoteSessionId = (sessionId: string | null): string | null =>
   sessionId ? JSON.stringify({ sessionId }) : null;
@@ -188,14 +173,14 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
       }
       if (sessionAttached && remoteSessionId) return remoteSessionId;
 
-      const cwd = await raceWithAbort(client.ensureWorkspace(), signal);
-      const capabilities = await raceWithAbort(client.getCapabilities(), signal);
+      const cwd = await raceAcpAbort(client.ensureWorkspace(), signal);
+      const capabilities = await raceAcpAbort(client.getCapabilities(), signal);
       const tools = openParams.toolMode.kind === 'none' ? [] : openParams.toolMode.tools;
       const mcpServers: AcpMcpServerConfig[] = [];
 
       if (openParams.toolMode.kind !== 'none') {
         const mode = openParams.toolMode;
-        registeredMcp ??= await raceWithAbort(mcpServer.register({
+        registeredMcp ??= await raceAcpAbort(mcpServer.register({
           tools: mode.tools,
           instructions: client.provider.buildMcpInstructions(mode.tools, CAHCIUA_MCP_SERVER_NAME),
           ...(openParams.endpoint.images ? { images: openParams.endpoint.images } : {}),
@@ -240,20 +225,20 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
       if (remoteSessionId) {
         registerPermissionPolicy(remoteSessionId);
         try {
-          await raceWithAbort(client.resumeSession(remoteSessionId, { cwd, mcpServers, meta }), signal);
+          await raceAcpAbort(client.resumeSession(remoteSessionId, { cwd, mcpServers, meta }), signal);
         } catch (error) {
           client.clearSessionPermissions(remoteSessionId);
           throw error;
         }
       } else {
-        const createdSessionId = await raceWithAbort(
+        const createdSessionId = await raceAcpAbort(
           client.createSession({ cwd, mcpServers, meta }),
           signal,
         );
         registerPermissionPolicy(createdSessionId);
         try {
           for (const opt of client.provider.buildConfigOptions(openParams.endpoint))
-            await raceWithAbort(client.setConfigOption(createdSessionId, opt.configId, opt.value), signal);
+            await raceAcpAbort(client.setConfigOption(createdSessionId, opt.configId, opt.value), signal);
         } catch (error) {
           client.clearSessionPermissions(createdSessionId);
           await client.closeSession(createdSessionId);

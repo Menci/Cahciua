@@ -19,7 +19,6 @@
     "@cahciua/media": "workspace:*",
     "@guiiai/logg": "^1.2.11",
     "execa": "^10.2.1",
-    "sharp": "^0.34.5",
     "valibot": "^1.6.0"
   }
 }

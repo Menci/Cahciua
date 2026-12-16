@@ -11,11 +11,23 @@ export interface EncodedOutboundImage {
 export interface EncodeOutboundImageOptions {
   /**
    * Protocol fallback used when `config?.format` is omitted and the input MIME
-   * is not in `passthroughFormats` (e.g. Decisions/SystemOne require png/jpeg).
+   * is not in `passthroughFormats` (e.g. Decisions/SystemOne/ACP require png/jpeg).
    */
   readonly passthroughFormats?: readonly ModelImageFormat[];
   readonly fallbackFormat?: 'jpeg' | 'png';
   readonly fallbackQuality?: number;
+}
+
+export interface InspectedImage {
+  readonly format?: string;
+  readonly width?: number;
+  readonly height?: number;
+}
+
+export interface ResizedWebpImage {
+  readonly data: Buffer;
+  readonly width?: number;
+  readonly height?: number;
 }
 
 const MIME_BY_FORMAT: Record<ModelImageFormat, 'image/webp' | 'image/jpeg' | 'image/png'> = {
@@ -96,4 +108,31 @@ export const encodeOutboundImage = async (
   }
 
   return null;
+};
+
+/** Reads intrinsic format and pixel dimensions of an encoded image buffer. */
+export const inspectImage = async (data: Buffer): Promise<InspectedImage> => {
+  const meta = await sharp(data).metadata();
+  return {
+    ...(meta.format !== undefined ? { format: meta.format } : {}),
+    ...(meta.width !== undefined ? { width: meta.width } : {}),
+    ...(meta.height !== undefined ? { height: meta.height } : {}),
+  };
+};
+
+/** Resizes an image to fit within `maxEdge` as WebP while reporting original pixel dimensions. */
+export const resizeImageToWebp = async (
+  data: Buffer,
+  options: { readonly maxEdge: number; readonly quality?: number },
+): Promise<ResizedWebpImage> => {
+  const meta = await sharp(data).metadata();
+  const webp = await sharp(data)
+    .resize(options.maxEdge, options.maxEdge, { fit: 'inside', withoutEnlargement: true })
+    .webp({ quality: options.quality ?? 85 })
+    .toBuffer();
+  return {
+    data: webp,
+    ...(meta.width !== undefined ? { width: meta.width } : {}),
+    ...(meta.height !== undefined ? { height: meta.height } : {}),
+  };
 };
