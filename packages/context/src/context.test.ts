@@ -227,6 +227,50 @@ describe('L3 context engine', () => {
     expect(g1).toContain('from-title="Dev" to-title="Dev2"');
     expect(g1).toContain('<pinned-message id="m1"/>');
 
+    // Replies targeting the bot's own message (both in-window and pre-window snapshot) carry myself="true"
+    const bot: ChatUser = { id: 'bot', displayName: 'Cahciua', username: 'cahciua_bot', isBot: true };
+    const replySelfEvents: StoredChatEvent[] = [
+      makeEvent(10, {
+        type: 'message',
+        messageId: 'b1',
+        sender: bot,
+        isSelfSent: true,
+        plainText: 'bot line',
+        content: [{ type: 'text', text: 'bot line' }],
+        attachments: [],
+      }),
+      makeEvent(11, {
+        type: 'message',
+        messageId: 'u1',
+        sender: alice,
+        plainText: 'reply in window',
+        content: [{ type: 'text', text: 'reply in window' }],
+        attachments: [],
+        replyToMessageId: 'b1',
+      }),
+      makeEvent(12, {
+        type: 'message',
+        messageId: 'u2',
+        sender: bob,
+        plainText: 'reply from snapshot',
+        content: [{ type: 'text', text: 'reply from snapshot' }],
+        attachments: [],
+        replyToMessageId: 'b0',
+      }),
+    ];
+    const replySelfTl = reduceChatEvents(replySelfEvents, {
+      botUserId: 'bot',
+      lookupMessageSnapshot: msgId => (msgId === 'b0'
+        ? { sender: bot, plainText: 'older bot line', content: [{ type: 'text', text: 'older bot line' }] }
+        : undefined),
+      lookupMessageLinkPreviews: () => undefined,
+    });
+    const replySelfText = flattenPromptEnvelope(
+      renderTimelinePrompt(replySelfTl, { chatId: '-1001', lookupCustomEmoji: () => null }),
+    ).map(p => (p.kind === 'text' ? p.text : '')).join('');
+    expect(replySelfText).toContain('<in-reply-to id="b1" sender="Cahciua (@cahciua_bot)" myself="true">bot line</in-reply-to>');
+    expect(replySelfText).toContain('<in-reply-to id="b0" sender="Cahciua (@cahciua_bot)" myself="true">older bot line</in-reply-to>');
+
     // Incremental slice after checkpoint 2 matches g1 identically
     const sliced = reduceChatEvents(events, {
       botUserId: 'bot',

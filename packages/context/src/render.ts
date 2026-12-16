@@ -202,6 +202,7 @@ const renderTimelineItem = (
       children.push(el('in-reply-to', {
         id: item.replyToMessageId,
         sender: item.replyTo?.sender ? formatSender(item.replyTo.sender, contactNames) : undefined,
+        myself: item.replyTo?.isSelfSent ? true : undefined,
         quoted: hasQuote ? true : undefined,
       }, replyChildren));
     } else if (item.externalReply) {

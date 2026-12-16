@@ -34,7 +34,11 @@ export interface MutableMessageEntry {
   linkPreviews: ChatLinkPreview[];
   reactionBuckets: Map<string, MutableReactionBucket>;
   replyToMessageId?: string;
-  replyTo?: { readonly sender?: ChatUser; readonly content?: readonly RichTextNode[] };
+  replyTo?: {
+    readonly sender?: ChatUser;
+    readonly content?: readonly RichTextNode[];
+    readonly isSelfSent?: boolean;
+  };
   replyQuote?: readonly RichTextNode[];
   externalReply?: ChatExternalReply;
   forwardInfo?: ChatForwardInfo;
@@ -257,20 +261,32 @@ export const createMessageLedger = (deps: MessageLedgerDeps) => {
   const resolveReplyTo = (
     replyToMessageId: string | undefined,
     beforeEventId: number,
-  ): { readonly sender?: ChatUser; readonly content?: readonly RichTextNode[] } | undefined => {
+  ): {
+    readonly sender?: ChatUser;
+    readonly content?: readonly RichTextNode[];
+    readonly isSelfSent?: boolean;
+  } | undefined => {
     if (!replyToMessageId) return undefined;
     const inWindow = seen.get(replyToMessageId);
     if (inWindow) {
       return inWindow.visible
-        ? { ...(inWindow.sender ? { sender: inWindow.sender } : {}), content: [...inWindow.content] }
+        ? {
+            ...(inWindow.sender ? { sender: inWindow.sender } : {}),
+            content: [...inWindow.content],
+            ...(inWindow.isSelfSent ? { isSelfSent: true } : {}),
+          }
         : { content: [] };
     }
     const archived = deps.lookupMessageSnapshot(replyToMessageId, beforeEventId);
     if (!archived) return undefined;
     const archivedBlocked = Boolean(archived.sender?.id && deps.blockedUserIds?.has(archived.sender.id));
-    return archivedBlocked
-      ? { content: [] }
-      : { ...(archived.sender ? { sender: archived.sender } : {}), content: archived.content };
+    if (archivedBlocked) return { content: [] };
+    const archivedSelf = deps.botUserId !== '' && archived.sender?.id === deps.botUserId;
+    return {
+      ...(archived.sender ? { sender: archived.sender } : {}),
+      content: archived.content,
+      ...(archivedSelf ? { isSelfSent: true } : {}),
+    };
   };
 
   return {

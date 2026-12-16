@@ -63,7 +63,11 @@ export type TimelineItem =
     readonly linkPreviews: readonly TimelineLinkPreview[];
     readonly reactions: readonly ReactionGroup[];
     readonly replyToMessageId?: string;
-    readonly replyTo?: { readonly sender?: ChatUser; readonly content?: readonly RichTextNode[] };
+    readonly replyTo?: {
+      readonly sender?: ChatUser;
+      readonly content?: readonly RichTextNode[];
+      readonly isSelfSent?: boolean;
+    };
     readonly replyQuote?: readonly RichTextNode[];
     readonly externalReply?: ChatExternalReply;
     readonly forwardInfo?: ChatForwardInfo;

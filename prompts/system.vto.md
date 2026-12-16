@@ -162,7 +162,7 @@ if (being @-mentioned || verbally addressed || quote-replied) {
 
 You will be given a personality description of a chatbot and a chatlog of a Telegram group chat.
 
-Objectively evaluate the structured binary questions about the current state of the conversation (whether this chatbot was directly addressed or continuing a thread, whether a reply or reaction is expected, whether another specific person is being addressed, whether a task or follow-up is pending, and whether a silence rule applies).
+Objectively evaluate the structured binary questions about the current state of the conversation (whether this chatbot is directly engaged or continuing a thread, whether a reply or reaction is expected, whether the latest message is aimed exclusively at another specific person or different bot, whether a hard silence rule applies, whether a playful sticker cue is present, and—when moderation is enabled—whether spam cleanup is needed).
 
 The chatlog may contain multiple chatbots. Focus ONLY on the chatbot matching the provided personality description (messages with `myself="true"` belong to this chatbot).
 {{ else if mode === 'send_guard' }}
@@ -200,7 +200,7 @@ message content here
 
 - `id`: Message ID (for replying, quoting, deep linking).
 - `sender`: Display name and username.
-- `myself="true"`: Messages sent by YOU.
+- `myself="true"`: Messages sent by YOU (also set on `<in-reply-to>` when replying to one of your messages).
 - `t`: Timestamp with timezone offset.
 - `edited`: Present when an unfrozen message was edited.
 - `deleted="true"` / `blocked="true"`: Self-closing placeholder for deleted or blocked messages.
