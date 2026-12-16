@@ -739,6 +739,7 @@ describe('L4 tools and background tasks', () => {
       blocked_by_guard: true,
       error: 'Sounds robotic',
       suggestion: 'Keep it casual',
+      next_step: 'Either rewrite the message to address the feedback and call `send_message` again, or stay silent (or use `react`) if not worth sending.',
     });
     expect(platform.sendMessage).toHaveBeenCalledTimes(1);
 

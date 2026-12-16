@@ -202,6 +202,7 @@ const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => {
         blocked_by_guard: true,
         error: verdict.reason,
         ...(verdict.suggestion ? { suggestion: verdict.suggestion } : {}),
+        next_step: 'Either rewrite the message to address the feedback and call `send_message` again, or stay silent (or use `react`) if not worth sending.',
       }),
       turnControl: 'continue',
     };

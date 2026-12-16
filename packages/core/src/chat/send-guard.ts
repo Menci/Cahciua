@@ -132,7 +132,7 @@ export const evaluateSendGuardDecisions = (
     return {
       allow: false,
       reason: `Candidate message appears uninvited or redundant ${stats}.`,
-      suggestion: 'Consider staying silent without sending a message, or using `react` if a brief reaction fits.',
+      suggestion: 'If you have genuinely relevant new information or a fitting remark, rewrite directly to address the actual topic and resend; otherwise stay silent without sending a message (or use `react` if a brief reaction fits).',
     };
   }
 
