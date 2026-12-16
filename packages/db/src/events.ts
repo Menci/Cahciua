@@ -12,7 +12,7 @@ import type {
   RichTextNode,
   StoredChatEvent,
 } from '@cahciua/contracts';
-import { and, desc, eq, gte, inArray, lt, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
 
 import type { DB } from './client';
 import { loadLatestUserMemoryRevisionId } from './memories';
@@ -139,6 +139,28 @@ export const loadKnownChatIds = (db: DB): string[] =>
     .from(events)
     .all()
     .map(r => r.chatId);
+
+export const messageExists = (db: DB, chatId: string, messageId: string): boolean =>
+  db.select({ id: events.id })
+    .from(events)
+    .where(and(
+      eq(events.chatId, chatId),
+      eq(events.messageId, messageId),
+      inArray(events.type, ['message', 'edit']),
+    ))
+    .limit(1)
+    .get() != null;
+
+export const loadTopMessageId = (db: DB, chatId: string): number | undefined => {
+  const row = db.select({ top: sql<number | null>`max(CAST(${events.messageId} AS INTEGER))` })
+    .from(events)
+    .where(and(
+      eq(events.chatId, chatId),
+      isNotNull(events.messageId),
+    ))
+    .get();
+  return row?.top ?? undefined;
+};
 
 export const loadLatestEventContent = (
   db: DB,

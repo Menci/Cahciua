@@ -53,18 +53,11 @@ const createMemoryPlatformStore = (): {
 } => {
   let nextEventId = 1;
   const events: Array<{ id: number; event: ChatEvent }> = [];
-  const messageKeys = new Set<string>();
-
-  const key = (chatId: string, messageId: string) => `${chatId}:${messageId}`;
-
   const store: PlatformStore = {
-    inTransaction: fn => fn(),
-    messageExists: (chatId, messageId) => messageKeys.has(key(chatId, messageId)),
-    persistMessage: m => {
-      messageKeys.add(key(m.chatId, m.messageId));
-    },
-    persistMessageEdit: () => {},
-    persistMessageDelete: () => {},
+    messageExists: (chatId, messageId) => events.some(row =>
+      row.event.chatId === chatId
+      && (row.event.payload.type === 'message' || row.event.payload.type === 'edit')
+      && row.event.payload.messageId === messageId),
     persistEvent: event => {
       if (event.payload.type === 'message' && !event.payload.isSelfSent) {
         const targetId = event.payload.messageId;
@@ -87,11 +80,14 @@ const createMemoryPlatformStore = (): {
       return { id, deduplicatedEcho: false };
     },
     loadKnownChatIds: () => [],
-    loadArchivedTopMessageId: chatId => {
+    loadTopMessageId: chatId => {
       let top: number | undefined;
-      for (const k of messageKeys) {
-        if (!k.startsWith(`${chatId}:`)) continue;
-        const id = Number(k.slice(chatId.length + 1));
+      for (const row of events) {
+        if (row.event.chatId !== chatId) continue;
+        const p = row.event.payload;
+        if (p.type !== 'message' && p.type !== 'edit' && p.type !== 'message_enrich' && p.type !== 'reaction')
+          continue;
+        const id = Number(p.messageId);
         if (top == null || id > top) top = id;
       }
       return top;
@@ -270,7 +266,13 @@ describe('createTelegramGateway', () => {
   it('recovers missed offline messages ahead of held live updates and deduplicates via store', async () => {
     const chatId = '-1001';
     const mem = createMemoryPlatformStore();
-    mem.store.persistMessage({ chatId, messageId: '10', date: 1_700_000_010, text: 'archived', raw: {} });
+    mem.store.persistEvent({
+      chatId,
+      receivedAtMs: 1_700_000_010_000,
+      timestampSec: 1_700_000_010,
+      utcOffsetMin: 0,
+      payload: { type: 'message', messageId: '10', content: [{ type: 'text', text: 'archived' }], plainText: 'archived', attachments: [] },
+    });
 
     const fake = createFakeClients({
       dialogTopIds: new Map([[chatId, 12]]),
@@ -1732,7 +1734,13 @@ describe('createTelegramGateway', () => {
     vi.useFakeTimers();
     const chatId = '-1091';
     const mem = createMemoryPlatformStore();
-    mem.store.persistMessage({ chatId, messageId: '10', date: 1_700_000_010, text: 'old', raw: {} });
+    mem.store.persistEvent({
+      chatId,
+      receivedAtMs: 1_700_000_010_000,
+      timestampSec: 1_700_000_010,
+      utcOffsetMin: 0,
+      payload: { type: 'message', messageId: '10', content: [{ type: 'text', text: 'old' }], plainText: 'old', attachments: [] },
+    });
 
     const fake = createFakeClients({
       dialogTopIds: new Map([[chatId, 12]]),

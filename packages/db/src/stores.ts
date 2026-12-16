@@ -25,10 +25,10 @@ import {
   loadLatestEventId,
   loadMessageLinkPreviews,
   loadMessageSnapshot,
+  messageExists,
   persistEvent,
 } from './events';
 import { createMemoryStore } from './memories';
-import { messageExists } from './messages';
 import { createProbeStore } from './probe-logs';
 import type { ProbeStore } from './probe-logs';
 import { createSubagentStore } from './subagents';

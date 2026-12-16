@@ -126,51 +126,11 @@ export interface ChatPlatform {
   banSpammer: (chatId: string, messageId: string) => Promise<BanSpammerResult>;
 }
 
-export interface PlatformArchiveUser {
-  id: string;
-  firstName: string;
-  lastName?: string;
-  username?: string;
-  isBot: boolean;
-}
-
-export interface PlatformArchiveMessage {
-  chatId: string;
-  messageId: string;
-  sender?: PlatformArchiveUser;
-  date: number;
-  editDate?: number;
-  text?: string;
-  replyToMessageId?: string;
-  attachments?: unknown[];
-  raw: unknown;
-}
-
-export interface PlatformArchiveMessageEdit {
-  chatId: string;
-  messageId: string;
-  sender?: PlatformArchiveUser;
-  editDate: number;
-  text?: string;
-  attachments?: unknown[];
-  raw: unknown;
-}
-
-export interface PlatformArchiveMessageDelete {
-  chatId: string;
-  messageIds: string[];
-  receivedAtMs: number;
-}
-
 export interface PlatformStore {
-  inTransaction: <T>(fn: () => T) => T;
   messageExists: (chatId: string, messageId: string) => boolean;
-  persistMessage: (msg: PlatformArchiveMessage, options?: { synthetic?: boolean }) => void;
-  persistMessageEdit: (edit: PlatformArchiveMessageEdit) => void;
-  persistMessageDelete: (del: PlatformArchiveMessageDelete) => void;
   persistEvent: (event: ChatEvent) => { id: number; deduplicatedEcho: boolean };
   loadKnownChatIds: () => string[];
-  loadArchivedTopMessageId: (chatId: string) => number | undefined;
+  loadTopMessageId: (chatId: string) => number | undefined;
   loadLatestEventContent: (chatId: string, messageId: string) => { content: RichTextNode[]; attachments: ChatAttachment[] } | undefined;
   loadMessageLinkPreviews: (chatId: string, messageId: string) => ChatLinkPreview[] | undefined;
   loadLatestChatProfile: (chatId: string) => ChatProfile | undefined;

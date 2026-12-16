@@ -23,8 +23,6 @@ import type {
   InboundRequiredEnrichTarget,
   NativeWebPageData,
   NativeWebPageHint,
-  PlatformArchiveMessage,
-  PlatformArchiveUser,
   PlatformStore,
   RichTextNode,
 } from '@cahciua/contracts';
@@ -199,26 +197,6 @@ export interface TelegramGatewayDeps {
   moderationEnabledChatIds: ReadonlySet<string>;
   logger: Logger;
 }
-
-const toArchiveUser = (u: TelegramUser): PlatformArchiveUser => ({
-  id: u.id,
-  firstName: u.firstName,
-  ...(u.lastName ? { lastName: u.lastName } : {}),
-  ...(u.username ? { username: u.username } : {}),
-  isBot: u.isBot,
-});
-
-const toArchiveMessage = (msg: TelegramMessage): PlatformArchiveMessage => ({
-  chatId: msg.chatId,
-  messageId: String(msg.messageId),
-  ...(msg.sender ? { sender: toArchiveUser(msg.sender) } : {}),
-  date: msg.date,
-  ...(msg.editDate != null ? { editDate: msg.editDate } : {}),
-  text: msg.text,
-  ...(msg.replyToMessageId != null ? { replyToMessageId: String(msg.replyToMessageId) } : {}),
-  ...(msg.attachments && msg.attachments.length > 0 ? { attachments: msg.attachments } : {}),
-  raw: msg,
-});
 
 const collectReactionCustomEmojis = (
   reactions: readonly TelegramReactionChange[] | undefined,
@@ -968,7 +946,6 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       if (isRecoveredDuplicate(msg.chatId, msg.messageId, prepared.fromRecovery))
         return;
 
-      deps.store.persistMessage(toArchiveMessage(msg));
       const prev = getOrSeedChatProfile(msg.chatId);
       const { action } = prepared;
       let next: ChatProfile | undefined;
@@ -1036,10 +1013,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
         ? resolveSenderAvatar(withRole, prepared.avatarReady)
         : withRole;
       const event = serviceEvent ?? adaptMessage(msg, prepared.linkPreviews);
-      const persisted = deps.store.inTransaction(() => {
-        deps.store.persistMessage(toArchiveMessage(msg));
-        return deps.store.persistEvent(event);
-      });
+      const persisted = deps.store.persistEvent(event);
       if (persisted.deduplicatedEcho || !isConfigured) return;
       if (trackAvatar && withRole.sender) {
         const key = userAvatarKey(withRole.chatId, withRole.sender.id);
@@ -1066,18 +1040,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       return;
     }
 
-    const persisted = deps.store.inTransaction(() => {
-      deps.store.persistMessageEdit({
-        chatId: edit.chatId,
-        messageId: String(edit.messageId),
-        ...(edit.sender ? { sender: toArchiveUser(edit.sender) } : {}),
-        editDate: edit.editDate,
-        text: edit.text,
-        attachments: edit.attachments,
-        raw: edit,
-      });
-      return deps.store.persistEvent(event);
-    });
+    const persisted = deps.store.persistEvent(event);
     if (!deps.configuredChatIds.has(edit.chatId)) return;
     if (prepared.pendingWebPageId)
       registerLateWebPageIfNeeded(edit.chatId, edit.messageId, prepared.pendingWebPageId, activeHandlers);
@@ -1086,14 +1049,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
   const persistDelete = (del: IngressTelegramMessageDelete): { id: number; event: ChatEvent } => {
     const event = adaptDelete(del);
-    const persisted = deps.store.inTransaction(() => {
-      deps.store.persistMessageDelete({
-        chatId: del.chatId,
-        messageIds: del.messageIds.map(String),
-        receivedAtMs: del.receivedAtMs,
-      });
-      return deps.store.persistEvent(event);
-    });
+    const persisted = deps.store.persistEvent(event);
     return { id: persisted.id, event };
   };
 
@@ -1318,7 +1274,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     const items: InboundItem[] = [];
     for (const [chatId, topId] of userbot.dialogTopMessageIds()) {
       if (!knownChats.has(chatId)) continue;
-      const archivedTop = deps.store.loadArchivedTopMessageId(chatId);
+      const archivedTop = deps.store.loadTopMessageId(chatId);
       if (archivedTop == null || topId <= archivedTop) continue;
 
       recoveredTopByChat.set(chatId, topId);
@@ -1377,10 +1333,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     });
     const event = adaptMessage(synthetic);
     event.payload.isSelfSent = true;
-    deps.store.inTransaction(() => {
-      deps.store.persistMessage(toArchiveMessage(synthetic), { synthetic: true });
-      deps.store.persistEvent(event);
-    });
+    deps.store.persistEvent(event);
   };
 
   const sendMessage: ChatPlatform['sendMessage'] = async (chatId, text, replyToMessageId, attachments) => {

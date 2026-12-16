@@ -14,32 +14,6 @@ import type {
 } from '@cahciua/contracts';
 import { index, integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
-export const users = sqliteTable('users', {
-  id: text('id').primaryKey(),
-  firstName: text('first_name').notNull(),
-  lastName: text('last_name'),
-  username: text('username'),
-  isBot: integer('is_bot', { mode: 'boolean' }).notNull(),
-  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull(),
-});
-
-/** Raw platform message archive for attachment downloads, existence checks, and offline gap recovery. */
-export const messages = sqliteTable('messages', {
-  chatId: text('chat_id').notNull(),
-  messageId: text('message_id').notNull(),
-  senderId: text('sender_id').references(() => users.id),
-  date: integer('date').notNull(),
-  editDate: integer('edit_date'),
-  text: text('text'),
-  replyToMessageId: text('reply_to_message_id'),
-  attachments: text('attachments', { mode: 'json' }).$type<unknown[]>(),
-  raw: text('raw', { mode: 'json' }).notNull().$type<unknown>(),
-  deletedAt: integer('deleted_at', { mode: 'timestamp' }),
-  createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
-}, table => [
-  uniqueIndex('messages_chat_message_idx').on(table.chatId, table.messageId),
-]);
-
 /** Append-only chat timeline ordered strictly by monotonic `events.id`. */
 export const events = sqliteTable('events', {
   id: integer('id').primaryKey({ autoIncrement: true }),
