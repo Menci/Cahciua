@@ -375,6 +375,14 @@ export type StickerPackUpdatedPayload =
     type: 'sticker_pack_updated';
     packId: string;
     title: string;
+    changes: string;
+    group?: true;
+    removed: true;
+  }
+  | {
+    type: 'sticker_pack_updated';
+    packId: string;
+    title: string;
     stickerCount: number;
     animatedCount: number;
     pageCount: number;
@@ -382,6 +390,7 @@ export type StickerPackUpdatedPayload =
     changes: string;
     group?: true;
     deleted?: false;
+    removed?: false;
   };
 
 export type ChatEventPayload =

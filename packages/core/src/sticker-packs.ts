@@ -84,9 +84,8 @@ export const describeStickerPackChangesForTesting = describeStickerPackChanges;
 const toStickerPackRecordList = (pack: RemoteStickerPack) =>
   pack.stickers.map(({ download: _download, ...sticker }) => sticker);
 
-type StickerPackUpdatedBase =
-  | Omit<Extract<StickerPackUpdatedPayload, { deleted: true }>, 'type' | 'group'>
-  | Omit<Extract<StickerPackUpdatedPayload, { deleted?: false }>, 'type' | 'group'>;
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+type StickerPackUpdatedBase = DistributiveOmit<StickerPackUpdatedPayload, 'type' | 'group'>;
 
 export const createStickerPackService = (deps: StickerPackServiceDeps): StickerPackService => {
   const { store, platform, config } = deps;
@@ -146,17 +145,9 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
     return config.summaryModel;
   };
 
-  const markPackFavorite = (packId: string): StoredStickerPack => {
-    const { pack } = store.setFavorite(packId, true);
-    if (!pack)
-      throw new Error(`Sticker pack "${packId}" disappeared while marking favorite`);
-    return pack;
-  };
-
   const syncPackInternal = async (
     packId: string,
     options: {
-      readonly markFavorite?: boolean;
       readonly broadcastChanges: boolean;
       readonly signal?: AbortSignal;
     },
@@ -182,8 +173,6 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
       if (!existing)
         throw new Error(`Platform returned not_modified for unstored sticker pack "${packId}"`);
       store.touchSyncedAt(packId);
-      if (options.markFavorite && !existing.favorite)
-        return markPackFavorite(packId);
       return existing;
     }
 
@@ -239,7 +228,6 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
       animatedCount,
       summary,
       sheets,
-      ...(options.markFavorite ? { favorite: true } : {}),
     });
 
     log.withFields({
@@ -274,19 +262,12 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
   const runSingleFlightSync = (
     packId: string,
     options: {
-      readonly markFavorite?: boolean;
       readonly broadcastChanges: boolean;
       readonly signal?: AbortSignal;
     },
   ): Promise<StoredStickerPack | null> => {
     const existingFlight = inflightSyncs.get(packId);
-    if (existingFlight) {
-      return existingFlight.then(pack => {
-        if (pack && options.markFavorite && !pack.favorite)
-          return markPackFavorite(pack.packId);
-        return pack;
-      });
-    }
+    if (existingFlight) return existingFlight;
 
     const promise = syncPackInternal(packId, options).finally(() => {
       inflightSyncs.delete(packId);
@@ -377,22 +358,42 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
   const control: StickerPackControl = {
     async addFavorite(packId, signal) {
       const prior = store.load(packId);
-      const alreadyFavorited = prior?.favorite === true;
       const synced = await runSingleFlightSync(packId, {
-        markFavorite: true,
-        broadcastChanges: false,
+        broadcastChanges: prior?.favorite === true,
         signal,
       });
       if (!synced)
         throw new Error(`Sticker pack "${packId}" was not found on Telegram.`);
+      const { changed, pack } = store.setFavorite(synced.packId, true);
+      if (!pack)
+        throw new Error(`Sticker pack "${synced.packId}" disappeared while marking favorite`);
+      if (changed) {
+        emitPackUpdated(deps.chatIds, chatsUsingGroupPack(pack.packId), {
+          packId: pack.packId,
+          title: pack.title,
+          stickerCount: pack.stickers.length,
+          animatedCount: pack.animatedCount,
+          pageCount: pack.pageCount,
+          summary: pack.summary,
+          changes: 'added to favorites',
+        });
+      }
       return {
-        ...toStickerPackSummaryEntry(synced),
-        alreadyFavorited,
+        ...toStickerPackSummaryEntry(pack),
+        alreadyFavorited: !changed,
       };
     },
 
     removeFavorite(packId) {
       const res = store.setFavorite(packId, false);
+      if (res.changed && res.pack) {
+        emitPackUpdated(deps.chatIds, chatsUsingGroupPack(res.pack.packId), {
+          packId: res.pack.packId,
+          title: res.pack.title,
+          changes: 'removed from favorites',
+          removed: true,
+        });
+      }
       return { removed: res.changed };
     },
 

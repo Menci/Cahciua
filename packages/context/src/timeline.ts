@@ -215,7 +215,7 @@ export const reduceChatEvents = (
 
     case 'sticker_pack_updated':
       pushStatic(
-        payload.deleted
+        'deleted' in payload && payload.deleted
           ? {
               ...base,
               kind: 'sticker_pack_updated',
@@ -225,18 +225,28 @@ export const reduceChatEvents = (
               ...(payload.group ? { group: true } : {}),
               deleted: true,
             }
-          : {
-              ...base,
-              kind: 'sticker_pack_updated',
-              packId: payload.packId,
-              title: payload.title,
-              stickerCount: payload.stickerCount,
-              animatedCount: payload.animatedCount,
-              pageCount: payload.pageCount,
-              summary: payload.summary,
-              changes: payload.changes,
-              ...(payload.group ? { group: true } : {}),
-            },
+          : 'removed' in payload && payload.removed
+            ? {
+                ...base,
+                kind: 'sticker_pack_updated',
+                packId: payload.packId,
+                title: payload.title,
+                changes: payload.changes,
+                ...(payload.group ? { group: true } : {}),
+                removed: true,
+              }
+            : {
+                ...base,
+                kind: 'sticker_pack_updated',
+                packId: payload.packId,
+                title: payload.title,
+                stickerCount: payload.stickerCount,
+                animatedCount: payload.animatedCount,
+                pageCount: payload.pageCount,
+                summary: payload.summary,
+                changes: payload.changes,
+                ...(payload.group ? { group: true } : {}),
+              },
         inSlice,
         false,
       );

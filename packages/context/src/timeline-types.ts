@@ -167,6 +167,14 @@ export type TimelineItem =
     readonly kind: 'sticker_pack_updated';
     readonly packId: string;
     readonly title: string;
+    readonly changes: string;
+    readonly group?: true;
+    readonly removed: true;
+  })
+  | (TimelineBase & {
+    readonly kind: 'sticker_pack_updated';
+    readonly packId: string;
+    readonly title: string;
     readonly stickerCount: number;
     readonly animatedCount: number;
     readonly pageCount: number;
@@ -174,6 +182,7 @@ export type TimelineItem =
     readonly changes: string;
     readonly group?: true;
     readonly deleted?: false;
+    readonly removed?: false;
   })
   | (TimelineBase & {
     readonly kind: 'tool_call';

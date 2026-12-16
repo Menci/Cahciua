@@ -136,10 +136,55 @@ describe('sticker pack service', () => {
 
     const added = await service.control.addFavorite('fav_pack');
     expect(added).toMatchObject({ packId: 'fav_pack', summary: 'Summary #2', alreadyFavorited: false });
+    expect(emitted).toHaveLength(2);
+    expect(emitted.map(e => e.chatId).sort()).toEqual(['-1001', '-1002']);
+    for (const entry of emitted) {
+      expect(entry.event.payload).toMatchObject({
+        type: 'sticker_pack_updated',
+        packId: 'fav_pack',
+        title: 'Fav Pack',
+        stickerCount: 1,
+        animatedCount: 0,
+        pageCount: 1,
+        summary: 'Summary #2',
+        changes: 'added to favorites',
+      });
+    }
+
+    emitted.length = 0;
+    const addedAgain = await service.control.addFavorite('fav_pack');
+    expect(addedAgain).toMatchObject({ packId: 'fav_pack', alreadyFavorited: true });
     expect(emitted).toHaveLength(0);
 
     await service.control.addFavorite('grp_pack');
     expect(mockSummarize).toHaveBeenCalledTimes(2);
+    expect(emitted).toHaveLength(2);
+    expect(emitted.find(e => e.chatId === '-1001')?.event.payload).toMatchObject({
+      type: 'sticker_pack_updated',
+      packId: 'grp_pack',
+      changes: 'added to favorites',
+      group: true,
+    });
+    expect((emitted.find(e => e.chatId === '-1002')?.event.payload as { group?: boolean }).group).toBeUndefined();
+
+    emitted.length = 0;
+    expect(service.control.removeFavorite('fav_pack')).toEqual({ removed: true });
+    expect(emitted).toHaveLength(2);
+    for (const entry of emitted) {
+      expect(entry.event.payload).toMatchObject({
+        type: 'sticker_pack_updated',
+        packId: 'fav_pack',
+        title: 'Fav Pack',
+        changes: 'removed from favorites',
+        removed: true,
+      });
+    }
+    emitted.length = 0;
+    expect(service.control.removeFavorite('fav_pack')).toEqual({ removed: false });
+    expect(emitted).toHaveLength(0);
+
+    await service.control.addFavorite('fav_pack');
+    emitted.length = 0;
 
     const snapChat1 = service.buildWindowSnapshot('-1001');
     expect(snapChat1.groupPack?.packId).toBe('grp_pack');

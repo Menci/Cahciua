@@ -394,6 +394,13 @@ describe('L3 context engine', () => {
         changes: 'pack deleted or no longer available',
         deleted: true,
       }),
+      makeEvent(4, {
+        type: 'sticker_pack_updated',
+        packId: 'unfav_pack',
+        title: 'Unfav Pack',
+        changes: 'removed from favorites',
+        removed: true,
+      }),
     ];
 
     const timeline = reduceChatEvents(events, {
@@ -449,5 +456,6 @@ describe('L3 context engine', () => {
     expect(text).toContain('<sticker-pack-updated id="cat_pack" title="Cat Pack v2" stickers="28" animated="2" pages="2" changes="added 2 stickers, renamed" group="true"');
     expect(text).toContain('Updated cute cat drawings.');
     expect(text).toContain('<sticker-pack-updated id="old_pack" title="Old Pack" changes="pack deleted or no longer available" deleted="true"');
+    expect(text).toContain('<sticker-pack-updated id="unfav_pack" title="Unfav Pack" changes="removed from favorites" removed="true"');
   });
 });

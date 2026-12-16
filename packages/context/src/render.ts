@@ -419,17 +419,27 @@ const renderTimelineItem = (
     }, item.content, { block: true }));
 
   case 'sticker_pack_updated':
+    if (('deleted' in item && item.deleted) || ('removed' in item && item.removed)) {
+      return renderXmlParts(el('sticker-pack-updated', {
+        id: item.packId,
+        title: item.title,
+        changes: nonEmpty(item.changes),
+        group: item.group ? true : undefined,
+        deleted: 'deleted' in item && item.deleted ? true : undefined,
+        removed: 'removed' in item && item.removed ? true : undefined,
+        t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
+      }, null, { block: false }));
+    }
     return renderXmlParts(el('sticker-pack-updated', {
       id: item.packId,
       title: item.title,
-      stickers: item.deleted ? undefined : item.stickerCount,
-      animated: item.deleted ? undefined : item.animatedCount,
-      pages: item.deleted ? undefined : item.pageCount,
+      stickers: item.stickerCount,
+      animated: item.animatedCount,
+      pages: item.pageCount,
       changes: nonEmpty(item.changes),
       group: item.group ? true : undefined,
-      deleted: item.deleted ? true : undefined,
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
-    }, item.deleted ? null : item.summary, { block: !item.deleted }));
+    }, item.summary, { block: true }));
 
   case 'tool_call':
     return renderToolCallParts(
