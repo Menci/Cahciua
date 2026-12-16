@@ -338,6 +338,22 @@ describe('createAvatarEnricher', () => {
       },
     });
     expect(timedOut).toBe(false);
+
+    let flakyAttempts = 0;
+    const recovered = await timeoutPipeline.enrichAvatar({
+      chatId: '-1001',
+      avatar: {
+        photoId: 'p-chat-transient',
+        kind: 'chat',
+        download: async () => {
+          flakyAttempts++;
+          if (flakyAttempts === 1) throw new DOMException('timed out', 'TimeoutError');
+          return png;
+        },
+      },
+    });
+    expect(recovered).toBe(true);
+    expect(flakyAttempts).toBe(2);
   });
 
   it('propagates required stage failures while isolating best-effort stage errors in InboundEnrichmentPipeline', async () => {

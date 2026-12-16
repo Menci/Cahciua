@@ -1,7 +1,10 @@
 import {
   isNonRetriableEnrichmentError,
+  isProgrammerError,
+  isTransientError,
   mergeLinkPreviews,
   NonRetriableEnrichmentError,
+  retryTransient,
   walkRichText,
 } from '@cahciua/contracts';
 import type {
@@ -27,7 +30,6 @@ import type {
 import type { Logger } from '@guiiai/logg';
 import pLimit from 'p-limit';
 import PQueue from 'p-queue';
-import pRetry, { AbortError as PRetryAbortError } from 'p-retry';
 import type { StringSession } from 'teleproto/sessions';
 
 import {
@@ -179,11 +181,6 @@ class RpcTimeoutError extends Error {
 
 const isPermanentInboundError = (error: unknown): boolean =>
   isNonRetriableEnrichmentError(error) || isPermanentTelegramError(error);
-
-const isProgrammerError = (error: unknown): boolean =>
-  error instanceof ReferenceError
-  || error instanceof RangeError
-  || (error instanceof TypeError && !/fetch failed/i.test(error.message));
 
 const parseTelegramMessageId = (messageId: string): number => {
   const num = Number(messageId);
@@ -574,38 +571,26 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     degrade: () => T;
   }): Promise<T> => {
     const fromRecovery = params.fromRecovery ?? false;
-    let permanentAborted = false;
     try {
-      return await pRetry(async () => {
-        try {
-          return await params.run();
-        } catch (error) {
-          if (params.signal.aborted) throw error;
-          if (isPermanentInboundError(error)) {
-            permanentAborted = true;
-            throw new PRetryAbortError(error instanceof Error ? error : new Error(String(error), { cause: error }));
-          }
-          throw error;
-        }
-      }, {
-        retries: fromRecovery ? RECOVERY_MAX_RETRIES : Infinity,
-        minTimeout: 1_000,
-        maxTimeout: fromRecovery ? 15_000 : 30_000,
-        ...(fromRecovery ? { maxRetryTime: RECOVERY_MAX_RETRY_TIME_MS } : {}),
-        randomize: true,
+      return await retryTransient(() => params.run(), {
+        maxRetries: fromRecovery ? RECOVERY_MAX_RETRIES : Infinity,
+        baseDelayMs: 1_000,
+        maxDelayMs: fromRecovery ? 15_000 : 30_000,
+        ...(fromRecovery ? { maxRetryTimeMs: RECOVERY_MAX_RETRY_TIME_MS } : {}),
         signal: params.signal,
-        onFailedAttempt: context => {
-          log.withError(context.error).withFields({
+        shouldRetry: error => !isPermanentInboundError(error) && !isProgrammerError(error),
+        onRetry: ({ error, attempt, delayMs }) => {
+          log.withError(error).withFields({
             chatId: params.chatId,
-            attempt: context.attemptNumber,
-            retryInMs: context.retryDelay,
+            attempt,
+            retryInMs: delayMs,
             ...(fromRecovery ? { fromRecovery: true } : {}),
           }).error('Inbound processing failed; retrying');
         },
       });
     } catch (error) {
       if (params.signal.aborted) throw error;
-      if (permanentAborted || (fromRecovery && !isProgrammerError(error))) {
+      if (isPermanentInboundError(error) || (fromRecovery && !isProgrammerError(error))) {
         log.withError(error).withFields({
           chatId: params.chatId,
           messageId: params.messageId,
@@ -672,15 +657,31 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     return adaptPinnedMessage(sender ? { ...msg, sender } : msg);
   };
 
+  const runCommitRpc = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+    const deadlineMs = Date.now() + COMMIT_RPC_TIMEOUT_MS;
+    return await retryTransient(
+      () => {
+        const remainingMs = Math.max(1, deadlineMs - Date.now());
+        return withTimeout(fn(), remainingMs, label, stopController.signal);
+      },
+      {
+        maxRetries: 2,
+        baseDelayMs: 300,
+        maxDelayMs: 1_500,
+        maxRetryTimeMs: COMMIT_RPC_TIMEOUT_MS,
+        signal: stopController.signal,
+        shouldRetry: err => !isInaccessibleChatError(err) && isTransientError(err),
+      },
+    );
+  };
+
   const resolvePinnedMessage = async (chatId: string, messageId: number): Promise<ChatPinnedMessage> => {
     const local = deps.store.loadPinnedMessage(chatId, String(messageId));
     if (local) return local;
     try {
-      const remote = await withTimeout(
-        userbot.fetchMessage(chatId, messageId),
-        COMMIT_RPC_TIMEOUT_MS,
+      const remote = await runCommitRpc(
         `fetchMessage(${chatId}, ${messageId})`,
-        stopController.signal,
+        () => userbot.fetchMessage(chatId, messageId),
       );
       if (remote) return adaptRemotePinnedMessage(chatId, remote);
       return { messageId: String(messageId), plainText: '' };
@@ -1138,11 +1139,9 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       if (!update.messageIds.some(id => String(id) === prev.pinnedMessage!.messageId)) return;
       let nextPinnedRaw: TelegramMessage | undefined;
       try {
-        nextPinnedRaw = await withTimeout(
-          userbot.fetchLatestPinnedMessage(chatId),
-          COMMIT_RPC_TIMEOUT_MS,
+        nextPinnedRaw = await runCommitRpc(
           `fetchLatestPinnedMessage(${chatId})`,
-          stopController.signal,
+          () => userbot.fetchLatestPinnedMessage(chatId),
         );
       } catch (error) {
         if (stopController.signal.aborted) return;
@@ -1178,11 +1177,9 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     if (stopController.signal.aborted) return;
     let remote: TelegramChatProfile | null;
     try {
-      remote = await withTimeout(
-        userbot.fetchChatProfile(chatId),
-        COMMIT_RPC_TIMEOUT_MS,
+      remote = await runCommitRpc(
         `fetchChatProfile(${chatId})`,
-        stopController.signal,
+        () => userbot.fetchChatProfile(chatId),
       );
     } catch (error) {
       if (stopController.signal.aborted) return;
@@ -1275,7 +1272,20 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
       let remote: TelegramChatProfile | null;
       try {
-        remote = await userbot.fetchChatProfile(chatId);
+        remote = await retryTransient(
+          () => userbot.fetchChatProfile(chatId),
+          {
+            maxRetries: 2,
+            baseDelayMs: 500,
+            maxDelayMs: 3_000,
+            signal: stopController.signal,
+            shouldRetry: err => !isInaccessibleChatError(err) && isTransientError(err),
+            onRetry: ({ error, attempt, maxRetries, delayMs }) => {
+              log.withError(error).withFields({ chatId, attempt, maxRetries, delayMs })
+                .warn('Transient chat profile sync error; retrying');
+            },
+          },
+        );
       } catch (error) {
         if (!stopController.signal.aborted)
           log.withError(error).withFields({ chatId }).warn('Failed to sync chat profile on startup');
@@ -1335,7 +1345,20 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
 
       recoveredTopByChat.set(chatId, topId);
       log.withFields({ chatId, archivedTop, topId }).log('Recovering missed messages');
-      const missed = await userbot.fetchMessageRange(chatId, archivedTop, topId);
+      const missed = await retryTransient(
+        () => userbot.fetchMessageRange(chatId, archivedTop, topId),
+        {
+          maxRetries: 2,
+          baseDelayMs: 500,
+          maxDelayMs: 3_000,
+          signal: stopController.signal,
+          shouldRetry: err => !isInaccessibleChatError(err) && isTransientError(err),
+          onRetry: ({ error, attempt, maxRetries, delayMs }) => {
+            log.withError(error).withFields({ chatId, attempt, maxRetries, delayMs })
+              .warn('Transient missed-message recovery error; retrying');
+          },
+        },
+      );
       for (const msg of missed) {
         items.push({
           kind: 'message',

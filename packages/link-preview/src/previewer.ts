@@ -1,4 +1,4 @@
-import { normalizeUrlKey } from '@cahciua/contracts';
+import { normalizeUrlKey, retryTransient } from '@cahciua/contracts';
 import type {
   ChatLinkPreview,
   ChatLinkPreviewImage,
@@ -227,29 +227,30 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
     return current;
   };
 
-  const downloadPreviewImage: LinkPreviewer['downloadPreviewImage'] = async (imageUrl, referer, parentSignal) => {
-    const signal = createTimeoutSignal(IMAGE_TIMEOUT_MS, parentSignal);
-    const res = await guardedFetch(imageUrl, {
-      headers: {
-        'User-Agent': BROWSER_USER_AGENT,
-        Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8',
-        ...(referer ? { Referer: referer } : {}),
-      },
-      signal,
-      maxBytes: IMAGE_MAX_BYTES,
-      truncateOnLimit: false,
-      lookup: deps.lookup,
-      fetchFn: deps.fetchFn,
-    });
-    if (res.status < 200 || res.status >= 300)
-      throw new Error(`Preview image HTTP ${res.status}`);
-    const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
-    if (contentType && !contentType.startsWith('image/') && !contentType.includes('octet-stream'))
-      throw new Error(`Preview image unexpected content-type: ${contentType}`);
-    if (contentType.includes('svg') || contentType.includes('icon'))
-      throw new Error(`Skipped vector/icon preview image: ${contentType}`);
-    return res.body;
-  };
+  const downloadPreviewImage: LinkPreviewer['downloadPreviewImage'] = async (imageUrl, referer, parentSignal) =>
+    await retryTransient(async () => {
+      const signal = createTimeoutSignal(IMAGE_TIMEOUT_MS, parentSignal);
+      const res = await guardedFetch(imageUrl, {
+        headers: {
+          'User-Agent': BROWSER_USER_AGENT,
+          Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8',
+          ...(referer ? { Referer: referer } : {}),
+        },
+        signal,
+        maxBytes: IMAGE_MAX_BYTES,
+        truncateOnLimit: false,
+        lookup: deps.lookup,
+        fetchFn: deps.fetchFn,
+      });
+      if (res.status < 200 || res.status >= 300)
+        throw Object.assign(new Error(`Preview image HTTP ${res.status}`), { status: res.status });
+      const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
+      if (contentType && !contentType.startsWith('image/') && !contentType.includes('octet-stream'))
+        throw new Error(`Preview image unexpected content-type: ${contentType}`);
+      if (contentType.includes('svg') || contentType.includes('icon'))
+        throw new Error(`Skipped vector/icon preview image: ${contentType}`);
+      return res.body;
+    }, { maxRetries: 1, baseDelayMs: 300, maxDelayMs: 1_500, signal: parentSignal });
 
   const fetchBilibiliApiMeta = async (
     bvid: string,
@@ -257,14 +258,19 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
     signal: AbortSignal,
   ): Promise<CachedMeta | null> => {
     const apiUrl = `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`;
-    const res = await guardedFetch(apiUrl, {
-      headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' },
-      signal,
-      maxBytes: 128 * 1024,
-      truncateOnLimit: false,
-      lookup: deps.lookup,
-      fetchFn: deps.fetchFn,
-    });
+    const res = await retryTransient(async () => {
+      const fetched = await guardedFetch(apiUrl, {
+        headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' },
+        signal,
+        maxBytes: 128 * 1024,
+        truncateOnLimit: false,
+        lookup: deps.lookup,
+        fetchFn: deps.fetchFn,
+      });
+      if (fetched.status === 429 || fetched.status >= 500)
+        throw Object.assign(new Error(`Bilibili API HTTP ${fetched.status}`), { status: fetched.status });
+      return fetched;
+    }, { maxRetries: 1, baseDelayMs: 300, maxDelayMs: 1_500, signal });
     if (res.status !== 200) return null;
     const parsed = JSON.parse(res.body.toString('utf8')) as {
       code?: number;
@@ -290,18 +296,21 @@ export const createLinkPreviewer = (deps: LinkPreviewerDeps): LinkPreviewer => {
     userAgent: string,
     signal: AbortSignal,
   ): Promise<{ finalUrl: string; status: number; meta: ParsedHtmlMeta | null }> => {
-    const res = await guardedFetch(targetUrl, {
-      headers: {
-        'User-Agent': userAgent,
-        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1',
-        'Accept-Language': ACCEPT_LANGUAGE,
-      },
-      signal,
-      maxBytes: HTML_MAX_BYTES,
-      truncateOnLimit: true,
-      lookup: deps.lookup,
-      fetchFn: deps.fetchFn,
-    });
+    const res = await retryTransient(
+      () => guardedFetch(targetUrl, {
+        headers: {
+          'User-Agent': userAgent,
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1',
+          'Accept-Language': ACCEPT_LANGUAGE,
+        },
+        signal,
+        maxBytes: HTML_MAX_BYTES,
+        truncateOnLimit: true,
+        lookup: deps.lookup,
+        fetchFn: deps.fetchFn,
+      }),
+      { maxRetries: 1, baseDelayMs: 300, maxDelayMs: 1_500, signal },
+    );
     if (res.status < 200 || res.status >= 300)
       return { finalUrl: res.url, status: res.status, meta: null };
 

@@ -1,4 +1,5 @@
 import type { ToolDefinition } from '@cahciua/agent';
+import { retryTransient } from '@cahciua/contracts';
 import type { WebFetchConfig, WebSearchConfig } from '@cahciua/contracts';
 import * as v from 'valibot';
 
@@ -19,21 +20,25 @@ const combineTimeoutSignal = (timeoutMs: number, signal?: AbortSignal): AbortSig
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 };
 
+const makeHttpStatusError = (status: number, message: string): Error =>
+  Object.assign(new Error(message), { status });
+
 const postSearchJson = async <T>(
   url: string,
   headers: Record<string, string>,
   body: Record<string, unknown>,
   signal?: AbortSignal,
-): Promise<T> => {
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify(body),
-    signal: combineTimeoutSignal(SEARCH_TIMEOUT_MS, signal),
-  });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${url}`);
-  return await resp.json() as T;
-};
+): Promise<T> =>
+  await retryTransient(async () => {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+      signal: combineTimeoutSignal(SEARCH_TIMEOUT_MS, signal),
+    });
+    if (!resp.ok) throw makeHttpStatusError(resp.status, `HTTP ${resp.status}: ${url}`);
+    return await resp.json() as T;
+  }, { maxRetries: 2, baseDelayMs: 500, maxDelayMs: 3_000, signal });
 
 const nonEmptyString = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() !== '' ? value : undefined;
@@ -123,35 +128,39 @@ const fetchWebPage = async (
   signal?: AbortSignal,
 ): Promise<{ title?: string; url: string; content: string }> => {
   const endpoint = `https://r.jina.ai/${url}`;
-  const resp = await fetch(endpoint, {
-    headers: {
-      Accept: 'application/json',
-      'X-Engine': 'auto',
-      'X-Timeout': String(JINA_PAGE_TIMEOUT_SEC),
-      ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-    },
-    signal: combineTimeoutSignal(JINA_FETCH_TIMEOUT_MS, signal),
-  });
+  return await retryTransient(async () => {
+    const resp = await fetch(endpoint, {
+      headers: {
+        Accept: 'application/json',
+        'X-Engine': 'auto',
+        'X-Timeout': String(JINA_PAGE_TIMEOUT_SEC),
+        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+      },
+      signal: combineTimeoutSignal(JINA_FETCH_TIMEOUT_MS, signal),
+    });
 
-  const rawText = await resp.text();
-  let body: JinaReaderResponse | null = null;
-  try {
-    body = JSON.parse(rawText) as JinaReaderResponse;
-  } catch {
-    body = null;
-  }
+    const rawText = await resp.text();
+    let body: JinaReaderResponse | null = null;
+    try {
+      body = JSON.parse(rawText) as JinaReaderResponse;
+    } catch {
+      body = null;
+    }
 
-  if (!resp.ok || body?.code !== 200 || !body.data) {
-    const detail = body?.message ?? body?.name ?? rawText.trim();
-    if (!resp.ok && !detail) throw new Error(`HTTP ${resp.status}: ${endpoint}`);
-    throw new Error(`Jina Reader failed (${resp.status})${detail ? `: ${detail}` : ''}`);
-  }
+    if (!resp.ok || body?.code !== 200 || !body.data) {
+      const detail = body?.message ?? body?.name ?? rawText.trim();
+      const message = !resp.ok && !detail
+        ? `HTTP ${resp.status}: ${endpoint}`
+        : `Jina Reader failed (${resp.status})${detail ? `: ${detail}` : ''}`;
+      throw makeHttpStatusError(resp.status, message);
+    }
 
-  return {
-    url: body.data.url ?? url,
-    content: body.data.content ?? '',
-    ...(body.data.title ? { title: body.data.title } : {}),
-  };
+    return {
+      url: body.data.url ?? url,
+      content: body.data.content ?? '',
+      ...(body.data.title ? { title: body.data.title } : {}),
+    };
+  }, { maxRetries: 2, baseDelayMs: 500, maxDelayMs: 3_000, signal });
 };
 
 const WebSearchSchema = v.object({

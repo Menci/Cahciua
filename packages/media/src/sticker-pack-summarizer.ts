@@ -1,4 +1,4 @@
-import { plainPrompt } from '@cahciua/contracts';
+import { plainPrompt, retryTransient } from '@cahciua/contracts';
 import type { ContentPart, StickerPackSheet } from '@cahciua/contracts';
 import { callLlm } from '@cahciua/llm';
 import type { LlmEndpoint } from '@cahciua/llm';
@@ -64,14 +64,27 @@ export const summarizeStickerPack = async (
 
   let summary = '';
   for (let attempt = 1; attempt <= SUMMARY_MAX_ATTEMPTS; attempt++) {
-    const result = await callLlm({
-      endpoint,
-      system,
-      prompt: plainPrompt(parts),
-      signal,
-      logger,
-      label: 'sticker-pack-summary',
-    });
+    const result = await retryTransient(
+      () => callLlm({
+        endpoint,
+        system,
+        prompt: plainPrompt(parts),
+        signal,
+        logger,
+        label: 'sticker-pack-summary',
+      }),
+      {
+        signal,
+        onRetry: ({ error, attempt: retryNum, maxRetries, delayMs }) => {
+          log.withError(error).withFields({
+            packId,
+            attempt: retryNum,
+            maxRetries,
+            delayMs,
+          }).warn('Transient sticker pack summarization error; retrying');
+        },
+      },
+    );
     summary = result.text.trim();
     if (summary.length > 0) break;
     log.withFields({ packId, attempt }).warn('Sticker pack summarizer returned empty summary');

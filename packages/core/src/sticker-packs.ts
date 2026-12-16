@@ -1,3 +1,4 @@
+import { retryTransient } from '@cahciua/contracts';
 import type {
   ChatEvent,
   ChatPlatform,
@@ -162,7 +163,19 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
   ): Promise<StoredStickerPack | null> => {
     const fetchPack = requireFetchStickerPack();
     const existing = store.load(packId);
-    const fetched = await fetchPack(packId, existing?.remoteHash);
+    const fetched = await retryTransient(
+      () => fetchPack(packId, existing?.remoteHash),
+      {
+        maxRetries: 2,
+        baseDelayMs: 500,
+        maxDelayMs: 3_000,
+        signal: options.signal,
+        onRetry: ({ error, attempt, maxRetries, delayMs }) => {
+          log.withError(error).withFields({ packId, attempt, maxRetries, delayMs })
+            .warn('Transient sticker pack fetch error; retrying');
+        },
+      },
+    );
     options.signal?.throwIfAborted();
 
     if (fetched.status === 'not_modified') {

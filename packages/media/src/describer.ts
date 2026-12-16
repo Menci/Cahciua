@@ -6,6 +6,7 @@ import {
   mergeCustomEmoji,
   NonRetriableEnrichmentError,
   plainPrompt,
+  retryTransient,
 } from '@cahciua/contracts';
 import type {
   ChatCustomEmoji,
@@ -218,17 +219,30 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
 
         let altText = '';
         for (let attempt = 1; attempt <= EMPTY_ALT_TEXT_MAX_ATTEMPTS; attempt++) {
-          const result = await callLlm({
-            endpoint: model,
-            system,
-            prompt: plainPrompt([
-              { kind: 'image', data: png, mimeType: 'image/png', ...(detail ? { detail } : {}) },
-              { kind: 'text', text: 'Describe this image.' },
-            ]),
-            signal: controller.signal,
-            logger: deps.logger,
-            label: 'image-to-text',
-          });
+          const result = await retryTransient(
+            () => callLlm({
+              endpoint: model,
+              system,
+              prompt: plainPrompt([
+                { kind: 'image', data: png, mimeType: 'image/png', ...(detail ? { detail } : {}) },
+                { kind: 'text', text: 'Describe this image.' },
+              ]),
+              signal: controller.signal,
+              logger: deps.logger,
+              label: 'image-to-text',
+            }),
+            {
+              signal: controller.signal,
+              onRetry: ({ error, attempt: retryNum, maxRetries, delayMs }) => {
+                log.withError(error).withFields({
+                  hash: hash.slice(0, 12),
+                  attempt: retryNum,
+                  maxRetries,
+                  delayMs,
+                }).warn('Transient image-to-text error; retrying');
+              },
+            },
+          );
           altText = result.text.trim();
           if (altText.length > 0) break;
           log.withFields({ hash: hash.slice(0, 12), attempt }).warn('image-to-text returned empty alt text');

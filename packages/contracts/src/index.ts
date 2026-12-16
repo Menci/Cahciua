@@ -144,6 +144,19 @@ export type {
   SubagentStatus,
   SubagentToMainMessageType,
 } from './records';
+export {
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_RETRY_BASE_DELAY_MS,
+  DEFAULT_RETRY_MAX_DELAY_MS,
+  isProgrammerError,
+  isTransientError,
+  retryTransient,
+} from './retry';
+export type {
+  RetryAttemptInfo,
+  RetryPolicy,
+  RetryTransientOptions,
+} from './retry';
 export type {
   ResolvedPackSticker,
   StickerMediaFormat,

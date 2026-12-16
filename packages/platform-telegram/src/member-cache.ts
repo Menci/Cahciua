@@ -1,3 +1,4 @@
+import { isTransientError, retryTransient } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
 import type { TelegramMemberRole, TelegramUser } from './message';
@@ -38,7 +39,19 @@ export const createMemberCache = (deps: {
 
     const task = (async () => {
       try {
-        const admins = await deps.fetchChannelAdmins(chatId);
+        const admins = await retryTransient(
+          () => deps.fetchChannelAdmins(chatId),
+          {
+            maxRetries: 2,
+            baseDelayMs: 500,
+            maxDelayMs: 3_000,
+            shouldRetry: isTransientError,
+            onRetry: ({ error, attempt, maxRetries, delayMs }) => {
+              log.withError(error).withFields({ chatId, attempt, maxRetries, delayMs })
+                .warn('Transient channel admin refresh error; retrying');
+            },
+          },
+        );
         if (admins !== null) {
           const chatMap = getOrCreateChatMap(chatId);
           const nextAdminIds = new Set(admins.map(a => a.userId));
