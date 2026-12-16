@@ -598,101 +598,59 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
   it('evaluates Probe v2 and Send Guard pure-binary decision policies deterministically across edge cases', () => {
     const makeProbeAnswers = (overrides: Partial<Record<string, DecisionAnswer>> = {}): Map<string, DecisionAnswer> => {
       const base: Record<string, DecisionAnswer> = {
-        directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.01 },
-        continuing_bot_thread: { type: 'predicate', name: 'continuing_bot_thread', probability: 0.01 },
-        about_this_chatbot: { type: 'predicate', name: 'about_this_chatbot', probability: 0.05 },
+        directly_engaged: { type: 'predicate', name: 'directly_engaged', probability: 0.01 },
         chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.01 },
         directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.1 },
-        pending_or_requested_task: { type: 'predicate', name: 'pending_or_requested_task', probability: 0.01 },
-        should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.1 },
-        sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.1 },
-        sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.01 },
+        should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.05 },
+        sticker_cue: { type: 'predicate', name: 'sticker_cue', probability: 0.01 },
       };
       return new Map(Object.entries({ ...base, ...overrides }) as Array<[string, DecisionAnswer]>);
     };
 
-    // Directly addressed and not directed to another person -> act
+    // Directly engaged and not vetoed -> act
     expect(evaluateProbeDecisions(makeProbeAnswers({
-      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.95 },
+      directly_engaged: { type: 'predicate', name: 'directly_engaged', probability: 0.92 },
     }), { hasModeration: false }).decision).toBe('act');
 
-    // Mentioned earlier but latest message is strongly directed to another human -> no_action
+    // Implicit reply expectation above threshold -> act
     expect(evaluateProbeDecisions(makeProbeAnswers({
-      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.95 },
-      directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.92 },
-    }), { hasModeration: false }).decision).toBe('no_action');
-
-    // Weak reply expectation is suppressed when aimed at another person or silent is elevated
-    expect(evaluateProbeDecisions(makeProbeAnswers({
-      chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.06 },
-      directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.93 },
-    }), { hasModeration: false }).decision).toBe('no_action');
-    expect(evaluateProbeDecisions(makeProbeAnswers({
-      chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.07 },
-      should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.78 },
-    }), { hasModeration: false }).decision).toBe('no_action');
-
-    // Strong reply expectation (e.g. addressing both another user and this bot) is never vetoed by directed_to_other_person
-    expect(evaluateProbeDecisions(makeProbeAnswers({
-      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.74 },
-      chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.84 },
-      directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.90 },
+      chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.12 },
     }), { hasModeration: false }).decision).toBe('act');
 
-    // Continuing bot thread triggers even without formal @-mention
-    expect(evaluateProbeDecisions(makeProbeAnswers({
-      continuing_bot_thread: { type: 'predicate', name: 'continuing_bot_thread', probability: 0.88 },
-    }), { hasModeration: false }).decision).toBe('act');
+    // Directed exclusively to another human or bot vetoes conversational triggers
+    const otherVeto = evaluateProbeDecisions(makeProbeAnswers({
+      directly_engaged: { type: 'predicate', name: 'directly_engaged', probability: 0.85 },
+      chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.25 },
+      directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.94 },
+    }), { hasModeration: false });
+    expect(otherVeto.decision).toBe('no_action');
+    expect(otherVeto.reason).toContain('Directed to other person');
 
     // Stay-silent veto overrides conversational triggers, while spam moderation still triggers silent cleanup
     const silentSpam = evaluateProbeDecisions(makeProbeAnswers({
-      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.9 },
+      directly_engaged: { type: 'predicate', name: 'directly_engaged', probability: 0.9 },
       should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.92 },
-      sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.96 },
-      sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.95 },
+      sticker_cue: { type: 'predicate', name: 'sticker_cue', probability: 0.95 },
       spam_moderation_needed: { type: 'predicate', name: 'spam_moderation_needed', probability: 0.96 },
     }), { hasModeration: true });
     expect(silentSpam.decision).toBe('act');
     expect(silentSpam.encourageSticker).toBeUndefined();
     expect(silentSpam.reason).toContain('silent ban_spammer cleanup only');
 
-    // Combined address + about signal catches subtle group-tag/nickname references near single-axis thresholds
-    const tagRef = evaluateProbeDecisions(makeProbeAnswers({
-      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.43 },
-      about_this_chatbot: { type: 'predicate', name: 'about_this_chatbot', probability: 0.55 },
-      directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.70 },
-      should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.03 },
-      sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.91 },
-      sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.85 },
+    // Active conversational turn with concrete sticker cue sets advisory encourageSticker
+    const playfulCue = evaluateProbeDecisions(makeProbeAnswers({
+      directly_engaged: { type: 'predicate', name: 'directly_engaged', probability: 0.88 },
+      sticker_cue: { type: 'predicate', name: 'sticker_cue', probability: 0.72 },
     }), { hasModeration: false });
-    expect(tagRef.decision).toBe('act');
-    expect(tagRef.encourageSticker).toBe(true);
+    expect(playfulCue.decision).toBe('act');
+    expect(playfulCue.encourageSticker).toBe(true);
 
-    // Sticker predicates never wake Primary on their own when no conversational trigger fires
+    // Sticker cue never wakes Primary on its own when no conversational trigger fires
     const stickerOnlyNoAct = evaluateProbeDecisions(makeProbeAnswers({
-      sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.99 },
-      sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.99 },
+      sticker_cue: { type: 'predicate', name: 'sticker_cue', probability: 0.99 },
     }), { hasModeration: false });
     expect(stickerOnlyNoAct.decision).toBe('no_action');
     expect(stickerOnlyNoAct.encourageSticker).toBeUndefined();
-
-    // Noisy sticker during technical debate (high concrete cue but low mood) does not trigger encourageSticker
-    const noisyTechSticker = evaluateProbeDecisions(makeProbeAnswers({
-      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.9 },
-      sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.67 },
-      sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.88 },
-    }), { hasModeration: false });
-    expect(noisyTechSticker.decision).toBe('act');
-    expect(noisyTechSticker.encourageSticker).toBeUndefined();
-
-    // Pure-text playful banter with very high mood sets encourageSticker even without an incoming sticker cue
-    const pureTextPlayful = evaluateProbeDecisions(makeProbeAnswers({
-      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.9 },
-      sticker_moment_broad: { type: 'predicate', name: 'sticker_moment_broad', probability: 0.95 },
-      sticker_concrete_cue: { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.15 },
-    }), { hasModeration: false });
-    expect(pureTextPlayful.decision).toBe('act');
-    expect(pureTextPlayful.encourageSticker).toBe(true);
 
     // Refusal defaults safely to no_action
     expect(evaluateProbeDecisions(makeProbeAnswers({
@@ -741,15 +699,11 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         return {
           model: 'gpt-6-luna',
           answers: [
-            { type: 'predicate', name: 'directly_addressed', probability: 0.96 },
-            { type: 'predicate', name: 'continuing_bot_thread', probability: 0.1 },
-            { type: 'predicate', name: 'about_this_chatbot', probability: 0.9 },
+            { type: 'predicate', name: 'directly_engaged', probability: 0.96 },
             { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.85 },
             { type: 'predicate', name: 'directed_to_other_person', probability: 0.02 },
-            { type: 'predicate', name: 'pending_or_requested_task', probability: 0.1 },
             { type: 'predicate', name: 'should_stay_silent', probability: 0.02 },
-            { type: 'predicate', name: 'sticker_moment_broad', probability: 0.2 },
-            { type: 'predicate', name: 'sticker_concrete_cue', probability: 0.05 },
+            { type: 'predicate', name: 'sticker_cue', probability: 0.05 },
           ],
           usage: { input_tokens: 100, output_tokens: 0 },
         };

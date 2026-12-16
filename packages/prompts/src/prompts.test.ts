@@ -245,15 +245,11 @@ describe('prompts catalog spam moderation injection', () => {
       hasModeration: false,
     });
     expect(probeWithoutMod.map(q => q.name)).toEqual([
-      'directly_addressed',
-      'continuing_bot_thread',
-      'about_this_chatbot',
+      'directly_engaged',
       'chatbot_reply_expected',
       'directed_to_other_person',
-      'pending_or_requested_task',
       'should_stay_silent',
-      'sticker_moment_broad',
-      'sticker_concrete_cue',
+      'sticker_cue',
     ]);
     expect(probeWithoutMod.every(q => q.type === 'predicate')).toBe(true);
     const probeWithMod = await renderProbeDecisionQuestions({

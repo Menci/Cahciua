@@ -1,31 +1,15 @@
 <questions>
-  <predicate name="directly_addressed">
+  <predicate name="directly_engaged">
     <instructions>
-      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action (at the tail of the chatlog). Did someone in those newest messages directly address THIS chatbot (`myself="true"`) via `@`-mention, quote-reply to one of its messages, or calling its name/nickname (from its personality description) or its group tag (`tag="..."` on its `&lt;user-profile&gt;`) to get its response? Mere third-person talk about this chatbot belongs in `about_this_chatbot`, not here.
+      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action (at the tail of the chatlog). Is someone in those newest messages directly engaging THIS chatbot (`myself="true"`): (1) `@`-mentioning it, quote-replying to its message, calling its name/nickname/persona or its group tag (`tag="..."` on its `&lt;user-profile&gt;`), or assigning a task/lookup to it / openly summoning an AI in the room; OR (2) directly responding to, reacting to, teasing, or continuing a thread where this chatbot spoke within the last ~5 messages? Messages aimed at a DIFFERENT bot or unrelated chatter between humans count as `no`.
     </instructions>
-    <yes>At least one newest unprocessed message directly @-mentioned, quote-replied to, or explicitly called this chatbot by name/nickname for a reply.</yes>
-    <no>Newest messages are directed at other humans, a different bot, or talk about topics without directly addressing this chatbot.</no>
-  </predicate>
-
-  <predicate name="continuing_bot_thread">
-    <instructions>
-      Did THIS chatbot (`myself="true"`) speak recently (within the last ~5 messages) AND is the latest human message directly responding to, reacting to, teasing, or building on what this chatbot just said (even without a formal quote-reply or naming it)?
-    </instructions>
-    <yes>The latest human message directly continues, responds to, or reacts to this chatbot's recent turn.</yes>
-    <no>This chatbot has not spoken recently, or humans moved on to chatting with each other on another thread.</no>
-  </predicate>
-
-  <predicate name="about_this_chatbot">
-    <instructions>
-      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action. Are those newest messages specifically talking about, joking about, critiquing, sharing artwork/memes of, or testing THIS chatbot itself (matching its name, nickname, username, persona, or its group tag `tag="..."` on its `&lt;user-profile&gt;`)? Generic talk about "AI" or a DIFFERENT chatbot counts as no.
-    </instructions>
-    <yes>At least one newest unprocessed message specifically talks about, pokes fun at, or tests this chatbot itself or its immediately prior remark.</yes>
-    <no>Newest messages are about an unrelated topic, generic AI talk, or another bot/person.</no>
+    <yes>Newest unprocessed messages directly address, quote-reply, name/tag, task, or continue a recent exchange with THIS chatbot.</yes>
+    <no>Newest messages are directed at other humans or another bot, generic AI talk, or moved on to another thread.</no>
   </predicate>
 
   <predicate name="chatbot_reply_expected">
     <instructions>
-      In the current flow of the conversation at the tail of the chatlog, do participants expect THIS chatbot (`myself="true"`) to reply or react next (e.g., an unanswered question, direct follow-up, or an open group moment where a brief reply or emoji reaction from this chatbot naturally fits)?
+      In the current flow of the conversation at the tail of the chatlog, do participants expect THIS chatbot (`myself="true"`) to reply or react next (e.g., an unanswered question, direct follow-up, playful talk specifically about this chatbot, or an open group moment where a brief reply or emoji reaction from this chatbot naturally fits)?
     </instructions>
     <yes>Participants expect this chatbot to respond next, or a brief reply/reaction from it naturally fits the moment.</yes>
     <no>Participants are talking to each other, wrapping up, or not expecting a reply from this chatbot.</no>
@@ -33,37 +17,21 @@
 
   <predicate name="directed_to_other_person">
     <instructions>
-      Is the latest message specifically aimed at another individual human or a DIFFERENT chatbot (e.g., 1-on-1 question, quizzing another person, or quoting/@-mentioning someone else) such that this chatbot replying would interrupt or steal their turn?
+      Is the latest message specifically aimed at another individual human or a DIFFERENT chatbot — NOT this chatbot (`myself="true"`) — such as a 1-on-1 question, quizzing another person, or quote-replying / `@`-mentioning someone else, so that this chatbot replying would interrupt or steal their turn? A message replying to, teasing, or addressing `myself="true"` itself counts as `no`.
     </instructions>
-    <yes>Clearly directed to a specific other human or another chatbot.</yes>
-    <no>Directed to this chatbot, open to the whole group, or a general broadcast remark.</no>
-  </predicate>
-
-  <predicate name="pending_or_requested_task">
-    <instructions>
-      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action. Is there an unfulfilled task/tool/lookup/calculation request directed at this chatbot (or openly summoning an AI/bot in the room, e.g. "来个电子群友", "bot 帮我查一下"), an unfinished commitment from this chatbot, or a newly arrived `&lt;task-completed&gt;` / `&lt;agent-message&gt;` report still awaiting follow-up?
-    </instructions>
-    <yes>An explicit task, command, lookup, follow-up, or newly completed background task/subagent report awaits this chatbot.</yes>
-    <no>No open task or pending follow-up is waiting for this chatbot.</no>
+    <yes>Clearly directed exclusively to a specific other human or a DIFFERENT chatbot (not `myself="true"`).</yes>
+    <no>Directed to this chatbot (`myself="true"`), open to the whole group, or a general broadcast remark.</no>
   </predicate>
 
   <predicate name="should_stay_silent">
     <instructions>
-      Does a concrete stay-silent rule apply right now: prohibited politically sensitive or sexually explicit topic per the chatbot's guidelines, a human user's severe emotional/mental-health crisis, a trivial social closer ("谢谢"/"懂了"/"没事了"), a spoiler/quiz meant for another human, someone telling the chatbot to stop/be quiet, or this chatbot has been too talkative recently while humans are chatting among themselves?
+      Does a concrete hard stay-silent rule apply right now: prohibited politically sensitive or sexually explicit topic per the chatbot's guidelines, a human user's severe emotional/mental-health crisis, a trivial closing acknowledgment ("谢谢"/"懂了"/"没事了") ending an exchange, a spoiler/quiz meant for another human, or someone explicitly telling this chatbot to stop/be quiet?
     </instructions>
-    <yes>A concrete silence rule applies, the exchange is already over, or chiming in would clearly be intrusive.</yes>
-    <no>No concrete silence rule blocks acting right now.</no>
+    <yes>One of those concrete hard silence rules explicitly applies right now.</yes>
+    <no>None of those concrete hard silence rules applies.</no>
   </predicate>
 
-  <predicate name="sticker_moment_broad">
-    <instructions>
-      Looking at the newest messages at the tail of the chatlog, is this a lighthearted, playful, joking, teasing, or meme/sticker-friendly moment where replying with a casual sticker naturally fits (rather than a serious, technical, troubleshooting, or factual Q&amp;A exchange)?
-    </instructions>
-    <yes>Playful, joking, teasing, reaction-friendly, or sticker-friendly casual moment where a sticker naturally fits.</yes>
-    <no>Technical, troubleshooting, factual Q&amp;A, neutral informational chatter, or serious/sensitive topic where plain text or silence fits better.</no>
-  </predicate>
-
-  <predicate name="sticker_concrete_cue">
+  <predicate name="sticker_cue">
     <instructions>
       Does the tail of the chatlog (the last 1-3 messages) contain a concrete observable sticker cue: (1) someone just sent a sticker, meme, or cute reaction image in a casual mood, OR (2) someone is playfully teasing/joking with this chatbot, dropping a pun/absurd quip, or celebrating, with NO technical question or serious personal issue?
     </instructions>

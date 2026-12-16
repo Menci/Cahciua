@@ -87,53 +87,29 @@ const requirePredicateProbability = (answers: ReadonlyMap<string, DecisionAnswer
 };
 
 export interface ProbeDecisionThresholds {
+  readonly directlyEngaged: number;
+  readonly replyExpected: number;
+  readonly directedToOther: number;
+  readonly staySilent: number;
+  readonly stickerCue: number;
   readonly spamModeration: number;
-  readonly staySilentHardVeto: number;
-  readonly staySilentAboutCeiling: number;
-  readonly directlyAddressed: number;
-  readonly directlyAddressedOtherCeiling: number;
-  readonly addressedAndAboutAddr: number;
-  readonly addressedAndAboutAbout: number;
-  readonly continuingBotThread: number;
-  readonly aboutThisChatbot: number;
-  readonly aboutThisChatbotOtherCeiling: number;
-  readonly pendingTask: number;
-  readonly chatbotReplyExpected: number;
-  readonly chatbotReplyExpectedStrong: number;
-  readonly chatbotReplyExpectedOtherCeiling: number;
-  readonly chatbotReplyExpectedSilentCeiling: number;
-  readonly stickerConcreteCue: number;
-  readonly stickerConcreteCueMoodFloor: number;
-  readonly stickerMoodStrong: number;
 }
 
-// Calibrated via 5-fold CV on 369 historical group-chat contexts and a 319-sample stratified
-// sticker-moment benchmark with gpt-6-luna-decisions.
-// - `chatbotReplyExpected` uses a low threshold because calibrated group-chat base rates keep
-//   implicit chime-in/reaction probabilities in the 0.03-0.15 band while silent turns cluster at 0.00-0.02;
-//   gating only weak expectations (< `chatbotReplyExpectedStrong`) against high `directed_to_other_person`
-//   suppresses 1-on-1 human banter without blocking multi-recipient messages that address both another user and the bot.
-// - `stickerConcreteCue` + `stickerMoodStrong` never trigger `act` on their own; on already-active
-//   conversational turns they emit a high-precision `encourageSticker` cue (0% tier-0 FPR on benchmark).
+// One threshold per TC0 predicate, calibrated against historical group-chat contexts and a
+// 319-sample stratified sticker-moment benchmark with gpt-6-luna-decisions:
+// - `replyExpected` uses a low threshold because group-chat base rates keep natural implicit
+//   chime-in probabilities in the 0.08-0.25 band while silent turns cluster near 0.00-0.06.
+// - `directedToOther` and `staySilent` act as single unified vetoes on conversational triggers
+//   (never blocking silent spam cleanup).
+// - `stickerCue` never triggers `act` on its own; it sets advisory `encourageSticker` only on
+//   already-active conversational turns.
 export const DEFAULT_PROBE_DECISION_THRESHOLDS: ProbeDecisionThresholds = {
+  directlyEngaged: 0.50,
+  replyExpected: 0.08,
+  directedToOther: 0.85,
+  staySilent: 0.85,
+  stickerCue: 0.55,
   spamModeration: 0.80,
-  staySilentHardVeto: 0.85,
-  staySilentAboutCeiling: 0.50,
-  directlyAddressed: 0.45,
-  directlyAddressedOtherCeiling: 0.75,
-  addressedAndAboutAddr: 0.30,
-  addressedAndAboutAbout: 0.50,
-  continuingBotThread: 0.50,
-  aboutThisChatbot: 0.75,
-  aboutThisChatbotOtherCeiling: 0.60,
-  pendingTask: 0.50,
-  chatbotReplyExpected: 0.03,
-  chatbotReplyExpectedStrong: 0.25,
-  chatbotReplyExpectedOtherCeiling: 0.80,
-  chatbotReplyExpectedSilentCeiling: 0.75,
-  stickerConcreteCue: 0.70,
-  stickerConcreteCueMoodFloor: 0.75,
-  stickerMoodStrong: 0.94,
 };
 
 /**
@@ -169,77 +145,39 @@ export const evaluateProbeDecisions = (
     };
   }
 
-  const pAddr = requirePredicateProbability(answers, 'directly_addressed');
-  const pCont = requirePredicateProbability(answers, 'continuing_bot_thread');
-  const pAbout = requirePredicateProbability(answers, 'about_this_chatbot');
-  const pExp = requirePredicateProbability(answers, 'chatbot_reply_expected');
+  const pEngaged = requirePredicateProbability(answers, 'directly_engaged');
+  const pExpected = requirePredicateProbability(answers, 'chatbot_reply_expected');
   const pOther = requirePredicateProbability(answers, 'directed_to_other_person');
-  const pTask = requirePredicateProbability(answers, 'pending_or_requested_task');
   const pSilent = requirePredicateProbability(answers, 'should_stay_silent');
-  const pStickerMood = requirePredicateProbability(answers, 'sticker_moment_broad');
-  const pStickerCue = requirePredicateProbability(answers, 'sticker_concrete_cue');
+  const pStickerCue = requirePredicateProbability(answers, 'sticker_cue');
   const pSpam = options.hasModeration
     ? requirePredicateProbability(answers, 'spam_moderation_needed')
     : undefined;
 
   const metricsParts = [
-    `addr=${fmtProb(pAddr)}`,
-    `cont=${fmtProb(pCont)}`,
-    `about=${fmtProb(pAbout)}`,
-    `exp=${fmtProb(pExp)}`,
+    `eng=${fmtProb(pEngaged)}`,
+    `exp=${fmtProb(pExpected)}`,
     `other=${fmtProb(pOther)}`,
-    `task=${fmtProb(pTask)}`,
     `silent=${fmtProb(pSilent)}`,
-    `mood=${fmtProb(pStickerMood)}`,
     `scue=${fmtProb(pStickerCue)}`,
     ...(pSpam !== undefined ? [`spam=${fmtProb(pSpam)}`] : []),
   ];
   const stats = `[${metricsParts.join(', ')}]`;
 
   const needsSpam = pSpam !== undefined && pSpam >= t.spamModeration;
-  const hardSilent = pSilent >= t.staySilentHardVeto;
+  const blockedBySilent = pSilent >= t.staySilent;
+  const blockedByOther = pOther >= t.directedToOther;
 
   const triggers: string[] = [];
-  if (!hardSilent) {
-    if (pTask >= t.pendingTask)
-      triggers.push('pending task or follow-up');
-    if (pAddr >= t.directlyAddressed && pOther < t.directlyAddressedOtherCeiling) {
-      triggers.push('directly addressed');
-    } else if (
-      pAddr >= t.addressedAndAboutAddr
-      && pAbout >= t.addressedAndAboutAbout
-      && pOther < t.directlyAddressedOtherCeiling
-      && pSilent < t.staySilentAboutCeiling
-    ) {
-      triggers.push('addressed via chatbot reference');
-    }
-    if (pCont >= t.continuingBotThread)
-      triggers.push('continuing recent bot thread');
-    if (
-      pExp >= t.chatbotReplyExpectedStrong
-      || (
-        pExp >= t.chatbotReplyExpected
-        && pOther < t.chatbotReplyExpectedOtherCeiling
-        && pSilent < t.chatbotReplyExpectedSilentCeiling
-      )
-    ) {
+  if (!blockedBySilent && !blockedByOther) {
+    if (pEngaged >= t.directlyEngaged)
+      triggers.push('directly engaged');
+    if (pExpected >= t.replyExpected)
       triggers.push('reply or reaction expected');
-    }
-    if (
-      triggers.length === 0
-      && pAbout >= t.aboutThisChatbot
-      && pOther < t.aboutThisChatbotOtherCeiling
-      && pSilent < t.staySilentAboutCeiling
-    ) {
-      triggers.push('conversation about this chatbot');
-    }
   }
 
   const conversationalAct = triggers.length > 0;
-  const encourageSticker = conversationalAct && (
-    (pStickerCue >= t.stickerConcreteCue && pStickerMood >= t.stickerConcreteCueMoodFloor)
-    || pStickerMood >= t.stickerMoodStrong
-  );
+  const encourageSticker = conversationalAct && pStickerCue >= t.stickerCue;
 
   if (needsSpam && !conversationalAct) {
     return {
@@ -261,10 +199,16 @@ export const evaluateProbeDecisions = (
       ...(encourageSticker ? { encourageSticker: true } : {}),
     };
   }
-  if (hardSilent) {
+  if (blockedBySilent) {
     return {
       decision: 'no_action',
       reason: `Stay-silent veto ${stats}`,
+    };
+  }
+  if (blockedByOther) {
+    return {
+      decision: 'no_action',
+      reason: `Directed to other person ${stats}`,
     };
   }
   return {
