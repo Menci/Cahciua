@@ -1,5 +1,6 @@
 import { flattenPromptEnvelope } from '@cahciua/contracts';
 import type {
+  ContentPart,
   DecisionAnswer,
   DecisionQuestion,
   DecisionScoreProbability,
@@ -192,35 +193,34 @@ type OpenAiDecisionInputPart =
   | { type: 'input_text'; text: string }
   | { type: 'input_image'; image_url: string };
 
-const buildOpenAiDecisionUserParts = async (
-  prompt: PromptEnvelope,
+const buildOpenAiDecisionParts = async (
+  parts: readonly ContentPart[],
   images?: ModelImagesConfig,
 ): Promise<OpenAiDecisionInputPart[]> => {
-  const flat = flattenPromptEnvelope(prompt);
-  const parts: OpenAiDecisionInputPart[] = [];
+  const out: OpenAiDecisionInputPart[] = [];
   let textBuf = '';
 
   const flushText = (): void => {
     if (textBuf.length > 0) {
-      parts.push({ type: 'input_text', text: textBuf });
+      out.push({ type: 'input_text', text: textBuf });
       textBuf = '';
     }
   };
 
-  for (const part of flat) {
+  for (const part of parts) {
     if (part.kind === 'text') {
       textBuf += part.text;
     } else {
       flushText();
       const encoded = await encodeDecisionImage(part.data, part.mimeType, images);
-      parts.push({
+      out.push({
         type: 'input_image',
         image_url: toDataUrl(encoded.data, encoded.mimeType),
       });
     }
   }
   flushText();
-  return parts;
+  return out;
 };
 
 const serializeOpenAiDecisionQuestion = (q: DecisionQuestion): Record<string, unknown> => {
@@ -333,17 +333,94 @@ const parseOpenAiDecisionAnswers = (
   return out;
 };
 
+const TEXT_ONLY_DEVELOPER_STRIDE_CHARS = 32_768;
+
+const groupHasImage = (group: readonly ContentPart[]): boolean =>
+  group.some(part => part.kind === 'image');
+
+const groupText = (group: readonly ContentPart[]): string =>
+  group.map(part => (part.kind === 'text' ? part.text : '')).join('');
+
+// OpenAI `/v1/decisions` caches only `role: 'developer'` as an exact-match whole-section
+// entry (neither `user` nor growing prefixes inside `developer` hit cache) and rejects
+// `input_image` in `developer`. Partition `stableGroups` along clean group boundaries:
+// - Multimodal: freeze all leading text-only groups before the first image group into
+//   `developer`; upstream strided `'batch'` image budgeting holds that boundary byte-identical
+//   across turns until the next batch rollover while preserving all inline images in `user`.
+// - Text-only: freeze leading groups up to the highest stride-aligned char boundary so
+//   per-message growth in `user` does not bust the exact-match `developer` cache every turn.
+const partitionOpenAiDecisionPrompt = (
+  prompt: PromptEnvelope,
+): { readonly developerPrefix: string; readonly userParts: ContentPart[] } => {
+  const { stableGroups } = prompt;
+  const volatileTail = prompt.volatileTail ?? [];
+
+  const firstImageGroupIdx = stableGroups.findIndex(groupHasImage);
+  let devGroupCount = 0;
+
+  if (firstImageGroupIdx >= 0) {
+    devGroupCount = firstImageGroupIdx;
+  } else if (stableGroups.length > 0) {
+    const groupLengths = stableGroups.map(group =>
+      group.reduce((sum, part) => sum + (part.kind === 'text' ? part.text.length : 0), 0));
+    const totalChars = groupLengths.reduce((sum, len) => sum + len, 0);
+    const targetFrozenChars = Math.floor(totalChars / TEXT_ONLY_DEVELOPER_STRIDE_CHARS) * TEXT_ONLY_DEVELOPER_STRIDE_CHARS;
+
+    if (targetFrozenChars > 0) {
+      let acc = 0;
+      for (const len of groupLengths) {
+        if (acc + len > targetFrozenChars) break;
+        acc += len;
+        devGroupCount += 1;
+      }
+      // If group 0 alone exceeds the first stride boundary (e.g. a freshly compacted
+      // seed group), freeze group 0 once a subsequent group exists.
+      if (devGroupCount === 0 && stableGroups.length >= 2)
+        devGroupCount = 1;
+    }
+
+    if (devGroupCount === stableGroups.length && volatileTail.length === 0)
+      devGroupCount = Math.max(0, devGroupCount - 1);
+  }
+
+  const developerPrefix = stableGroups.slice(0, devGroupCount).map(groupText).join('\n');
+  const userParts: ContentPart[] = [];
+  for (let i = devGroupCount; i < stableGroups.length; i++) {
+    if (userParts.length > 0)
+      userParts.push({ kind: 'text', text: '\n' });
+    userParts.push(...stableGroups[i]!);
+  }
+  if (volatileTail.length > 0) {
+    if (userParts.length > 0)
+      userParts.push({ kind: 'text', text: '\n\n' });
+    userParts.push(...volatileTail);
+  }
+
+  return { developerPrefix, userParts };
+};
+
 const callOpenAiDecisions = async (
   endpoint: OpenAiDecisionsEndpoint,
   params: DecisionCallParams,
 ): Promise<DecisionCallResult> => {
   const log = params.logger.withContext('llm:decisions');
   const startMs = Date.now();
-  const userParts = await buildOpenAiDecisionUserParts(params.prompt, endpoint.images);
+  const { developerPrefix, userParts } = partitionOpenAiDecisionPrompt(params.prompt);
   const input: Array<{ role: 'developer' | 'user'; content: string | OpenAiDecisionInputPart[] }> = [];
-  if (params.system.trim().length > 0)
-    input.push({ role: 'developer', content: params.system });
-  input.push({ role: 'user', content: userParts });
+
+  const systemTrimmed = params.system.trim();
+  const devContent = developerPrefix.length > 0
+    ? (systemTrimmed.length > 0 ? `${params.system}\n\n${developerPrefix}` : developerPrefix)
+    : (systemTrimmed.length > 0 ? params.system : '');
+
+  if (devContent.length > 0)
+    input.push({ role: 'developer', content: devContent });
+
+  const builtUserParts = await buildOpenAiDecisionParts(userParts, endpoint.images);
+  input.push({
+    role: 'user',
+    content: builtUserParts.length > 0 ? builtUserParts : [{ type: 'input_text', text: '' }],
+  });
 
   const body: Record<string, unknown> = {
     model: endpoint.model,

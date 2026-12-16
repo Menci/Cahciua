@@ -718,6 +718,101 @@ describe('@cahciua/llm', () => {
     expect(decQuestions[0]!.criteria).toBeUndefined();
     expect(String(decQuestions[0]!.instructions)).toContain('Yes: Mentioned directly');
 
+    // Multimodal prompt with leading text-only groups freezes those groups into `developer`
+    // while keeping the first image group onward and `volatileTail` in `user`, staying byte-identical
+    // across subsequent trailing text groups.
+    const leadingTextPrompt = {
+      stableGroups: [
+        [{ kind: 'text' as const, text: '<message id="1">older text</message>' }],
+        [{ kind: 'text' as const, text: '<message id="2">more text</message>' }],
+        [{ kind: 'text' as const, text: '<image>' }, { kind: 'image' as const, data: webpBuf, mimeType: 'image/webp' as const }, { kind: 'text' as const, text: '</image>' }],
+      ],
+      volatileTail: [{ kind: 'text' as const, text: 'Current time: t1' }],
+    };
+    await callDecisions({
+      endpoint: decisionsEndpoint,
+      system: 'sys prompt',
+      prompt: leadingTextPrompt,
+      questions,
+      promptCacheKey: 'chat:probe',
+      logger,
+      label: 'test-dec-hybrid-1',
+    });
+    await callDecisions({
+      endpoint: decisionsEndpoint,
+      system: 'sys prompt',
+      prompt: {
+        stableGroups: [...leadingTextPrompt.stableGroups, [{ kind: 'text' as const, text: '<message id="3">new text</message>' }]],
+        volatileTail: [{ kind: 'text' as const, text: 'Current time: t2' }],
+      },
+      questions,
+      promptCacheKey: 'chat:probe',
+      logger,
+      label: 'test-dec-hybrid-2',
+    });
+    const hybridInput1 = mock.requests[1]!.body.input as Array<{ role: string; content: unknown }>;
+    const hybridInput2 = mock.requests[2]!.body.input as Array<{ role: string; content: unknown }>;
+    expect(hybridInput1[0]).toEqual({
+      role: 'developer',
+      content: 'sys prompt\n\n<message id="1">older text</message>\n<message id="2">more text</message>',
+    });
+    expect(hybridInput2[0]).toEqual(hybridInput1[0]);
+    const hybridUser2 = hybridInput2[1]!.content as Array<{ type: string; text?: string; image_url?: string }>;
+    expect(hybridUser2.find(p => p.type === 'input_image')?.image_url).toMatch(/^data:image\/jpeg;base64,/);
+    expect(hybridUser2.filter(p => p.type === 'input_text').map(p => p.text).join('')).toContain('<message id="3">new text</message>');
+
+    // Text-only prompts freeze `developer` on 32 KiB stride boundaries so per-message growth
+    // does not bust the exact-match `developer` cache every turn.
+    const smallTextPrompt = {
+      stableGroups: [[{ kind: 'text' as const, text: '<message id="1">hello</message>' }]],
+      volatileTail: [{ kind: 'text' as const, text: 'Current time: now' }],
+    };
+    await callDecisions({
+      endpoint: decisionsEndpoint,
+      system: 'sys prompt',
+      prompt: smallTextPrompt,
+      questions,
+      promptCacheKey: 'chat:probe',
+      logger,
+      label: 'test-dec-text-small',
+    });
+    const smallTextInput = mock.requests[3]!.body.input as Array<{ role: string; content: unknown }>;
+    expect(smallTextInput[0]).toEqual({ role: 'developer', content: 'sys prompt' });
+
+    const bigBlock = 'a'.repeat(35_000);
+    await callDecisions({
+      endpoint: decisionsEndpoint,
+      system: 'sys prompt',
+      prompt: {
+        stableGroups: [[{ kind: 'text' as const, text: bigBlock }], [{ kind: 'text' as const, text: 'tail1' }]],
+        volatileTail: [{ kind: 'text' as const, text: 't1' }],
+      },
+      questions,
+      promptCacheKey: 'chat:probe',
+      logger,
+      label: 'test-dec-text-stride-1',
+    });
+    await callDecisions({
+      endpoint: decisionsEndpoint,
+      system: 'sys prompt',
+      prompt: {
+        stableGroups: [
+          [{ kind: 'text' as const, text: bigBlock }],
+          [{ kind: 'text' as const, text: 'tail1' }],
+          [{ kind: 'text' as const, text: 'tail2' }],
+        ],
+        volatileTail: [{ kind: 'text' as const, text: 't2' }],
+      },
+      questions,
+      promptCacheKey: 'chat:probe',
+      logger,
+      label: 'test-dec-text-stride-2',
+    });
+    const strideInput1 = mock.requests[4]!.body.input as Array<{ role: string; content: unknown }>;
+    const strideInput2 = mock.requests[5]!.body.input as Array<{ role: string; content: unknown }>;
+    expect(strideInput1[0]).toEqual({ role: 'developer', content: `sys prompt\n\n${bigBlock}` });
+    expect(strideInput2[0]).toEqual(strideInput1[0]);
+
     const sysOneRes = await callDecisions({
       endpoint: systemOneEndpoint,
       system: 'sys prompt',
@@ -729,7 +824,7 @@ describe('@cahciua/llm', () => {
     expect(sysOneRes.answers.get('addressed')).toEqual({ type: 'predicate', name: 'addressed', probability: 0.12 });
     expect(sysOneRes.answers.get('value')).toMatchObject({ type: 'score', score: 0.1 });
 
-    const sysReq = mock.requests[1]!;
+    const sysReq = mock.requests[6]!;
     expect(sysReq.url).toBe('/v1/systemone');
     expect(sysReq.headers['typesafe-danger-zone-images']).toBe('true');
     expect(sysReq.headers['typesafe-danger-zone-long-context']).toBe('true');
@@ -747,6 +842,7 @@ describe('@cahciua/llm', () => {
       label: 'test-err',
     })).rejects.toSatisfy(err => isProviderError(err, 'rate_limited') && err.retryAfterMs === 2000);
   });
+
   it('encodes outbound prompt and tool-result images according to per-endpoint images.{format,quality}', async () => {
     const webpBuf = await sharp({
       create: { width: 8, height: 8, channels: 4, background: { r: 20, g: 120, b: 200, alpha: 0.5 } },
@@ -922,5 +1018,4 @@ describe('@cahciua/llm', () => {
     expect(sysAssets.__cahciua_img_0__?.format).toBe('png');
     expect((await sharp(Buffer.from(sysAssets.__cahciua_img_0__!.data_base64, 'base64')).metadata()).format).toBe('png');
   });
-}
 });
