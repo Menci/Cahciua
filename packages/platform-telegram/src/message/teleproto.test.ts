@@ -19,7 +19,7 @@ describe('teleproto message adaptation', () => {
       date: 100,
       action: new Api.MessageActionChatAddUser({ users: [bigInt(2)] }),
     });
-    const adapted = fromTeleprotoMessage(message, 'userbot', entityMap);
+    const adapted = fromTeleprotoMessage(message, entityMap);
     expect(adapted).toMatchObject({
       messageId: 7,
       chatId: '-100123',
@@ -39,7 +39,7 @@ describe('teleproto message adaptation', () => {
       replyTo: new Api.MessageReplyHeader({ replyToMsgId: 7 }),
     });
     message._finishInit({} as never, entityMap as never);
-    expect(fromTeleprotoMessage(message, 'userbot', entityMap)).toMatchObject({
+    expect(fromTeleprotoMessage(message, entityMap)).toMatchObject({
       text: 'hello',
       entities: [{ type: 'bold', offset: 0, length: 5 }],
       replyToMessageId: 7,
@@ -77,14 +77,12 @@ describe('teleproto message adaptation', () => {
       }),
     });
 
-    const adapted = fromTeleprotoMessage(message, 'userbot', entityMap);
+    const adapted = fromTeleprotoMessage(message, entityMap);
     expect(adapted?.replyToMessageId).toBeUndefined();
     expect(adapted?.replyQuote).toBeUndefined();
     expect(adapted?.externalReply).toEqual({
       origin: {
-        date: 1795280000,
         fromChatId: '-100999',
-        fromMessageId: 42,
         sender: {
           id: '-100999',
           firstName: '[KAI]的幣圈策略分享',
@@ -111,8 +109,8 @@ describe('teleproto message adaptation', () => {
       action: new Api.MessageActionChatEditTitle({ title: 'Channel' }),
     });
 
-    expect(fromTeleprotoMessage(message, 'userbot')?.sender).toBeUndefined();
-    expect(fromTeleprotoMessage(service, 'userbot')?.sender).toBeUndefined();
+    expect(fromTeleprotoMessage(message)?.sender).toBeUndefined();
+    expect(fromTeleprotoMessage(service)?.sender).toBeUndefined();
   });
 
   it('classifies document media consistently for attachments and external reply media and maps unknown entities', () => {
@@ -143,7 +141,7 @@ describe('teleproto message adaptation', () => {
       }),
     });
 
-    const adapted = fromTeleprotoMessage(message, 'userbot', entityMap);
+    const adapted = fromTeleprotoMessage(message, entityMap);
     expect(adapted?.entities).toEqual([{ type: 'unknown', offset: 0, length: 1 }]);
     expect(adapted?.attachments).toEqual([{ type: 'voice', duration: 3, fileName: undefined, mimeType: 'audio/ogg' }]);
     expect(adapted?.externalReply?.mediaType).toBe('voice');
@@ -180,7 +178,7 @@ describe('teleproto message adaptation', () => {
     });
     Object.assign(message, { fromRank: '群宠' });
 
-    const adapted = fromTeleprotoMessage(message, 'userbot', entities);
+    const adapted = fromTeleprotoMessage(message, entities);
     expect(adapted?.sender).toMatchObject({
       id: '42',
       firstName: 'Alice',
@@ -214,7 +212,7 @@ describe('teleproto message adaptation', () => {
       message: 'hi',
     });
     Object.assign(noPhotoMsg, { fromRank: '' });
-    const adaptedNoPhoto = fromTeleprotoMessage(noPhotoMsg, 'userbot', entities);
+    const adaptedNoPhoto = fromTeleprotoMessage(noPhotoMsg, entities);
     expect(adaptedNoPhoto?.sender?.avatarPhotoId).toBeUndefined();
     expect(adaptedNoPhoto?.sender?.tag).toBeUndefined();
   });
@@ -236,7 +234,7 @@ describe('teleproto message adaptation', () => {
         }),
       }),
     });
-    const adapted = fromTeleprotoMessage(withPhoto, 'userbot');
+    const adapted = fromTeleprotoMessage(withPhoto);
     expect(adapted).toMatchObject({
       chatId: '-100123',
       newChatPhoto: true,
@@ -251,7 +249,7 @@ describe('teleproto message adaptation', () => {
         photo: new Api.PhotoEmpty({ id: bigInt(0) }),
       }),
     });
-    const adaptedEmpty = fromTeleprotoMessage(emptyPhoto, 'userbot');
+    const adaptedEmpty = fromTeleprotoMessage(emptyPhoto);
     expect(adaptedEmpty?.newChatPhoto).toBe(true);
     expect(adaptedEmpty?.newChatPhotoId).toBeUndefined();
   });
@@ -331,7 +329,7 @@ describe('teleproto message adaptation', () => {
       }),
     });
 
-    expect(fromTeleprotoMessage(staticStickerMsg, 'userbot')?.attachments).toEqual([{
+    expect(fromTeleprotoMessage(staticStickerMsg)?.attachments).toEqual([{
       type: 'sticker',
       documentId: '777001',
       width: 512,
@@ -345,7 +343,7 @@ describe('teleproto message adaptation', () => {
       mimeType: 'image/webp',
     }]);
 
-    expect(fromTeleprotoMessage(videoStickerMsg, 'userbot')?.attachments).toEqual([{
+    expect(fromTeleprotoMessage(videoStickerMsg)?.attachments).toEqual([{
       type: 'sticker',
       documentId: '777002',
       width: 512,
@@ -359,7 +357,7 @@ describe('teleproto message adaptation', () => {
       mimeType: 'video/webm',
     }]);
 
-    expect(fromTeleprotoMessage(animationMsg, 'userbot')?.attachments).toEqual([{
+    expect(fromTeleprotoMessage(animationMsg)?.attachments).toEqual([{
       type: 'animation',
       documentId: '888001',
       width: 320,
@@ -378,7 +376,7 @@ describe('teleproto message adaptation', () => {
       message: 'long quote',
       entities: [new Api.MessageEntityBlockquote({ offset: 0, length: 10, collapsed: true })],
     });
-    expect(fromTeleprotoMessage(collapsedMsg, 'userbot')?.entities).toEqual([
+    expect(fromTeleprotoMessage(collapsedMsg)?.entities).toEqual([
       { type: 'blockquote', offset: 0, length: 10, collapsed: true },
     ]);
 
@@ -476,7 +474,7 @@ describe('teleproto message adaptation', () => {
       message: '',
     });
     msg.richMessage = richMessage;
-    const adapted = fromTeleprotoMessage(msg, 'userbot');
+    const adapted = fromTeleprotoMessage(msg);
     expect(adapted?.richContentTruncated).toBeUndefined();
     expect(adapted?.text).toBe(Rich.toPlainText(richMessage));
     expect(adapted?.richContent).toEqual([
@@ -550,7 +548,7 @@ describe('teleproto message adaptation', () => {
       message: '',
     });
     truncated.richMessage = new Api.RichMessage({ part: true, blocks: [], photos: [], documents: [] });
-    expect(fromTeleprotoMessage(truncated, 'userbot')?.richContentTruncated).toBe(true);
+    expect(fromTeleprotoMessage(truncated)?.richContentTruncated).toBe(true);
     expect(fromTeleprotoEdit(truncated)?.richContentTruncated).toBe(true);
 
     const fetchSpy = vi.fn(async () => truncated);

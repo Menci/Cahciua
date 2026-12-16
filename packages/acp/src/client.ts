@@ -70,7 +70,6 @@ export interface AcpClientDeps {
   endpoint: AcpEndpoint;
   authSourceDir?: string;
   logger: Logger;
-  spawnProcess?: (spec: AcpSpawnSpec, cwd: string) => ChildProcessWithoutNullStreams;
 }
 
 export interface AcpRawTurnResult {
@@ -297,7 +296,6 @@ const requestAgent = async <Method extends AgentRequestMethod>(
 
 export const createAcpClient = (deps: AcpClientDeps) => {
   const log = deps.logger.withContext(`acp:${deps.endpoint.name}`);
-  const spawnFn = deps.spawnProcess ?? defaultSpawn;
 
   let child: ChildProcessWithoutNullStreams | null = null;
   let connection: ClientConnection | null = null;
@@ -434,7 +432,7 @@ export const createAcpClient = (deps: AcpClientDeps) => {
         const spec = buildAgySpawnSpec(deps.endpoint, cwd);
         log.withFields({ command: spec.command, args: spec.args, cwd }).log('Starting ACP subprocess');
 
-        const spawned = spawnFn(spec, cwd);
+        const spawned = defaultSpawn(spec, cwd);
         proc = spawned;
         spawned.stderr.on('data', (chunk: Buffer) => {
           const text = chunk.toString('utf8').trim();
@@ -819,7 +817,6 @@ export const createAcpClient = (deps: AcpClientDeps) => {
   };
 
   return {
-    endpoint: deps.endpoint,
     ensureWorkspace,
     getCapabilities,
     createSession,

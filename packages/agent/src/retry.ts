@@ -1,19 +1,6 @@
-import {
-  DEFAULT_MAX_RETRIES,
-  DEFAULT_RETRY_BASE_DELAY_MS,
-  DEFAULT_RETRY_MAX_DELAY_MS,
-  isProviderError,
-  retryTransient,
-} from '@cahciua/contracts';
+import { isProviderError, retryTransient } from '@cahciua/contracts';
 import type { RetryPolicy } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
-
-export {
-  DEFAULT_MAX_RETRIES,
-  DEFAULT_RETRY_BASE_DELAY_MS,
-  DEFAULT_RETRY_MAX_DELAY_MS,
-};
-export type { RetryPolicy };
 
 export interface RetryProviderCallOptions extends RetryPolicy {
   readonly signal?: AbortSignal;

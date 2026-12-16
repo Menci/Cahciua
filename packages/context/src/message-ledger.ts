@@ -76,7 +76,6 @@ export interface MutableLinkPreviewDeltaEntry {
 interface ForwardMessageState {
   sender?: ChatUser;
   content: RichTextNode[];
-  plainText: string;
   linkPreviews: ChatLinkPreview[];
   visible: boolean;
   blocked: boolean;
@@ -337,7 +336,6 @@ export const createMessageLedger = (deps: MessageLedgerDeps) => {
       seen.set(payload.messageId, {
         sender: payload.sender,
         content: isBlocked ? [] : [...payload.content],
-        plainText: isBlocked ? '' : payload.plainText,
         linkPreviews: isBlocked
           ? []
           : (payload.linkPreviews ? payload.linkPreviews.map(lp => ({ ...lp })) : []),
@@ -369,7 +367,6 @@ export const createMessageLedger = (deps: MessageLedgerDeps) => {
 
       if (existing && !isBlocked) {
         existing.content = [...payload.content];
-        existing.plainText = payload.plainText;
         existing.linkPreviews = nextPreviews;
       }
 
@@ -416,7 +413,6 @@ export const createMessageLedger = (deps: MessageLedgerDeps) => {
           if (existing) {
             existing.visible = false;
             existing.content = [];
-            existing.plainText = '';
             existing.linkPreviews = [];
           }
         } else {

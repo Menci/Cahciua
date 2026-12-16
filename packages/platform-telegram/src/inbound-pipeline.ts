@@ -205,13 +205,18 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
 
   const lastReadyUserAvatar = new Map<string, string>();
   const recoveredTopByChat = new Map<string, number>();
+  const recoveredMessageKeys = new Set<string>();
 
   const userAvatarKey = (chatId: string, userId: string): string => `${chatId}:${userId}`;
+  const recoveredMessageKey = (chatId: string, messageId: number): string => `${chatId}:${messageId}`;
 
   const isRecoveredDuplicate = (chatId: string, messageId: number, fromRecovery?: boolean): boolean => {
     const recoveredTop = recoveredTopByChat.get(chatId);
-    return !fromRecovery && recoveredTop != null && messageId <= recoveredTop
-      && store.messageExists(chatId, String(messageId));
+    if (fromRecovery || recoveredTop == null || messageId > recoveredTop) return false;
+    // `chat_profile` and `service` events persist without `message_id`, so check
+    // the startup recovery key set in addition to `store.messageExists`.
+    return recoveredMessageKeys.has(recoveredMessageKey(chatId, messageId))
+      || store.messageExists(chatId, String(messageId));
   };
 
   const applyMemberRole = <T extends { chatId: string; sender?: TelegramUser }>(item: T): T => {
@@ -367,7 +372,6 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
         const mediaTarget: InboundRequiredEnrichTarget = {
           chatId: resolved.chatId,
           messageId: messageIdStr,
-          plainText: resolved.text,
           attachments: resolved.attachments ?? [],
           customEmojis: collectCustomEmojis(
             resolved.text,
@@ -444,7 +448,6 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
             const mediaTarget: InboundRequiredEnrichTarget = {
               chatId: resolved.chatId,
               messageId: String(resolved.messageId),
-              plainText: '',
               attachments: [],
               customEmojis: [
                 ...collectReactionCustomEmojis(resolved.added),
@@ -695,6 +698,7 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
         },
       );
       for (const msg of missed) {
+        recoveredMessageKeys.add(recoveredMessageKey(chatId, msg.messageId));
         items.push({
           kind: 'message',
           chatId,

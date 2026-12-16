@@ -1,4 +1,4 @@
-import type { RichTextNode } from '@cahciua/contracts';
+import type { ChatUserRole, RichTextNode } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import bigInt from 'big-integer';
 import { Api, TelegramClient } from 'teleproto';
@@ -13,7 +13,6 @@ import type { StringSession } from 'teleproto/sessions';
 
 import { getLru, setLru } from './lru';
 import type {
-  TelegramMemberRole,
   TelegramMessage,
   TelegramMessageDelete,
   TelegramMessageEdit,
@@ -37,7 +36,7 @@ import { isTypingLikeAction } from './typing-action';
 
 export interface ChannelAdminEntry {
   userId: string;
-  role: TelegramMemberRole;
+  role: ChatUserRole;
   tag?: string;
 }
 
@@ -46,7 +45,7 @@ export type ParticipantUpdateEvent =
     kind: 'participant';
     chatId: string;
     userId: string;
-    role?: TelegramMemberRole;
+    role?: ChatUserRole;
     tag?: string;
     removed: boolean;
   }
@@ -86,7 +85,7 @@ const classifyParticipant = (
 ): ParticipantUpdateEvent => {
   if (!next || next instanceof Api.ChannelParticipantLeft || next instanceof Api.ChannelParticipantBanned)
     return { kind: 'participant', chatId, userId, removed: true };
-  const role: TelegramMemberRole | undefined =
+  const role: ChatUserRole | undefined =
     next instanceof Api.ChannelParticipantCreator || next instanceof Api.ChatParticipantCreator
       ? 'creator'
       : next instanceof Api.ChannelParticipantAdmin || next instanceof Api.ChatParticipantAdmin
@@ -389,7 +388,7 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     cacheMessageWebPagePhoto(message);
     cacheMessageChatPhoto(message);
     cacheMessageUsers(message, entities);
-    const adapted = fromTeleprotoMessage(message, 'userbot', entities);
+    const adapted = fromTeleprotoMessage(message, entities);
     if (adapted?.initialReactions)
       reactionTracker.seed(adapted.chatId, adapted.messageId, adapted.initialReactions);
     return adapted;

@@ -37,7 +37,6 @@ initLogger(LogLevel.Error, Format.Pretty);
 const logger = useLogger('telegram-gateway-test');
 
 const msg = (chatId: string, messageId: number, text = `m${messageId}`, senderId = 'u1'): TelegramMessage => ({
-  source: 'userbot',
   chatId,
   messageId,
   sender: { id: senderId, firstName: 'Alice', isBot: false },
@@ -276,8 +275,12 @@ describe('createTelegramGateway', () => {
     });
 
     const fake = createFakeClients({
-      dialogTopIds: new Map([[chatId, 12]]),
-      fetchedByRange: new Map([[`${chatId}:10:12`, [msg(chatId, 11), msg(chatId, 12)]]]),
+      dialogTopIds: new Map([[chatId, 13]]),
+      fetchedByRange: new Map([[`${chatId}:10:13`, [
+        msg(chatId, 11),
+        { ...msg(chatId, 12, ''), newChatMembers: [{ id: 'u9', firstName: 'New', isBot: false }] },
+        msg(chatId, 13),
+      ]]]),
     });
     const releaseFetch = fake.holdFetch();
 
@@ -293,20 +296,22 @@ describe('createTelegramGateway', () => {
     const delivered: string[] = [];
     const startPromise = gateway.start({
       onEvent: (_id, _eventId, event) => {
-        if (event.payload.type === 'message') delivered.push(event.payload.messageId);
+        if (event.payload.type === 'message') delivered.push(`msg:${event.payload.messageId}`);
+        if (event.payload.type === 'service') delivered.push(`service:${event.payload.action.action}`);
       },
       onTyping: () => {},
     });
 
     await new Promise(resolve => setTimeout(resolve, 10));
-    fake.emitLiveMessage(msg(chatId, 12, 'live dup 12'));
-    fake.emitLiveMessage(msg(chatId, 13, 'live 13'));
+    fake.emitLiveMessage({ ...msg(chatId, 12, ''), newChatMembers: [{ id: 'u9', firstName: 'New', isBot: false }] });
+    fake.emitLiveMessage(msg(chatId, 13, 'live dup 13'));
+    fake.emitLiveMessage(msg(chatId, 14, 'live 14'));
 
     releaseFetch();
     await startPromise;
     await new Promise(resolve => setTimeout(resolve, 25));
 
-    expect(delivered).toEqual(['11', '12', '13']);
+    expect(delivered).toEqual(['msg:11', 'service:members_joined', 'msg:13', 'msg:14']);
     await gateway.stop();
   });
 
@@ -431,8 +436,8 @@ describe('createTelegramGateway', () => {
 
     const enricher: InboundEnrichmentPipeline = {
       enrichRequired: async target => {
-        started.push(`${target.chatId}:${target.plainText}`);
-        if (target.chatId === chatA && target.plainText === 'first') {
+        started.push(`${target.chatId}:${target.messageId}`);
+        if (target.chatId === chatA && target.messageId === '1') {
           firstAttempts++;
           if (firstAttempts === 1) throw new Error('transient media error');
         }
@@ -465,8 +470,8 @@ describe('createTelegramGateway', () => {
     fake.emitLiveMessage(msg(chatB, 1, 'other-chat'));
 
     await vi.advanceTimersByTimeAsync(0);
-    expect(started).toContain(`${chatA}:first`);
-    expect(started).toContain(`${chatA}:second`);
+    expect(started).toContain(`${chatA}:1`);
+    expect(started).toContain(`${chatA}:2`);
     expect(firstAttempts).toBe(1);
     expect(delivered).toEqual([`${chatB}:1`]);
 
@@ -486,7 +491,7 @@ describe('createTelegramGateway', () => {
 
     const enricher: InboundEnrichmentPipeline = {
       enrichRequired: async target => {
-        attempts.set(target.plainText, (attempts.get(target.plainText) ?? 0) + 1);
+        attempts.set(target.messageId, (attempts.get(target.messageId) ?? 0) + 1);
         throw new Error('persistent outage');
       },
       enrichBestEffort: async () => {},
@@ -514,14 +519,14 @@ describe('createTelegramGateway', () => {
 
     fake.emitLiveMessage(msg(chatId, 1, 'm1'));
     await vi.advanceTimersByTimeAsync(0);
-    expect(attempts.get('m1')).toBe(1);
+    expect(attempts.get('1')).toBe(1);
 
     await gateway.stop();
     fake.emitLiveMessage(msg(chatId, 3, 'm3'));
     await vi.advanceTimersByTimeAsync(60_000);
 
-    expect(attempts.get('m1')).toBe(1);
-    expect(attempts.get('m3')).toBeUndefined();
+    expect(attempts.get('1')).toBe(1);
+    expect(attempts.get('3')).toBeUndefined();
     expect(delivered).toEqual([]);
   });
 
@@ -559,7 +564,6 @@ describe('createTelegramGateway', () => {
       chatId,
       messageId: 1,
       sender: { id: 'u1', firstName: 'Alice', isBot: false },
-      date: 1_700_000_001,
       editDate: 1_700_000_010,
       text: 'hello',
       entities: [boldEntity],
@@ -573,7 +577,6 @@ describe('createTelegramGateway', () => {
       chatId,
       messageId: 1,
       sender: { id: 'u1', firstName: 'Alice', isBot: false },
-      date: 1_700_000_001,
       editDate: 1_700_000_020,
       text: 'hello',
       entities: [italicEntity],
@@ -1038,7 +1041,6 @@ describe('createTelegramGateway', () => {
     });
 
     fake.emitLiveMessage({
-      source: 'userbot',
       chatId,
       messageId: 60,
       sender: { id: 'u1', firstName: 'Alice', isBot: false },
@@ -1057,7 +1059,6 @@ describe('createTelegramGateway', () => {
 
     failAvatar = true;
     fake.emitLiveMessage({
-      source: 'userbot',
       chatId,
       messageId: 61,
       sender: { id: 'u1', firstName: 'Alice', isBot: false },
@@ -1071,7 +1072,6 @@ describe('createTelegramGateway', () => {
 
     failAvatar = false;
     fake.emitLiveMessage({
-      source: 'userbot',
       chatId,
       messageId: 62,
       sender: { id: 'u1', firstName: 'Alice', isBot: false },
@@ -1089,7 +1089,6 @@ describe('createTelegramGateway', () => {
     });
 
     fake.emitLiveMessage({
-      source: 'userbot',
       chatId,
       messageId: 63,
       sender: { id: 'u1', firstName: 'Alice', isBot: false },
@@ -1104,7 +1103,6 @@ describe('createTelegramGateway', () => {
     fake.emitLiveMessage(msg(chatId, 64, 'New announcement', 'u2'));
     // Telegram emits both MessageActionPinMessage and UpdatePinnedChannelMessages for a single pin.
     fake.emitLiveMessage({
-      source: 'userbot',
       chatId,
       messageId: 65,
       sender: { id: 'u1', firstName: 'Alice', isBot: false },
@@ -1345,7 +1343,6 @@ describe('createTelegramGateway', () => {
       onTyping: () => {},
     });
     fakeDbErr.emitLiveMessage({
-      source: 'userbot',
       chatId: chatDbErr,
       messageId: 1,
       sender: { id: 'u1', firstName: 'Alice', isBot: false },

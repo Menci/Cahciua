@@ -45,14 +45,9 @@ export type CustomEmojiAsset =
 export interface InboundMediaAttachment {
   readonly type: ChatAttachmentType;
   readonly mimeType?: string;
-  readonly duration?: number;
-  readonly emoji?: string;
   readonly isAnimatedSticker?: boolean;
   readonly isVideoSticker?: boolean;
-  readonly stickerSetName?: string;
   readonly thumbnailHash?: string;
-  readonly frameTimestamps?: readonly number[];
-  readonly mediaError?: string;
 }
 
 export interface InboundAttachmentEnrichment {
@@ -79,7 +74,6 @@ export interface MediaDescriber {
     chatId: string;
     attachments: readonly InboundMediaAttachment[];
     customEmojis: readonly ChatCustomEmoji[];
-    caption: string;
     downloadMedia: (signal?: AbortSignal) => Promise<Buffer | undefined>;
     signal?: AbortSignal;
   }) => Promise<InboundAttachmentEnrichment[]>;

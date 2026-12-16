@@ -45,7 +45,6 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
     if (!info) throw new Error('Bot info unavailable when recording self-sent message');
 
     const synthetic: IngressTelegramMessage = captureIngressMetadata({
-      source: 'bot',
       chatId,
       messageId: sent.messageId,
       sender: {
@@ -128,7 +127,6 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
         const enrichTarget: InboundRequiredEnrichTarget = {
           chatId,
           messageId: `pack:${sticker.packId}:${sticker.sticker.documentId}`,
-          plainText: '',
           attachments: [baseAttachment],
           customEmojis: [],
           downloadMedia: signal => bot.downloadPackSticker(sticker.packId, sticker.sticker.documentId, signal),

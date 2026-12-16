@@ -34,7 +34,6 @@ export interface PrimarySystemPromptParams {
   readonly hasSubagents: boolean;
   readonly hasModeration?: boolean;
   readonly bashDefaultWaitMs?: number;
-  readonly messageLinkPrefix?: string;
 }
 
 export type PrimaryTurnTrigger =
@@ -253,7 +252,6 @@ const renderChatSystemPrompt = async (params: {
   readonly hasSubagents: boolean;
   readonly hasModeration?: boolean;
   readonly bashDefaultWaitMs?: number;
-  readonly messageLinkPrefix?: string;
 }): Promise<string> => {
   const moderationPrompt = params.hasModeration
     ? await renderSpamModerationPrompt({
@@ -279,7 +277,6 @@ const renderChatSystemPrompt = async (params: {
     systemFiles,
     hasSubagents: params.hasSubagents,
     ...(params.bashDefaultWaitMs !== undefined ? { bashDefaultWaitMs: params.bashDefaultWaitMs } : {}),
-    ...(params.messageLinkPrefix !== undefined ? { messageLinkPrefix: params.messageLinkPrefix } : {}),
     moderationPrompt,
   });
 };
@@ -327,9 +324,6 @@ export const renderCandidateOutgoingMessageXml = (draft: OutgoingSendDraft): str
   if (draft.animation) {
     children.push(el('animation', {
       'source-message-id': draft.animation.sourceMessageId,
-      ...(draft.animation.pack ? { pack: draft.animation.pack } : {}),
-      ...(draft.animation.packId ? { 'pack-id': draft.animation.packId } : {}),
-      ...(draft.animation.emoji ? { emoji: draft.animation.emoji } : {}),
     }));
   }
 

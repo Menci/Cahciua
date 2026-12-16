@@ -7,7 +7,6 @@ import type {
   ModelImagesConfig,
   PromptEnvelope,
   TokenUsage,
-  ToolCall,
   ToolSchema,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
@@ -84,9 +83,6 @@ export type DecisionEndpoint =
 
 export type ModelEndpoint = LlmEndpoint | DecisionEndpoint;
 
-export type ProviderFormat = LlmEndpoint['apiFormat'];
-export type DecisionProviderFormat = DecisionEndpoint['apiFormat'];
-
 export const isDecisionEndpoint = (endpoint: ModelEndpoint): endpoint is DecisionEndpoint =>
   endpoint.apiFormat === 'decisions' || endpoint.apiFormat === 'systemone';
 
@@ -103,7 +99,6 @@ export interface DecisionCallParams {
 }
 
 export interface DecisionCallResult {
-  readonly model: string;
   readonly answers: ReadonlyMap<string, DecisionAnswer>;
   readonly usage: TokenUsage;
 }
@@ -166,5 +161,3 @@ export interface LlmConversation {
   getState: () => string | null;
   drainPendingChunks: () => string[];
 }
-
-export type { ToolCall };

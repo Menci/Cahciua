@@ -39,7 +39,6 @@ export interface InboundAvatarHint {
 export interface InboundRequiredEnrichTarget {
   readonly chatId: string;
   readonly messageId: string;
-  readonly plainText: string;
   readonly attachments: readonly InboundMediaAttachment[];
   readonly customEmojis: readonly ChatCustomEmoji[];
   readonly downloadMedia: (signal?: AbortSignal) => Promise<Buffer | undefined>;

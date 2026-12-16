@@ -40,10 +40,6 @@ import type { CustomEmojiLookup } from './visual';
 import { el, frag, renderXmlParts } from './xml';
 import type { XmlAttrs, XmlChild, XmlElement } from './xml';
 
-export { formatTimestamp } from './rich-text';
-export { renderVisualXml } from './visual';
-export type { CustomEmojiLookup, VisualMedia, VisualRef } from './visual';
-
 /** Converts executed multimodal tool content into durable `ToolCallResultPart`s for event logs. */
 export const contentToToolResultParts = (
   content: readonly ContentPart[],

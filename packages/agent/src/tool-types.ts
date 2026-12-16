@@ -16,8 +16,6 @@ export type ToolTurnControl = 'continue' | 'yield' | 'terminate';
 export interface ToolProgressHandle {
   /** Appends incremental live output inspectable via `peekLiveOutput` while running. */
   readonly appendOutput: (chunk: string | Buffer) => void;
-  /** Updates the human-readable preview displayed in task lists and volatile tails. */
-  readonly setPreview: (preview: string) => void;
 }
 
 export interface ToolBackgroundOptions {

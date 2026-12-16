@@ -84,7 +84,6 @@ export interface RemoteTurnRunOptions {
 }
 
 export interface RemoteTurnResult {
-  readonly stopReason: string;
   readonly text: string;
   readonly reasoning?: string;
   readonly usage: TokenUsage;

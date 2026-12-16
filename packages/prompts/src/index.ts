@@ -1,5 +1,4 @@
 export {
-  renderCandidateOutgoingMessageXml,
   renderImageToTextSystemPrompt,
   renderPrimaryColdCompactionPrompt,
   renderPrimaryCompactionSystemPrompt,
@@ -12,7 +11,6 @@ export {
   renderSendGuardDecisionQuestions,
   renderSendGuardSystemPrompt,
   renderSendGuardVolatileTail,
-  renderSpamModerationPrompt,
   renderStickerPackSummarySystemPrompt,
   renderSubagentSystemPrompt,
   renderSubagentVolatileTail,
@@ -42,4 +40,3 @@ export type {
   SubagentVolatileTailParams,
   SystemPromptFile,
 } from './catalog';
-export { parseDecisionQuestionsXml } from './decision-questions';

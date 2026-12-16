@@ -60,10 +60,12 @@ const toSubagentRecord = (row: typeof subagents.$inferSelect): SubagentRecord =>
     updatedAt: row.updatedAt,
   };
   if (row.status === 'active') {
+    if (row.errorMessage != null)
+      throw new Error(`Corrupt active subagent row ${row.chatId}/${row.subagentId}`);
     return {
       ...base,
       status: 'active',
-      errorMessage: row.errorMessage,
+      errorMessage: null,
       finalizedAt: null,
     };
   }

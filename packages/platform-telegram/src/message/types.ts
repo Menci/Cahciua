@@ -1,6 +1,4 @@
-import type { ChatReactionKey, RichTextNode } from '@cahciua/contracts';
-
-// --- Platform types (shared by telegram layer and db schema for JSON columns) ---
+import type { ChatAttachmentType, ChatReactionKey, ChatUserRole, RichTextNode } from '@cahciua/contracts';
 
 export type TelegramEntityType =
   | 'bold'
@@ -44,10 +42,8 @@ export interface MessageEntity {
 export interface ForwardInfo {
   fromUserId?: string;
   fromChatId?: string;
-  fromMessageId?: number;
   sender?: TelegramUser;
   senderName?: string; // for hidden forwards (privacy-protected sender)
-  date?: number;
 }
 
 export interface ReplyQuote {
@@ -62,7 +58,7 @@ export interface ExternalReplyInfo {
 }
 
 export interface Attachment {
-  type: 'photo' | 'sticker' | 'document' | 'video' | 'audio' | 'voice' | 'video_note' | 'animation';
+  type: ChatAttachmentType;
 
   // Media re-downloads are keyed off (chatId, messageId); MTProto file
   // references expire, so no downloadable handle is stored here.
@@ -94,7 +90,6 @@ export interface Attachment {
   stickerSetShortName?: string;
   isAnimatedSticker?: boolean;
   isVideoSticker?: boolean;
-  customEmojiId?: string;
 
   // Populated by MediaDescriber.enrichInboundMedia for animated horizontal strips or media errors.
   frameTimestamps?: number[];
@@ -103,8 +98,6 @@ export interface Attachment {
 
 // --- Telegram message types ---
 
-export type TelegramMemberRole = 'creator' | 'admin';
-
 export interface TelegramUser {
   id: string;
   firstName: string;
@@ -112,7 +105,7 @@ export interface TelegramUser {
   username?: string;
   isBot: boolean;
   tag?: string;
-  role?: TelegramMemberRole;
+  role?: ChatUserRole;
   avatarPhotoId?: string;
   /**
    * Account-scoped MTProto access hash for the identity that observed this
@@ -165,7 +158,6 @@ export interface TelegramMessage {
   chatId: string;
   sender?: TelegramUser;
   date: number;
-  editDate?: number;
   text: string;
   entities?: MessageEntity[];
   richContent?: RichTextNode[];
@@ -175,12 +167,10 @@ export interface TelegramMessage {
    */
   richContentTruncated?: boolean;
   replyToMessageId?: number;
-  replyToTopId?: number;
   replyQuote?: ReplyQuote;
   externalReply?: ExternalReplyInfo;
   forwardInfo?: ForwardInfo;
   mediaGroupId?: string;
-  viaBotId?: string;
   attachments?: Attachment[];
   initialReactions?: TelegramReactionChange[];
   webPage?: TelegramWebPage;
@@ -191,7 +181,6 @@ export interface TelegramMessage {
    * free-form vCard the sender attached.
    */
   contact?: SharedContact;
-  source: 'bot' | 'userbot';
 
   // Service message fields (mutually exclusive with regular text content)
   newChatMembers?: TelegramUser[];
@@ -207,13 +196,11 @@ export interface TelegramMessageEdit {
   messageId: number;
   chatId: string;
   sender?: TelegramUser;
-  date: number;
   editDate: number;
   text: string;
   entities?: MessageEntity[];
   richContent?: RichTextNode[];
   richContentTruncated?: boolean;
-  replyToMessageId?: number;
   attachments?: Attachment[];
   webPage?: TelegramWebPage;
   contact?: SharedContact;

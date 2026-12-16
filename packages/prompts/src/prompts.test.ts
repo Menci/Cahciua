@@ -337,8 +337,8 @@ describe('prompts catalog spam moderation injection', () => {
 
     expect(renderCandidateOutgoingMessageXml({
       text: 'haha',
-      animation: { sourceMessageId: '88', pack: 'Cats', packId: 'cat_pack', emoji: '😺' },
-    })).toContain('<animation source-message-id="88" pack="Cats" pack-id="cat_pack" emoji="😺"/>');
+      animation: { sourceMessageId: '88' },
+    })).toContain('<animation source-message-id="88"/>');
 
     expect(() => parseDecisionQuestionsXml('<questions><predicate name="a"><instructions>ok</instructions><yes>y</yes></predicate></questions>'))
       .toThrow(/both <yes> and <no>/);

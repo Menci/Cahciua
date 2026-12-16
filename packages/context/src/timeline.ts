@@ -20,19 +20,6 @@ import type {
   TimelineResult,
 } from './timeline-types';
 
-export type {
-  AvatarChange,
-  MemoryChange,
-  PinnedMessageChange,
-  ReactionGroup,
-  ReduceChatEventsOptions,
-  ReduceSubagentEventsOptions,
-  TimelineItem,
-  TimelineLinkPreview,
-  TimelineResult,
-  TimelineSliceOptions,
-} from './timeline-types';
-
 type WorkingEntry =
   | MutableMessageEntry
   | MutableReactionDeltaEntry

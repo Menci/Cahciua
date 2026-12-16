@@ -252,12 +252,7 @@ const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => {
           const blocked = await checkSendGuard({
             text: messageText,
             ...(replyTo !== undefined ? { replyToMessageId: replyTo } : {}),
-            animation: {
-              sourceMessageId: ref.messageId,
-              ...(att.stickerSetName ? { pack: att.stickerSetName } : {}),
-              ...(att.stickerSetShortName ? { packId: att.stickerSetShortName } : {}),
-              ...(att.emoji ? { emoji: att.emoji } : {}),
-            },
+            animation: { sourceMessageId: ref.messageId },
             ...(still_working !== undefined ? { stillWorking: still_working } : {}),
           }, ctx.signal);
           if (blocked) return blocked;

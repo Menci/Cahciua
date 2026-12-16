@@ -66,7 +66,7 @@ const entityToTelegramSender = (entity: unknown, fallbackId: string): TelegramUs
   return undefined;
 };
 
-export const resolveSender = (
+const resolveSender = (
   message: Api.Message | Api.MessageService,
   entities?: TeleprotoEntityMap,
 ): TelegramUser | undefined => {
@@ -253,7 +253,6 @@ const documentToAttachment = (media: Api.MessageMediaDocument): Attachment | und
         : stickerSet instanceof Api.InputStickerSetShortName
           ? { stickerSetShortName: stickerSet.shortName }
           : {}),
-      ...(customEmoji ? { customEmojiId: String(document.id) } : {}),
       ...base,
     };
   }
@@ -406,9 +405,8 @@ const convertForwardHeader = (
   entities: TeleprotoEntityMap | undefined,
   fallbackSender?: unknown,
 ): ForwardInfo => {
-  const info: ForwardInfo = { date: header.date };
+  const info: ForwardInfo = {};
   if (header.fromId) populateOriginFromPeer(info, header.fromId, entities, fallbackSender);
-  if (header.channelPost) info.fromMessageId = header.channelPost;
   if (header.fromName) info.senderName = header.fromName;
   else if (!info.sender && header.postAuthor) info.senderName = header.postAuthor;
   return info;
@@ -425,7 +423,6 @@ const convertReply = (
   entities: TeleprotoEntityMap | undefined,
 ): {
   replyToMessageId?: number;
-  replyToTopId?: number;
   replyQuote?: ReplyQuote;
   externalReply?: ExternalReplyInfo;
 } => {
@@ -445,7 +442,6 @@ const convertReply = (
   if (!isExternal) {
     return {
       ...(replyTo.replyToMsgId != null ? { replyToMessageId: replyTo.replyToMsgId } : {}),
-      ...(replyTo.replyToTopId != null ? { replyToTopId: replyTo.replyToTopId } : {}),
       ...(quote ? { replyQuote: quote } : {}),
     };
   }
@@ -458,8 +454,6 @@ const convertReply = (
     : {};
   if (!origin.fromUserId && !origin.fromChatId && replyTo.replyToPeerId)
     populateOriginFromPeer(origin, replyTo.replyToPeerId, entities);
-  if (origin.fromMessageId == null && replyTo.replyToMsgId != null)
-    origin.fromMessageId = replyTo.replyToMsgId;
 
   const mediaType = describeReplyMedia(replyTo.replyMedia);
   return {
@@ -473,7 +467,6 @@ const convertReply = (
 
 const serviceMessage = (
   message: Api.MessageService,
-  source: TelegramMessage['source'],
   entities: TeleprotoEntityMap | undefined,
 ): TelegramMessage | null => {
   const sender = resolveSender(message, entities);
@@ -483,7 +476,6 @@ const serviceMessage = (
     sender,
     date: message.date,
     text: '',
-    source,
   };
   const action = message.action;
   if (action instanceof Api.MessageActionChatAddUser) {
@@ -530,11 +522,10 @@ const effectiveEntities = (
 
 export const fromTeleprotoMessage = (
   message: Api.Message | Api.MessageService,
-  source: TelegramMessage['source'],
   eventEntities?: TeleprotoEntityMap,
 ): TelegramMessage | null => {
   const entities = effectiveEntities(message, eventEntities);
-  if (message instanceof Api.MessageService) return serviceMessage(message, source, entities);
+  if (message instanceof Api.MessageService) return serviceMessage(message, entities);
   if (!(message instanceof Api.Message)) return null;
   const chatId = peerIdString(message.peerId)!;
   const content = convertContent(message);
@@ -546,7 +537,6 @@ export const fromTeleprotoMessage = (
     chatId,
     sender: resolveSender(message, entities),
     date: message.date,
-    editDate: message.editDate,
     text: content.text,
     entities: content.entities,
     ...(content.richContent ? { richContent: content.richContent } : {}),
@@ -556,12 +546,10 @@ export const fromTeleprotoMessage = (
     ...reply,
     forwardInfo: convertForwardInfo(message, entities),
     mediaGroupId: message.groupedId?.toString(),
-    viaBotId: message.viaBotId == null ? undefined : String(message.viaBotId),
     ...(webPage ? { webPage } : {}),
     ...message.media instanceof Api.MessageMediaContact
       ? { contact: convertContact(message.media) }
       : {},
-    source,
   };
 };
 
@@ -577,7 +565,6 @@ export const fromTeleprotoEdit = (
     messageId: message.id,
     chatId: peerIdString(message.peerId)!,
     sender: resolveSender(message, entities),
-    date: message.date,
     editDate: message.editDate,
     text: content.text,
     entities: content.entities,

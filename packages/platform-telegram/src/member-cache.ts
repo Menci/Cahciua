@@ -1,7 +1,8 @@
 import { retryTransient } from '@cahciua/contracts';
+import type { ChatUserRole } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
-import type { TelegramMemberRole, TelegramUser } from './message';
+import type { TelegramUser } from './message';
 import { isSupergroupChatId } from './peer';
 import { getTelegramRetryAfterMs, isTransientTelegramError } from './telegram-errors';
 import type { ChannelAdminEntry, ParticipantUpdateEvent } from './userbot';
@@ -10,7 +11,7 @@ const ADMIN_CACHE_TTL_MS = 60 * 60 * 1000;
 const ADMIN_ERROR_BACKOFF_MS = 5 * 60 * 1000;
 
 interface CachedMemberMeta {
-  role?: TelegramMemberRole;
+  role?: ChatUserRole;
   tag?: string;
 }
 

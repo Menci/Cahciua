@@ -59,7 +59,6 @@ export const createMediaEnrichStage = (media: MediaDescriber): RequiredEnrichSta
       chatId: target.chatId,
       attachments: target.attachments,
       customEmojis: target.customEmojis,
-      caption: target.plainText,
       downloadMedia: target.downloadMedia,
       signal,
     });

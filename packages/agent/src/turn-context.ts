@@ -3,17 +3,17 @@ import type {
   AgentSessionRole,
   AgentSessionStore,
   PromptEnvelope,
+  RetryPolicy,
   TokenUsage,
   ToolCall,
   UpdateAgentSessionPatch,
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
-import type { RetryPolicy } from './retry';
 import type { SessionLedger } from './session-ledger';
 import type { ToolExecutor } from './tool-executor';
 import type { ExecutedToolCall } from './tool-types';
-import type { AgentHistory, AgentPhase, ContextSource } from './types';
+import type { AgentHistory, AgentPhase } from './types';
 
 export interface ModelStepRecordInput {
   readonly requestedAtMs: number;
@@ -39,7 +39,6 @@ export interface TurnRuntime {
   readonly sessionStore: AgentSessionStore;
   readonly toolExecutor: ToolExecutor;
   readonly history: AgentHistory;
-  readonly context: ContextSource;
   readonly log: Logger;
   readonly signal?: AbortSignal;
   readonly getEventVersion: () => number;

@@ -1,6 +1,6 @@
-export { computeDescriptionCacheKey, createMediaDescriber } from './describer';
+export { createMediaDescriber } from './describer';
 export type { ChatMediaPolicy, MediaDescriberDeps } from './describer';
-export { canExtractFrames, deduplicateFramesWithTimestamps, extractFrames } from './frame-extractor';
+export { deduplicateFramesWithTimestamps, extractFrames } from './frame-extractor';
 export {
   encodeContentImages,
   encodeOutboundImage,

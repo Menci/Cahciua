@@ -751,7 +751,7 @@ describe('L4 tools and background tasks', () => {
     expect(reviewedDrafts).toHaveLength(1);
     expect(reviewedDrafts[0]).toMatchObject({
       text: 'Certainly! Here is a gif.',
-      animation: { sourceMessageId: '77', emoji: '🎬' },
+      animation: { sourceMessageId: '77' },
     });
 
     const blocked = await exec.execute({

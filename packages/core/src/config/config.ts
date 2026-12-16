@@ -20,13 +20,10 @@ import type { LlmEndpoint, ModelEndpoint } from '@cahciua/llm';
 import * as v from 'valibot';
 import { parse as parseYaml } from 'yaml';
 
-export { DEFAULT_LINK_PREVIEW_CONFIG };
-export type { ChatToolsConfig, LinkPreviewConfig, RuntimeConfig, WebFetchConfig, WebSearchConfig };
-
-export const DEFAULT_STICKER_PACK_WINDOW_LIMIT = 8;
-export const DEFAULT_STICKER_PACK_SYNC_INTERVAL_MS = 30 * 60 * 1_000;
-export const DEFAULT_STICKER_PACK_MAX_ANIM_FRAMES = 5;
-export const DEFAULT_SEND_GUARD_MAX_REJECTIONS = 1;
+const DEFAULT_STICKER_PACK_WINDOW_LIMIT = 8;
+const DEFAULT_STICKER_PACK_SYNC_INTERVAL_MS = 30 * 60 * 1_000;
+const DEFAULT_STICKER_PACK_MAX_ANIM_FRAMES = 5;
+const DEFAULT_SEND_GUARD_MAX_REJECTIONS = 1;
 
 export interface SendGuardConfig {
   readonly model: ModelEndpoint;
@@ -78,8 +75,6 @@ export interface ResolvedSubagentsConfig {
   maxConcurrent: number;
   presets: ReadonlyMap<string, ResolvedSubagentPresetConfig>;
 }
-
-export type { AcpEndpoint };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);

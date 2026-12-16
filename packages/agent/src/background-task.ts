@@ -255,7 +255,6 @@ export const createBackgroundTaskManager = (
 
       const progress: ToolProgressHandle = {
         appendOutput: chunk => appendOutput(task, chunk),
-        setPreview: preview => { task.preview = normalizePreview(preview); },
       };
 
       foregroundTasks.add(task);

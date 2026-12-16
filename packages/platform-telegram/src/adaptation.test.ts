@@ -13,7 +13,6 @@ describe('Telegram event adaptation', () => {
   it('builds structured RichTextNode[] without XML escaping, preserves nested entities inside unwrapped tags, and encodes custom_emoji', () => {
     const text = 'Hi <Alice> & bold italic #tag 😎';
     const msg = adaptMessage(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 1,
       date: 1700000001,
@@ -51,7 +50,6 @@ describe('Telegram event adaptation', () => {
   it('converts all supported entity types, keeps bare URLs and @mentions as plain text, supports expandable blockquotes, and passes through richContent', () => {
     const text = 'c1 preTS preRaw u1 s1 sp1 bq1 bq2 docs https://same.test https://a.test @bob #plain 🎉';
     const msg = adaptMessage(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 2,
       date: 1700000002,
@@ -98,7 +96,6 @@ describe('Telegram event adaptation', () => {
     ]);
 
     const richMsg = adaptMessage(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 4,
       date: 1700000004,
@@ -118,7 +115,6 @@ describe('Telegram event adaptation', () => {
     expect(richMsg.payload.plainText).toBe('Title\n\nx^2');
 
     const empty = adaptMessage(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 3,
       date: 1700000003,
@@ -132,7 +128,6 @@ describe('Telegram event adaptation', () => {
 
   it('adapts replyQuote and externalReply quotes as RichTextNode[] and omits empty quotes', () => {
     const msg = adaptMessage(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 5,
       date: 1700000005,
@@ -168,7 +163,6 @@ describe('Telegram event adaptation', () => {
     });
 
     const emptyQuotes = adaptMessage(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 6,
       date: 1700000006,
@@ -185,7 +179,6 @@ describe('Telegram event adaptation', () => {
 
   it('adapts contact cards, edits, deletes, and service events cleanly', () => {
     const msg = adaptMessage(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 10,
       sender: { id: 'u1', firstName: 'Bob', isBot: false },
@@ -202,7 +195,6 @@ describe('Telegram event adaptation', () => {
     expect(msg.payload.plainText).toBe('Carol Li +1234 BEGIN:VCARD');
 
     const bareContact = adaptMessage(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 11,
       date: 1700000011,
@@ -218,7 +210,6 @@ describe('Telegram event adaptation', () => {
     const edit = adaptEdit(captureIngressMetadata({
       chatId: '-1001',
       messageId: 10,
-      date: 1700000010,
       editDate: 1700000020,
       text: 'edited',
       entities: [],
@@ -235,7 +226,6 @@ describe('Telegram event adaptation', () => {
     expect(del.payload).toEqual({ type: 'delete', messageIds: ['10', '11'] });
 
     const svc = adaptServiceEvent(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 12,
       date: 1700000030,
@@ -251,7 +241,6 @@ describe('Telegram event adaptation', () => {
 
     // Gateway handles title/photo/pin actions as chat_profile events.
     expect(adaptServiceEvent(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 13,
       date: 1700000031,
@@ -262,7 +251,6 @@ describe('Telegram event adaptation', () => {
     }, 4001))).toBeNull();
 
     expect(adaptPinnedMessage({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 42,
       sender: { id: 'u1', firstName: 'Alice', username: 'alice', isBot: false },
@@ -278,7 +266,6 @@ describe('Telegram event adaptation', () => {
 
   it('preserves monitored sender metadata (tag, role, avatarPhotoId) in adapted message and edit events', () => {
     const msg = adaptMessage(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 20,
       sender: {
@@ -310,7 +297,6 @@ describe('Telegram event adaptation', () => {
 
   it('propagates documentId, stickerSetShortName, stickerSetName, and emoji onto ChatAttachment', () => {
     const msg = adaptMessage(captureIngressMetadata({
-      source: 'userbot',
       chatId: '-1001',
       messageId: 21,
       date: 1700000101,

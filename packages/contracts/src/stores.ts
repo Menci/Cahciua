@@ -52,7 +52,6 @@ export interface AgentSessionStore {
 export interface SavedToolOutput {
   id: number;
   byteLength: number;
-  totalLines: number;
 }
 
 export interface ToolOutputSlice {

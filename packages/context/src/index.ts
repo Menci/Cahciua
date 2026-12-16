@@ -1,7 +1,6 @@
 export {
   applyContentImageBudget,
   applyPromptMediaBudget,
-  computeDowngradeCount,
 } from './media-budget';
 export type {
   MediaBudgetOptions,
@@ -9,18 +8,14 @@ export type {
 } from './media-budget';
 export {
   contentToToolResultParts,
-  formatTimestamp,
   renderOldMessages,
   renderTimelinePrompt,
-  renderVisualXml,
 } from './render';
 export type {
-  CustomEmojiLookup,
   RenderOldMessagesOptions,
   RenderPromptOptions,
-  VisualMedia,
-  VisualRef,
 } from './render';
+export { formatTimestamp } from './rich-text';
 export { renderStickerPackListXml } from './sticker-packs';
 export {
   reduceChatEvents,
@@ -38,10 +33,14 @@ export type {
   TimelineResult,
   TimelineSliceOptions,
 } from './timeline-types';
+export { renderVisualXml } from './visual';
+export type {
+  CustomEmojiLookup,
+  VisualMedia,
+  VisualRef,
+} from './visual';
 export {
   el,
-  escapeXml,
-  frag,
   renderXmlParts,
   renderXmlText,
 } from './xml';

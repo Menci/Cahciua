@@ -38,7 +38,6 @@ export interface AcpEndpoint {
 }
 
 export interface AcpPromptResult {
-  readonly stopReason: string;
   readonly text: string;
   readonly thoughts: string;
   readonly usage: TokenUsage;
@@ -302,7 +301,6 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
             ...(text ? { text: previewForLog(text, 240) } : {}),
           }).log('ACP response');
           return {
-            stopReason: raw.stopReason,
             text: raw.text,
             thoughts: raw.thoughts,
             usage: raw.usage,
@@ -382,8 +380,5 @@ export const createAcpRuntime = (params: CreateAcpRuntimeParams): AcpRuntime => 
   };
 };
 
-export { evaluateAcpPermission } from './agy';
-export type { PermissionDecision } from './agy';
-export type { AcpAgentCapabilities, AcpSessionPermissionPolicy } from './client';
 export { createAcpDriver } from './driver';
 export type { CreateAcpDriverParams } from './driver';

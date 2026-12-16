@@ -109,7 +109,6 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
           ...(activity.currentTool ? { currentTool: activity.currentTool } : {}),
           ...(activity.lastTool ? { lastTool: activity.lastTool } : {}),
           toolCallCount: activity.toolCallCount,
-          ...(record.errorMessage ? { errorMessage: record.errorMessage } : {}),
         };
       }
       return {
@@ -117,7 +116,6 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
         status: 'idle',
         ...(activity?.lastTool ? { lastTool: activity.lastTool } : {}),
         toolCallCount: activity?.toolCallCount ?? 0,
-        ...(record.errorMessage ? { errorMessage: record.errorMessage } : {}),
       };
     }
 

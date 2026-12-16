@@ -138,7 +138,7 @@ interface SubagentRecordBase {
 export type SubagentRecord =
   | (SubagentRecordBase & {
     status: 'active';
-    errorMessage: string | null;
+    errorMessage: null;
     finalizedAt: null;
   })
   | (SubagentRecordBase & {

@@ -6,7 +6,6 @@ export type {
   ReplyQuote,
   SharedContact,
   TelegramEntityType,
-  TelegramMemberRole,
   TelegramMessage,
   TelegramMessageDelete,
   TelegramMessageEdit,

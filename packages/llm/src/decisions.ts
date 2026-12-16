@@ -292,7 +292,7 @@ const callOpenAiDecisions = async (
     answers,
   });
 
-  return { model: resolvedModel, answers, usage };
+  return { answers, usage };
 };
 
 // --- TypeSafe System One API (`POST /v1/systemone` via `@typesafe-ai/sdk`) ---
@@ -400,7 +400,7 @@ const callSystemOne = async (
     answers,
   });
 
-  return { model: resolvedModel, answers, usage };
+  return { answers, usage };
 };
 
 export const callDecisionsRaw = (params: DecisionCallParams): Promise<DecisionCallResult> => {

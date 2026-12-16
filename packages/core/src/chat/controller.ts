@@ -371,7 +371,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
       { chatId, role: 'primary', logger: env.logger },
     );
 
-    // All static prompt invariants (model, botUsername, messageLinkPrefix) are now finalized.
+    // All static prompt invariants (model, botUsername) are now finalized.
     primaryModel = primaryDriver.model;
     const [
       primarySystemPrompt,
@@ -390,7 +390,6 @@ export const createChatController = (env: ChatEnv): ChatController => {
         hasSubagents: Boolean(subagents),
         hasModeration: config.tools.banSpammer,
         bashDefaultWaitMs: config.tools.bash.defaultWaitMs,
-        messageLinkPrefix: services.platform.getMessageLinkPrefix?.(chatId),
       }),
       renderProbeSystemPrompt({
         platform: services.platform.channelName,

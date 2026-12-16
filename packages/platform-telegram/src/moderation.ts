@@ -1,6 +1,7 @@
+import type { BanOutcome, BanSpammerResult, DeletionOutcome } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
-import type { BanOutcome, BanSpammerResult, DeletionOutcome, ModerationApi } from './moderation-types';
+import type { ModerationApi } from './moderation-types';
 import { isSupergroupChatId, parseTelegramMessageId } from './peer';
 
 const MESSAGE_LIMIT = 10;

@@ -29,7 +29,7 @@ describe('shared contact adaptation', () => {
       lastName: 'Smith',
       vcard: 't.me/promo',
       userId: bigInt(0),
-    })), 'userbot');
+    })));
     expect(adapted?.contact).toEqual({
       phoneNumber: '+1 555 0100',
       firstName: 'Jose',
@@ -46,7 +46,7 @@ describe('shared contact adaptation', () => {
       lastName: 'Person',
       vcard: '',
       userId: bigInt(555),
-    })), 'userbot');
+    })));
     expect(adapted?.contact?.userId).toBe('555');
   });
 });

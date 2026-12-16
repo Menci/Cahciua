@@ -31,7 +31,6 @@ const stickerMessage = (messageId = 1): TelegramMessage => ({
   chatId: '-1001',
   date: 0,
   text: '',
-  source: 'userbot',
   attachments: [{
     type: 'sticker',
     stickerSetId: '42',
@@ -44,7 +43,6 @@ const customEmojiMessage = (emojiId = '9001', messageId = 1): TelegramMessage =>
   chatId: '-1001',
   date: 0,
   text: '😎',
-  source: 'userbot',
   entities: [{
     type: 'custom_emoji',
     offset: 0,
@@ -338,7 +336,6 @@ describe('ingress metadata resolution', () => {
       chatId: '-1001',
       date: 0,
       text: '😎',
-      source: 'userbot',
       richContent: [
         { type: 'bold', children: [{ type: 'custom_emoji', id: '9001', fallback: '😎' }] },
       ],
@@ -382,7 +379,6 @@ describe('ingress metadata resolution', () => {
       chatId: '-1001',
       date: 0,
       text: '😎',
-      source: 'userbot',
       entities: [{ type: 'custom_emoji', offset: 0, length: 2, customEmojiId: '9001' }],
       initialReactions: [{
         reaction: { kind: 'custom_emoji', customEmoji: { id: '9002' } },

@@ -1,12 +1,5 @@
 import type { Api } from 'teleproto';
 
-export type {
-  BanOutcome,
-  BanSpammerResult,
-  DeletionOutcome,
-  ModerationRejection,
-} from '@cahciua/contracts';
-
 export interface ModerationTarget {
   userId: string;
   status: 'member' | 'left' | 'banned' | 'protected';

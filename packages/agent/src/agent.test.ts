@@ -140,7 +140,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
         }),
       }),
       commitCompaction: ({ summary }) => {
-        expect(agent.hasWarmSession()).toBe(false);
+        expect(agent.getStats().warm).toBe(false);
         commitOrder.push(summary);
       },
     };
@@ -191,7 +191,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     expect(fake.stepCount()).toBe(1);
     expect(advancedCursor).toBe(10);
     expect(agent.getStats().activeImageCount).toBe(1);
-    expect(agent.hasWarmSession()).toBe(true);
+    expect(agent.getStats().warm).toBe(true);
     expect(phases).toEqual(['compacting', 'idle', 'thinking', 'running_tools', 'yielding', 'idle']);
     expect(agent.getActivity()).toMatchObject({ running: false, phase: 'idle', lastTool: 'reply', toolCallCount: 1 });
 
@@ -284,7 +284,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     })).rejects.toThrow('VLM failed');
 
     // Session MUST be cleared (quarantined), never left warm/idle with dangling `tool_use`.
-    expect(agent.hasWarmSession()).toBe(false);
+    expect(agent.getStats().warm).toBe(false);
     expect(agent.hasUnfinishedTurn()).toBe(false);
     expect(stores.session('primary').load()).toBeNull();
   });
@@ -363,7 +363,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
           // 2. First turn succeeds cleanly.
           if (turnCallIdx === 2) {
             options.onSendEntered?.();
-            return { stopReason: 'end_turn', text: 'first ok', usage: usageOf(50) };
+            return { text: 'first ok', usage: usageOf(50) };
           }
           // 3. Second turn fails AFTER onSendEntered -> MUST quarantine (reset session) so cursor 20 is never lost.
           options.onSendEntered?.();
@@ -410,7 +410,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     });
     expect(out1).toMatchObject({ status: 'completed', lastFedCursor: 10 });
     expect(turnCallIdx).toBe(2);
-    expect(agent.hasWarmSession()).toBe(true);
+    expect(agent.getStats().warm).toBe(true);
 
     // Turn 2 fails post-send -> MUST NOT retry blindly (turnCallIdx stays 3) and MUST quarantine session row.
     await expect(agent.runTurn({
@@ -421,7 +421,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     })).rejects.toThrow('mid-flight disconnect');
 
     expect(turnCallIdx).toBe(3);
-    expect(agent.hasWarmSession()).toBe(false);
+    expect(agent.getStats().warm).toBe(false);
     expect(stores.session('primary').load()).toBeNull();
     expect(terminatedStates).toEqual([JSON.stringify({ sessionId: 'remote-1' })]);
   });
@@ -483,7 +483,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     })).rejects.toThrow();
 
     expect(agent.hasUnfinishedTurn()).toBe(false);
-    expect(agent.hasWarmSession()).toBe(false);
+    expect(agent.getStats().warm).toBe(false);
   });
 
   it('prioritizes preempting tasks ahead of normal queued tasks and catches onWake errors in SerialExecutor', async () => {
@@ -664,7 +664,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
       acquireSession: async () => ({
         runTurn: async (_p, opts) => {
           opts.onSendEntered?.();
-          return { stopReason: 'end_turn', text: 'warm', usage: usageOf(500) };
+          return { text: 'warm', usage: usageOf(500) };
         },
         steer: async () => false,
         getState: () => JSON.stringify({ sessionId: 's1' }),

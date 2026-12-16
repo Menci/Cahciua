@@ -4,18 +4,7 @@ import { and, eq } from 'drizzle-orm';
 import type { DB } from './client';
 import { toolOutputs } from './schema';
 
-export type { SavedToolOutput, ToolOutputSlice };
-
 const graphemeSegmenter = new Intl.Segmenter('und', { granularity: 'grapheme' });
-
-const countLines = (text: string): number => {
-  if (text.length === 0) return 0;
-  let lines = 1;
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) lines++;
-  }
-  return text.charCodeAt(text.length - 1) === 10 ? lines - 1 : lines;
-};
 
 const sliceGraphemes = (
   text: string,
@@ -80,7 +69,6 @@ export const saveToolOutput = (
   return {
     id: Number(res.lastInsertRowid),
     byteLength,
-    totalLines: countLines(content),
   };
 };
 

@@ -10,8 +10,9 @@ import type {
 import { describe, expect, it } from 'vitest';
 
 import { applyContentImageBudget, applyPromptMediaBudget, computeDowngradeCount } from './media-budget';
-import { renderOldMessages, renderTimelinePrompt, renderVisualXml } from './render';
+import { renderOldMessages, renderTimelinePrompt } from './render';
 import { reduceChatEvents } from './timeline';
+import { renderVisualXml } from './visual';
 import { renderXmlParts } from './xml';
 
 const alice: ChatUser = { id: 'u1', displayName: 'Alice', username: 'alice', isBot: false, avatarPhotoId: 'av-1' };

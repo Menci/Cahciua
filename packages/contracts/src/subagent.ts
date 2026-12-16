@@ -19,13 +19,11 @@ export type SubagentInfo =
     readonly currentTool?: string;
     readonly lastTool?: string;
     readonly toolCallCount: number;
-    readonly errorMessage?: string;
   })
   | (SubagentInfoBase & {
     readonly status: 'idle';
     readonly lastTool?: string;
     readonly toolCallCount: number;
-    readonly errorMessage?: string;
   })
   | (SubagentInfoBase & {
     readonly status: 'finalized' | 'killed';

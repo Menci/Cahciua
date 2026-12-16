@@ -69,7 +69,6 @@ export const createAcpDriver = (params: CreateAcpDriverParams): AcpTurnDriver =>
           onSendEntered: options.onSendEntered,
         });
         return {
-          stopReason: res.stopReason,
           text: res.text,
           ...(res.thoughts ? { reasoning: res.thoughts } : {}),
           usage: res.usage,

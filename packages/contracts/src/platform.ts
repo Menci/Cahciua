@@ -121,7 +121,6 @@ export interface ChatPlatform {
   downloadChatAvatar?: (chatId: string, photoId: string) => Promise<Buffer | undefined>;
   getCustomEmojiInfo?: (customEmojiIds: string[]) => Promise<CustomEmojiMedia[]>;
   fetchStickerPack?: (packId: string, knownHash?: number) => Promise<RemoteStickerPackFetchResult>;
-  getMessageLinkPrefix?: (chatId: string) => string | undefined;
   registerCommands?: (registration: PlatformCommandRegistration) => Promise<void>;
   banSpammer: (chatId: string, messageId: string) => Promise<BanSpammerResult>;
 }

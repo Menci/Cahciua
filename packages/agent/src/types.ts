@@ -1,22 +1,11 @@
 import type {
-  AcpTurnDriver,
   AgentDriver,
   AgentSessionRole,
   AgentSessionStore,
   ContentPart,
-  DriverColdCompactionParams,
-  DriverLiveCompactionParams,
-  DriverLiveCompactionResult,
-  HostStepResult,
-  HostStepSession,
-  HostToolResult,
   ImageDescriber,
-  LlmStepDriver,
   PromptEnvelope,
-  RemoteToolCallRequest,
-  RemoteTurnResult,
-  RemoteTurnRunOptions,
-  RemoteTurnSession,
+  RetryPolicy,
   SessionBackendKind,
   TokenUsage,
   ToolOutputStore,
@@ -25,7 +14,6 @@ import type { Logger } from '@guiiai/logg';
 
 import type { BackgroundTaskScope } from './background-task';
 import type { CompactionMode, CompactionTrigger } from './compaction';
-import type { RetryPolicy } from './retry';
 import type { ToolDefinition } from './tool-types';
 
 export interface ContextWindowSnapshot {
@@ -63,22 +51,6 @@ export type AgentTurnOutcome =
 
 /** Role-agnostic execution phase exposed for external observers (e.g. typing indicator, status views). */
 export type AgentPhase = 'idle' | 'compacting' | 'thinking' | 'running_tools' | 'yielding';
-
-export type {
-  AcpTurnDriver,
-  AgentDriver,
-  DriverColdCompactionParams,
-  DriverLiveCompactionParams,
-  DriverLiveCompactionResult,
-  HostStepResult,
-  HostStepSession,
-  HostToolResult,
-  LlmStepDriver,
-  RemoteToolCallRequest,
-  RemoteTurnResult,
-  RemoteTurnRunOptions,
-  RemoteTurnSession,
-};
 
 export interface AgentToolCallRecord {
   readonly callId: string;
@@ -195,7 +167,6 @@ export interface Agent {
   readonly role: AgentSessionRole;
   readonly backendKind: SessionBackendKind;
   readonly model: string;
-  readonly hasWarmSession: () => boolean;
   /** True on startup when the persisted session crashed mid-turn (`turnState.status === 'running'`). */
   readonly hasUnfinishedTurn: () => boolean;
   readonly getStats: () => AgentStats;

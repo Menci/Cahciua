@@ -1,6 +1,5 @@
 {{>
-const resolvedLinkPrefix = messageLinkPrefix
-  ?? (chatId.startsWith('-100') ? `https://t.me/c/${chatId.slice(4)}` : `https://t.me/c/${chatId}`);
+const resolvedLinkPrefix = chatId.startsWith('-100') ? `https://t.me/c/${chatId.slice(4)}` : `https://t.me/c/${chatId}`;
 const waitSec = bashDefaultWaitMs !== undefined ? Math.round(bashDefaultWaitMs / 1000) : 10;
 const isObserver = mode !== 'primary';
 }}

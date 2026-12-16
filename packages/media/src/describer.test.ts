@@ -126,7 +126,6 @@ describe('@cahciua/media unified pipeline', () => {
         { id: 'ce-ok', pack: 'BlobCats', fallback: '😺' },
         { id: 'ce-missing', pack: 'GonePack', fallback: '👻' },
       ],
-      caption: '',
       downloadMedia: async () => png,
     });
     expect(staticRes[0]?.thumbnailHash).toBeTruthy();
@@ -147,9 +146,8 @@ describe('@cahciua/media unified pipeline', () => {
 
     const animRes = await describer.enrichInboundMedia({
       chatId: '-1001',
-      attachments: [{ type: 'sticker', isAnimatedSticker: true, stickerSetName: 'CatPack', emoji: '👏' }],
+      attachments: [{ type: 'sticker', isAnimatedSticker: true }],
       customEmojis: [],
-      caption: '',
       downloadMedia: async () => tgs,
     });
     expect(animRes[0]?.thumbnailHash).toBeTruthy();
@@ -161,7 +159,6 @@ describe('@cahciua/media unified pipeline', () => {
       chatId: '-1001',
       attachments: [{ type: 'photo' }],
       customEmojis: [],
-      caption: '',
       downloadMedia: async () => {
         throw new NonRetriableEnrichmentError('file reference expired');
       },

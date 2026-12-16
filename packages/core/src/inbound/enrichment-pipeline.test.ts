@@ -378,7 +378,6 @@ describe('createAvatarEnricher', () => {
     const requiredTarget: InboundRequiredEnrichTarget = {
       chatId: 'chat-1',
       messageId: '20',
-      plainText: '',
       attachments: [],
       customEmojis: [],
       downloadMedia: async () => undefined,

@@ -30,8 +30,9 @@ import {
 import { createWorkspaceFileReader } from '@cahciua/tools';
 import type { Logger } from '@guiiai/logg';
 
-import { CHAT_SLASH_COMMANDS, createChatController } from './chat';
-import type { ChatController } from './chat';
+import { CHAT_SLASH_COMMANDS } from './chat/commands';
+import { createChatController } from './chat/controller';
+import type { ChatController } from './chat/controller';
 import { loadConfig } from './config/config';
 import type { AppConfig } from './config/config';
 import { createScopedFieldLogger, formatChatLabel, useLogger } from './config/logger';
@@ -328,5 +329,3 @@ export const startApp = async (): Promise<void> => {
 
   await runtime.start();
 };
-
-export type { ChatEnv, RuntimeServices } from './env';

@@ -2,9 +2,6 @@ import type { SendMessageAttachment } from './platform';
 
 export interface OutgoingAnimationDraft {
   readonly sourceMessageId: string;
-  readonly pack?: string;
-  readonly packId?: string;
-  readonly emoji?: string;
 }
 
 /** Candidate text-bearing outbound message passed to `SendMessageGuard.review` before delivery. */
