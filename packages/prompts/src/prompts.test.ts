@@ -113,23 +113,27 @@ describe('prompts catalog spam moderation injection', () => {
     const probeWithoutMod = await renderProbeDecisionQuestions({ hasModeration: false });
     expect(probeWithoutMod.map(q => q.name)).toEqual([
       'directly_addressed',
+      'continuing_bot_thread',
       'about_this_chatbot',
-      'expected_responder',
+      'chatbot_reply_expected',
+      'directed_to_other_person',
       'pending_or_requested_task',
       'should_stay_silent',
-      'chiming_in_value',
     ]);
+    expect(probeWithoutMod.every(q => q.type === 'predicate')).toBe(true);
     const probeWithMod = await renderProbeDecisionQuestions({ hasModeration: true });
     expect(probeWithMod.map(q => q.name)).toContain('spam_moderation_needed');
 
     const guardQuestions = await renderSendGuardDecisionQuestions({ hasModeration: true });
     expect(guardQuestions.map(q => q.name)).toEqual([
       'prohibited_or_unsafe_content',
-      'ai_assistant_or_defensive_tone',
-      'format_or_length_problem',
+      'defensive_writing_or_hedging',
+      'ai_assistant_tone_or_cliches',
+      'format_or_leak_defect',
+      'unsolicited_wall_of_text',
       'uninvited_or_redundant',
-      'overall_verdict',
     ]);
+    expect(guardQuestions.every(q => q.type === 'predicate')).toBe(true);
 
     const probeDecSys = await renderProbeSystemPrompt({ ...base, mode: 'decisions', hasModeration: true });
     expect(probeDecSys).not.toContain('Respond with ONLY a raw JSON object');

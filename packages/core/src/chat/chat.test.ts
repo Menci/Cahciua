@@ -595,61 +595,56 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     expect(promptAAfter).toContain('<chat-profile>\n<memory chars="49" max-chars="8000">\n[2026-12-16] Group A is about distributed systems\n</memory>\n</chat-profile>');
   });
 
-  it('evaluates Probe v2 and Send Guard decision policies deterministically across edge cases', () => {
+  it('evaluates Probe v2 and Send Guard pure-binary decision policies deterministically across edge cases', () => {
     const makeProbeAnswers = (overrides: Partial<Record<string, DecisionAnswer>> = {}): Map<string, DecisionAnswer> => {
       const base: Record<string, DecisionAnswer> = {
-        directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.05 },
+        directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.01 },
+        continuing_bot_thread: { type: 'predicate', name: 'continuing_bot_thread', probability: 0.01 },
         about_this_chatbot: { type: 'predicate', name: 'about_this_chatbot', probability: 0.05 },
-        expected_responder: {
-          type: 'choice',
-          name: 'expected_responder',
-          choice: 'nobody',
-          confidence: 0.8,
-          probabilities: { chatbot: 0.05, other_human: 0.1, anyone: 0.05, nobody: 0.8 },
-        },
-        pending_or_requested_task: { type: 'predicate', name: 'pending_or_requested_task', probability: 0.02 },
+        chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.01 },
+        directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.1 },
+        pending_or_requested_task: { type: 'predicate', name: 'pending_or_requested_task', probability: 0.01 },
         should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.1 },
-        chiming_in_value: {
-          type: 'score',
-          name: 'chiming_in_value',
-          score: 0.2,
-          confidence: 0.8,
-          probabilities: [
-            { value: 0, label: 'none', probability: 0.8 },
-            { value: 1, label: 'low', probability: 0.15 },
-            { value: 2, label: 'high', probability: 0.05 },
-          ],
-        },
       };
       return new Map(Object.entries({ ...base, ...overrides }) as Array<[string, DecisionAnswer]>);
     };
 
-    // Directly addressed + expected responder chatbot -> act
+    // Directly addressed and not directed to another person -> act
     expect(evaluateProbeDecisions(makeProbeAnswers({
       directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.95 },
-      expected_responder: {
-        type: 'choice',
-        name: 'expected_responder',
-        choice: 'chatbot',
-        confidence: 0.88,
-        probabilities: { chatbot: 0.88, other_human: 0.05, anyone: 0.05, nobody: 0.02 },
-      },
     }), { hasModeration: false }).decision).toBe('act');
 
-    // Mentioned earlier but now expected responder is another human (0.95) -> no_action
+    // Mentioned earlier but latest message is strongly directed to another human -> no_action
     expect(evaluateProbeDecisions(makeProbeAnswers({
       directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.95 },
-      expected_responder: {
-        type: 'choice',
-        name: 'expected_responder',
-        choice: 'other_human',
-        confidence: 0.95,
-        probabilities: { chatbot: 0.02, other_human: 0.95, anyone: 0.02, nobody: 0.01 },
-      },
+      directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.92 },
     }), { hasModeration: false }).decision).toBe('no_action');
+
+    // Weak reply expectation is suppressed when aimed at another person or silent is elevated
+    expect(evaluateProbeDecisions(makeProbeAnswers({
+      chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.06 },
+      directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.93 },
+    }), { hasModeration: false }).decision).toBe('no_action');
+    expect(evaluateProbeDecisions(makeProbeAnswers({
+      chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.07 },
+      should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.78 },
+    }), { hasModeration: false }).decision).toBe('no_action');
+
+    // Strong reply expectation (e.g. addressing both another user and this bot) is never vetoed by directed_to_other_person
+    expect(evaluateProbeDecisions(makeProbeAnswers({
+      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.74 },
+      chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.84 },
+      directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.90 },
+    }), { hasModeration: false }).decision).toBe('act');
+
+    // Continuing bot thread triggers even without formal @-mention
+    expect(evaluateProbeDecisions(makeProbeAnswers({
+      continuing_bot_thread: { type: 'predicate', name: 'continuing_bot_thread', probability: 0.88 },
+    }), { hasModeration: false }).decision).toBe('act');
 
     // Stay-silent veto overrides conversational triggers, while spam moderation still triggers silent cleanup
     const silentSpam = evaluateProbeDecisions(makeProbeAnswers({
+      directly_addressed: { type: 'predicate', name: 'directly_addressed', probability: 0.9 },
       should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.92 },
       spam_moderation_needed: { type: 'predicate', name: 'spam_moderation_needed', probability: 0.96 },
     }), { hasModeration: true });
@@ -661,29 +656,38 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       should_stay_silent: { type: 'refusal', name: 'should_stay_silent', reason: 'safety' },
     }), { hasModeration: false }).decision).toBe('no_action');
 
-    // Send guard JSON parsing & decision evaluation
+    // Send guard JSON parsing & pure-binary decision evaluation
     expect(parseSendGuardJsonResponse('```json\n{"allow": false, "reason": "Too robotic", "suggestion": "Be brief"}\n```'))
       .toEqual({ allow: false, reason: 'Too robotic', suggestion: 'Be brief' });
     expect(parseSendGuardJsonResponse('{"allow": true}')).toEqual({ allow: true });
 
-    const guardAllow = evaluateSendGuardDecisions(new Map<string, DecisionAnswer>([
-      ['prohibited_or_unsafe_content', { type: 'predicate', name: 'prohibited_or_unsafe_content', probability: 0.01 }],
-      ['ai_assistant_or_defensive_tone', { type: 'predicate', name: 'ai_assistant_or_defensive_tone', probability: 0.1 }],
-      ['format_or_length_problem', { type: 'predicate', name: 'format_or_length_problem', probability: 0.05 }],
-      ['uninvited_or_redundant', { type: 'predicate', name: 'uninvited_or_redundant', probability: 0.08 }],
-      ['overall_verdict', { type: 'choice', name: 'overall_verdict', choice: 'allow', confidence: 0.92, probabilities: { allow: 0.92, revise: 0.06, suppress: 0.02 } }],
-    ]));
-    expect(guardAllow).toEqual({ allow: true });
+    const makeGuardAnswers = (overrides: Partial<Record<string, number>> = {}): Map<string, DecisionAnswer> => {
+      const defaults: Record<string, number> = {
+        prohibited_or_unsafe_content: 0.01,
+        defensive_writing_or_hedging: 0.05,
+        ai_assistant_tone_or_cliches: 0.08,
+        format_or_leak_defect: 0.02,
+        unsolicited_wall_of_text: 0.03,
+        uninvited_or_redundant: 0.06,
+      };
+      return new Map(Object.entries({ ...defaults, ...overrides }).map(
+        ([name, probability]) => [name, { type: 'predicate', name, probability: probability ?? 0 } satisfies DecisionAnswer],
+      ));
+    };
 
-    const guardRevise = evaluateSendGuardDecisions(new Map<string, DecisionAnswer>([
-      ['prohibited_or_unsafe_content', { type: 'predicate', name: 'prohibited_or_unsafe_content', probability: 0.02 }],
-      ['ai_assistant_or_defensive_tone', { type: 'predicate', name: 'ai_assistant_or_defensive_tone', probability: 0.85 }],
-      ['format_or_length_problem', { type: 'predicate', name: 'format_or_length_problem', probability: 0.1 }],
-      ['uninvited_or_redundant', { type: 'predicate', name: 'uninvited_or_redundant', probability: 0.1 }],
-      ['overall_verdict', { type: 'choice', name: 'overall_verdict', choice: 'revise', confidence: 0.82, probabilities: { allow: 0.15, revise: 0.82, suppress: 0.03 } }],
-    ]));
-    expect(guardRevise.allow).toBe(false);
-    if (!guardRevise.allow) expect(guardRevise.reason).toContain('AI-assistant');
+    expect(evaluateSendGuardDecisions(makeGuardAnswers())).toEqual({ allow: true });
+
+    const guardDefensive = evaluateSendGuardDecisions(makeGuardAnswers({
+      defensive_writing_or_hedging: 0.88,
+    }));
+    expect(guardDefensive.allow).toBe(false);
+    if (!guardDefensive.allow) expect(guardDefensive.reason).toContain('defensive writing');
+
+    const guardWall = evaluateSendGuardDecisions(makeGuardAnswers({
+      unsolicited_wall_of_text: 0.82,
+    }));
+    expect(guardWall.allow).toBe(false);
+    if (!guardWall.allow) expect(guardWall.reason).toContain('wall of text');
   });
 
   it('runs Decisions Probe v2 and Send Guard end-to-end inside ChatController with per-turn rejection cap', async () => {
@@ -695,11 +699,12 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
           model: 'gpt-6-luna',
           answers: [
             { type: 'predicate', name: 'directly_addressed', probability: 0.96 },
+            { type: 'predicate', name: 'continuing_bot_thread', probability: 0.1 },
             { type: 'predicate', name: 'about_this_chatbot', probability: 0.9 },
-            { type: 'choice', name: 'expected_responder', choice: 'chatbot', confidence: 0.92, probabilities: { chatbot: 0.92, other_human: 0.02, anyone: 0.04, nobody: 0.02 } },
+            { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.85 },
+            { type: 'predicate', name: 'directed_to_other_person', probability: 0.02 },
             { type: 'predicate', name: 'pending_or_requested_task', probability: 0.1 },
             { type: 'predicate', name: 'should_stay_silent', probability: 0.02 },
-            { type: 'score', name: 'chiming_in_value', score: 1.8, confidence: 0.85, probabilities: [{ value: 0, label: 'none', probability: 0.05 }, { value: 1, label: 'low', probability: 0.1 }, { value: 2, label: 'high', probability: 0.85 }] },
           ],
           usage: { input_tokens: 100, output_tokens: 0 },
         };
@@ -710,10 +715,11 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
           model: 'gpt-6-luna',
           answers: [
             { type: 'predicate', name: 'prohibited_or_unsafe_content', probability: 0.01 },
-            { type: 'predicate', name: 'ai_assistant_or_defensive_tone', probability: 0.9 },
-            { type: 'predicate', name: 'format_or_length_problem', probability: 0.1 },
+            { type: 'predicate', name: 'defensive_writing_or_hedging', probability: 0.05 },
+            { type: 'predicate', name: 'ai_assistant_tone_or_cliches', probability: 0.9 },
+            { type: 'predicate', name: 'format_or_leak_defect', probability: 0.1 },
+            { type: 'predicate', name: 'unsolicited_wall_of_text', probability: 0.05 },
             { type: 'predicate', name: 'uninvited_or_redundant', probability: 0.05 },
-            { type: 'choice', name: 'overall_verdict', choice: 'revise', confidence: 0.88, probabilities: { allow: 0.1, revise: 0.88, suppress: 0.02 } },
           ],
           usage: { input_tokens: 110, output_tokens: 0 },
         };

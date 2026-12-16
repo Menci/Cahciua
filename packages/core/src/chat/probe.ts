@@ -84,57 +84,46 @@ const requirePredicateProbability = (answers: ReadonlyMap<string, DecisionAnswer
   return answer.probability;
 };
 
-const requireChoiceAnswer = (
-  answers: ReadonlyMap<string, DecisionAnswer>,
-  name: string,
-): Extract<DecisionAnswer, { type: 'choice' }> => {
-  const answer = requireAnswer(answers, name);
-  if (answer.type !== 'choice')
-    throw new Error(`Probe decision answer "${name}" expected type "choice", got "${answer.type}"`);
-  return answer;
-};
-
-const requireScoreAnswer = (
-  answers: ReadonlyMap<string, DecisionAnswer>,
-  name: string,
-): Extract<DecisionAnswer, { type: 'score' }> => {
-  const answer = requireAnswer(answers, name);
-  if (answer.type !== 'score')
-    throw new Error(`Probe decision answer "${name}" expected type "score", got "${answer.type}"`);
-  return answer;
-};
-
 export interface ProbeDecisionThresholds {
   readonly spamModeration: number;
   readonly staySilentHardVeto: number;
   readonly staySilentAboutCeiling: number;
-  readonly staySilentChimeInCeiling: number;
   readonly directlyAddressed: number;
-  readonly directlyAddressedChatbotProb: number;
+  readonly directlyAddressedOtherCeiling: number;
+  readonly continuingBotThread: number;
   readonly aboutThisChatbot: number;
-  readonly otherHumanVeto: number;
+  readonly aboutThisChatbotOtherCeiling: number;
   readonly pendingTask: number;
-  readonly expectedChatbot: number;
-  readonly chimeInHighProb: number;
+  readonly chatbotReplyExpected: number;
+  readonly chatbotReplyExpectedStrong: number;
+  readonly chatbotReplyExpectedOtherCeiling: number;
+  readonly chatbotReplyExpectedSilentCeiling: number;
 }
 
+// Calibrated via 5-fold CV on 369 historical group-chat contexts with gpt-6-luna-decisions.
+// `chatbotReplyExpected` uses a low threshold because calibrated group-chat base rates keep
+// implicit chime-in/reaction probabilities in the 0.03-0.15 band while silent turns cluster at 0.00-0.02;
+// gating only weak expectations (< `chatbotReplyExpectedStrong`) against high `directed_to_other_person`
+// suppresses 1-on-1 human banter without blocking multi-recipient messages that address both another user and the bot.
 export const DEFAULT_PROBE_DECISION_THRESHOLDS: ProbeDecisionThresholds = {
-  spamModeration: 0.70,
-  staySilentHardVeto: 0.70,
+  spamModeration: 0.80,
+  staySilentHardVeto: 0.85,
   staySilentAboutCeiling: 0.50,
-  staySilentChimeInCeiling: 0.45,
-  directlyAddressed: 0.55,
-  directlyAddressedChatbotProb: 0.35,
-  aboutThisChatbot: 0.70,
-  otherHumanVeto: 0.55,
-  pendingTask: 0.60,
-  expectedChatbot: 0.55,
-  chimeInHighProb: 0.55,
+  directlyAddressed: 0.45,
+  directlyAddressedOtherCeiling: 0.75,
+  continuingBotThread: 0.50,
+  aboutThisChatbot: 0.75,
+  aboutThisChatbotOtherCeiling: 0.60,
+  pendingTask: 0.50,
+  chatbotReplyExpected: 0.03,
+  chatbotReplyExpectedStrong: 0.25,
+  chatbotReplyExpectedOtherCeiling: 0.80,
+  chatbotReplyExpectedSilentCeiling: 0.75,
 };
 
 /**
- * Deterministic policy combining TC0-decidable probe question probabilities into
- * a binary `act | no_action` verdict plus an informative diagnostic reason.
+ * Deterministic policy combining pure binary TC0 probe predicate probabilities
+ * into an `act | no_action` verdict plus an informative diagnostic reason.
  */
 export const evaluateProbeDecisions = (
   answers: ReadonlyMap<string, DecisionAnswer>,
@@ -165,68 +154,56 @@ export const evaluateProbeDecisions = (
   }
 
   const pAddr = requirePredicateProbability(answers, 'directly_addressed');
+  const pCont = requirePredicateProbability(answers, 'continuing_bot_thread');
   const pAbout = requirePredicateProbability(answers, 'about_this_chatbot');
-  const responder = requireChoiceAnswer(answers, 'expected_responder');
+  const pExp = requirePredicateProbability(answers, 'chatbot_reply_expected');
+  const pOther = requirePredicateProbability(answers, 'directed_to_other_person');
   const pTask = requirePredicateProbability(answers, 'pending_or_requested_task');
   const pSilent = requirePredicateProbability(answers, 'should_stay_silent');
-  const chimeIn = requireScoreAnswer(answers, 'chiming_in_value');
   const pSpam = options.hasModeration
     ? requirePredicateProbability(answers, 'spam_moderation_needed')
     : undefined;
 
-  const pRespChatbot = responder.probabilities.chatbot ?? 0;
-  const pRespOtherHuman = responder.probabilities.other_human ?? 0;
-  const pRespTop = responder.probabilities[responder.choice] ?? responder.confidence ?? 0;
-  const highLevel = chimeIn.probabilities.find(l => l.label === 'high');
-  const pHigh = highLevel?.probability ?? 0;
-  const topChimeLevel = chimeIn.probabilities.reduce(
-    (best, cur) => (cur.probability > best.probability ? cur : best),
-    chimeIn.probabilities[0] ?? { value: 0, label: 'none', probability: 0 },
-  );
-
   const metricsParts = [
     `addr=${fmtProb(pAddr)}`,
+    `cont=${fmtProb(pCont)}`,
     `about=${fmtProb(pAbout)}`,
-    `resp=${responder.choice}(${fmtProb(pRespTop)})`,
+    `exp=${fmtProb(pExp)}`,
+    `other=${fmtProb(pOther)}`,
     `task=${fmtProb(pTask)}`,
     `silent=${fmtProb(pSilent)}`,
-    `value=${topChimeLevel.label}(${fmtProb(topChimeLevel.probability)})`,
     ...(pSpam !== undefined ? [`spam=${fmtProb(pSpam)}`] : []),
   ];
   const stats = `[${metricsParts.join(', ')}]`;
 
   const needsSpam = pSpam !== undefined && pSpam >= t.spamModeration;
   const hardSilent = pSilent >= t.staySilentHardVeto;
-  const directedElsewhere = responder.choice === 'other_human' && pRespOtherHuman >= t.otherHumanVeto;
 
   const triggers: string[] = [];
   if (!hardSilent) {
     if (pTask >= t.pendingTask)
       triggers.push('pending task or follow-up');
-    if (
-      pAddr >= t.directlyAddressed
-      && !directedElsewhere
-      && (responder.choice !== 'nobody' || pRespChatbot >= t.directlyAddressedChatbotProb)
-    ) {
+    if (pAddr >= t.directlyAddressed && pOther < t.directlyAddressedOtherCeiling)
       triggers.push('directly addressed');
+    if (pCont >= t.continuingBotThread)
+      triggers.push('continuing recent bot thread');
+    if (
+      pExp >= t.chatbotReplyExpectedStrong
+      || (
+        pExp >= t.chatbotReplyExpected
+        && pOther < t.chatbotReplyExpectedOtherCeiling
+        && pSilent < t.chatbotReplyExpectedSilentCeiling
+      )
+    ) {
+      triggers.push('reply or reaction expected');
     }
-    if (responder.choice === 'chatbot' && pRespChatbot >= t.expectedChatbot)
-      triggers.push('expected responder is chatbot');
     if (
       triggers.length === 0
       && pAbout >= t.aboutThisChatbot
+      && pOther < t.aboutThisChatbotOtherCeiling
       && pSilent < t.staySilentAboutCeiling
-      && !directedElsewhere
     ) {
       triggers.push('conversation about this chatbot');
-    }
-    if (
-      triggers.length === 0
-      && pSilent < t.staySilentChimeInCeiling
-      && responder.choice === 'anyone'
-      && pHigh >= t.chimeInHighProb
-    ) {
-      triggers.push('high chime-in value');
     }
   }
 
@@ -258,7 +235,7 @@ export const evaluateProbeDecisions = (
   }
   return {
     decision: 'no_action',
-    reason: `No action trigger (expected responder=${responder.choice}) ${stats}`,
+    reason: `No action trigger ${stats}`,
   };
 };
 

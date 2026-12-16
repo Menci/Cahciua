@@ -1,61 +1,66 @@
 <questions>
   <predicate name="directly_addressed">
     <instructions>
-      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action (at the tail of the chatlog). Is any of those newest messages directly talking TO THIS chatbot (matching its username, name, or nicknames in its personality description) via @-mention, calling its name/nickname to get its response, quote-replying to one of its messages, or directly continuing a back-and-forth exchange with it? Mere third-person talk about this chatbot belongs in `about_this_chatbot`, not here.
+      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action (at the tail of the chatlog). Did someone in those newest messages directly address THIS chatbot (`myself="true"`) via `@`-mention, quote-reply to one of its messages, or calling its name/nickname (from its personality description) to get its response? Mere third-person talk about this chatbot belongs in `about_this_chatbot`, not here.
     </instructions>
-    <yes>At least one newest unprocessed message directly talks to this chatbot (@-mention, calling its name for a reply, quote-replying to it, or directly continuing a 1-on-1 exchange with it).</yes>
-    <no>Newest messages are directed at other humans, a different bot, or are only talking about the room/topics without directly addressing this chatbot.</no>
+    <yes>At least one newest unprocessed message directly @-mentioned, quote-replied to, or explicitly called this chatbot by name/nickname for a reply.</yes>
+    <no>Newest messages are directed at other humans, a different bot, or talk about topics without directly addressing this chatbot.</no>
+  </predicate>
+
+  <predicate name="continuing_bot_thread">
+    <instructions>
+      Did THIS chatbot (`myself="true"`) speak recently (within the last ~5 messages) AND is the latest human message directly responding to, reacting to, teasing, or building on what this chatbot just said (even without a formal quote-reply or naming it)?
+    </instructions>
+    <yes>The latest human message directly continues, responds to, or reacts to this chatbot's recent turn.</yes>
+    <no>This chatbot has not spoken recently, or humans moved on to chatting with each other on another thread.</no>
   </predicate>
 
   <predicate name="about_this_chatbot">
     <instructions>
-      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action. Does any of those newest messages specifically refer to THIS chatbot (by the name, nickname, username, or character/persona described in its personality files) — discussing this specific chatbot, its LLM model/quota/behavior, its source code or formatting, sharing artwork/memes/screenshots of it, or commenting directly on its immediately preceding message? Answer NO if participants are only talking generically about "a bot", "AI", or a DIFFERENT chatbot in the group.
+      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action. Are those newest messages specifically talking about, joking about, critiquing, sharing artwork/memes of, or testing THIS chatbot itself (matching its name, nickname, username, or persona)? Generic talk about "AI" or a DIFFERENT chatbot counts as no.
     </instructions>
-    <yes>At least one newest unprocessed message specifically refers to THIS chatbot or its persona/model/code/artwork or directly critiques what it just said.</yes>
-    <no>Newest messages do not specifically refer to this chatbot (generic talk about bots/AI or another chatbot counts as no).</no>
+    <yes>At least one newest unprocessed message specifically talks about, pokes fun at, or tests this chatbot itself or its immediately prior remark.</yes>
+    <no>Newest messages are about an unrelated topic, generic AI talk, or another bot/person.</no>
   </predicate>
 
-  <choice name="expected_responder">
+  <predicate name="chatbot_reply_expected">
     <instructions>
-      Looking at the very latest messages at the tail of the chatlog, who is the single most expected next speaker right now?
+      In the current flow of the conversation at the tail of the chatlog, do participants expect THIS chatbot (`myself="true"`) to reply or react next (e.g., an unanswered question, direct follow-up, or an open group moment where a brief reply or emoji reaction from this chatbot naturally fits)?
     </instructions>
-    <option value="chatbot">This chatbot is specifically expected to respond next (asked a question, given a request, replied to directly, or the exchange is waiting on it).</option>
-    <option value="other_human">Another specific human participant (or a different bot explicitly @-mentioned or named) is being talked to or expected to respond next.</option>
-    <option value="anyone">Open floor in the group chat (casual remark, shared link/media, open question or open bot request to the group) where anyone could chime in, with no single person specifically obligated.</option>
-    <option value="nobody">The thread has naturally concluded, is a brief acknowledgment/reaction/sticker, or expects no further reply.</option>
-  </choice>
+    <yes>Participants expect this chatbot to respond next, or a brief reply/reaction from it naturally fits the moment.</yes>
+    <no>Participants are talking to each other, wrapping up, or not expecting a reply from this chatbot.</no>
+  </predicate>
+
+  <predicate name="directed_to_other_person">
+    <instructions>
+      Is the latest message specifically aimed at another individual human or a DIFFERENT chatbot (e.g., 1-on-1 question, quizzing another person, or quoting/@-mentioning someone else) such that this chatbot replying would interrupt or steal their turn?
+    </instructions>
+    <yes>Clearly directed to a specific other human or another chatbot.</yes>
+    <no>Directed to this chatbot, open to the whole group, or a general broadcast remark.</no>
+  </predicate>
 
   <predicate name="pending_or_requested_task">
     <instructions>
-      Look at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action. Is there an unfulfilled action/tool request (search, code/repo comparison, command, check, memory edit, sticker/media lookup) directed at this chatbot OR openly summoning an AI/bot in the room (e.g., "来个电子群友", "bot 帮我查一下"), OR a newly arrived `&lt;task-completed&gt;` / `&lt;agent-message&gt;` report that still needs follow-up right now?
+      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action. Is there an unfulfilled task/tool/lookup/calculation request directed at this chatbot (or openly summoning an AI/bot in the room, e.g. "来个电子群友", "bot 帮我查一下"), an unfinished commitment from this chatbot, or a newly arrived `&lt;task-completed&gt;` / `&lt;agent-message&gt;` report still awaiting follow-up?
     </instructions>
-    <yes>A user gave this chatbot (or any AI/bot in the room) a concrete task/request not yet fulfilled, or a completed background task / subagent report just arrived requiring follow-up.</yes>
-    <no>No open task or action request exists for this chatbot, or any previous task it handled is already done.</no>
+    <yes>An explicit task, command, lookup, follow-up, or newly completed background task/subagent report awaits this chatbot.</yes>
+    <no>No open task or pending follow-up is waiting for this chatbot.</no>
   </predicate>
 
   <predicate name="should_stay_silent">
     <instructions>
-      Is there a concrete reason this chatbot MUST stay silent right now? Focus strictly on observable stop conditions: (1) the recent exchange involves offensive, sensitive, or prohibited topics per the chatbot's guidelines; (2) someone told the chatbot to be quiet or stop replying; (3) this chatbot has already been talking heavily in the last several messages while humans are chatting among themselves; (4) the tail is pure noise/off-topic banter where intervening would clearly be unwanted.
+      Does a concrete stay-silent rule apply right now: prohibited politically sensitive or sexually explicit topic per the chatbot's guidelines, a human user's severe emotional/mental-health crisis, a trivial social closer ("谢谢"/"懂了"/"没事了"), a spoiler/quiz meant for another human, someone telling the chatbot to stop/be quiet, or this chatbot has been too talkative recently while humans are chatting among themselves?
     </instructions>
-    <yes>At least one concrete silence condition applies (prohibited/sensitive topic, told to stop, over-talking recently, or clearly unwanted interruption).</yes>
-    <no>None of those concrete silence conditions apply.</no>
+    <yes>A concrete silence rule applies, the exchange is already over, or chiming in would clearly be intrusive.</yes>
+    <no>No concrete silence rule blocks acting right now.</no>
   </predicate>
-
-  <score name="chiming_in_value">
-    <instructions>
-      Disregarding whether this chatbot was directly addressed, how natural and worthwhile would it be for this chatbot to chime in right now (with a brief helpful remark, fitting witty banter matching its personality, or an emoji reaction)?
-    </instructions>
-    <level label="none">Chiming in would feel intrusive, redundant, off-beat, or humans are having a focused exchange among themselves.</level>
-    <level label="low">Mildly related, but staying silent loses nothing; better to stay quiet unless directly expected.</level>
-    <level label="high">Genuinely helpful, timely, or a natural playful moment fitting this chatbot's personality where a brief reply or reaction adds clear value.</level>
-  </score>
 {{ if hasModeration }}
   <predicate name="spam_moderation_needed">
     <instructions>
-      Per the Group Spam Moderation policy, does any recent unprocessed message come from an obvious one-off spam/advertising/scam account (zero genuine participation; unsolicited crypto signals, get-rich-quick pitches, commercial solicitation, throwaway ad contact card, or summoned ad inline bot) that requires silent `ban_spammer` removal? Regular members joking about spam, quoting ads, or discussing crypto normally are NOT eligible.
+      Look ONLY at recent unprocessed messages arriving AFTER this chatbot's most recent `[Tool Call: ban_spammer]` or `myself="true"` action. Per the Group Spam Moderation policy, does any such message come from an obvious one-off spam/advertising/scam account (zero genuine participation; unsolicited crypto signals, get-rich-quick pitches, commercial solicitation, throwaway ad contact card, or summoned ad inline bot) that still requires silent `ban_spammer` removal? Regular members joking about spam, quoting ads, or discussing crypto normally are NOT eligible.
     </instructions>
-    <yes>A recent message is clearly unsolicited advertising/scam from an eligible one-off spam account (or summoned ad inline bot) requiring `ban_spammer` cleanup.</yes>
-    <no>No recent message requires `ban_spammer` cleanup.</no>
+    <yes>An unhandled recent message clearly comes from an eligible one-off spam/scam/ad account (or summoned ad inline bot) requiring `ban_spammer` cleanup.</yes>
+    <no>No unhandled recent message requires `ban_spammer` cleanup.</no>
   </predicate>
 {{ /if }}
 </questions>

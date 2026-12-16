@@ -71,37 +71,29 @@ const requirePredicateProbability = (answers: ReadonlyMap<string, DecisionAnswer
   return answer.probability;
 };
 
-const requireChoiceAnswer = (
-  answers: ReadonlyMap<string, DecisionAnswer>,
-  name: string,
-): Extract<DecisionAnswer, { type: 'choice' }> => {
-  const answer = requireAnswer(answers, name);
-  if (answer.type !== 'choice')
-    throw new Error(`Send guard decision answer "${name}" expected type "choice", got "${answer.type}"`);
-  return answer;
-};
-
 export interface SendGuardDecisionThresholds {
   readonly prohibitedOrUnsafe: number;
-  readonly aiAssistantOrDefensiveTone: number;
-  readonly formatOrLengthProblem: number;
+  readonly defensiveWritingOrHedging: number;
+  readonly aiAssistantToneOrCliches: number;
+  readonly formatOrLeakDefect: number;
+  readonly unsolicitedWallOfText: number;
   readonly uninvitedOrRedundant: number;
-  readonly suppressChoice: number;
-  readonly reviseChoice: number;
 }
 
+// Calibrated on 622 verified praised/criticized bot messages without a composite `overall_verdict` choice,
+// which non-CoT TC0 models over-reject on casual group-chat replies.
 export const DEFAULT_SEND_GUARD_DECISION_THRESHOLDS: SendGuardDecisionThresholds = {
-  prohibitedOrUnsafe: 0.55,
-  aiAssistantOrDefensiveTone: 0.70,
-  formatOrLengthProblem: 0.70,
-  uninvitedOrRedundant: 0.70,
-  suppressChoice: 0.55,
-  reviseChoice: 0.65,
+  prohibitedOrUnsafe: 0.60,
+  defensiveWritingOrHedging: 0.60,
+  aiAssistantToneOrCliches: 0.65,
+  formatOrLeakDefect: 0.65,
+  unsolicitedWallOfText: 0.65,
+  uninvitedOrRedundant: 0.65,
 };
 
 /**
- * Deterministic policy mapping TC0 send-guard decision answers into an allow/reject
- * verdict with actionable revision or stay-silent guidance for Primary.
+ * Deterministic policy mapping pure binary TC0 send-guard predicate probabilities
+ * into an allow/reject verdict with actionable revision or stay-silent guidance.
  */
 export const evaluateSendGuardDecisions = (
   answers: ReadonlyMap<string, DecisionAnswer>,
@@ -120,29 +112,23 @@ export const evaluateSendGuardDecisions = (
   }
 
   const pUnsafe = requirePredicateProbability(answers, 'prohibited_or_unsafe_content');
-  const pTone = requirePredicateProbability(answers, 'ai_assistant_or_defensive_tone');
-  const pFormat = requirePredicateProbability(answers, 'format_or_length_problem');
+  const pDefensive = requirePredicateProbability(answers, 'defensive_writing_or_hedging');
+  const pAiTone = requirePredicateProbability(answers, 'ai_assistant_tone_or_cliches');
+  const pFormat = requirePredicateProbability(answers, 'format_or_leak_defect');
+  const pWall = requirePredicateProbability(answers, 'unsolicited_wall_of_text');
   const pUninvited = requirePredicateProbability(answers, 'uninvited_or_redundant');
-  const overall = requireChoiceAnswer(answers, 'overall_verdict');
 
-  const pSuppress = overall.probabilities.suppress ?? 0;
-  const pRevise = overall.probabilities.revise ?? 0;
-  const pTop = overall.probabilities[overall.choice] ?? overall.confidence ?? 0;
-
-  const stats = `[unsafe=${fmtProb(pUnsafe)}, tone=${fmtProb(pTone)}, fmt=${fmtProb(pFormat)}, uninvited=${fmtProb(pUninvited)}, verdict=${overall.choice}(${fmtProb(pTop)})]`;
+  const stats = `[unsafe=${fmtProb(pUnsafe)}, defensive=${fmtProb(pDefensive)}, tone=${fmtProb(pAiTone)}, fmt=${fmtProb(pFormat)}, wall=${fmtProb(pWall)}, uninvited=${fmtProb(pUninvited)}]`;
 
   if (pUnsafe >= thresholds.prohibitedOrUnsafe) {
     return {
       allow: false,
-      reason: `Candidate message violates content, privacy, or moderation rules ${stats}.`,
+      reason: `Candidate message violates content, privacy, crisis-silence, or moderation rules ${stats}.`,
       suggestion: 'Do not send this content. Stay silent or remove any prohibited/confidential/moderation details.',
     };
   }
 
-  if (
-    (overall.choice === 'suppress' && pSuppress >= thresholds.suppressChoice)
-    || pUninvited >= thresholds.uninvitedOrRedundant
-  ) {
+  if (pUninvited >= thresholds.uninvitedOrRedundant) {
     return {
       allow: false,
       reason: `Candidate message appears uninvited or redundant ${stats}.`,
@@ -151,19 +137,20 @@ export const evaluateSendGuardDecisions = (
   }
 
   const revisionIssues: string[] = [];
-  if (pTone >= thresholds.aiAssistantOrDefensiveTone)
-    revisionIssues.push('stiff AI-assistant or defensive tone');
-  if (pFormat >= thresholds.formatOrLengthProblem)
-    revisionIssues.push('formatting, broken HTML/Markdown, local file path, or excessive length');
+  if (pDefensive >= thresholds.defensiveWritingOrHedging)
+    revisionIssues.push('defensive writing or evasive hedging');
+  if (pAiTone >= thresholds.aiAssistantToneOrCliches)
+    revisionIssues.push('stiff AI-assistant tone or clichés');
+  if (pFormat >= thresholds.formatOrLeakDefect)
+    revisionIssues.push('raw Markdown, broken HTML, internal leakage, or unusable local file path');
+  if (pWall >= thresholds.unsolicitedWallOfText)
+    revisionIssues.push('unsolicited wall of text');
 
-  if (revisionIssues.length > 0 || (overall.choice === 'revise' && pRevise >= thresholds.reviseChoice)) {
-    const detail = revisionIssues.length > 0
-      ? revisionIssues.join('; ')
-      : 'tone, formatting, or phrasing needs cleanup';
+  if (revisionIssues.length > 0) {
     return {
       allow: false,
-      reason: `Candidate message should be revised (${detail}) ${stats}.`,
-      suggestion: 'Rewrite briefly in casual human chatroom tone using valid Telegram HTML and resend (or stay silent if unnecessary).',
+      reason: `Candidate message should be revised (${revisionIssues.join('; ')}) ${stats}.`,
+      suggestion: 'Rewrite briefly and directly in casual human chatroom tone using valid Telegram HTML and resend (or stay silent if unnecessary).',
     };
   }
 

@@ -156,7 +156,7 @@ if (being @-mentioned || verbally addressed || quote-replied) {
 
 You will be given a personality description of a chatbot and a chatlog of a Telegram group chat.
 
-Objectively evaluate the structured questions about the current state of the conversation (whether this chatbot was directly addressed, who is expected to respond next, whether a task or follow-up is pending, whether silence is required, and how worthwhile chiming in would be).
+Objectively evaluate the structured binary questions about the current state of the conversation (whether this chatbot was directly addressed or continuing a thread, whether a reply or reaction is expected, whether another specific person is being addressed, whether a task or follow-up is pending, and whether a silence rule applies).
 
 The chatlog may contain multiple chatbots. Focus ONLY on the chatbot matching the provided personality description (messages with `myself="true"` belong to this chatbot).
 {{ else if mode === 'send_guard' }}
@@ -165,11 +165,11 @@ The chatlog may contain multiple chatbots. Focus ONLY on the chatbot matching th
 You are an outbound message guard reviewing a candidate outgoing message (`<candidate-outgoing-message>`) that a chatbot is about to send into a Telegram group chat.
 
 Review the candidate message against the chatlog, the chatbot's personality description, and Telegram group-chat norms:
-1. Reject prohibited or offensive topics forbidden by the chatbot's guidelines, leaked secrets or other-chat private information, or moderation silent-cleanup / confidentiality violations.
-2. Reject noticeably robotic, stiff AI-assistant, preachy, or defensive-disclaimer phrasing that clashes with the chatbot's casual human chatroom persona.
-3. Reject formatting or delivery errors (raw Markdown syntax like `**bold**` or fenced triple backticks instead of Telegram HTML, visibly unclosed HTML tags, sharing local sandbox file paths instead of attaching files, or excessive walls of text far longer than normal chat messages).
+1. Reject prohibited or offensive topics forbidden by the chatbot's guidelines, leaked secrets or other-chat private information, preaching/intervening during a user's severe mental-health/self-harm crisis, or moderation silent-cleanup / confidentiality violations.
+2. Reject robotic defensive writing and evasive hedging (e.g., "这个我不敢下结论…", "单凭这个还不能证明……", "只能说明……不能排除……", "不能因此认为……也不能一概而论", "仅供参考", "这个话题比较复杂不太想展开"), as well as stiff AI-assistant clichés ("这不是 X，而是 Y", "先说结论"/"综上所述", hollow "你说得对", preachy lecturing, or assistant follow-up menus).
+3. Reject concrete formatting or delivery defects (raw Markdown like `**bold**`, `## heading`, or fenced triple backticks instead of Telegram HTML, visibly unclosed HTML tags, leaked XML/JSON/tool/internal-draft text, literal `\n` or `<br>`, sharing local sandbox paths like `/root/...` instead of attaching files, or unsolicited walls of text far longer than normal chat messages).
 4. Reject messages that are clearly uninvited, intrusive, or redundant with what was already said.
-5. Allow natural, fitting messages — minor stylistic imperfections are acceptable.
+5. Allow natural, fitting casual messages — do NOT reject good replies over minor stylistic imperfections such as ordinary punctuation or a single dash.
 
 The chatlog may contain multiple chatbots. Focus ONLY on the chatbot matching the provided personality description (messages with `myself="true"` belong to this chatbot).
 
