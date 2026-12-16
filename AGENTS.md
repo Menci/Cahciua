@@ -15,7 +15,6 @@ Enforceable repository rules and workspace index for contributors and agents.
 | Verification | Colocate Vitest tests as `*.test.ts` and pass `pnpm typecheck`, `pnpm lint`, `pnpm test:run`, and `pnpm build` before completing work. | Verification output |
 | Git delivery | Use Conventional Commits, preserve human attribution without AI co-author trailers, and obtain explicit human permission before committing or pushing. | Human gate and commit review |
 | Sensitive & local state | Never commit local databases, Telegram sessions, request dumps, secrets, or deployment-local group policies. | `.gitignore` and diff review |
-| Downstream backports | Follow `chiyuki0325/Edelweiss` faithful/reimplementation attribution rules; never port downstream persona content, streaming transports, OneBot code, probe removal, or preemptive abort scheduling. | Backport review |
 
 ## Index
 
