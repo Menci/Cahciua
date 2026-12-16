@@ -92,7 +92,6 @@ export const executeChatSlashCommand = async (
 
   case 'compact': {
     const compacted = await agent.compact({ mode: 'manual' }, signal);
-    if (eventId > 0) stores.window.advanceLastProcessedEventId(eventId);
     if (!isDisposed() && !signal.aborted) {
       await sendCommandReply(
         env,
@@ -105,7 +104,6 @@ export const executeChatSlashCommand = async (
   }
 
   case 'status': {
-    if (eventId > 0) stores.window.advanceLastProcessedEventId(eventId);
     const w = stores.window.load();
     const stats = agent.getStats();
     const lines = [

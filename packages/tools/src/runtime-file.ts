@@ -1,7 +1,10 @@
 import type { RuntimeConfig } from '@cahciua/contracts';
 import { execa } from 'execa';
 
-export const createWorkspaceFileReader = (runtime: RuntimeConfig) => async (path: string): Promise<Buffer> => {
+export const createWorkspaceFileReader = (runtime: RuntimeConfig) => async (
+  path: string,
+  signal?: AbortSignal,
+): Promise<Buffer> => {
   const cmd = runtime.readFile;
   try {
     const { stdout } = await execa(cmd[0]!, [...cmd.slice(1), path], {
@@ -9,6 +12,7 @@ export const createWorkspaceFileReader = (runtime: RuntimeConfig) => async (path
       maxBuffer: runtime.readFileSizeLimit,
       encoding: 'buffer',
       stdin: 'ignore',
+      ...(signal ? { cancelSignal: signal } : {}),
     });
     return Buffer.from(stdout);
   } catch (error) {

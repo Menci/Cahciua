@@ -148,11 +148,14 @@ const fetchWebPage = async (
     }
 
     if (!resp.ok || body?.code !== 200 || !body.data) {
+      const status = !resp.ok
+        ? resp.status
+        : (typeof body?.code === 'number' ? body.code : resp.status);
       const detail = body?.message ?? body?.name ?? rawText.trim();
       const message = !resp.ok && !detail
-        ? `HTTP ${resp.status}: ${endpoint}`
-        : `Jina Reader failed (${resp.status})${detail ? `: ${detail}` : ''}`;
-      throw makeHttpStatusError(resp.status, message);
+        ? `HTTP ${status}: ${endpoint}`
+        : `Jina Reader failed (${status})${detail ? `: ${detail}` : ''}`;
+      throw makeHttpStatusError(status, message);
     }
 
     return {

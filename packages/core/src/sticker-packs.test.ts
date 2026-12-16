@@ -224,13 +224,24 @@ describe('sticker pack service', () => {
     emitted.length = 0;
     remotePacks.set('fav_pack', null);
     await service.syncTracked();
-    expect(store.load('fav_pack')?.favorite).toBe(false);
+    expect(store.load('fav_pack')).toBeNull();
     expect(emitted).toHaveLength(2);
     expect(emitted[0]!.event.payload).toMatchObject({
       type: 'sticker_pack_updated',
       packId: 'fav_pack',
       deleted: true,
     });
+
+    // Deleting a tracked group pack clears groupPackByChat and DB row so subsequent syncs do not re-emit deleted: true.
+    emitted.length = 0;
+    remotePacks.set('grp_pack', null);
+    await service.syncTracked();
+    expect(store.load('grp_pack')).toBeNull();
+    expect(service.buildWindowSnapshot('-1001').groupPack).toBeUndefined();
+    expect(emitted.some(e => e.chatId === '-1001' && 'deleted' in e.event.payload && e.event.payload.deleted)).toBe(true);
+    emitted.length = 0;
+    await service.syncTracked();
+    expect(emitted).toHaveLength(0);
 
     emitted.length = 0;
     remotePacks.set('grp_pack_new', {
@@ -262,6 +273,6 @@ describe('sticker pack service', () => {
     });
     expect(service.buildWindowSnapshot('-1002').groupPack?.packId).toBe('grp_pack_new');
 
-    service.stop();
+    await service.stop();
   });
 });

@@ -42,20 +42,20 @@ UPDATE `events`
 SET `payload` = json_set(
   `payload`,
   '$.action.members',
-  (
+  json((
     SELECT json_group_array(
       CASE
         WHEN json_type(elem.value, '$.rank') IS NOT NULL
-        THEN json_remove(json_set(elem.value, '$.tag', json_extract(elem.value, '$.rank')), '$.rank')
+        THEN json(json_remove(json_set(elem.value, '$.tag', json_extract(elem.value, '$.rank')), '$.rank'))
         ELSE json(elem.value)
       END
     )
     FROM (
       SELECT je.value
       FROM json_each(`events`.`payload`, '$.action.members') AS je
-      ORDER BY je.key
+      ORDER BY CAST(je.key AS INTEGER)
     ) AS elem
-  )
+  ))
 )
 WHERE `type` = 'service'
   AND json_type(`payload`, '$.action.members') = 'array'
@@ -67,20 +67,20 @@ UPDATE `events`
 SET `payload` = json_set(
   `payload`,
   '$.initialReactions',
-  (
+  json((
     SELECT json_group_array(
       CASE
         WHEN json_type(elem.value, '$.actor.rank') IS NOT NULL
-        THEN json_remove(json_set(elem.value, '$.actor.tag', json_extract(elem.value, '$.actor.rank')), '$.actor.rank')
+        THEN json(json_remove(json_set(elem.value, '$.actor.tag', json_extract(elem.value, '$.actor.rank')), '$.actor.rank'))
         ELSE json(elem.value)
       END
     )
     FROM (
       SELECT je.value
       FROM json_each(`events`.`payload`, '$.initialReactions') AS je
-      ORDER BY je.key
+      ORDER BY CAST(je.key AS INTEGER)
     ) AS elem
-  )
+  ))
 )
 WHERE `type` = 'message'
   AND json_type(`payload`, '$.initialReactions') = 'array'
@@ -92,20 +92,20 @@ UPDATE `events`
 SET `payload` = json_set(
   `payload`,
   '$.added',
-  (
+  json((
     SELECT json_group_array(
       CASE
         WHEN json_type(elem.value, '$.actor.rank') IS NOT NULL
-        THEN json_remove(json_set(elem.value, '$.actor.tag', json_extract(elem.value, '$.actor.rank')), '$.actor.rank')
+        THEN json(json_remove(json_set(elem.value, '$.actor.tag', json_extract(elem.value, '$.actor.rank')), '$.actor.rank'))
         ELSE json(elem.value)
       END
     )
     FROM (
       SELECT je.value
       FROM json_each(`events`.`payload`, '$.added') AS je
-      ORDER BY je.key
+      ORDER BY CAST(je.key AS INTEGER)
     ) AS elem
-  )
+  ))
 )
 WHERE `type` = 'reaction'
   AND json_type(`payload`, '$.added') = 'array'
@@ -117,20 +117,20 @@ UPDATE `events`
 SET `payload` = json_set(
   `payload`,
   '$.removed',
-  (
+  json((
     SELECT json_group_array(
       CASE
         WHEN json_type(elem.value, '$.actor.rank') IS NOT NULL
-        THEN json_remove(json_set(elem.value, '$.actor.tag', json_extract(elem.value, '$.actor.rank')), '$.actor.rank')
+        THEN json(json_remove(json_set(elem.value, '$.actor.tag', json_extract(elem.value, '$.actor.rank')), '$.actor.rank'))
         ELSE json(elem.value)
       END
     )
     FROM (
       SELECT je.value
       FROM json_each(`events`.`payload`, '$.removed') AS je
-      ORDER BY je.key
+      ORDER BY CAST(je.key AS INTEGER)
     ) AS elem
-  )
+  ))
 )
 WHERE `type` = 'reaction'
   AND json_type(`payload`, '$.removed') = 'array'

@@ -423,4 +423,37 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       chats: { '-1001': { linkPreview: { rewriteRules: [['[invalid', 'https://x']] } } },
     })).toThrow();
   });
+
+  it('replaces models.*.thinking whole when an entry overrides a profile thinking variant', () => {
+    const parsed = parseConfig({
+      ...baseConfig(),
+      models: {
+        profiles: {
+          claudeBase: {
+            apiFormat: 'anthropic-messages',
+            apiBaseUrl: 'https://llm.example/v1',
+            apiKey: 'k1',
+            thinking: { type: 'enabled', budgetTokens: 8_000 },
+          },
+        },
+        entries: {
+          primary: {
+            use: ['claudeBase'],
+            model: 'claude-4',
+            thinking: { type: 'adaptive' },
+          },
+          vision: {
+            apiFormat: 'openai-chat',
+            apiBaseUrl: 'https://llm.example/v1',
+            apiKey: 'k1',
+            model: 'vision-1',
+          },
+        },
+      },
+    });
+    expect(parsed.models.get('primary')).toMatchObject({
+      apiFormat: 'anthropic-messages',
+      thinking: { type: 'adaptive' },
+    });
+  });
 });

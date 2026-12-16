@@ -70,21 +70,22 @@ const downloadByFileId = async (
   case 'attachment': {
     const attachments = deps.eventStore.loadMessageAttachments(ref.messageId);
     const att = attachments?.[ref.index];
+    if (!att) throw new Error(`No attachment found for "${fileId}".`);
     const buffer = await deps.platform.downloadMessageMedia(deps.chatId, ref.messageId);
     if (!buffer) throw new Error(`Attachment "${fileId}" is no longer available to download.`);
 
-    const meta: ImageMeta = att?.type === 'sticker'
+    const meta: ImageMeta = att.type === 'sticker'
       ? {
           kind: 'sticker',
           ...(att.stickerSetName ? { pack: att.stickerSetName } : {}),
           ...(att.stickerSetShortName ? { packId: att.stickerSetShortName } : {}),
           ...(att.emoji ? { emoji: att.emoji } : {}),
         }
-      : att?.type === 'animation'
+      : att.type === 'animation'
         ? { kind: 'animation' }
         : { kind: 'photo' };
 
-    const animated = att && isAnimatedAttachment(att)
+    const animated = isAnimatedAttachment(att)
       ? {
           type: att.type as 'animation' | 'sticker',
           isAnimatedSticker: att.mimeType === 'application/x-tgsticker',
@@ -264,7 +265,7 @@ export const createReadImageTool = (deps: MediaToolsDeps): ToolDefinition => {
       if (file_id !== undefined) {
         downloaded = await downloadByFileId(deps, file_id, ctx.signal);
       } else {
-        const buffer = await readWorkspaceFile(path!);
+        const buffer = await readWorkspaceFile(path!, ctx.signal);
         downloaded = { buffer, meta: { kind: 'photo' } };
       }
 

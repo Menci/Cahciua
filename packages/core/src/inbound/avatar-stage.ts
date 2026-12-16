@@ -1,4 +1,4 @@
-import { retryTransient } from '@cahciua/contracts';
+import { raceWithAbort, retryTransient } from '@cahciua/contracts';
 import type {
   InboundAvatarHint,
   ProfileAvatar,
@@ -31,22 +31,8 @@ export interface AvatarEnricher {
     avatar: InboundAvatarHint;
     signal?: AbortSignal;
   }) => Promise<boolean>;
+  readonly stop: () => Promise<void>;
 }
-
-const raceWithSignal = async <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
-  if (!signal) return await promise;
-  if (signal.aborted) throw signal.reason;
-  let onAbort!: () => void;
-  const abortPromise = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([promise, abortPromise]);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
-};
 
 export const createAvatarEnricher = (
   deps: AvatarEnricherDeps,
@@ -57,6 +43,7 @@ export const createAvatarEnricher = (
   const retryBaseDelayMs = deps.retryBaseDelayMs ?? Math.min(DEFAULT_AVATAR_RETRY_BASE_DELAY_MS, timeoutMs);
   const limit = pLimit(DEFAULT_AVATAR_CONCURRENCY);
   const inflight = new Map<string, Promise<ProfileAvatar | null>>();
+  const stopController = new AbortController();
 
   const enrichCore = async (
     avatarHint: InboundAvatarHint,
@@ -64,6 +51,7 @@ export const createAvatarEnricher = (
   ): Promise<boolean> => {
     const { photoId } = avatarHint;
 
+    stopController.signal.throwIfAborted();
     signal?.throwIfAborted();
 
     if (deps.loadAvatar(photoId))
@@ -73,8 +61,8 @@ export const createAvatarEnricher = (
     if (!promise) {
       promise = limit(() =>
         retryTransient(async () => {
-          const downloadSignal = AbortSignal.timeout(timeoutMs);
-          const buffer = await raceWithSignal(avatarHint.download(downloadSignal), downloadSignal);
+          const downloadSignal = AbortSignal.any([stopController.signal, AbortSignal.timeout(timeoutMs)]);
+          const buffer = await raceWithAbort(avatarHint.download(downloadSignal), downloadSignal);
           if (!buffer) return null;
           downloadSignal.throwIfAborted();
           const { thumbnailWebp, width, height } = await generateThumbnail(buffer);
@@ -91,6 +79,7 @@ export const createAvatarEnricher = (
           maxRetries,
           baseDelayMs: retryBaseDelayMs,
           maxDelayMs: DEFAULT_AVATAR_RETRY_MAX_DELAY_MS,
+          signal: stopController.signal,
           onRetry: ({ error, attempt, maxRetries: totalRetries, delayMs }) => {
             log.withError(error).withFields({
               stage: 'avatar',
@@ -109,7 +98,10 @@ export const createAvatarEnricher = (
       void promise.then(cleanup, cleanup);
     }
 
-    const avatar = await raceWithSignal(promise, signal);
+    const waitSignal = signal
+      ? AbortSignal.any([stopController.signal, signal])
+      : stopController.signal;
+    const avatar = await raceWithAbort(promise, waitSignal);
     return avatar !== null;
   };
 
@@ -128,7 +120,7 @@ export const createAvatarEnricher = (
     try {
       return await enrichCore(avatar, signal);
     } catch (error) {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && !stopController.signal.aborted) {
         log.withError(error).withFields({
           stage: 'avatar',
           chatId,
@@ -140,5 +132,10 @@ export const createAvatarEnricher = (
     }
   };
 
-  return { stage, enrichAvatar };
+  const stop = async (): Promise<void> => {
+    if (!stopController.signal.aborted) stopController.abort();
+    await Promise.allSettled([...inflight.values()]);
+  };
+
+  return { stage, enrichAvatar, stop };
 };

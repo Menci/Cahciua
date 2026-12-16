@@ -19,7 +19,7 @@
     "login": "tsx scripts/login.ts",
     "import-contacts": "tsx scripts/import-contacts.ts",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate",
+    "db:migrate": "tsx scripts/migrate.ts",
     "db:studio": "drizzle-kit studio"
   },
   "dependencies": {

@@ -95,6 +95,8 @@ export interface EventStore {
   /** Loads all events in `[fromEventId, ∞)` ordered strictly by `events.id`. */
   loadEventsFromId: (fromEventId?: number) => StoredChatEvent[];
   loadLatestEventId: () => number;
+  /** Returns up to `limit` chronological message IDs strictly older than `beforeMessageId` (or `null` when `beforeMessageId` is not found). */
+  loadMessageIdsBefore: (beforeMessageId?: string, limit?: number) => string[] | null;
   loadEventsByMessageIds: (messageIds: string[]) => StoredChatEvent[];
   persistEvent: (event: Omit<ChatEvent, 'chatId'>) => { id: number; deduplicatedEcho: boolean };
   loadMessageSnapshot: (messageId: string, beforeEventId?: number) => MessageSnapshot | undefined;

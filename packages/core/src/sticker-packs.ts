@@ -1,4 +1,4 @@
-import { retryTransient } from '@cahciua/contracts';
+import { raceWithAbort, retryTransient } from '@cahciua/contracts';
 import type {
   ChatEvent,
   ChatPlatform,
@@ -36,7 +36,7 @@ export interface StickerPackService {
   readonly onChatProfile: (chatId: string, payload: ChatProfilePayload) => void;
   readonly syncTracked: () => Promise<void>;
   readonly startPolling: () => void;
-  readonly stop: () => void;
+  readonly stop: () => Promise<void>;
 }
 
 const describeStickerPackChanges = (
@@ -98,7 +98,7 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
   for (const chatId of deps.chatIds)
     groupPackByChat.set(chatId, deps.loadLatestGroupPackId(chatId));
 
-  const inflightSyncs = new Map<string, Promise<StoredStickerPack | null>>();
+  const inflightSyncs = new Map<string, { promise: Promise<StoredStickerPack | null>; broadcastChanges: boolean }>();
   const pollController = new AbortController();
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let live = false;
@@ -149,8 +149,8 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
   const syncPackInternal = async (
     packId: string,
     options: {
-      readonly broadcastChanges: boolean;
-      readonly signal?: AbortSignal;
+      readonly shouldBroadcast: () => boolean;
+      readonly signal: AbortSignal;
     },
   ): Promise<StoredStickerPack | null> => {
     const fetchPack = requireFetchStickerPack();
@@ -168,7 +168,7 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
         },
       },
     );
-    options.signal?.throwIfAborted();
+    options.signal.throwIfAborted();
 
     if (fetched.status === 'not_modified') {
       if (!existing)
@@ -178,11 +178,13 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
     }
 
     if (fetched.status === 'not_found') {
-      if (existing && options.broadcastChanges) {
+      if (existing) {
         const groupChats = chatsUsingGroupPack(existing.packId);
         const targetChats = existing.favorite ? new Set(deps.chatIds) : groupChats;
-        if (existing.favorite) store.setFavorite(existing.packId, false);
-        if (targetChats.size > 0) {
+        for (const chatId of groupChats)
+          groupPackByChat.set(chatId, undefined);
+        store.deletePack(existing.packId);
+        if (options.shouldBroadcast() && targetChats.size > 0) {
           emitPackUpdated(targetChats, groupChats, {
             packId: existing.packId,
             title: existing.title,
@@ -203,7 +205,7 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
       signal: options.signal,
       logger: deps.logger,
     });
-    options.signal?.throwIfAborted();
+    options.signal.throwIfAborted();
 
     const stickers = toStickerPackRecordList(pack);
     const animatedCount = stickers.filter(s => s.format !== 'static').length;
@@ -230,7 +232,7 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
       signal: options.signal,
       logger: deps.logger,
     });
-    options.signal?.throwIfAborted();
+    options.signal.throwIfAborted();
 
     const prevForDiff = store.load(pack.packId);
     const saved = store.saveSynced({
@@ -253,7 +255,7 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
       updated: Boolean(prevForDiff),
     }).log('Sticker pack synced');
 
-    if (prevForDiff && options.broadcastChanges) {
+    if (prevForDiff && options.shouldBroadcast()) {
       const changes = describeStickerPackChanges(prevForDiff, pack);
       const groupChats = chatsUsingGroupPack(saved.packId);
       const targetChats = saved.favorite ? new Set(deps.chatIds) : groupChats;
@@ -273,21 +275,34 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
     return saved;
   };
 
-  const runSingleFlightSync = (
+  const runSingleFlightSync = async (
     packId: string,
     options: {
       readonly broadcastChanges: boolean;
       readonly signal?: AbortSignal;
     },
   ): Promise<StoredStickerPack | null> => {
-    const existingFlight = inflightSyncs.get(packId);
-    if (existingFlight) return existingFlight;
-
-    const promise = syncPackInternal(packId, options).finally(() => {
-      inflightSyncs.delete(packId);
-    });
-    inflightSyncs.set(packId, promise);
-    return promise;
+    options.signal?.throwIfAborted();
+    let flight = inflightSyncs.get(packId);
+    if (flight) {
+      if (options.broadcastChanges) flight.broadcastChanges = true;
+    } else {
+      const entry = {
+        broadcastChanges: options.broadcastChanges,
+        promise: Promise.resolve<StoredStickerPack | null>(null),
+      };
+      entry.promise = syncPackInternal(packId, {
+        shouldBroadcast: () => entry.broadcastChanges,
+        signal: pollController.signal,
+      }).finally(() => {
+        if (inflightSyncs.get(packId) === entry) inflightSyncs.delete(packId);
+      });
+      // Prevent unhandled rejection when callers detach on their own AbortSignal.
+      void entry.promise.catch(() => undefined);
+      inflightSyncs.set(packId, entry);
+      flight = entry;
+    }
+    return await raceWithAbort(flight.promise, options.signal);
   };
 
   const syncTracked = async (): Promise<void> => {
@@ -467,7 +482,7 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
       }, config.syncIntervalMs);
       pollTimer.unref();
     },
-    stop() {
+    async stop() {
       if (stopped) return;
       stopped = true;
       if (pollTimer !== null) {
@@ -475,6 +490,7 @@ export const createStickerPackService = (deps: StickerPackServiceDeps): StickerP
         pollTimer = null;
       }
       pollController.abort();
+      await Promise.allSettled([...inflightSyncs.values()].map(f => f.promise));
     },
   };
 };

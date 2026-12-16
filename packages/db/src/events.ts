@@ -347,6 +347,43 @@ export const loadLatestEventId = (db: DB, chatId: string): number => {
   return row?.latestId ?? 0;
 };
 
+export const loadMessageIdsBefore = (
+  db: DB,
+  chatId: string,
+  beforeMessageId?: string,
+  limit = 20,
+): string[] | null => {
+  let cutoffEventId: number | undefined;
+  if (beforeMessageId !== undefined) {
+    const anchor = db.select({ id: events.id })
+      .from(events)
+      .where(and(
+        eq(events.chatId, chatId),
+        eq(events.type, 'message'),
+        eq(events.messageId, beforeMessageId),
+      ))
+      .orderBy(events.id)
+      .limit(1)
+      .get();
+    if (!anchor) return null;
+    cutoffEventId = anchor.id;
+  }
+
+  const rows = db.select({ messageId: events.messageId })
+    .from(events)
+    .where(and(
+      eq(events.chatId, chatId),
+      eq(events.type, 'message'),
+      isNotNull(events.messageId),
+      ...(cutoffEventId !== undefined ? [lt(events.id, cutoffEventId)] : []),
+    ))
+    .orderBy(desc(events.id))
+    .limit(limit)
+    .all();
+
+  return rows.map(r => r.messageId!).reverse();
+};
+
 export const loadEventsByMessageIds = (db: DB, chatId: string, messageIds: string[]): StoredChatEvent[] => {
   if (messageIds.length === 0) return [];
   const idList = sql.join(messageIds.map(id => sql`${id}`), sql`, `);

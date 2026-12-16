@@ -25,6 +25,7 @@ import {
   loadEventsFromId,
   loadLatestEventContent,
   loadLatestEventId,
+  loadMessageIdsBefore,
   loadMessageLinkPreviews,
   loadMessageSnapshot,
   messageExists,
@@ -57,6 +58,7 @@ export interface ChatStores {
 export const createEventStore = (db: DB, chatId: string): EventStore => ({
   loadEventsFromId: fromEventId => loadEventsFromId(db, chatId, fromEventId),
   loadLatestEventId: () => loadLatestEventId(db, chatId),
+  loadMessageIdsBefore: (beforeMessageId, limit) => loadMessageIdsBefore(db, chatId, beforeMessageId, limit),
   loadEventsByMessageIds: messageIds => loadEventsByMessageIds(db, chatId, messageIds),
   persistEvent: event => persistEvent(db, { ...event, chatId }),
   loadMessageSnapshot: (messageId, beforeEventId) => loadMessageSnapshot(db, chatId, messageId, beforeEventId),

@@ -44,6 +44,7 @@ export interface StickerPackStore {
   readonly saveSynced: (input: SaveSyncedStickerPackInput) => StoredStickerPack;
   readonly touchSyncedAt: (packId: string) => void;
   readonly setFavorite: (packId: string, favorite: boolean) => { readonly changed: boolean; readonly pack: StoredStickerPack | null };
+  readonly deletePack: (packId: string) => boolean;
   readonly markUsed: (packId: string) => boolean;
   readonly listFavoritesPage: (options: {
     readonly offset: number;
@@ -196,6 +197,13 @@ export const createStickerPackStore = (db: DB): StickerPackStore => {
           .run();
         return { changed: true, pack: load(packId) };
       });
+    },
+
+    deletePack(packId: string): boolean {
+      const res = db.delete(stickerPacks)
+        .where(eq(stickerPacks.packId, packId))
+        .run();
+      return res.changes > 0;
     },
 
     markUsed(packId: string): boolean {

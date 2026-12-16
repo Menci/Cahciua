@@ -38,7 +38,7 @@ const makeStubStickerPackService = (): StickerPackService => ({
   onChatProfile: () => {},
   syncTracked: async () => {},
   startPolling: () => {},
-  stop: () => {},
+  stop: async () => {},
 });
 
 const alice: ChatUser = { id: 'u1', displayName: 'Alice', username: 'alice', isBot: false };
@@ -844,5 +844,115 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     // second send bypassed guard cap and succeeded without a second guard API call.
     expect(guardCalls).toBe(1);
     expect(mock.urls.filter(u => u === '/v1/decisions')).toHaveLength(2);
+  });
+
+  it('does not advance lastProcessedEventId on /status or /compact so unread messages remain unprocessed', async () => {
+    const mock = await startMockLlm(() => ({
+      id: 'resp_compact',
+      object: 'response',
+      status: 'completed',
+      output: [{ type: 'message', id: 'mc1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Compacted summary.', annotations: [] }] }],
+      usage: { input_tokens: 50, output_tokens: 10, total_tokens: 60 },
+    }));
+    cleanups.push(mock.close);
+
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+    const tasks = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
+    cleanups.push(() => tasks.disposeAll());
+
+    const sentReplies: string[] = [];
+    const primaryEndpoint: OpenAiResponsesEndpoint = {
+      apiFormat: 'responses',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'gpt-main',
+    };
+    const env: ChatEnv = {
+      chatId: '-1001',
+      config: {
+        primary: { kind: 'llm', key: 'primary', endpoint: primaryEndpoint },
+        systemFiles: [],
+        sendTypingAction: false,
+        blockedUserIds: new Set(),
+        operatorUserIds: new Set(['op-1']),
+        debounce: { initialDelayMs: 60_000, typingExtendMs: 60_000, maxDelayMs: 60_000 },
+        compaction: { maxContextTokens: 100_000, keepMinMessages: 5, keepMaxMessages: 10, keepMaxChars: 10_000 },
+        probe: { model: primaryEndpoint },
+        maxAnimationFrames: 5,
+        tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+      },
+      services: {
+        platform: {
+          channelName: 'telegram',
+          botUserId: 'bot-1',
+          botUsername: 'mybot',
+          start: async () => {},
+          stop: async () => {},
+          sendMessage: vi.fn(async (_cid, text) => {
+            sentReplies.push(text);
+            return { messageId: String(100 + sentReplies.length), date: 1 };
+          }),
+          sendSticker: vi.fn(async () => ({ messageId: '200', date: 1 })),
+          setMessageReaction: vi.fn(async () => {}),
+          sendTypingAction: vi.fn(async () => {}),
+          setTypingPolling: vi.fn(),
+          downloadMessageMedia: vi.fn(async () => undefined),
+          banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
+        },
+        runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+        tasks,
+        memoryLimits: DEFAULT_MEMORY_LIMITS,
+        stickerPacks: makeStubStickerPackService(),
+        createDriver: (_ref, scope) => createLlmDriver({ endpoint: primaryEndpoint, ...scope }),
+        logger,
+      },
+      stores,
+      logger,
+    };
+
+    const controller = createChatController(env);
+    cleanups.push(() => controller.dispose());
+    await controller.rehydrateOnStart();
+
+    const unreadMsg = makeEvent({
+      type: 'message',
+      messageId: 'u1',
+      sender: alice,
+      plainText: 'unread question before status',
+      content: [{ type: 'text', text: 'unread question before status' }],
+      attachments: [],
+    });
+    const { id: unreadId } = stores.events.persistEvent(unreadMsg);
+    controller.handleEvent(unreadId, unreadMsg);
+
+    const statusCmd = makeEvent({
+      type: 'message',
+      messageId: 'cmd1',
+      sender: { id: 'op-1', displayName: 'Op', isBot: false },
+      plainText: '/status',
+      content: [{ type: 'text', text: '/status' }],
+      attachments: [],
+    });
+    const { id: statusId } = stores.events.persistEvent(statusCmd);
+    controller.handleEvent(statusId, statusCmd);
+
+    await vi.waitFor(() => expect(sentReplies.some(r => r.includes('<b>Status</b>'))).toBe(true), { timeout: 3_000 });
+    expect(stores.window.load().lastProcessedEventId).toBe(0);
+
+    const compactCmd = makeEvent({
+      type: 'message',
+      messageId: 'cmd2',
+      sender: { id: 'op-1', displayName: 'Op', isBot: false },
+      plainText: '/compact',
+      content: [{ type: 'text', text: '/compact' }],
+      attachments: [],
+    });
+    const { id: compactId } = stores.events.persistEvent(compactCmd);
+    controller.handleEvent(compactId, compactCmd);
+
+    await vi.waitFor(() => expect(sentReplies.some(r => r.includes('Context compacted.'))).toBe(true), { timeout: 3_000 });
+    expect(stores.window.load().lastProcessedEventId).toBe(0);
   });
 });

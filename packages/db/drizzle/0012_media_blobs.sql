@@ -46,7 +46,7 @@ UPDATE `events`
 SET `payload` = json_set(
   `payload`,
   '$.attachments',
-  (
+  json((
     SELECT json_group_array(
       CASE
         WHEN json_type(elem.value, '$.thumbnailWebp') = 'text'
@@ -65,7 +65,7 @@ SET `payload` = json_set(
       FROM json_each(`events`.`payload`, '$.attachments') AS je
       ORDER BY CAST(je.key AS INTEGER)
     ) AS elem
-  )
+  ))
 )
 WHERE `type` IN ('message', 'edit')
   AND json_type(`payload`, '$.attachments') = 'array'
@@ -77,7 +77,7 @@ UPDATE `events`
 SET `payload` = json_set(
   `payload`,
   '$.linkPreviews',
-  (
+  json((
     SELECT json_group_array(
       CASE
         WHEN json_type(elem.value, '$.image.thumbnailWebp') = 'text'
@@ -96,7 +96,7 @@ SET `payload` = json_set(
       FROM json_each(`events`.`payload`, '$.linkPreviews') AS je
       ORDER BY CAST(je.key AS INTEGER)
     ) AS elem
-  )
+  ))
 )
 WHERE `type` IN ('message', 'edit', 'message_enrich')
   AND json_type(`payload`, '$.linkPreviews') = 'array'
@@ -108,7 +108,7 @@ UPDATE `events`
 SET `payload` = json_set(
   `payload`,
   '$.result',
-  (
+  json((
     SELECT json_group_array(
       CASE
         WHEN json_type(elem.value, '$.thumbnailWebp') = 'text'
@@ -127,7 +127,7 @@ SET `payload` = json_set(
       FROM json_each(`events`.`payload`, '$.result') AS je
       ORDER BY CAST(je.key AS INTEGER)
     ) AS elem
-  )
+  ))
 )
 WHERE `type` = 'tool_call'
   AND json_type(`payload`, '$.result') = 'array'
@@ -139,7 +139,7 @@ UPDATE `subagent_events`
 SET `payload` = json_set(
   `payload`,
   '$.result',
-  (
+  json((
     SELECT json_group_array(
       CASE
         WHEN json_type(elem.value, '$.thumbnailWebp') = 'text'
@@ -158,7 +158,7 @@ SET `payload` = json_set(
       FROM json_each(`subagent_events`.`payload`, '$.result') AS je
       ORDER BY CAST(je.key AS INTEGER)
     ) AS elem
-  )
+  ))
 )
 WHERE json_type(`payload`, '$.result') = 'array'
   AND EXISTS (

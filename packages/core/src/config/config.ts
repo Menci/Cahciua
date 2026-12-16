@@ -524,6 +524,10 @@ export interface AppConfig {
   chats: ReadonlyMap<string, ResolvedChatConfig>;
 }
 
+const MODEL_REPLACE_WHOLE_PATHS: readonly ReplaceWholePath[] = [
+  ['thinking'],
+];
+
 const CHAT_REPLACE_WHOLE_PATHS: readonly ReplaceWholePath[] = [
   ['primary'],
   ['subagents', 'backend'],
@@ -632,7 +636,7 @@ export const parseConfig = (
   const expanded = isPlainObject(raw)
     ? {
         ...raw,
-        ...('models' in raw ? { models: expandProfiles(raw.models, 'models') } : {}),
+        ...('models' in raw ? { models: expandProfiles(raw.models, 'models', MODEL_REPLACE_WHOLE_PATHS) } : {}),
         ...('acp' in raw ? { acp: expandProfiles(raw.acp, 'acp') } : {}),
         ...('chats' in raw ? { chats: expandProfiles(raw.chats, 'chats', CHAT_REPLACE_WHOLE_PATHS) } : {}),
       }

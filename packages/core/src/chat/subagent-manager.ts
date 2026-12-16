@@ -35,6 +35,7 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
   const log = env.logger.withContext('subagents');
   const runners = new Map<string, MountedSubagent>();
   const mounting = new Map<string, Promise<MountedSubagent>>();
+  let rehydrating: Promise<void> | null = null;
   let disposed = false;
 
   const emitReportToMain = (
@@ -188,15 +189,22 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
       try {
         runner = await mountRunner(record);
       } catch (error) {
-        const errMsg = error instanceof Error ? error.message : String(error);
-        env.stores.subagents.update(subagentId, {
-          status: 'failed',
-          errorMessage: errMsg,
-          finalizedAt: Date.now(),
-        });
-        env.stores.session(`subagent:${subagentId}`).clear();
+        if (!disposed) {
+          const current = env.stores.subagents.load(subagentId);
+          if (current?.status === 'active') {
+            const errMsg = error instanceof Error ? error.message : String(error);
+            env.stores.subagents.update(subagentId, {
+              status: 'failed',
+              errorMessage: errMsg,
+              finalizedAt: Date.now(),
+            });
+            env.stores.session(`subagent:${subagentId}`).clear();
+          }
+        }
         throw error;
       }
+      if (disposed || env.stores.subagents.load(subagentId)?.status !== 'active')
+        return { error: `Subagent "${subagentId}" was stopped while starting.` };
       log.withFields({
         subagentId,
         ...(presetCfg ? { preset: presetCfg.name } : {}),
@@ -226,6 +234,8 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
       }
 
       const runner = await mountRunner(record);
+      if (disposed || env.stores.subagents.load(input.subagentId)?.status !== 'active')
+        return { error: `Subagent "${input.subagentId}" is no longer active.` };
       log.withFields({ subagentId: input.subagentId, type: input.type }).log('Subagent messaged');
       runner.agent.notifyNewEvents();
       runner.lane.wake();
@@ -260,39 +270,52 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
     },
 
     async rehydrateOnStart(): Promise<void> {
-      // Sweep any orphaned `agent_sessions` left behind by a crash between finalize/kill and cleanup.
-      for (const recent of env.stores.subagents.loadRecent(50)) {
-        if (recent.status === 'active') continue;
-        const staleSession = env.stores.session(`subagent:${recent.subagentId}`);
-        if (staleSession.load()) staleSession.clear();
-      }
-
-      const active = env.stores.subagents.loadByStatuses(['active']);
-      if (active.length === 0) return;
-      log.withFields({ count: active.length, ids: active.map(r => r.subagentId) }).log('Rehydrating active subagents');
-      await Promise.all(active.map(async record => {
-        let runner: MountedSubagent;
-        try {
-          runner = await mountRunner(record);
-        } catch (error) {
-          const errMsg = error instanceof Error ? error.message : String(error);
-          log.withError(error).withFields({ subagentId: record.subagentId }).error('Failed to rehydrate active subagent');
-          env.stores.subagents.update(record.subagentId, {
-            status: 'failed',
-            errorMessage: errMsg,
-            finalizedAt: Date.now(),
-          });
-          env.stores.session(`subagent:${record.subagentId}`).clear();
-          emitReportToMain(record.subagentId, 'error', `Subagent ${record.subagentId} failed on restart: ${errMsg}`, true);
-          return;
+      if (disposed) return;
+      const task = (async (): Promise<void> => {
+        // Sweep any orphaned `agent_sessions` left behind by a crash between finalize/kill and cleanup.
+        for (const recent of env.stores.subagents.loadRecent(50)) {
+          if (recent.status === 'active') continue;
+          const staleSession = env.stores.session(`subagent:${recent.subagentId}`);
+          if (staleSession.load()) staleSession.clear();
         }
-        const events = env.stores.subagents.loadEventsFromId(record.subagentId, record.cursorEventId);
-        const hasPendingExternal = events.some(
-          e => e.id > record.lastProcessedEventId && isExternalSubagentEvent(e.payload.type),
-        );
-        if (runner.agent.hasUnfinishedTurn() || hasPendingExternal)
-          runner.lane.wake();
-      }));
+
+        const active = env.stores.subagents.loadByStatuses(['active']);
+        if (active.length === 0) return;
+        log.withFields({ count: active.length, ids: active.map(r => r.subagentId) }).log('Rehydrating active subagents');
+        await Promise.all(active.map(async record => {
+          let runner: MountedSubagent;
+          try {
+            runner = await mountRunner(record);
+          } catch (error) {
+            if (disposed) return;
+            const current = env.stores.subagents.load(record.subagentId);
+            if (current?.status !== 'active') return;
+            const errMsg = error instanceof Error ? error.message : String(error);
+            log.withError(error).withFields({ subagentId: record.subagentId }).error('Failed to rehydrate active subagent');
+            env.stores.subagents.update(record.subagentId, {
+              status: 'failed',
+              errorMessage: errMsg,
+              finalizedAt: Date.now(),
+            });
+            env.stores.session(`subagent:${record.subagentId}`).clear();
+            emitReportToMain(record.subagentId, 'error', `Subagent ${record.subagentId} failed on restart: ${errMsg}`, true);
+            return;
+          }
+          if (disposed || env.stores.subagents.load(record.subagentId)?.status !== 'active') return;
+          const events = env.stores.subagents.loadEventsFromId(record.subagentId, record.cursorEventId);
+          const hasPendingExternal = events.some(
+            e => e.id > record.lastProcessedEventId && isExternalSubagentEvent(e.payload.type),
+          );
+          if (runner.agent.hasUnfinishedTurn() || hasPendingExternal)
+            runner.lane.wake();
+        }));
+      })();
+      rehydrating = task;
+      try {
+        await task;
+      } finally {
+        if (rehydrating === task) rehydrating = null;
+      }
     },
 
     async killAllActive(): Promise<void> {
@@ -310,6 +333,7 @@ export const createSubagentManager = (params: CreateSubagentManagerParams): Suba
     async dispose(): Promise<void> {
       if (disposed) return;
       disposed = true;
+      if (rehydrating) await rehydrating.catch(() => undefined);
       await Promise.allSettled([...mounting.values()]);
       const activeRunners = [...runners.values()];
       await Promise.allSettled(activeRunners.map(r => r.stopAndDispose(false)));

@@ -280,8 +280,9 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
       }
     };
 
-    await runStep('stickerPacks.stop', () => { stickerPacks.stop(); });
+    await runStep('stickerPacks.stop', () => stickerPacks.stop());
     await runStep('platform.stop', () => platform.stop());
+    await runStep('avatarEnricher.stop', () => avatarEnricher.stop());
     await runStep('controllers.dispose', async () => {
       const results = await Promise.allSettled([...controllers.values()].map(c => c.dispose()));
       for (const res of results) {

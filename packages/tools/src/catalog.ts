@@ -139,22 +139,11 @@ const createReadOldMessagesTool = (deps: SharedToolsDeps): ToolDefinition => ({
     if (message_ids && message_ids.length > 0) {
       targetEvents = deps.eventStore.loadEventsByMessageIds(message_ids);
     } else {
-      const all = deps.eventStore.loadEventsFromId(0);
-      const maxMessages = limit ?? 20;
-      let cutoffIdx = all.length;
-      if (before_message_id) {
-        const idx = all.findIndex(e => e.event.payload.type === 'message' && e.event.payload.messageId === before_message_id);
-        if (idx === -1)
-          return { content: JSON.stringify({ error: `Message "${before_message_id}" not found in history.` }) };
-        cutoffIdx = idx;
-      }
-      const messageIds: string[] = [];
-      for (let i = cutoffIdx - 1; i >= 0 && messageIds.length < maxMessages; i--) {
-        const payload = all[i]!.event.payload;
-        if (payload.type === 'message') messageIds.push(payload.messageId);
-      }
+      const messageIds = deps.eventStore.loadMessageIdsBefore(before_message_id, limit ?? 20);
+      if (messageIds === null)
+        return { content: JSON.stringify({ error: `Message "${before_message_id}" not found in history.` }) };
       targetEvents = messageIds.length > 0
-        ? deps.eventStore.loadEventsByMessageIds(messageIds.reverse())
+        ? deps.eventStore.loadEventsByMessageIds(messageIds)
         : [];
     }
 

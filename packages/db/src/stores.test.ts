@@ -718,4 +718,30 @@ describe('@cahciua/db stores and migrations', () => {
       result: [{ type: 'image', thumbnailHash: hashC }],
     });
   });
+
+  it('loads bounded message IDs strictly older than an anchor via loadMessageIdsBefore', () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const chat = createChatStores(db, '-1001');
+
+    for (let i = 1; i <= 5; i++) {
+      chat.events.persistEvent({
+        receivedAtMs: i * 1_000,
+        timestampSec: i,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: `m${i}`,
+          plainText: `msg ${i}`,
+          content: [{ type: 'text', text: `msg ${i}` }],
+          attachments: [],
+        },
+      });
+    }
+
+    expect(chat.events.loadMessageIdsBefore(undefined, 2)).toEqual(['m4', 'm5']);
+    expect(chat.events.loadMessageIdsBefore('m4', 2)).toEqual(['m2', 'm3']);
+    expect(chat.events.loadMessageIdsBefore('m1', 5)).toEqual([]);
+    expect(chat.events.loadMessageIdsBefore('missing', 5)).toBeNull();
+  });
 });
