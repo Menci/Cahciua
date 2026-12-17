@@ -3,13 +3,15 @@ import type {
   Agent,
   AgentHistory,
   ContextSource,
-  FallbackSliceOptions,
   SerialExecutor,
 } from '@cahciua/agent';
 import {
   contentToToolResultParts,
   el,
+  estimateSubagentEventsTokens,
+  estimateTextTokens,
   formatTimestamp,
+  measureSubagentEventTokenCosts,
   reduceSubagentEvents,
   renderTimelinePrompt,
   renderXmlText,
@@ -104,41 +106,91 @@ const createSubagentHistory = (
     });
   },
 
-  selectCompaction: ({ mode, lastFedCursor }) => {
+  estimateWindowTokens: ({ staticOverheadTokens, maxImagesAllowed, warmSession }) => {
+    const current = env.stores.subagents.load(subagentId);
+    if (!current) return staticOverheadTokens;
+    if (warmSession) {
+      const deltaEvents = env.stores.subagents.loadEventsFromId(
+        subagentId,
+        Math.max(current.cursorEventId, warmSession.lastFedCursor + 1),
+      );
+      return warmSession.lastInputTokens + estimateSubagentEventsTokens(deltaEvents, {
+        ...(maxImagesAllowed !== undefined ? { maxImagesAllowed } : {}),
+        existingImageCount: warmSession.activeImageCount,
+        excludeSelfGenerated: true,
+      });
+    }
+    const events = env.stores.subagents.loadEventsFromId(subagentId, current.cursorEventId);
+    const headerTokens = estimateTextTokens(missionHeader)
+      + (current.windowSummary ? estimateTextTokens(current.windowSummary) : 0);
+    return staticOverheadTokens + headerTokens + estimateSubagentEventsTokens(events, {
+      ...(maxImagesAllowed !== undefined ? { maxImagesAllowed } : {}),
+    });
+  },
+
+  selectCompaction: ({ mode, lastFedCursor, coldBatchTokenBudget, maxImagesAllowed }) => {
     const current = env.stores.subagents.load(subagentId);
     if (!current) return null;
     const events = env.stores.subagents.loadEventsFromId(subagentId, current.cursorEventId);
     if (events.length === 0) return null;
 
-    // Pre-turn threshold compaction evicts only already-fed events so the newly
-    // arrived instruction/completion remains verbatim and Phase 1 hits KV cache.
-    const evictedEvents = mode === 'overflow'
+    // Pre-turn threshold compaction on a warm session evicts only already-fed events so
+    // the newly arrived instruction/completion remains verbatim and Phase 1 hits KV cache.
+    const evictedEvents = mode === 'overflow' || lastFedCursor === 0
       ? events
       : events.filter(e => e.id <= lastFedCursor);
     if (evictedEvents.length === 0) return null;
 
-    const nextCursor = evictedEvents.at(-1)!.id + 1;
+    const fullNextCursor = evictedEvents.at(-1)!.id + 1;
     const unseenExternal = evictedEvents.some(
       e => e.id > lastFedCursor && isExternalSubagentEvent(e.payload.type),
     );
-    let evictedTimeline: ReturnType<typeof reduceSubagentEvents> | null = null;
-    const getEvictedTimeline = () => {
-      evictedTimeline ??= reduceSubagentEvents(evictedEvents, { subagentId });
-      return evictedTimeline;
-    };
+
+    const overheadTokens = estimateTextTokens(missionHeader)
+      + (current.windowSummary ? estimateTextTokens(current.windowSummary) : 0)
+      + estimateTextTokens(SUBAGENT_COMPACTION_PROMPTS.systemPrompt)
+      + estimateTextTokens(SUBAGENT_COMPACTION_PROMPTS.coldPrompt);
+    const eventBudget = Math.max(1_000, coldBatchTokenBudget - overheadTokens);
+    const { perEvent } = measureSubagentEventTokenCosts(evictedEvents, {
+      ...(maxImagesAllowed !== undefined ? { maxImagesAllowed } : {}),
+    });
+
+    let batchCount = evictedEvents.length;
+    let acc = 0;
+    for (let i = 0; i < evictedEvents.length; i++) {
+      acc += perEvent[i]!;
+      if (acc > eventBudget) {
+        batchCount = Math.max(1, i);
+        break;
+      }
+    }
 
     return {
-      nextCursor,
+      nextCursor: fullNextCursor,
       allowLive: !unseenExternal,
       livePrompt: SUBAGENT_COMPACTION_PROMPTS.livePrompt,
-      buildFallbackSlice: (sliceOpts?: FallbackSliceOptions) => {
-        const timeline = getEvictedTimeline();
-        const sliceItems = sliceOpts?.range
-          ? timeline.items.slice(sliceOpts.range.start, sliceOpts.range.end)
-          : timeline.items;
-        const summary = sliceOpts?.summaryOverride ?? current.windowSummary ?? undefined;
+      hasMoreColdBatches: batchCount < evictedEvents.length,
+      buildColdBatch: (maxEvents?: number) => {
+        const count = maxEvents !== undefined
+          ? Math.max(1, Math.min(maxEvents, batchCount))
+          : batchCount;
+        const sliceEvents = evictedEvents.slice(0, count);
+        if (sliceEvents.length === 0) return null;
+        const nextCursor = count === evictedEvents.length
+          ? fullNextCursor
+          : evictedEvents[count]!.id;
+        const timeline = reduceSubagentEvents(sliceEvents, { subagentId });
+        const summary = current.windowSummary ?? undefined;
+        if (timeline.items.length === 0) {
+          return {
+            nextCursor,
+            prompt: { stableGroups: [] },
+            eventCount: count,
+            skipSummary: summary ?? '',
+          };
+        }
         const prompt = renderTimelinePrompt(
-          { items: sliceItems, lastCursor: timeline.lastCursor, hasExternalContent: true },
+          timeline,
           {
             chatId: env.chatId,
             lookupCustomEmoji: env.stores.lookupCustomEmoji,
@@ -147,7 +199,7 @@ const createSubagentHistory = (
             ...(summary ? { summary } : {}),
           },
         );
-        return { prompt, itemCount: sliceItems.length };
+        return { nextCursor, prompt, eventCount: count };
       },
     };
   },

@@ -4,6 +4,7 @@ import {
   runWithOverflowRecovery,
 } from '@cahciua/agent';
 import type { Agent } from '@cahciua/agent';
+import { estimateTextTokens } from '@cahciua/context';
 import type { ActiveSubagentInfo, ChatEvent, RunningBackgroundTaskSummary } from '@cahciua/contracts';
 import { isDecisionEndpoint } from '@cahciua/llm';
 import {
@@ -65,12 +66,14 @@ export const createChatController = (env: ChatEnv): ChatController => {
   let disposed = false;
   let debounce: DebounceState | null = null;
   let failedAtEventId = 0;
+  let compactionStalledAtEventId = 0;
   const bootCommands: QueuedCommand[] = [];
 
   // Initialized once inside `rehydrateOnStart()` after `platform.start()` populates bot identity.
   let primary: Agent | null = null;
   let primaryModel = '';
   let probeSystemPrompt = '';
+  let coldCompactionOverheadTokens = 0;
   let sendGuardController: SendMessageGuardController | undefined;
 
   const isSlashCommandEvent = (event: ChatEvent): boolean =>
@@ -116,6 +119,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
     wakeupPolicy,
     isSlashCommandEvent,
     getPrimaryModel: () => primaryModel,
+    getColdCompactionOverheadTokens: () => coldCompactionOverheadTokens,
   });
 
   const primaryContextDeps = {
@@ -164,14 +168,15 @@ export const createChatController = (env: ChatEnv): ChatController => {
   };
 
   const evaluateUnprocessedRoute = (): {
-    readonly route: 'none' | 'probe' | 'direct_primary' | 'restart';
+    readonly route: 'none' | 'compact' | 'probe' | 'direct_primary' | 'restart';
     readonly maxEventId: number;
   } => {
     const window = stores.window.load();
     if (window.offline) return { route: 'none', maxEventId: 0 };
+    const latestEventId = stores.events.loadLatestEventId();
     const watermark = Math.max(window.lastProcessedEventId, failedAtEventId);
     const events = stores.events.loadEventsFromId(Math.max(window.cursorEventId, watermark + 1));
-    const maxEventId = events.at(-1)?.id ?? watermark;
+    const maxEventId = events.at(-1)?.id ?? Math.max(watermark, latestEventId);
     if (primary?.hasUnfinishedTurn()) return { route: 'restart', maxEventId };
     let route: 'none' | 'probe' | 'direct_primary' = 'none';
     for (const stored of events) {
@@ -180,7 +185,14 @@ export const createChatController = (env: ChatEnv): ChatController => {
       if (r === 'direct_primary') return { route: 'direct_primary', maxEventId };
       if (r === 'probe') route = 'probe';
     }
-    return { route, maxEventId };
+    if (route !== 'none') return { route, maxEventId };
+    if (
+      latestEventId > Math.max(failedAtEventId, compactionStalledAtEventId)
+      && primary?.needsCompaction()
+    ) {
+      return { route: 'compact', maxEventId: latestEventId };
+    }
+    return { route: 'none', maxEventId };
   };
 
   const runPrimaryTurn = async (trigger: PrimaryTurnTrigger, signal: AbortSignal): Promise<void> => {
@@ -212,7 +224,40 @@ export const createChatController = (env: ChatEnv): ChatController => {
       const { route, maxEventId } = evaluated;
 
       try {
+        if (route === 'compact') {
+          const compacted = await agent.compact(
+            { mode: 'threshold', maxContextTokens: config.compaction.maxContextTokens },
+            signal,
+          );
+          if (disposed || signal.aborted || stores.window.load().offline) return;
+          failedAtEventId = 0;
+          if (compacted) compactionStalledAtEventId = 0;
+          else compactionStalledAtEventId = Math.max(compactionStalledAtEventId, maxEventId);
+          return;
+        }
+
         if (route === 'probe') {
+          // Bring oversized windows under budget before Probe renders its observer prompt
+          // so Probe's image budgeter never spends time describing backlog images that
+          // compaction is about to evict.
+          if (agent.needsCompaction()) {
+            const compacted = await agent.compact(
+              { mode: 'threshold', maxContextTokens: config.compaction.maxContextTokens },
+              signal,
+            );
+            if (disposed || signal.aborted || stores.window.load().offline) return;
+            if (compacted) {
+              compactionStalledAtEventId = 0;
+              const post = evaluateUnprocessedRoute();
+              if (post.route === 'none' || post.route === 'compact') return;
+              if (post.route === 'restart' || post.route === 'direct_primary') {
+                await runPrimaryTurn(post.route === 'restart' ? { kind: 'restart' } : { kind: 'direct' }, signal);
+                failedAtEventId = 0;
+                return;
+              }
+            }
+          }
+
           const probeRes = await runWithOverflowRecovery({
             label: 'probe',
             logger: env.logger,
@@ -261,14 +306,17 @@ export const createChatController = (env: ChatEnv): ChatController => {
         if (disposed || signal.aborted) return;
         // Latch strictly against the evaluated frontier so events arriving in-flight are never swallowed.
         failedAtEventId = Math.max(failedAtEventId, maxEventId);
-        log.withError(error).error(route === 'probe' ? 'Probe/Primary cycle failed' : 'Primary turn failed');
+        const failMsg = route === 'compact'
+          ? 'Background compaction failed'
+          : (route === 'probe' ? 'Probe/Primary cycle failed' : 'Primary turn failed');
+        log.withError(error).error(failMsg);
       }
     },
 
     onIdle: () => {
       if (!started || disposed || debounce !== null) return;
       const { route: trailing } = evaluateUnprocessedRoute();
-      if (trailing === 'restart' || trailing === 'direct_primary') lane.wake();
+      if (trailing === 'compact' || trailing === 'restart' || trailing === 'direct_primary') lane.wake();
       else if (trailing === 'probe') scheduleProbeDebounce();
     },
 
@@ -283,6 +331,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
     void lane.enqueue(async signal => {
       if (!primary || disposed) return;
       failedAtEventId = 0;
+      compactionStalledAtEventId = 0;
       await executeChatSlashCommand({
         env,
         agent: primary,
@@ -329,13 +378,23 @@ export const createChatController = (env: ChatEnv): ChatController => {
     if (eventId > 0 && eventId <= window.lastProcessedEventId) return;
 
     const route = classifyEventWakeup(event, wakeupPolicy);
-    if (route === 'silent') return;
 
     if (eventId > failedAtEventId) failedAtEventId = 0;
+    if (eventId > compactionStalledAtEventId) compactionStalledAtEventId = 0;
 
     if (lane.isBusy()) {
-      if (primary?.getActivity().running) primary.notifyNewEvents();
-      if (route === 'direct_primary') lane.wake();
+      if (route !== 'silent') {
+        if (primary?.getActivity().running) primary.notifyNewEvents();
+        if (route === 'direct_primary') lane.wake();
+      }
+      return;
+    }
+
+    if (route === 'silent') {
+      if (eventId > compactionStalledAtEventId && primary?.needsCompaction()) {
+        cancelDebounce();
+        lane.wake();
+      }
       return;
     }
 
@@ -425,6 +484,8 @@ export const createChatController = (env: ChatEnv): ChatController => {
     }
 
     probeSystemPrompt = renderedProbeSystemPrompt;
+    coldCompactionOverheadTokens = estimateTextTokens(primaryCompactionSystemPrompt)
+      + estimateTextTokens(primaryColdCompactionPrompt);
     sendGuardController = config.sendGuard && renderedSendGuardSystemPrompt !== undefined
       ? createSendMessageGuard({
           env,

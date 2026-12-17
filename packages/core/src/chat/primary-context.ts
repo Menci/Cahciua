@@ -1,28 +1,37 @@
-import type { AgentHistory, ContextSource, FallbackSliceOptions } from '@cahciua/agent';
-import { contentToToolResultParts } from '@cahciua/context';
+import type { AgentHistory, ContextSource } from '@cahciua/agent';
+import {
+  contentToToolResultParts,
+  estimateChatEventsTokens,
+  estimateTextTokens,
+  measureChatEventTokenCosts,
+} from '@cahciua/context';
 import type { ActiveSubagentInfo, ChatEvent, RunningBackgroundTaskSummary } from '@cahciua/contracts';
 import { renderPrimaryLiveCompactionPrompt, renderPrimaryVolatileTail } from '@cahciua/prompts';
 import type { PrimaryTurnTrigger } from '@cahciua/prompts';
 
-import { selectCompactionBreakpoint } from './compaction-breakpoint';
+import { selectColdCompactionPrefix, selectCompactionBreakpoint } from './compaction-breakpoint';
 import { classifyEventWakeup } from './wakeup';
 import type { WakeupPolicy } from './wakeup';
 import { reduceChatWindow, renderChatWindowPrompt } from './window-prompt';
 import type { ChatEnv } from '../env';
+
+const MIN_COLD_BATCH_EVENT_TOKENS = 1_000;
 
 export interface PrimaryHistoryDeps {
   readonly env: ChatEnv;
   readonly wakeupPolicy: WakeupPolicy;
   readonly isSlashCommandEvent: (event: ChatEvent) => boolean;
   readonly getPrimaryModel: () => string;
+  readonly getColdCompactionOverheadTokens: () => number;
 }
 
 /**
  * Primary chat-window `AgentHistory` implementation bridging window epochs,
- * tool-call event recording, and breakpoint-based live/cold compaction.
+ * tool-call event recording, local token estimation, and breakpoint-based
+ * live / prefix-batched cold compaction.
  */
 export const createPrimaryHistory = (deps: PrimaryHistoryDeps): AgentHistory => {
-  const { env, wakeupPolicy, isSlashCommandEvent, getPrimaryModel } = deps;
+  const { env, wakeupPolicy, isSlashCommandEvent, getPrimaryModel, getColdCompactionOverheadTokens } = deps;
   const { config, services, stores } = env;
 
   return {
@@ -48,15 +57,49 @@ export const createPrimaryHistory = (deps: PrimaryHistoryDeps): AgentHistory => 
       });
     },
 
-    selectCompaction: async ({ mode, lastFedCursor }) => {
+    estimateWindowTokens: ({ staticOverheadTokens, maxImagesAllowed, warmSession }) => {
+      const window = stores.window.load();
+      if (warmSession) {
+        const deltaEvents = stores.events.loadEventsFromId(
+          Math.max(window.cursorEventId, warmSession.lastFedCursor + 1),
+        );
+        const deltaTokens = estimateChatEventsTokens(deltaEvents, {
+          ...(maxImagesAllowed !== undefined ? { maxImagesAllowed } : {}),
+          existingImageCount: warmSession.activeImageCount,
+          blockedUserIds: config.blockedUserIds,
+          botUserId: services.platform.botUserId,
+          excludeSelfGenerated: true,
+        });
+        return warmSession.lastInputTokens + deltaTokens;
+      }
+
+      const events = stores.events.loadEventsFromId(window.cursorEventId);
+      const summaryTokens = window.summary ? estimateTextTokens(window.summary) : 0;
+      const chatMemoryTokens = estimateTextTokens(stores.memories.readChat());
+      const eventsTokens = estimateChatEventsTokens(events, {
+        ...(maxImagesAllowed !== undefined ? { maxImagesAllowed } : {}),
+        blockedUserIds: config.blockedUserIds,
+        botUserId: services.platform.botUserId,
+      });
+      return staticOverheadTokens + summaryTokens + chatMemoryTokens + eventsTokens;
+    },
+
+    selectCompaction: async ({ mode, lastFedCursor, coldBatchTokenBudget, maxImagesAllowed }) => {
       const window = stores.window.load();
       const events = stores.events.loadEventsFromId(window.cursorEventId);
       if (events.every(e => isSlashCommandEvent(e.event))) return null;
 
-      const bp = selectCompactionBreakpoint(events, config.compaction, {
-        force: mode === 'overflow' || mode === 'manual',
+      const tokenOptions = {
+        ...(maxImagesAllowed !== undefined ? { maxImagesAllowed } : {}),
         blockedUserIds: config.blockedUserIds,
         botUserId: services.platform.botUserId,
+      };
+      const { perEvent } = measureChatEventTokenCosts(events, tokenOptions);
+
+      const bp = selectCompactionBreakpoint(events, config.compaction, {
+        force: mode === 'overflow' || mode === 'manual',
+        ...tokenOptions,
+        eventTokenCosts: perEvent,
       });
       if (!bp) return null;
 
@@ -67,33 +110,49 @@ export const createPrimaryHistory = (deps: PrimaryHistoryDeps): AgentHistory => 
         e => e.id > lastFedCursor && classifyEventWakeup(e.event, wakeupPolicy) !== 'silent',
       );
       const anchor = bp.nextCursorEventId <= lastFedCursor ? bp.anchor : undefined;
-      let evictedTimeline: ReturnType<typeof reduceChatWindow> | null = null;
-      const getEvictedTimeline = () => {
-        evictedTimeline ??= reduceChatWindow({
-          env,
-          cursorEventId: window.cursorEventId,
-          events: evictedEvents,
-        });
-        return evictedTimeline;
-      };
+
+      const summaryTokens = window.summary ? estimateTextTokens(window.summary) : 0;
+      const eventBudget = Math.max(
+        MIN_COLD_BATCH_EVENT_TOKENS,
+        coldBatchTokenBudget - getColdCompactionOverheadTokens() - summaryTokens,
+      );
+      const prefix = selectColdCompactionPrefix(evictedEvents, eventBudget, {
+        ...tokenOptions,
+        eventTokenCosts: perEvent.slice(0, evictedEvents.length),
+      });
 
       return {
         nextCursor: bp.nextCursorEventId,
         // Partial-window live compaction requires an explicit anchor so kept messages are not duplicated into summary.
         allowLive: !hasUnseenExternal && (bp.nextCursorEventId > lastFedCursor || anchor !== undefined),
         livePrompt: await renderPrimaryLiveCompactionPrompt({ model: getPrimaryModel(), anchor }),
-        buildFallbackSlice: (sliceOpts?: FallbackSliceOptions) => {
-          const timeline = getEvictedTimeline();
-          const sliceItems = sliceOpts?.range
-            ? timeline.items.slice(sliceOpts.range.start, sliceOpts.range.end)
-            : timeline.items;
-          const summary = sliceOpts?.summaryOverride ?? window.summary ?? undefined;
+        hasMoreColdBatches: prefix.count < evictedEvents.length,
+        buildColdBatch: (maxEvents?: number) => {
+          const count = maxEvents !== undefined ? prefix.resolveCut(maxEvents) : prefix.count;
+          if (count <= 0) return null;
+          const sliceEvents = evictedEvents.slice(0, count);
+          const nextCursor = count === evictedEvents.length
+            ? bp.nextCursorEventId
+            : evictedEvents[count]!.id;
+          const timeline = reduceChatWindow({
+            env,
+            cursorEventId: window.cursorEventId,
+            events: sliceEvents,
+          });
+          if (timeline.items.length === 0) {
+            return {
+              nextCursor,
+              prompt: { stableGroups: [] },
+              eventCount: count,
+              skipSummary: window.summary ?? '',
+            };
+          }
           const prompt = renderChatWindowPrompt(
             env,
-            { items: sliceItems, lastCursor: timeline.lastCursor, hasExternalContent: true },
-            summary ? { summary } : undefined,
+            timeline,
+            window.summary ? { summary: window.summary } : undefined,
           );
-          return { prompt, itemCount: sliceItems.length };
+          return { nextCursor, prompt, eventCount: count };
         },
       };
     },

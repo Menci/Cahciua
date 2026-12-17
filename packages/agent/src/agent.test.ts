@@ -134,9 +134,10 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
         nextCursor: 8,
         allowLive: true,
         livePrompt: 'summarize live',
-        buildFallbackSlice: () => ({
+        buildColdBatch: () => ({
+          nextCursor: 8,
           prompt: plainPrompt([{ kind: 'text', text: 'chatlog' }]),
-          itemCount: 5,
+          eventCount: 5,
         }),
       }),
       commitCompaction: ({ summary }) => {
@@ -600,8 +601,11 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     const stores = createChatStores(db, '-1001');
 
     const items = ['m1', 'm2', 'm3', 'm4'];
+    let cursor = 0;
+    let currentSummary = '';
     const coldSeenPrompts: string[] = [];
-    const committed: string[] = [];
+    const seenBudgets: number[] = [];
+    const committed: Array<{ nextCursor: number; summary: string }> = [];
     const fake = createFakeLlmDriver({
       onStep: () => ({ text: 'ok', toolCalls: [], usage: usageOf(500) }),
       onCompactCold: () => {
@@ -633,26 +637,49 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
         history: {
           advanceCursor: () => {},
           appendToolCall: () => {},
-          selectCompaction: () => ({
-            nextCursor: 5,
-            allowLive: false,
-            livePrompt: 'unused',
-            buildFallbackSlice: opts => {
-              const slice = opts?.range ? items.slice(opts.range.start, opts.range.end) : items;
-              const body = `${opts?.summaryOverride ? `<summary>${opts.summaryOverride}</summary>\n` : ''}${slice.join(',')}`;
-              coldSeenPrompts.push(body);
-              return { prompt: plainPrompt([{ kind: 'text', text: body }]), itemCount: slice.length };
-            },
-          }),
-          commitCompaction: ({ summary }) => { committed.push(summary); },
+          estimateWindowTokens: () => (cursor < items.length ? 150_000 : 10_000),
+          selectCompaction: ({ coldBatchTokenBudget }) => {
+            if (cursor >= items.length) return null;
+            seenBudgets.push(coldBatchTokenBudget);
+            const remaining = items.slice(cursor);
+            return {
+              nextCursor: items.length,
+              allowLive: false,
+              livePrompt: 'unused',
+              hasMoreColdBatches: false,
+              buildColdBatch: maxEvents => {
+                const count = maxEvents !== undefined ? Math.min(maxEvents, remaining.length) : remaining.length;
+                const slice = remaining.slice(0, count);
+                const body = `${currentSummary ? `<summary>${currentSummary}</summary>\n` : ''}${slice.join(',')}`;
+                coldSeenPrompts.push(body);
+                return {
+                  nextCursor: cursor + count,
+                  prompt: plainPrompt([{ kind: 'text', text: body }]),
+                  eventCount: count,
+                };
+              },
+            };
+          },
+          commitCompaction: ({ nextCursor, summary }) => {
+            cursor = nextCursor;
+            currentSummary = summary;
+            committed.push({ nextCursor, summary });
+          },
         },
         logger,
       },
     );
 
-    const compacted = await halvingAgent.compact({ mode: 'manual' });
+    expect(halvingAgent.needsCompaction()).toBe(true);
+    const compacted = await halvingAgent.compact({ mode: 'threshold', maxContextTokens: 100_000 });
     expect(compacted).toBe(true);
-    expect(committed).toEqual(['Merged 1+2 summary']);
+    expect(halvingAgent.needsCompaction()).toBe(false);
+    expect(committed).toEqual([
+      { nextCursor: 2, summary: 'Half 1 summary' },
+      { nextCursor: 4, summary: 'Merged 1+2 summary' },
+    ]);
+    // Second batch automatically shrinks budget after the first batch halved once on overflow.
+    expect(seenBudgets).toEqual([60_000, 30_000]);
 
     // Verify compactLive send fence: post-send transient error must NOT retry or silently fall back to compactCold.
     let liveCalls = 0;
@@ -701,7 +728,11 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
             nextCursor: 2,
             allowLive: true,
             livePrompt: 'summarize live',
-            buildFallbackSlice: () => ({ prompt: plainPrompt([{ kind: 'text', text: 'log' }]), itemCount: 1 }),
+            buildColdBatch: () => ({
+              nextCursor: 2,
+              prompt: plainPrompt([{ kind: 'text', text: 'log' }]),
+              eventCount: 1,
+            }),
           }),
           commitCompaction: () => {},
         },

@@ -115,7 +115,7 @@ chats:
         maxContextTokens: 120000
         keepMinMessages: 15
         keepMaxMessages: 45
-        keepMaxChars: 64000
+        keepMaxTokens: 24000
 
       # Fallback vision model used lazily when images exceed a referenced
       # endpoint's `images.maxCount` (including `0`). Required whenever an

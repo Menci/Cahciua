@@ -21,6 +21,18 @@ export {
   reduceChatEvents,
   reduceSubagentEvents,
 } from './timeline';
+export {
+  estimateChatEventsTokens,
+  estimateSubagentEventsTokens,
+  estimateTextTokens,
+  measureChatEventTokenCosts,
+  measureSubagentEventTokenCosts,
+} from './token-estimate';
+export type {
+  ChatEventTokenEstimateOptions,
+  EventTokenCostBreakdown,
+  ImageTokenEstimateOptions,
+} from './token-estimate';
 export type {
   AvatarChange,
   MemoryChange,

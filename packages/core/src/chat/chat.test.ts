@@ -12,7 +12,7 @@ import { createLogg } from '@guiiai/logg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CHAT_SLASH_COMMANDS, isAuthorizedOperator, parseChatSlashCommand } from './commands';
-import { selectCompactionBreakpoint } from './compaction-breakpoint';
+import { selectColdCompactionPrefix, selectCompactionBreakpoint } from './compaction-breakpoint';
 import { createChatController } from './controller';
 import { evaluateProbeDecisions } from './probe';
 import { evaluateSendGuardDecisions, parseSendGuardJsonResponse } from './send-guard';
@@ -155,7 +155,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       maxContextTokens: 100_000,
       keepMinMessages: 2,
       keepMaxMessages: 4,
-      keepMaxChars: 50_000,
+      keepMaxTokens: 20_000,
     });
     expect(picked?.nextCursorEventId).toBe(3);
     expect(picked?.anchor?.messageId).toBe('m3');
@@ -164,7 +164,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       maxContextTokens: 100_000,
       keepMinMessages: 2,
       keepMaxMessages: 3,
-      keepMaxChars: 50_000,
+      keepMaxTokens: 20_000,
     });
     expect(tight?.nextCursorEventId).toBe(5);
 
@@ -197,13 +197,13 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       maxContextTokens: 100_000,
       keepMinMessages: 2,
       keepMaxMessages: 3,
-      keepMaxChars: 50_000,
+      keepMaxTokens: 20_000,
     }, { blockedUserIds: new Set(['u-blocked']) });
     expect(noSplit?.nextCursorEventId).toBe(6);
 
     const tiny = [makeStoredMsg(1, 100, 'only')];
-    expect(selectCompactionBreakpoint(tiny, { maxContextTokens: 100, keepMinMessages: 2, keepMaxMessages: 5, keepMaxChars: 1000 })).toBeNull();
-    expect(selectCompactionBreakpoint(tiny, { maxContextTokens: 100, keepMinMessages: 2, keepMaxMessages: 5, keepMaxChars: 1000 }, { force: true }))
+    expect(selectCompactionBreakpoint(tiny, { maxContextTokens: 100, keepMinMessages: 2, keepMaxMessages: 5, keepMaxTokens: 1000 })).toBeNull();
+    expect(selectCompactionBreakpoint(tiny, { maxContextTokens: 100, keepMinMessages: 2, keepMaxMessages: 5, keepMaxTokens: 1000 }, { force: true }))
       .toEqual({ nextCursorEventId: 2 });
   });
 
@@ -288,7 +288,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         blockedUserIds: new Set(),
         operatorUserIds: new Set(['u-op']),
         debounce: { initialDelayMs: 25, typingExtendMs: 25, maxDelayMs: 80 },
-        compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxChars: 64_000 },
+        compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxTokens: 24_000 },
         probe: { model: endpoint },
         maxAnimationFrames: 5,
         tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
@@ -434,7 +434,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         blockedUserIds: new Set(),
         operatorUserIds: new Set(),
         debounce: { initialDelayMs: 20, typingExtendMs: 20, maxDelayMs: 40 },
-        compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxChars: 64_000 },
+        compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxTokens: 24_000 },
         probe: { model: endpoint },
         maxAnimationFrames: 5,
         tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
@@ -512,7 +512,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         blockedUserIds: new Set(),
         operatorUserIds: new Set(),
         debounce: { initialDelayMs: 20, typingExtendMs: 20, maxDelayMs: 40 },
-        compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxChars: 64_000 },
+        compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxTokens: 24_000 },
         probe: { model: stubEndpoint },
         maxAnimationFrames: 5,
         tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
@@ -789,7 +789,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         blockedUserIds: new Set(),
         operatorUserIds: new Set(),
         debounce: { initialDelayMs: 5, typingExtendMs: 5, maxDelayMs: 20 },
-        compaction: { maxContextTokens: 100_000, keepMinMessages: 5, keepMaxMessages: 10, keepMaxChars: 10_000 },
+        compaction: { maxContextTokens: 100_000, keepMinMessages: 5, keepMaxMessages: 10, keepMaxTokens: 4_000 },
         probe: { model: decisionEndpoint },
         sendGuard: { model: decisionEndpoint, maxRejectionsPerTurn: 1 },
         maxAnimationFrames: 5,
@@ -878,7 +878,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         blockedUserIds: new Set(),
         operatorUserIds: new Set(['op-1']),
         debounce: { initialDelayMs: 60_000, typingExtendMs: 60_000, maxDelayMs: 60_000 },
-        compaction: { maxContextTokens: 100_000, keepMinMessages: 5, keepMaxMessages: 10, keepMaxChars: 10_000 },
+        compaction: { maxContextTokens: 100_000, keepMinMessages: 5, keepMaxMessages: 10, keepMaxTokens: 4_000 },
         probe: { model: primaryEndpoint },
         maxAnimationFrames: 5,
         tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
@@ -954,5 +954,185 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
 
     await vi.waitFor(() => expect(sentReplies.some(r => r.includes('Context compacted.'))).toBe(true), { timeout: 3_000 });
     expect(stores.window.load().lastProcessedEventId).toBe(0);
+  });
+
+  it('catches up oversized cold backlogs in durable prefix batches before Probe (zero describeImage) and compacts independently on silent events', async () => {
+    // 1. Verify album-preserving cold prefix slicing & overflow cut resolution.
+    const albumEvents: StoredChatEvent[] = [
+      { id: 1, event: makeEvent({ type: 'message', messageId: '1', sender: alice, plainText: 'a'.repeat(400), content: [{ type: 'text', text: 'a'.repeat(400) }], attachments: [], mediaGroupId: 'alb1' }) },
+      { id: 2, event: makeEvent({ type: 'message', messageId: '2', sender: alice, plainText: 'b'.repeat(400), content: [{ type: 'text', text: 'b'.repeat(400) }], attachments: [], mediaGroupId: 'alb1' }) },
+      { id: 3, event: makeEvent({ type: 'message', messageId: '3', sender: alice, plainText: 'c'.repeat(400), content: [{ type: 'text', text: 'c'.repeat(400) }], attachments: [] }) },
+      { id: 4, event: makeEvent({ type: 'message', messageId: '4', sender: alice, plainText: 'd'.repeat(400), content: [{ type: 'text', text: 'd'.repeat(400) }], attachments: [] }) },
+    ];
+    const prefix = selectColdCompactionPrefix(albumEvents, 200);
+    // First album exceeds 200-token budget across events 1+2, so cut lands right after the album (index 2).
+    expect(prefix.count).toBe(2);
+    // Single album can still split on forced overflow halving when retreating to 0 is impossible.
+    expect(prefix.resolveCut(1)).toBe(1);
+
+    const prefixLarger = selectColdCompactionPrefix(albumEvents, 450);
+    expect(prefixLarger.count).toBe(3);
+    expect(prefixLarger.resolveCut(2)).toBe(2);
+
+    // 2. End-to-end controller backlog catch-up:
+    //    - 25 backlog messages with thumbnails (blob persisted)
+    //    - Primary has unlimited images; Probe has maxCount: 2
+    //    - maxContextTokens = 28_000 so cold backlog triggers multi-batch compaction BEFORE Probe
+    let compactCalls = 0;
+    let probeCalls = 0;
+    const callOrder: string[] = [];
+    const mock = await startMockLlm((_body, _idx, url) => {
+      if (url === '/v1/decisions') {
+        probeCalls += 1;
+        callOrder.push(`probe:${probeCalls}`);
+        return {
+          model: 'gpt-6-luna',
+          answers: [
+            { type: 'predicate', name: 'directly_engaged', probability: 0.01 },
+            { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.02 },
+            { type: 'predicate', name: 'directed_to_other_person', probability: 0.01 },
+            { type: 'predicate', name: 'should_stay_silent', probability: 0.01 },
+            { type: 'predicate', name: 'sticker_cue', probability: 0.01 },
+          ],
+          usage: { input_tokens: 1500, output_tokens: 0 },
+        };
+      }
+      compactCalls += 1;
+      callOrder.push(`compact:${compactCalls}`);
+      return {
+        id: `resp_c_${compactCalls}`,
+        object: 'response',
+        status: 'completed',
+        output: [{ type: 'message', id: `mc_${compactCalls}`, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: `Batch summary #${compactCalls}`, annotations: [] }] }],
+        usage: { input_tokens: 5000, output_tokens: 30, total_tokens: 5030 },
+      };
+    });
+    cleanups.push(mock.close);
+
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+    const tasks = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
+    cleanups.push(() => tasks.disposeAll());
+
+    const fakeBlob = Buffer.from([
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+      0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+      0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+      0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+      0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+      0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+      0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]);
+    const thumbHash = stores.persistMediaBlob(fakeBlob);
+
+    for (let i = 1; i <= 25; i++) {
+      // Every message ~4,500 chars (~1,250 tokens) + 1 photo (320 tokens) -> 25 msgs ~40k tokens;
+      // keeping last 2 msgs leaves ~23 evicted msgs (~36k tokens) > 60% of 30k (18k) -> >= 2 cold batches.
+      const body = `msg-${i} ${'hello world '.repeat(350)}`;
+      stores.events.persistEvent({
+        receivedAtMs: 1_700_000_000_000 + i * 1_000,
+        timestampSec: 1_700_000_000 + i,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: String(i),
+          sender: alice,
+          plainText: body,
+          content: [{ type: 'text', text: body }],
+          attachments: [{ type: 'photo', thumbnailHash: thumbHash }],
+        },
+      });
+    }
+
+    const describeImage = vi.fn(async () => 'should not run on evicted backlog');
+    const primaryEndpoint: OpenAiResponsesEndpoint = {
+      apiFormat: 'responses',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'gpt-main',
+    };
+    const decisionEndpoint: OpenAiDecisionsEndpoint = {
+      apiFormat: 'decisions',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'gpt-6-luna-decisions',
+      images: { maxCount: 2, format: 'jpeg', quality: 80 },
+    };
+
+    const env: ChatEnv = {
+      chatId: '-1001',
+      config: {
+        primary: { kind: 'llm', key: 'primary', endpoint: primaryEndpoint },
+        systemFiles: [],
+        sendTypingAction: false,
+        blockedUserIds: new Set(),
+        operatorUserIds: new Set(),
+        debounce: { initialDelayMs: 5, typingExtendMs: 5, maxDelayMs: 20 },
+        compaction: { maxContextTokens: 30_000, keepMinMessages: 2, keepMaxMessages: 2, keepMaxTokens: 4_000 },
+        probe: { model: decisionEndpoint },
+        maxAnimationFrames: 5,
+        tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+      },
+      services: {
+        platform: {
+          channelName: 'telegram',
+          botUserId: 'bot-1',
+          botUsername: 'mybot',
+          start: async () => {},
+          stop: async () => {},
+          sendMessage: vi.fn(async () => ({ messageId: '999', date: 1 })),
+          sendSticker: vi.fn(async () => ({ messageId: '998', date: 1 })),
+          setMessageReaction: vi.fn(async () => {}),
+          sendTypingAction: vi.fn(async () => {}),
+          setTypingPolling: vi.fn(),
+          downloadMessageMedia: vi.fn(async () => undefined),
+          banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
+        },
+        runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+        tasks,
+        memoryLimits: DEFAULT_MEMORY_LIMITS,
+        stickerPacks: makeStubStickerPackService(),
+        createDriver: (_ref, scope) => createLlmDriver({ endpoint: primaryEndpoint, ...scope }),
+        logger,
+      },
+      stores,
+      describeImage,
+      logger,
+    };
+
+    const controller = createChatController(env);
+    cleanups.push(() => controller.dispose());
+    await controller.rehydrateOnStart();
+
+    await vi.waitFor(() => expect(probeCalls).toBe(1), { timeout: 5_000 });
+    // Multiple durable cold compaction batches completed BEFORE Probe ran once.
+    expect(compactCalls).toBeGreaterThanOrEqual(2);
+    expect(callOrder.at(-1)).toBe('probe:1');
+    // Probe only saw the 2 kept tail messages (<= maxCount: 2), so zero image-to-text calls ran.
+    expect(describeImage).not.toHaveBeenCalled();
+    expect(stores.window.load().windowEpochId).toBe(1 + compactCalls);
+
+    // 3. Independent compaction triggered purely by silent events (Probe never invoked).
+    const compactBeforeSilent = compactCalls;
+    const probeBeforeSilent = probeCalls;
+    for (let i = 26; i <= 45; i++) {
+      const ev = makeEvent({
+        type: 'message',
+        messageId: String(i),
+        sender: botUser,
+        isSelfSent: true,
+        plainText: 'silent echo '.repeat(350),
+        content: [{ type: 'text', text: 'silent echo '.repeat(350) }],
+        attachments: [],
+      });
+      const { id } = stores.events.persistEvent(ev);
+      controller.handleEvent(id, ev);
+    }
+
+    await vi.waitFor(() => expect(compactCalls).toBeGreaterThan(compactBeforeSilent), { timeout: 5_000 });
+    expect(probeCalls).toBe(probeBeforeSilent);
   });
 });

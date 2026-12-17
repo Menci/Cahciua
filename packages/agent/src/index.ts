@@ -48,10 +48,11 @@ export type {
   AgentStats,
   AgentToolCallRecord,
   AgentTurnOutcome,
+  CompactionBatchSlice,
   CompactionSelection,
   ContextDeltaSnapshot,
   ContextSource,
   ContextWindowSnapshot,
-  FallbackSliceOptions,
   RunAgentTurnOptions,
+  WindowTokenEstimateContext,
 } from './types';

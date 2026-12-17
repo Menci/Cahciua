@@ -1,4 +1,4 @@
-import { formatTimestamp } from '@cahciua/context';
+import { formatTimestamp, measureChatEventTokenCosts } from '@cahciua/context';
 import type { StoredChatEvent } from '@cahciua/contracts';
 import type { CompactionAnchor } from '@cahciua/prompts';
 
@@ -12,25 +12,6 @@ export interface SelectedCompactionBreakpoint {
 }
 
 const ANCHOR_SNIPPET_MAX_CHARS = 80;
-
-const estimateEventChars = (stored: StoredChatEvent): number => {
-  const p = stored.event.payload;
-  switch (p.type) {
-  case 'message':
-  case 'edit':
-    return p.plainText.length + p.attachments.length * 120 + (p.linkPreviews?.length ?? 0) * 200 + 80;
-  case 'tool_call': {
-    const resultChars = p.result?.reduce((s, part) => s + (part.type === 'text' ? part.text.length : 120), 0) ?? 40;
-    return p.args.length + resultChars + 60;
-  }
-  case 'task_completed':
-    return p.finalSummary.length + (p.intention?.length ?? 0) + 80;
-  case 'agent_message':
-    return p.content.length + 80;
-  default:
-    return 80;
-  }
-};
 
 const pickNonEmpty = (...values: readonly (string | undefined)[]): string | undefined =>
   values.find(v => v !== undefined && v !== '');
@@ -54,12 +35,43 @@ const buildAnchorForEvent = (stored: StoredChatEvent): CompactionAnchor | undefi
 };
 
 /**
+ * Builds an O(N) difference-array mask where `mask[idx] > 0` iff splitting right
+ * before `events[idx]` would cut inside an interleaved or contiguous `mediaGroupId` album.
+ */
+const buildAlbumSplitMask = (events: readonly StoredChatEvent[]): Int32Array => {
+  const n = events.length;
+  const spans = new Map<string, { start: number; end: number }>();
+  for (let i = 0; i < n; i++) {
+    const p = events[i]!.event.payload;
+    if (p.type === 'message' && p.mediaGroupId) {
+      const span = spans.get(p.mediaGroupId);
+      if (span) span.end = i;
+      else spans.set(p.mediaGroupId, { start: i, end: i });
+    }
+  }
+  const mask = new Int32Array(n + 1);
+  for (const span of spans.values()) {
+    if (span.start < span.end) {
+      mask[span.start + 1] = mask[span.start + 1]! + 1;
+      mask[span.end + 1] = mask[span.end + 1]! - 1;
+    }
+  }
+  let depth = 0;
+  for (let i = 0; i <= n; i++) {
+    depth += mask[i]!;
+    mask[i] = depth;
+  }
+  return mask;
+};
+
+/**
  * Pure deterministic group-chat breakpoint selector: keeps a verbatim recent
- * tail within `[keepMinMessages, keepMaxMessages]` bounded by `keepMaxChars`
- * (counting all window events), never splits a `mediaGroupId` album, excludes
- * folded-deleted and self-sent messages from anchor selection, and prefers the
- * largest natural `timestampSec` silence gap. Under `force: true`, relaxes to
- * halving and finally `evictAll` so overflow recovery always makes progress.
+ * tail within `[keepMinMessages, keepMaxMessages]` bounded by `keepMaxTokens`
+ * (using the single canonical `@cahciua/context` token estimator), never splits
+ * a `mediaGroupId` album, excludes folded-deleted and self-sent messages from
+ * anchor selection, and prefers the largest natural `timestampSec` silence gap.
+ * Under `force: true`, relaxes to halving and finally `evictAll` so overflow
+ * recovery always makes progress.
  */
 export const selectCompactionBreakpoint = (
   events: readonly StoredChatEvent[],
@@ -68,11 +80,12 @@ export const selectCompactionBreakpoint = (
     readonly force?: boolean;
     readonly blockedUserIds?: ReadonlySet<string>;
     readonly botUserId?: string;
+    readonly maxImagesAllowed?: number;
+    readonly eventTokenCosts?: readonly number[];
   },
 ): SelectedCompactionBreakpoint | null => {
   if (events.length === 0) return null;
 
-  // Identify deleted messageIds so deleted messages are never chosen as anchor boundaries.
   const deletedMessageIds = new Set<string>();
   for (const stored of events) {
     if (stored.event.payload.type === 'delete') {
@@ -81,27 +94,17 @@ export const selectCompactionBreakpoint = (
     }
   }
 
-  // Track `[start, end]` span of every mediaGroupId album so breakpoints never split even interleaved albums.
-  const albumSpans = new Map<string, { start: number; end: number }>();
-  for (let i = 0; i < events.length; i++) {
-    const p = events[i]!.event.payload;
-    if (p.type === 'message' && p.mediaGroupId) {
-      const span = albumSpans.get(p.mediaGroupId);
-      if (span) span.end = i;
-      else albumSpans.set(p.mediaGroupId, { start: i, end: i });
-    }
-  }
+  const albumMask = buildAlbumSplitMask(events);
+  const isAlbumSplit = (idx: number): boolean => albumMask[idx]! > 0;
+  const perEventTokens = options?.eventTokenCosts ?? measureChatEventTokenCosts(events, {
+    ...(options?.maxImagesAllowed !== undefined ? { maxImagesAllowed: options.maxImagesAllowed } : {}),
+    ...(options?.blockedUserIds ? { blockedUserIds: options.blockedUserIds } : {}),
+    ...(options?.botUserId !== undefined ? { botUserId: options.botUserId } : {}),
+  }).perEvent;
 
-  const isAlbumSplit = (idx: number): boolean => {
-    for (const span of albumSpans.values()) {
-      if (span.start < idx && idx <= span.end) return true;
-    }
-    return false;
-  };
-
-  // Suffix cumulative character & external-message counts.
+  // Suffix cumulative token & external-message counts.
   const n = events.length;
-  const suffixChars = new Array<number>(n + 1).fill(0);
+  const suffixTokens = new Array<number>(n + 1).fill(0);
   const suffixExtMsgs = new Array<number>(n + 1).fill(0);
   const isAnchorable = new Array<boolean>(n).fill(false);
 
@@ -115,7 +118,7 @@ export const selectCompactionBreakpoint = (
     const isBlocked = p.type === 'message' && Boolean(p.sender?.id && options?.blockedUserIds?.has(p.sender.id));
     const isExtMsg = p.type === 'message' && !isSelf && !isBlocked && !deletedMessageIds.has(p.messageId);
     isAnchorable[i] = isExtMsg && !isAlbumSplit(i);
-    suffixChars[i] = suffixChars[i + 1]! + estimateEventChars(stored);
+    suffixTokens[i] = suffixTokens[i + 1]! + perEventTokens[i]!;
     suffixExtMsgs[i] = suffixExtMsgs[i + 1]! + (isExtMsg ? 1 : 0);
   }
 
@@ -134,13 +137,13 @@ export const selectCompactionBreakpoint = (
     return bestIdx;
   };
 
-  // Pass 1: Strict policy — `[keepMinMessages, keepMaxMessages]` bounded by `keepMaxChars`.
+  // Pass 1: Strict policy — `[keepMinMessages, keepMaxMessages]` bounded by `keepMaxTokens`.
   const strictCandidates: number[] = [];
   for (let i = 1; i < n; i++) {
     if (!isAnchorable[i]) continue;
     const keptMsgs = suffixExtMsgs[i]!;
-    const keptChars = suffixChars[i]!;
-    if (keptMsgs >= policy.keepMinMessages && keptMsgs <= policy.keepMaxMessages && keptChars <= policy.keepMaxChars)
+    const keptTokens = suffixTokens[i]!;
+    if (keptMsgs >= policy.keepMinMessages && keptMsgs <= policy.keepMaxMessages && keptTokens <= policy.keepMaxTokens)
       strictCandidates.push(i);
   }
 
@@ -152,22 +155,33 @@ export const selectCompactionBreakpoint = (
     };
   }
 
-  // Pass 2: If total chars exceed `keepMaxChars` even at `keepMinMessages`, pick the oldest
-  // anchorable boundary that fits `keepMaxChars` (or fewer than `keepMinMessages` if forced).
-  const charBoundedCandidates: number[] = [];
+  // Pass 2: If total tokens exceed `keepMaxTokens` even at `keepMinMessages`, pick the oldest
+  // anchorable boundary that fits `keepMaxTokens` (or fewer than `keepMinMessages` if forced).
+  const tokenBoundedCandidates: number[] = [];
   for (let i = 1; i < n; i++) {
     if (!isAnchorable[i]) continue;
     const keptMsgs = suffixExtMsgs[i]!;
-    const keptChars = suffixChars[i]!;
-    if (keptChars <= policy.keepMaxChars && keptMsgs <= policy.keepMaxMessages && keptMsgs >= 1)
-      charBoundedCandidates.push(i);
+    const keptTokens = suffixTokens[i]!;
+    if (keptTokens <= policy.keepMaxTokens && keptMsgs <= policy.keepMaxMessages && keptMsgs >= 1)
+      tokenBoundedCandidates.push(i);
   }
-  if (charBoundedCandidates.length > 0 && suffixChars[0]! > policy.keepMaxChars) {
-    const pick = pickBestGap(charBoundedCandidates)!;
+  if (tokenBoundedCandidates.length > 0 && suffixTokens[0]! > policy.keepMaxTokens) {
+    const pick = pickBestGap(tokenBoundedCandidates)!;
     return {
       nextCursorEventId: events[pick]!.id,
       anchor: buildAnchorForEvent(events[pick]!),
     };
+  }
+
+  // Pass 2b: Window exceeds `keepMaxTokens` but a long tail of non-external events
+  // (tool calls, silent updates, self-sent echoes) leaves no external anchor fitting
+  // `keepMaxTokens`. Cut at the oldest non-album boundary within `keepMaxTokens` without
+  // an anchor so cold compaction can still advance the cursor.
+  if (suffixTokens[0]! > policy.keepMaxTokens) {
+    for (let i = 1; i < n; i++) {
+      if (!isAlbumSplit(i) && suffixTokens[i]! <= policy.keepMaxTokens)
+        return { nextCursorEventId: events[i]!.id };
+    }
   }
 
   if (!options?.force) return null;
@@ -187,4 +201,73 @@ export const selectCompactionBreakpoint = (
   return {
     nextCursorEventId: events[n - 1]!.id + 1,
   };
+};
+
+export interface ColdCompactionPrefix {
+  readonly count: number;
+  readonly resolveCut: (maxEvents: number) => number;
+}
+
+/**
+ * Picks a prefix length `1 <= count <= evictedEvents.length` whose estimated
+ * tokens fit within `eventTokenBudget` without splitting `mediaGroupId` albums.
+ * Always advances at least one atomic unit so catch-up makes forward progress.
+ */
+export const selectColdCompactionPrefix = (
+  evictedEvents: readonly StoredChatEvent[],
+  eventTokenBudget: number,
+  options?: {
+    readonly maxImagesAllowed?: number;
+    readonly blockedUserIds?: ReadonlySet<string>;
+    readonly botUserId?: string;
+    readonly eventTokenCosts?: readonly number[];
+  },
+): ColdCompactionPrefix => {
+  const n = evictedEvents.length;
+  const albumMask = buildAlbumSplitMask(evictedEvents);
+  const perEvent = options?.eventTokenCosts ?? measureChatEventTokenCosts(evictedEvents, {
+    ...(options?.maxImagesAllowed !== undefined ? { maxImagesAllowed: options.maxImagesAllowed } : {}),
+    ...(options?.blockedUserIds ? { blockedUserIds: options.blockedUserIds } : {}),
+    ...(options?.botUserId !== undefined ? { botUserId: options.botUserId } : {}),
+  }).perEvent;
+
+  let acc = 0;
+  let lastSafeCut = 0;
+  let count = n;
+
+  for (let i = 0; i < n; i++) {
+    acc += perEvent[i]!;
+    const cut = i + 1;
+    const isSafe = albumMask[cut]! === 0;
+    if (acc > eventTokenBudget) {
+      if (lastSafeCut > 0) {
+        count = lastSafeCut;
+        break;
+      }
+      // First atomic unit already exceeds budget: advance to the first safe cut.
+      if (isSafe) {
+        count = cut;
+        break;
+      }
+    } else if (isSafe) {
+      lastSafeCut = cut;
+    }
+  }
+
+  const resolveCut = (maxEvents: number): number => {
+    const clamped = Math.max(1, Math.min(maxEvents, count));
+    if (albumMask[clamped]! === 0) return clamped;
+    // Prefer retreating to the nearest album boundary before `clamped`.
+    for (let k = clamped - 1; k >= 1; k--) {
+      if (albumMask[k]! === 0) return k;
+    }
+    // Otherwise advance to the end of the album if it still strictly shrinks `count`.
+    for (let k = clamped + 1; k < count; k++) {
+      if (albumMask[k]! === 0) return k;
+    }
+    // Single giant album exceeded provider context limit: split directly so overflow halving terminates.
+    return clamped;
+  };
+
+  return { count, resolveCut };
 };

@@ -12,6 +12,12 @@ import { describe, expect, it } from 'vitest';
 import { applyContentImageBudget, applyPromptMediaBudget, computeDowngradeCount } from './media-budget';
 import { renderOldMessages, renderTimelinePrompt } from './render';
 import { reduceChatEvents } from './timeline';
+import {
+  estimateChatEventsTokens,
+  estimateSubagentEventsTokens,
+  estimateTextTokens,
+  measureChatEventTokenCosts,
+} from './token-estimate';
 import { renderVisualXml } from './visual';
 import { renderXmlParts } from './xml';
 
@@ -629,5 +635,75 @@ describe('L3 context engine', () => {
       { maxImagesAllowed: 0, strategy: 'exact', describeImage: async () => 'Sign reads "Hello" & <ok>' },
     );
     expect(budgeted).toEqual([{ kind: 'text', text: 'Sign reads "Hello" &amp; &lt;ok&gt;' }]);
+  });
+
+  it('estimates text, chat, and subagent tokens with avatar/emoji dedup, image caps, and self-exclusion', () => {
+    expect(estimateTextTokens('')).toBe(0);
+    expect(estimateTextTokens('hello world')).toBe(4);
+    expect(estimateTextTokens('你好世界测试')).toBe(5);
+
+    const events: StoredChatEvent[] = [
+      makeEvent(1, {
+        type: 'message',
+        messageId: '1',
+        sender: alice, // avatarPhotoId: 'av-1'
+        content: [{ type: 'custom_emoji', id: 'ce-1', fallback: '😀' }],
+        plainText: 'hello',
+        attachments: [{ type: 'photo', thumbnailHash: 'h1' }],
+      }),
+      makeEvent(2, {
+        type: 'message',
+        messageId: '2',
+        sender: alice, // duplicate avatar — no second image charge
+        content: [{ type: 'custom_emoji', id: 'ce-1', fallback: '😀' }], // duplicate emoji
+        plainText: 'again',
+        attachments: [{ type: 'photo', thumbnailHash: 'h2' }],
+      }),
+      makeEvent(3, {
+        type: 'message',
+        messageId: '3',
+        sender: { id: 'bad', displayName: 'Bad', isBot: false },
+        content: [{ type: 'text', text: 'spam' }],
+        plainText: 'spam',
+        attachments: [],
+      }),
+      makeEvent(4, {
+        type: 'tool_call',
+        callId: 'tc-1',
+        name: 'bash',
+        args: '{"command":"ls"}',
+        result: [{ type: 'text', text: 'ok' }, { type: 'image', thumbnailHash: 'h3' }],
+      }),
+    ];
+
+    const unlimited = measureChatEventTokenCosts(events, { blockedUserIds: new Set(['bad']) });
+    expect(unlimited.perEvent[2]).toBe(0);
+    expect(unlimited.perEvent[0]!).toBeGreaterThan(unlimited.perEvent[1]!); // first msg pays avatar + emoji + photo; second only photo
+    expect(unlimited.total).toBe(unlimited.perEvent.reduce((a, b) => a + b, 0));
+
+    const capped = estimateChatEventsTokens(events, {
+      blockedUserIds: new Set(['bad']),
+      maxImagesAllowed: 1,
+      existingImageCount: 1,
+    });
+    expect(capped).toBeLessThan(unlimited.total);
+
+    const deltaOnly = measureChatEventTokenCosts(events, {
+      blockedUserIds: new Set(['bad']),
+      excludeSelfGenerated: true,
+    });
+    expect(deltaOnly.perEvent[3]).toBe(0);
+
+    const subagentToks = estimateSubagentEventsTokens([
+      { id: 1, chatId: '-1001', subagentId: 'sa-1', payload: { type: 'instruction', message: 'check logs' }, createdAt: 1 },
+      {
+        id: 2,
+        chatId: '-1001',
+        subagentId: 'sa-1',
+        payload: { type: 'tool_call', callId: 'c1', name: 'bash', args: '{}', result: [{ type: 'image', thumbnailHash: 'h1' }] },
+        createdAt: 2,
+      },
+    ]);
+    expect(subagentToks).toBeGreaterThan(320);
   });
 });

@@ -44,14 +44,14 @@ export interface DebounceConfig {
 }
 
 export interface CompactionConfig {
-  /** Real provider `usage.inputTokens` threshold that triggers compaction. */
+  /** Context token threshold (warm-anchored on provider `usage.inputTokens` or locally estimated) that triggers compaction. */
   maxContextTokens: number;
   /** Minimum recent chat messages kept verbatim across primary compaction. */
   keepMinMessages: number;
   /** Maximum recent chat messages inspected when locating a natural silence-gap boundary. */
   keepMaxMessages: number;
-  /** Hard character ceiling for the kept verbatim tail. */
-  keepMaxChars: number;
+  /** Hard estimated token ceiling for the kept verbatim tail. */
+  keepMaxTokens: number;
 }
 
 export interface ImageMediaConfig {
@@ -342,7 +342,7 @@ const CompactionSchema = v.pipe(
     maxContextTokens: v.optional(positiveInt, 120_000),
     keepMinMessages: v.optional(positiveInt, 15),
     keepMaxMessages: v.optional(positiveInt, 45),
-    keepMaxChars: v.optional(positiveInt, 64_000),
+    keepMaxTokens: v.optional(positiveInt, 24_000),
   }),
   v.check(
     c => c.keepMinMessages <= c.keepMaxMessages,
@@ -425,7 +425,7 @@ const ChatSchema = v.strictObject({
     maxContextTokens: 120_000,
     keepMinMessages: 15,
     keepMaxMessages: 45,
-    keepMaxChars: 64_000,
+    keepMaxTokens: 24_000,
   })),
   probe: v.optional(v.strictObject({ model: v.optional(nonEmptyString) }), () => ({})),
   sendGuard: SendGuardSchema,

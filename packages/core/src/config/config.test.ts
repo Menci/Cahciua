@@ -52,7 +52,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       maxContextTokens: 120_000,
       keepMinMessages: 15,
       keepMaxMessages: 45,
-      keepMaxChars: 64_000,
+      keepMaxTokens: 24_000,
     });
     expect(chat.imageToText).toBeUndefined();
     expect(chat.maxAnimationFrames).toBe(5);
@@ -182,7 +182,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
           base: {
             sendTypingAction: false,
             debounce: { initialDelayMs: 2500, typingExtendMs: 9000, maxDelayMs: 45000 },
-            compaction: { maxContextTokens: 120000, keepMinMessages: 20, keepMaxMessages: 50, keepMaxChars: 80000 },
+            compaction: { maxContextTokens: 120000, keepMinMessages: 20, keepMaxMessages: 50, keepMaxTokens: 30000 },
             imageToText: { model: 'vision', maxConcurrency: 6 },
             maxAnimationFrames: 8,
             tools: {
@@ -198,7 +198,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
           '-1001': {
             use: ['base', 'moderated'],
             debounce: { initialDelayMs: 500 },
-            compaction: { keepMaxChars: 32000 },
+            compaction: { keepMaxTokens: 12000 },
             imageToText: null,
             maxAnimationFrames: 3,
             tools: {
@@ -227,7 +227,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       maxContextTokens: 120000,
       keepMinMessages: 20,
       keepMaxMessages: 50,
-      keepMaxChars: 32000,
+      keepMaxTokens: 12000,
     });
     expect(chat.imageToText).toBeUndefined();
     expect(chat.maxAnimationFrames).toBe(3);

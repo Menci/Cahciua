@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 
+import { estimateTextTokens } from '@cahciua/context';
 import {
   addTokenUsage,
   countPromptImages,
@@ -70,6 +71,30 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
     ...(backgroundTasks ? { backgroundTasks } : {}),
     logger,
   });
+
+  const staticOverheadTokens = estimateTextTokens(systemPrompt)
+    + estimateTextTokens(JSON.stringify(toolExecutor.schemas));
+
+  const estimateContextTokens = (observedInputTokens?: number): number => {
+    const row = sessionStore.load();
+    const warm = ledger.isRowCompatible(row);
+    if (!history.estimateWindowTokens)
+      return observedInputTokens ?? (warm ? row!.lastInputTokens : 0);
+    const estimated = history.estimateWindowTokens({
+      staticOverheadTokens,
+      ...(driver.maxImagesAllowed !== undefined ? { maxImagesAllowed: driver.maxImagesAllowed } : {}),
+      ...(warm && row
+        ? {
+            warmSession: {
+              lastFedCursor: row.lastFedCursor,
+              lastInputTokens: row.lastInputTokens,
+              activeImageCount: row.activeImageCount,
+            },
+          }
+        : {}),
+    });
+    return Math.max(observedInputTokens ?? 0, estimated);
+  };
 
   let running = false;
   let phase: AgentPhase = 'idle';
@@ -158,6 +183,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
         config: compaction,
         retry,
         history,
+        estimateContextTokens,
         signal,
         logger,
       });
@@ -398,6 +424,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
     backendKind: driver.kind,
     model: driver.model,
     hasUnfinishedTurn: () => sessionStore.load()?.turnState.status === 'running',
+    needsCompaction: () => estimateContextTokens() >= compaction.maxContextTokens,
     getStats,
     getActivity,
 

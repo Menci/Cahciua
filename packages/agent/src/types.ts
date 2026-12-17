@@ -34,10 +34,26 @@ export interface ContextSource {
   readonly loadDelta: (afterCursor: number, reason: 'turn_start' | 'steer') => Promise<ContextDeltaSnapshot> | ContextDeltaSnapshot;
 }
 
-export interface FallbackSliceOptions {
-  readonly range?: { readonly start: number; readonly end: number };
-  /** Replaces the pre-compaction window summary when binary-halving chunks an oversized backlog. */
-  readonly summaryOverride?: string;
+export interface WindowTokenEstimateContext {
+  /** Estimated static token cost of `systemPrompt` and serialized tool schemas. */
+  readonly staticOverheadTokens: number;
+  readonly maxImagesAllowed?: number;
+  /** Present when a compatible warm session exists; anchors estimate on real server `lastInputTokens`. */
+  readonly warmSession?: {
+    readonly lastFedCursor: number;
+    readonly lastInputTokens: number;
+    readonly activeImageCount: number;
+  };
+}
+
+export interface CompactionBatchSlice {
+  /** Inclusive cursor where the next window starts when this slice is committed. */
+  readonly nextCursor: number;
+  readonly prompt: PromptEnvelope;
+  /** Number of source events covered by this cold slice (`<= 1` cannot be halved further). */
+  readonly eventCount: number;
+  /** When set, no renderable items existed in this slice; advance cursor directly while keeping this summary. */
+  readonly skipSummary?: string;
 }
 
 export type AgentTurnOutcome =
@@ -62,13 +78,18 @@ export interface AgentToolCallRecord {
 }
 
 export interface CompactionSelection {
+  /** Target cursor for cache-friendly live compaction (`allowLive: true`). */
   readonly nextCursor: number;
   readonly allowLive: boolean;
   readonly livePrompt: string;
-  readonly buildFallbackSlice: (options?: FallbackSliceOptions) => {
-    readonly prompt: PromptEnvelope;
-    readonly itemCount: number;
-  };
+  /** True when more evicted events remain beyond this cold batch's cursor (backlog catch-up). */
+  readonly hasMoreColdBatches?: boolean;
+  /**
+   * Builds a cold compaction prompt for this batch. Passing `maxEvents` narrows
+   * the batch to a smaller prefix so overflow recovery commits every completed
+   * prefix directly to durable storage.
+   */
+  readonly buildColdBatch: (maxEvents?: number) => CompactionBatchSlice | null;
 }
 
 /**
@@ -81,9 +102,13 @@ export interface AgentHistory {
   readonly advanceCursor: (cursor: number) => void;
   readonly appendToolCall: (record: AgentToolCallRecord) => void;
   readonly appendAssistantText?: (text: string) => void;
+  /** Fast local estimate of the active window's token count (warm-anchored when warm, full-window when cold). */
+  readonly estimateWindowTokens?: (ctx: WindowTokenEstimateContext) => number;
   readonly selectCompaction: (ctx: {
     readonly mode: CompactionMode;
     readonly lastFedCursor: number;
+    readonly coldBatchTokenBudget: number;
+    readonly maxImagesAllowed?: number;
   }) => Promise<CompactionSelection | null> | CompactionSelection | null;
   readonly commitCompaction: (commit: {
     readonly nextCursor: number;
@@ -169,6 +194,8 @@ export interface Agent {
   readonly model: string;
   /** True on startup when the persisted session crashed mid-turn (`turnState.status === 'running'`). */
   readonly hasUnfinishedTurn: () => boolean;
+  /** True when the active window's estimated or last-reported token count meets or exceeds `maxContextTokens`. */
+  readonly needsCompaction: () => boolean;
   readonly getStats: () => AgentStats;
   readonly getActivity: () => AgentActivity;
   readonly runTurn: (options: RunAgentTurnOptions) => Promise<AgentTurnOutcome>;
