@@ -126,6 +126,7 @@ export interface SendGuardVolatileTailParams {
 export interface SendGuardDecisionQuestionsPromptParams {
   readonly model: string;
   readonly guardModel: string;
+  readonly botUsername?: string;
   readonly hasModeration?: boolean;
 }
 
@@ -399,6 +400,7 @@ export const renderSendGuardDecisionQuestions = async (
   const xml = await sendGuardDecisionsTemplate({
     model: params.model,
     guardModel: params.guardModel,
+    ...(params.botUsername ? { botUsername: params.botUsername } : {}),
     hasModeration: params.hasModeration ?? false,
   });
   return parseDecisionQuestionsXml(xml);

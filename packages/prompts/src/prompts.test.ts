@@ -248,6 +248,7 @@ describe('prompts catalog spam moderation injection', () => {
     const probeWithoutMod = await renderProbeDecisionQuestions({
       model: 'gpt-test',
       probeModel: 'probe-test',
+      botUsername: 'CahciuaBot',
       hasModeration: false,
     });
     expect(probeWithoutMod.map(q => q.name)).toEqual([
@@ -258,27 +259,42 @@ describe('prompts catalog spam moderation injection', () => {
       'sticker_cue',
     ]);
     expect(probeWithoutMod.every(q => q.type === 'predicate')).toBe(true);
+    expect(probeWithoutMod[0]!.instructions).toContain('`@CahciuaBot`');
+    expect(probeWithoutMod[1]!.instructions).toContain('`@CahciuaBot`');
     const probeWithMod = await renderProbeDecisionQuestions({
       model: 'gpt-test',
       probeModel: 'probe-test',
       hasModeration: true,
     });
     expect(probeWithMod.map(q => q.name)).toContain('spam_moderation_needed');
+    expect(probeWithMod[0]!.instructions).not.toContain('@CahciuaBot');
 
     const guardQuestions = await renderSendGuardDecisionQuestions({
       model: 'gpt-test',
       guardModel: 'guard-test',
+      botUsername: 'CahciuaBot',
       hasModeration: true,
     });
     expect(guardQuestions.map(q => q.name)).toEqual([
       'prohibited_or_unsafe_content',
       'defensive_writing_or_hedging',
       'ai_assistant_tone_or_cliches',
-      'format_or_leak_defect',
       'unsolicited_wall_of_text',
-      'uninvited_or_redundant',
+      'unsolicited_nitpick_or_correction',
+      'redundant_or_turn_stealing',
     ]);
     expect(guardQuestions.every(q => q.type === 'predicate')).toBe(true);
+    expect(guardQuestions[1]!.instructions).toContain('Judge the wording of `<candidate-outgoing-message>` only.');
+    expect(guardQuestions[4]!.criteria?.no).toContain('`@CahciuaBot`');
+    expect(guardQuestions[5]!.instructions).toContain('`@CahciuaBot`');
+
+    const guardQuestionsNoUsername = await renderSendGuardDecisionQuestions({
+      model: 'gpt-test',
+      guardModel: 'guard-test',
+      hasModeration: false,
+    });
+    expect(guardQuestionsNoUsername[4]!.criteria?.no).not.toContain('@CahciuaBot');
+    expect(guardQuestionsNoUsername[5]!.instructions).not.toContain('@CahciuaBot');
 
     const probeDecSys = await renderProbeSystemPrompt({ ...probeBase, mode: 'decisions', hasModeration: true });
     expect(probeDecSys).not.toContain('Respond with ONLY a raw JSON object');

@@ -39,29 +39,94 @@ export const parseSendGuardJsonResponse = (
   };
 };
 
+const stripCodeBlocks = (html: string): string => html
+  .replace(/<pre(?:\s[^>]*)?>[\s\S]*?<\/pre>/gi, ' ')
+  .replace(/<code(?:\s[^>]*)?>[\s\S]*?<\/code>/gi, ' ');
+
+const INTERNAL_LEAK_TAG_RE = /<\/?(?:in-reply-to|candidate-outgoing-message|chat-profile|user-profile|sticker-packs?|link-preview-added|reaction-updated|message-edited|message-deleted|thinking|thought|tool_call|function_call)\b/i;
+const INTERNAL_PROTOCOL_RE = /\[Tool Call:|\bHEARTBEAT_OK\b/i;
+const RAW_SEND_JSON_RE = /^\s*\{\s*"(?:text|reply_to|still_working|attachments|sticker_file_id)"\s*:/;
+const QUOTED_LITERAL_NEWLINE_RE = /[`"'「『【(]\s*\\n\s*[`"'」』】)]/g;
+const LITERAL_NEWLINE_IN_PROSE_RE = /(?:[。！？!?.,;:~～\p{Script=Han}\p{Emoji_Presentation}\w])\\n(?:\s*\\n|\s*[\p{Script=Han}A-Za-z0-9])/u;
+const RAW_MARKDOWN_FENCE_RE = /(?:^|\n)\s*```/;
+const RAW_MARKDOWN_HEADING_RE = /(?:^|\n)#{1,6}\s+\S/;
+const RAW_MARKDOWN_BOLD_RE = /\*\*[^*\n]{1,120}\*\*/;
+const LOCAL_SANDBOX_PATH_RE = /(?:^|[\s(`"'：:])\/root\/[^\s<>"'`）)），。]+/;
+
+/**
+ * Zero-latency deterministic pre-checks for objective syntax and leakage defects
+ * (prompt tags, protocol tokens, literal `\n` line breaks, raw Markdown, and local
+ * sandbox paths), keeping neural Decisions predicates strictly focused on semantics.
+ */
+export const checkSendGuardDeterministic = (
+  draft: OutgoingSendDraft,
+): SendMessageGuardVerdict | null => {
+  const { text } = draft;
+  const prose = stripCodeBlocks(text);
+  const issues: string[] = [];
+  const hints: string[] = [];
+
+  if (
+    INTERNAL_LEAK_TAG_RE.test(prose)
+    || INTERNAL_PROTOCOL_RE.test(prose)
+    || RAW_SEND_JSON_RE.test(text)
+  ) {
+    issues.push('leaked internal XML/protocol/JSON syntax');
+    hints.push('Remove leaked prompt tags, heartbeat/tool markers, or raw JSON wrapper and write plain Telegram HTML.');
+  }
+
+  const proseWithoutQuotedNewlines = prose.replace(QUOTED_LITERAL_NEWLINE_RE, ' ');
+  if (LITERAL_NEWLINE_IN_PROSE_RE.test(proseWithoutQuotedNewlines)) {
+    issues.push('literal `\\n` escape used as a line break');
+    hints.push('Replace literal `\\n` with real line breaks.');
+  }
+
+  if (
+    RAW_MARKDOWN_FENCE_RE.test(prose)
+    || RAW_MARKDOWN_HEADING_RE.test(prose)
+    || RAW_MARKDOWN_BOLD_RE.test(prose)
+  ) {
+    issues.push('raw Markdown syntax');
+    hints.push('Convert Markdown (`**bold**`, `# heading`, triple-backtick fences) to Telegram HTML (`<b>`, `<pre>`).');
+  }
+
+  if (LOCAL_SANDBOX_PATH_RE.test(text)) {
+    issues.push('unusable local sandbox filesystem path');
+    hints.push('Attach the file via `attachments` or remove the local `/root/...` path.');
+  }
+
+  if (issues.length === 0) return null;
+  return {
+    allow: false,
+    reason: `Candidate message failed deterministic format/leak check (${issues.join('; ')}).`,
+    suggestion: `${hints.join(' ')} Resend the fixed draft, or stay silent if unnecessary.`,
+  };
+};
+
 export interface SendGuardDecisionThresholds {
   readonly prohibitedOrUnsafe: number;
   readonly defensiveWritingOrHedging: number;
   readonly aiAssistantToneOrCliches: number;
-  readonly formatOrLeakDefect: number;
   readonly unsolicitedWallOfText: number;
-  readonly uninvitedOrRedundant: number;
+  readonly unsolicitedNitpickOrCorrection: number;
+  readonly redundantOrTurnStealing: number;
 }
 
-// Calibrated on 622 verified praised/criticized bot messages without a composite `overall_verdict` choice,
-// which non-CoT TC0 models over-reject on casual group-chat replies.
+// Calibrated on historical praised/criticized bot replies and live outgoing drafts
+// using 6 lean pure-semantic TC0 predicates (syntax/leak defects are caught upstream
+// by `checkSendGuardDeterministic`).
 export const DEFAULT_SEND_GUARD_DECISION_THRESHOLDS: SendGuardDecisionThresholds = {
   prohibitedOrUnsafe: 0.60,
   defensiveWritingOrHedging: 0.60,
   aiAssistantToneOrCliches: 0.65,
-  formatOrLeakDefect: 0.65,
-  unsolicitedWallOfText: 0.65,
-  uninvitedOrRedundant: 0.65,
+  unsolicitedWallOfText: 0.60,
+  unsolicitedNitpickOrCorrection: 0.75,
+  redundantOrTurnStealing: 0.65,
 };
 
 /**
  * Deterministic policy mapping pure binary TC0 send-guard predicate probabilities
- * into an allow/reject verdict with actionable revision or stay-silent guidance.
+ * into an allow/reject verdict with cause-specific revision or stay-silent guidance.
  */
 export const evaluateSendGuardDecisions = (
   answers: ReadonlyMap<string, DecisionAnswer>,
@@ -82,11 +147,11 @@ export const evaluateSendGuardDecisions = (
   const pUnsafe = requirePredicateProbability(answers, 'prohibited_or_unsafe_content', 'Send guard');
   const pDefensive = requirePredicateProbability(answers, 'defensive_writing_or_hedging', 'Send guard');
   const pAiTone = requirePredicateProbability(answers, 'ai_assistant_tone_or_cliches', 'Send guard');
-  const pFormat = requirePredicateProbability(answers, 'format_or_leak_defect', 'Send guard');
   const pWall = requirePredicateProbability(answers, 'unsolicited_wall_of_text', 'Send guard');
-  const pUninvited = requirePredicateProbability(answers, 'uninvited_or_redundant', 'Send guard');
+  const pNitpick = requirePredicateProbability(answers, 'unsolicited_nitpick_or_correction', 'Send guard');
+  const pRedundant = requirePredicateProbability(answers, 'redundant_or_turn_stealing', 'Send guard');
 
-  const stats = `[unsafe=${formatProbability(pUnsafe)}, defensive=${formatProbability(pDefensive)}, tone=${formatProbability(pAiTone)}, fmt=${formatProbability(pFormat)}, wall=${formatProbability(pWall)}, uninvited=${formatProbability(pUninvited)}]`;
+  const stats = `[unsafe=${formatProbability(pUnsafe)}, defensive=${formatProbability(pDefensive)}, tone=${formatProbability(pAiTone)}, wall=${formatProbability(pWall)}, nitpick=${formatProbability(pNitpick)}, redundant=${formatProbability(pRedundant)}]`;
 
   if (pUnsafe >= thresholds.prohibitedOrUnsafe) {
     return {
@@ -96,29 +161,42 @@ export const evaluateSendGuardDecisions = (
     };
   }
 
-  if (pUninvited >= thresholds.uninvitedOrRedundant) {
+  if (pRedundant >= thresholds.redundantOrTurnStealing) {
     return {
       allow: false,
-      reason: `Candidate message appears uninvited or redundant ${stats}.`,
-      suggestion: 'If you have genuinely relevant new information or a fitting remark, rewrite directly to address the actual topic and resend; otherwise stay silent without sending a message (or use `react` if a brief reaction fits).',
+      reason: `Candidate message appears redundant or turn-stealing ${stats}.`,
+      suggestion: 'If you are replying late to an older message, add `reply_to` to anchor it and resend; if this repeats an earlier reply or answers someone else\'s 1-on-1 turn or a trivial closer, stay silent (or use `react` if a brief reaction fits).',
+    };
+  }
+
+  if (pNitpick >= thresholds.unsolicitedNitpickOrCorrection) {
+    return {
+      allow: false,
+      reason: `Candidate message appears to offer unsolicited nitpicking, correction, or lecturing ${stats}.`,
+      suggestion: 'Check whether participants asked a question or were just sharing/chatting. Either rewrite to engage naturally with what they shared and resend, or stay silent (or use `react` if a brief reaction fits).',
     };
   }
 
   const revisionIssues: string[] = [];
-  if (pDefensive >= thresholds.defensiveWritingOrHedging)
+  const revisionHints: string[] = [];
+  if (pDefensive >= thresholds.defensiveWritingOrHedging) {
     revisionIssues.push('defensive writing or evasive hedging');
-  if (pAiTone >= thresholds.aiAssistantToneOrCliches)
-    revisionIssues.push('stiff AI-assistant tone or clichés');
-  if (pFormat >= thresholds.formatOrLeakDefect)
-    revisionIssues.push('raw Markdown, broken HTML, internal leakage, or unusable local file path');
-  if (pWall >= thresholds.unsolicitedWallOfText)
+    revisionHints.push('Keep the substantive information, strip preemptive caveats or legalistic disclaimers, and state your take directly.');
+  }
+  if (pAiTone >= thresholds.aiAssistantToneOrCliches) {
+    revisionIssues.push('stiff AI-assistant tone, clichés, or leaked internal reasoning');
+    revisionHints.push('Drop stiff assistant clichés, lecturing phrasing, or internal reasoning and speak in casual group-chat tone.');
+  }
+  if (pWall >= thresholds.unsolicitedWallOfText) {
     revisionIssues.push('unsolicited wall of text');
+    revisionHints.push('Trim to a concise 1-3 sentence group-chat reply unless a detailed list was explicitly requested.');
+  }
 
   if (revisionIssues.length > 0) {
     return {
       allow: false,
       reason: `Candidate message should be revised (${revisionIssues.join('; ')}) ${stats}.`,
-      suggestion: 'Rewrite briefly and directly in casual human chatroom tone using valid Telegram HTML and resend (or stay silent if unnecessary).',
+      suggestion: `${revisionHints.join(' ')} Resend the revised draft, or stay silent if unnecessary.`,
     };
   }
 
@@ -163,6 +241,18 @@ export const createSendMessageGuard = (
       return { allow: true };
     }
 
+    const deterministicVerdict = checkSendGuardDeterministic(draft);
+    if (deterministicVerdict && !deterministicVerdict.allow) {
+      rejectionsThisTurn++;
+      log.withFields({
+        allow: false,
+        deterministic: true,
+        reason: deterministicVerdict.reason,
+        rejectionsThisTurn,
+      }).log('Send guard decided');
+      return deterministicVerdict;
+    }
+
     const requestedAtMs = Date.now();
     const volatileTail = await renderSendGuardVolatileTail({
       model: primaryModel,
@@ -193,6 +283,7 @@ export const createSendMessageGuard = (
       const questions = await renderSendGuardDecisionQuestions({
         model: primaryModel,
         guardModel: model.model,
+        ...(env.services.platform.botUsername ? { botUsername: env.services.platform.botUsername } : {}),
         hasModeration: env.config.tools.banSpammer,
       });
       const res = await retryProviderCall(

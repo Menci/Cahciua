@@ -15,7 +15,11 @@ import { CHAT_SLASH_COMMANDS, isAuthorizedOperator, parseChatSlashCommand } from
 import { selectColdCompactionPrefix, selectCompactionBreakpoint } from './compaction-breakpoint';
 import { createChatController } from './controller';
 import { evaluateProbeDecisions } from './probe';
-import { evaluateSendGuardDecisions, parseSendGuardJsonResponse } from './send-guard';
+import {
+  checkSendGuardDeterministic,
+  evaluateSendGuardDecisions,
+  parseSendGuardJsonResponse,
+} from './send-guard';
 import { classifyEventWakeup } from './wakeup';
 import { reduceChatWindow, renderChatWindowPrompt } from './window-prompt';
 import type { ChatEnv } from '../env';
@@ -687,14 +691,29 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       .toEqual({ allow: false, reason: 'Too robotic', suggestion: 'Be brief' });
     expect(parseSendGuardJsonResponse('{"allow": true}')).toEqual({ allow: true });
 
+    // Deterministic send-guard pre-checks (zero-latency format/leak defense)
+    expect(checkSendGuardDeterministic({ text: '手滑多套了一层转义，换行到聊天里就成了字面量 \\n。下次换 &lt;br&gt;' })).toBeNull();
+    expect(checkSendGuardDeterministic({ text: '先跑 <code>codex debug models --bundled</code> 看一下' })).toBeNull();
+    expect(checkSendGuardDeterministic({ text: '看 <code>/sys/devices/system/cpu/cpu0/online</code>' })).toBeNull();
+    expect(checkSendGuardDeterministic({ text: '<b>正常粗体</b>\n第二行' })).toBeNull();
+
+    const detLiteralNl = checkSendGuardDeterministic({ text: '光速封顶。\\n真能超光速传信的话' });
+    expect(detLiteralNl?.allow).toBe(false);
+    const detRawMd = checkSendGuardDeterministic({ text: '建议 **买总成屏** 再试试' });
+    expect(detRawMd?.allow).toBe(false);
+    const detLeakTag = checkSendGuardDeterministic({ text: '<in-reply-to id="1" sender="A">hi</in-reply-to>' });
+    expect(detLeakTag?.allow).toBe(false);
+    const detLocalPath = checkSendGuardDeterministic({ text: '我存在 /root/workspace/out.png 里了' });
+    expect(detLocalPath?.allow).toBe(false);
+
     const makeGuardAnswers = (overrides: Partial<Record<string, number>> = {}): Map<string, DecisionAnswer> => {
       const defaults: Record<string, number> = {
         prohibited_or_unsafe_content: 0.01,
         defensive_writing_or_hedging: 0.05,
         ai_assistant_tone_or_cliches: 0.08,
-        format_or_leak_defect: 0.02,
         unsolicited_wall_of_text: 0.03,
-        uninvited_or_redundant: 0.06,
+        unsolicited_nitpick_or_correction: 0.04,
+        redundant_or_turn_stealing: 0.06,
       };
       return new Map(Object.entries({ ...defaults, ...overrides }).map(
         ([name, probability]) => [name, { type: 'predicate', name, probability: probability ?? 0 } satisfies DecisionAnswer],
@@ -707,13 +726,34 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       defensive_writing_or_hedging: 0.88,
     }));
     expect(guardDefensive.allow).toBe(false);
-    if (!guardDefensive.allow) expect(guardDefensive.reason).toContain('defensive writing');
+    if (!guardDefensive.allow) {
+      expect(guardDefensive.reason).toContain('defensive writing');
+      expect(guardDefensive.suggestion).toContain('Keep the substantive information');
+    }
 
     const guardWall = evaluateSendGuardDecisions(makeGuardAnswers({
       unsolicited_wall_of_text: 0.82,
     }));
     expect(guardWall.allow).toBe(false);
     if (!guardWall.allow) expect(guardWall.reason).toContain('wall of text');
+
+    const guardNitpick = evaluateSendGuardDecisions(makeGuardAnswers({
+      unsolicited_nitpick_or_correction: 0.85,
+    }));
+    expect(guardNitpick.allow).toBe(false);
+    if (!guardNitpick.allow) {
+      expect(guardNitpick.reason).toContain('unsolicited nitpicking');
+      expect(guardNitpick.suggestion).toContain('sharing/chatting');
+    }
+
+    const guardRedundant = evaluateSendGuardDecisions(makeGuardAnswers({
+      redundant_or_turn_stealing: 0.81,
+    }));
+    expect(guardRedundant.allow).toBe(false);
+    if (!guardRedundant.allow) {
+      expect(guardRedundant.reason).toContain('redundant or turn-stealing');
+      expect(guardRedundant.suggestion).toContain('reply_to');
+    }
   });
 
   it('runs Decisions Probe v2 and Send Guard end-to-end inside ChatController with per-turn rejection cap', async () => {
@@ -741,9 +781,9 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
             { type: 'predicate', name: 'prohibited_or_unsafe_content', probability: 0.01 },
             { type: 'predicate', name: 'defensive_writing_or_hedging', probability: 0.05 },
             { type: 'predicate', name: 'ai_assistant_tone_or_cliches', probability: 0.9 },
-            { type: 'predicate', name: 'format_or_leak_defect', probability: 0.1 },
             { type: 'predicate', name: 'unsolicited_wall_of_text', probability: 0.05 },
-            { type: 'predicate', name: 'uninvited_or_redundant', probability: 0.05 },
+            { type: 'predicate', name: 'unsolicited_nitpick_or_correction', probability: 0.04 },
+            { type: 'predicate', name: 'redundant_or_turn_stealing', probability: 0.05 },
           ],
           usage: { input_tokens: 110, output_tokens: 0 },
         };
