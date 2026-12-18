@@ -16,6 +16,7 @@ import {
   parseObserverJsonObject,
   requirePredicateProbability,
 } from './observer-context';
+import { messageMentionsBot } from './wakeup';
 import type { ChatEnv } from '../env';
 
 export interface RunProbeParams {
@@ -74,8 +75,9 @@ export interface ProbeDecisionThresholds {
 //   direct call (`directlyEngaged >= strongDirectEngaged && replyExpected >= strongDirectExpected`)
 //   bypasses `directedToOther` — preventing false vetoes when a user quote-replies another human
 //   for context while `@`-mentioning the bot, or when parallel chatter arrives right after a mention.
-// - `staySilent` remains the unconditional hard veto on conversational triggers (never blocking
-//   silent spam cleanup).
+// - `staySilent` is a hard veto on conversational triggers unless an unhandled new
+//   message explicitly `@`-mentions the bot (`directBotMention`), and never blocks
+//   silent spam cleanup.
 // - `stickerCue` never triggers `act` on its own; it sets advisory `encourageSticker` only on
 //   already-active conversational turns.
 export const DEFAULT_PROBE_DECISION_THRESHOLDS: ProbeDecisionThresholds = {
@@ -98,6 +100,7 @@ export const evaluateProbeDecisions = (
   answers: ReadonlyMap<string, DecisionAnswer>,
   options: {
     readonly hasModeration: boolean;
+    readonly directBotMention?: boolean;
     readonly thresholds?: ProbeDecisionThresholds;
   },
 ): { readonly decision: ProbeDecisionKind; readonly reason: string; readonly encourageSticker?: boolean } => {
@@ -137,13 +140,14 @@ export const evaluateProbeDecisions = (
     `other=${formatProbability(pOther)}`,
     `silent=${formatProbability(pSilent)}`,
     `scue=${formatProbability(pStickerCue)}`,
+    ...(options.directBotMention ? ['mention=true'] : []),
     ...(pSpam !== undefined ? [`spam=${formatProbability(pSpam)}`] : []),
   ];
   const stats = `[${metricsParts.join(', ')}]`;
 
   const needsSpam = pSpam !== undefined && pSpam >= t.spamModeration;
   const strongDirectEngagement = pEngaged >= t.strongDirectEngaged && pExpected >= t.strongDirectExpected;
-  const blockedBySilent = pSilent >= t.staySilent;
+  const blockedBySilent = pSilent >= t.staySilent && !options.directBotMention;
   const blockedByOther = pOther >= t.directedToOther && !strongDirectEngagement;
 
   const triggers: string[] = [];
@@ -193,6 +197,28 @@ export const evaluateProbeDecisions = (
     decision: 'no_action',
     reason: `No action trigger ${stats}`,
   };
+};
+
+const hasUnhandledDirectBotMention = (
+  env: ChatEnv,
+  afterEventId: number,
+  upToEventId: number,
+): boolean => {
+  if (upToEventId <= afterEventId) return false;
+  const botUserId = env.services.platform.botUserId;
+  const botUsername = env.services.platform.botUsername;
+  const blocked = env.config.blockedUserIds;
+  const events = env.stores.events.loadEventsFromId(afterEventId + 1);
+  for (const stored of events) {
+    if (stored.id > upToEventId) break;
+    const p = stored.event.payload;
+    if (p.type !== 'message' && p.type !== 'edit') continue;
+    if (p.type === 'message' && p.isSelfSent) continue;
+    const senderId = p.sender?.id;
+    if (senderId !== undefined && (senderId === botUserId || blocked.has(senderId))) continue;
+    if (messageMentionsBot(p, botUserId, botUsername)) return true;
+  }
+  return false;
 };
 
 /**
@@ -253,8 +279,10 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
       { signal, logger: log, label: 'probe' },
     );
     signal?.throwIfAborted();
+    const directBotMention = hasUnhandledDirectBotMention(env, window.lastProcessedEventId, fedUpToEventId);
     parsed = evaluateProbeDecisions(res.answers, {
       hasModeration: env.config.tools.banSpammer,
+      directBotMention,
     });
     usage = res.usage;
   } else {

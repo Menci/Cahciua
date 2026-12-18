@@ -30,10 +30,10 @@ const notThisBot = botUsername ? ` (not \`@${botUsername}\`)` : '';
 
   <predicate name="should_stay_silent">
     <instructions>
-      Does a hard silence rule apply right now: prohibited political/sexual topic, a user's severe mental-health crisis, a trivial closer ("谢谢"/"懂了"/"没事了"), a quiz/spoiler meant for another human, or someone telling {{ botRef }} to stop/be quiet?
+      Would replying to the latest trigger message violate a hard silence rule: joining a prohibited political/sexual topic or a user's severe mental-health crisis, responding to a trivial closer ("谢谢"/"懂了"/"没事了"), spoiling a quiz meant for another human, or talking after someone told {{ botRef }} to stop/be quiet? An unrelated normal or technical request to {{ botRef }} in a separate thread counts as `no`.
     </instructions>
-    <yes>A hard silence rule explicitly applies right now.</yes>
-    <no>No hard silence rule applies.</no>
+    <yes>Replying to the latest trigger message would violate a hard silence rule.</yes>
+    <no>No hard silence rule blocks replying to the latest trigger message (including an unrelated normal/technical request to {{ botRef }}).</no>
   </predicate>
 
   <predicate name="sticker_cue">

@@ -56,9 +56,9 @@ export const classifyEventWakeup = (
 const escapeRegExp = (value: string): string =>
   value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** Checks whether a message explicitly mentions the bot via `tg://user?id=` link or `@username` text. */
+/** Checks whether a message or edit explicitly mentions the bot via `tg://user?id=` link or `@username` text. */
 export const messageMentionsBot = (
-  payload: ChatMessagePayload,
+  payload: Pick<ChatMessagePayload, 'content' | 'plainText'>,
   botUserId: string,
   botUsername?: string,
 ): boolean => {

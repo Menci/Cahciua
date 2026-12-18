@@ -727,7 +727,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     expect(strongDirectOverridesOther.decision).toBe('act');
     expect(strongDirectOverridesOther.reason).toContain('directly engaged');
 
-    // Hard stay-silent veto still overrides even strong direct engagement
+    // Hard stay-silent veto still overrides non-@-mention strong direct engagement
     const silentOverridesStrongDirect = evaluateProbeDecisions(makeProbeAnswers({
       directly_engaged: { type: 'predicate', name: 'directly_engaged', probability: 0.99 },
       chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.96 },
@@ -735,6 +735,15 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     }), { hasModeration: false });
     expect(silentOverridesStrongDirect.decision).toBe('no_action');
     expect(silentOverridesStrongDirect.reason).toContain('Stay-silent veto');
+
+    // Direct @-mention bypasses stay-silent veto so ambient silence rules never mute explicit mentions
+    const directMentionBypassesSilent = evaluateProbeDecisions(makeProbeAnswers({
+      directly_engaged: { type: 'predicate', name: 'directly_engaged', probability: 0.92 },
+      chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.93 },
+      should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.92 },
+    }), { hasModeration: false, directBotMention: true });
+    expect(directMentionBypassesSilent.decision).toBe('act');
+    expect(directMentionBypassesSilent.reason).toContain('mention=true');
 
     // Stay-silent veto overrides conversational triggers, while spam moderation still triggers silent cleanup
     const silentSpam = evaluateProbeDecisions(makeProbeAnswers({
