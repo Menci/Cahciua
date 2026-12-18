@@ -474,7 +474,11 @@ export const createChatController = (env: ChatEnv): ChatController => {
             mode: isDecisionEndpoint(config.sendGuard.model) ? 'decisions' : 'llm',
           })
         : Promise.resolve(undefined),
-      renderPrimaryCompactionSystemPrompt({ model: primaryModel }),
+      renderPrimaryCompactionSystemPrompt({
+        model: primaryModel,
+        botUserId: services.platform.botUserId,
+        botUsername: services.platform.botUsername,
+      }),
       renderPrimaryColdCompactionPrompt({ model: primaryModel }),
     ]);
 

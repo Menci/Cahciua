@@ -52,6 +52,8 @@ export interface PrimaryVolatileTailParams {
 
 export interface PrimaryCompactionSystemPromptParams {
   readonly model: string;
+  readonly botUserId: string;
+  readonly botUsername?: string;
 }
 
 export interface PrimaryLiveCompactionPromptParams {
@@ -298,7 +300,11 @@ export const renderPrimaryVolatileTail = (params: PrimaryVolatileTailParams): Pr
 export const renderPrimaryCompactionSystemPrompt = (
   params: PrimaryCompactionSystemPromptParams,
 ): Promise<string> =>
-  compactionSystemTemplate({ model: params.model });
+  compactionSystemTemplate({
+    model: params.model,
+    botUserId: params.botUserId,
+    ...(params.botUsername !== undefined ? { botUsername: params.botUsername } : {}),
+  });
 
 export const renderPrimaryLiveCompactionPrompt = (
   params: PrimaryLiveCompactionPromptParams,

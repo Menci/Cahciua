@@ -57,13 +57,19 @@ describe('prompts catalog spam moderation injection', () => {
   });
 
   it('renders cold and live primary compaction instructions distinctly via template', async () => {
-    const compSys = await renderPrimaryCompactionSystemPrompt({ model: 'gpt-test' });
-    expect(compSys).toContain('conversation context compressor');
+    const compSys = await renderPrimaryCompactionSystemPrompt({
+      model: 'gpt-test',
+      botUserId: '100',
+      botUsername: 'testbot',
+    });
+    expect(compSys).toContain('uid=100, @testbot');
+    expect(compSys).toContain('myself="true"');
 
     const cold = await renderPrimaryColdCompactionPrompt({ model: 'gpt-test' });
-    expect(cold).toContain('Summarize the conversation above.');
+    expect(cold).toContain('Compact the conversation above into a unified rolling summary');
+    expect(cold).toContain('Standing context');
     expect(cold).not.toContain('Suspend normal chat roleplay');
-    expect(cold).not.toContain('DO NOT call any tools');
+    expect(cold).not.toContain('do not call any tools');
 
     const liveAnchored = await renderPrimaryLiveCompactionPrompt({
       model: 'gpt-test',
@@ -74,7 +80,7 @@ describe('prompts catalog spam moderation injection', () => {
         snippet: 'next topic',
       },
     });
-    expect(liveAnchored).toContain('Suspend normal chat roleplay and DO NOT call any tools.');
+    expect(liveAnchored).toContain('Suspend normal chat roleplay and do not call any tools.');
     expect(liveAnchored).toContain('strictly BEFORE message id=42');
   });
 
