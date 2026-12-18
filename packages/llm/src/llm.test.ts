@@ -19,6 +19,7 @@ import {
 } from './index';
 import type {
   AnthropicMessagesEndpoint,
+  GeminiGenerateContentEndpoint,
   OpenAiChatEndpoint,
   OpenAiDecisionsEndpoint,
   OpenAiResponsesEndpoint,
@@ -1094,5 +1095,220 @@ describe('@cahciua/llm', () => {
     const sysPart = mock.requests[5]!.parts?.get(sysPartName);
     expect(sysPart?.contentType).toBe('image/png');
     expect((await inspectImage(sysPart!.data)).format).toBe('png');
+  });
+
+  it('supports Google Gemini GenerateContent via @google/genai with thoughtSignature echo, multimodal functionResponse, and error mapping', async () => {
+    const pngBuf = makePng(4, 4);
+    const webpBuf = await makeWebp(4, 4);
+    let callNum = 0;
+
+    const mock = await startMockServer(() => {
+      callNum++;
+      if (callNum === 1) {
+        // Turn 1: return a thought part, a functionCall with id + thoughtSignature, and a functionCall without id
+        return {
+          body: {
+            candidates: [{
+              finishReason: 'STOP',
+              content: {
+                role: 'model',
+                parts: [
+                  { thought: true, text: 'Let me check both tools.', thoughtSignature: 'sig-thought-1' },
+                  {
+                    functionCall: { id: 'fc_1', name: 'read_img', args: { id: '1' } },
+                    thoughtSignature: 'sig-fc-1',
+                  },
+                  {
+                    functionCall: { name: 'ping', args: {} },
+                    thoughtSignature: 'sig-fc-2',
+                  },
+                ],
+              },
+            }],
+            usageMetadata: {
+              promptTokenCount: 1200,
+              toolUsePromptTokenCount: 50,
+              cachedContentTokenCount: 900,
+              candidatesTokenCount: 30,
+              thoughtsTokenCount: 45,
+              totalTokenCount: 1325,
+            },
+          },
+        };
+      }
+      if (callNum === 2) {
+        return {
+          body: {
+            candidates: [{
+              finishReason: 'STOP',
+              content: {
+                role: 'model',
+                parts: [{ text: 'All done!', thoughtSignature: 'sig-final' }],
+              },
+            }],
+            usageMetadata: {
+              promptTokenCount: 1600,
+              cachedContentTokenCount: 1200,
+              candidatesTokenCount: 12,
+              thoughtsTokenCount: 8,
+            },
+          },
+        };
+      }
+      if (callNum === 3) {
+        return {
+          status: 429,
+          headers: { 'retry-after': '3' },
+          body: { error: { code: 429, message: 'Quota exceeded', status: 'RESOURCE_EXHAUSTED' } },
+        };
+      }
+      if (callNum === 4) {
+        return {
+          status: 400,
+          body: { error: { code: 400, message: 'The input token count (2000000) exceeds the maximum number of tokens allowed (1048576).' } },
+        };
+      }
+      return {
+        body: {
+          promptFeedback: { blockReason: 'SAFETY', blockReasonMessage: 'blocked' },
+        },
+      };
+    });
+    cleanups.push(mock.close);
+
+    const endpoint: GeminiGenerateContentEndpoint = {
+      apiFormat: 'gemini-generate-content',
+      apiBaseUrl: `${mock.baseUrl}/v1beta`,
+      apiKey: 'gem-key',
+      model: 'gemini-4-carbon',
+      maxOutputTokens: 4096,
+      thinking: { includeThoughts: true, thinkingLevel: 'high' },
+      images: { format: 'jpeg', quality: 80 },
+    };
+    expect(getLlmBackendKind(endpoint)).toBe('llm:gemini-generate-content');
+    expect(isDecisionEndpoint(endpoint)).toBe(false);
+
+    const conv = createLlmConversation({ endpoint, system: 'Be helpful.', logger });
+    const step1 = await conv.step({
+      userPrompt: plainPrompt([
+        { kind: 'text', text: 'Inspect this' },
+        { kind: 'image', data: webpBuf, mimeType: 'image/webp' },
+      ]),
+      tools: [
+        { name: 'read_img', description: 'Read image', parameters: { type: 'object', properties: { id: { type: 'string' } } } },
+        { name: 'ping', description: 'Ping', parameters: { type: 'object', properties: {} } },
+      ],
+      label: 'gem-step-1',
+    });
+
+    expect(step1.reasoning).toBe('Let me check both tools.');
+    expect(step1.text).toBe('');
+    expect(step1.toolCalls).toHaveLength(2);
+    expect(step1.toolCalls[0]).toEqual({ callId: 'fc_1', name: 'read_img', args: '{"id":"1"}' });
+    expect(step1.toolCalls[1]!.name).toBe('ping');
+    expect(step1.toolCalls[1]!.callId).toMatch(/^gemini_call_/);
+    expect(step1.usage).toEqual({
+      inputTokens: 1250,
+      outputTokens: 75,
+      cacheReadTokens: 900,
+      cacheWriteTokens: 0,
+    });
+
+    // Verify Turn 1 wire payload: v1beta path extracted from apiBaseUrl, x-goog-api-key,
+    // parametersJsonSchema, thinkingConfig, safetySettings, and JPEG-transcoded inlineData.
+    const req1 = mock.requests[0]!;
+    expect(req1.url).toBe('/v1beta/models/gemini-4-carbon:generateContent');
+    expect(req1.headers['x-goog-api-key']).toBe('gem-key');
+    expect(req1.body.systemInstruction).toEqual({ parts: [{ text: 'Be helpful.' }] });
+    expect(req1.body.generationConfig).toMatchObject({
+      maxOutputTokens: 4096,
+      thinkingConfig: { includeThoughts: true, thinkingLevel: 'HIGH' },
+    });
+    const req1Tools = req1.body.tools as Array<{ functionDeclarations: Array<{ name: string; parametersJsonSchema: unknown }> }>;
+    expect(req1Tools[0]!.functionDeclarations[0]!.parametersJsonSchema).toEqual({
+      type: 'object',
+      properties: { id: { type: 'string' } },
+    });
+    const req1Contents = req1.body.contents as Array<{ role: string; parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> }>;
+    expect(req1Contents[0]!.parts[1]!.inlineData!.mimeType).toBe('image/jpeg');
+    expect((await inspectImage(Buffer.from(req1Contents[0]!.parts[1]!.inlineData!.data, 'base64'))).format).toBe('jpeg');
+
+    // Restore from persisted chunks, record incremental tool results (multimodal + text) plus a mid-turn steer.
+    const persisted = conv.drainPendingChunks();
+    const restored = createLlmConversation({ endpoint, system: 'Be helpful.', initialChunks: persisted, logger });
+    await restored.recordToolResults([{
+      callId: 'fc_1',
+      content: [
+        { kind: 'text', text: 'image loaded' },
+        { kind: 'image', data: pngBuf, mimeType: 'image/png' },
+      ],
+    }]);
+    await restored.recordToolResults([{
+      callId: step1.toolCalls[1]!.callId,
+      content: [{ kind: 'text', text: 'pong' }],
+    }]);
+    const step2 = await restored.step({
+      userPrompt: plainPrompt([{ kind: 'text', text: 'Continue.' }]),
+      label: 'gem-step-2',
+    });
+    expect(step2.text).toBe('All done!');
+    expect(step2.usage).toEqual({
+      inputTokens: 1600,
+      outputTokens: 20,
+      cacheReadTokens: 1200,
+      cacheWriteTokens: 0,
+    });
+
+    // Verify Turn 2 echoes raw model parts (thought + thoughtSignature) verbatim and coalesces
+    // both functionResponse parts + mid-turn user steer into a single alternating user turn.
+    const req2Contents = mock.requests[1]!.body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+    expect(req2Contents.map(c => c.role)).toEqual(['user', 'model', 'user']);
+    expect(req2Contents[1]!.parts).toEqual([
+      { thought: true, text: 'Let me check both tools.', thoughtSignature: 'sig-thought-1' },
+      { functionCall: { id: 'fc_1', name: 'read_img', args: { id: '1' } }, thoughtSignature: 'sig-fc-1' },
+      { functionCall: { name: 'ping', args: {} }, thoughtSignature: 'sig-fc-2' },
+    ]);
+    expect(req2Contents[2]!.parts).toHaveLength(3);
+    const fr1 = req2Contents[2]!.parts[0]!.functionResponse as {
+      id?: string;
+      name: string;
+      response: { output: string };
+      parts?: Array<{ inlineData: { mimeType: string; data: string } }>;
+    };
+    expect(fr1.id).toBe('fc_1');
+    expect(fr1.name).toBe('read_img');
+    expect(fr1.response).toEqual({ output: 'image loaded' });
+    expect(fr1.parts![0]!.inlineData.mimeType).toBe('image/jpeg');
+    expect(req2Contents[2]!.parts[1]!.functionResponse).toEqual({
+      name: 'ping',
+      response: { output: 'pong' },
+    });
+    expect(req2Contents[2]!.parts[2]).toEqual({ text: 'Continue.' });
+
+    // Error classifications: 429 + Retry-After, 400 context overflow, and promptFeedback block.
+    await expect(callLlm({
+      endpoint,
+      system: '',
+      prompt: plainPrompt([{ kind: 'text', text: 'hi' }]),
+      logger,
+      label: 'gem-429',
+    })).rejects.toSatisfy((err: unknown) =>
+      isProviderError(err, 'rate_limited') && err.retryAfterMs === 3000);
+
+    await expect(callLlm({
+      endpoint,
+      system: '',
+      prompt: plainPrompt([{ kind: 'text', text: 'hi' }]),
+      logger,
+      label: 'gem-overflow',
+    })).rejects.toSatisfy((err: unknown) => isProviderError(err, 'context_overflow'));
+
+    await expect(callLlm({
+      endpoint,
+      system: '',
+      prompt: plainPrompt([{ kind: 'text', text: 'hi' }]),
+      logger,
+      label: 'gem-blocked',
+    })).rejects.toSatisfy((err: unknown) => isProviderError(err, 'payload_rejected'));
   });
 });

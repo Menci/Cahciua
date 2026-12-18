@@ -53,6 +53,25 @@ export interface OpenAiResponsesEndpoint extends BaseLlmEndpoint {
   enablePromptCacheKey?: boolean;
 }
 
+export type GeminiThinkingLevel = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+
+export interface GeminiThinkingConfig {
+  includeThoughts?: boolean;
+  /** Mutually exclusive with `thinkingBudget` (Gemini 3/4+ qualitative thinking effort). */
+  thinkingLevel?: GeminiThinkingLevel;
+  /** Mutually exclusive with `thinkingLevel` (Gemini 2.5 token budget; 0 disables, -1 automatic). */
+  thinkingBudget?: number;
+}
+
+/** Native `@google/genai` GenerateContent API endpoint configuration. */
+export interface GeminiGenerateContentEndpoint extends BaseLlmEndpoint {
+  apiFormat: 'gemini-generate-content';
+  /** Optional API version override (e.g. `'v1'` or `'v1beta'`); inferred from `apiBaseUrl` when present. */
+  apiVersion?: string;
+  maxOutputTokens?: number;
+  thinking?: GeminiThinkingConfig;
+}
+
 /** Native `openai` Chat Completions API endpoint configuration. */
 export interface OpenAiChatEndpoint extends BaseLlmEndpoint {
   apiFormat: 'openai-chat';
@@ -74,6 +93,7 @@ export interface SystemOneEndpoint extends BaseLlmEndpoint<'jpeg' | 'png'> {
 
 export type LlmEndpoint =
   | AnthropicMessagesEndpoint
+  | GeminiGenerateContentEndpoint
   | OpenAiResponsesEndpoint
   | OpenAiChatEndpoint;
 
@@ -146,7 +166,7 @@ export type LlmStepResult = HostStepResult;
 
 /**
  * Protocol-opaque, storage-pure multi-turn conversation backed by 1st-party
- * SDKs (`@anthropic-ai/sdk` and `openai`).
+ * SDKs (`@anthropic-ai/sdk`, `@google/genai`, and `openai`).
  *
  * - `recordToolResults` may be called once per step or incrementally per tool;
  *   Anthropic coalesces consecutive tool-result chunks on replay, and Responses

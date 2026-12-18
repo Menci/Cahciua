@@ -2,6 +2,7 @@ import { encodeContentImages, encodePromptImages } from '@cahciua/media';
 
 import { callAnthropic, createAnthropicConversation } from './anthropic';
 import { callDecisionsRaw } from './decisions';
+import { callGemini, createGeminiConversation } from './gemini';
 import { callOpenAiChat, createOpenAiChatConversation } from './openai-chat';
 import { callOpenAiResponses, createOpenAiResponsesConversation } from './openai-responses';
 import type {
@@ -28,6 +29,8 @@ export const getLlmBackendKind = (endpoint: LlmEndpoint): `llm:${string}` => {
     return 'llm:responses';
   case 'anthropic-messages':
     return 'llm:anthropic-messages';
+  case 'gemini-generate-content':
+    return 'llm:gemini-generate-content';
   case 'openai-chat':
     return 'llm:openai-chat';
   }
@@ -40,6 +43,8 @@ export const callLlm = async (params: LlmCallParams): Promise<LlmCallResult> => 
   switch (params.endpoint.apiFormat) {
   case 'anthropic-messages':
     return await callAnthropic(params.endpoint, prepared);
+  case 'gemini-generate-content':
+    return await callGemini(params.endpoint, prepared);
   case 'responses':
     return await callOpenAiResponses(params.endpoint, prepared);
   case 'openai-chat':
@@ -53,6 +58,8 @@ export const createLlmConversation = (params: CreateLlmConversationParams): LlmC
     switch (params.endpoint.apiFormat) {
     case 'anthropic-messages':
       return createAnthropicConversation(params.endpoint, params);
+    case 'gemini-generate-content':
+      return createGeminiConversation(params.endpoint, params);
     case 'responses':
       return createOpenAiResponsesConversation(params.endpoint, params);
     case 'openai-chat':

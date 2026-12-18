@@ -5,6 +5,7 @@ import {
   ProviderError,
 } from '@cahciua/contracts';
 import type { TokenUsage, ToolCall } from '@cahciua/contracts';
+import { ApiError as GoogleGenAiApiError } from '@google/genai';
 import type { Logger } from '@guiiai/logg';
 import {
   APIConnectionError as TypeSafeConnectionError,
@@ -45,6 +46,7 @@ export const toDataUrl = (data: Buffer, mimeType: string): string =>
 
 export interface DumpContext {
   dumpId?: string;
+  lastRetryAfterMs?: number;
 }
 
 const tryParseJson = (text: string): unknown => {
@@ -69,6 +71,7 @@ export const createDumpingFetch = (dumpCtx: DumpContext): typeof fetch =>
       input as UndiciRequestInfo,
       { ...(init as UndiciRequestInit | undefined), dispatcher: llmHttpAgent },
     ) as unknown as Response;
+    dumpCtx.lastRetryAfterMs = response.ok ? undefined : parseRetryAfterMs(response.headers);
     if (!dumpId) return response;
 
     const rawText = await response.text();
@@ -163,19 +166,42 @@ const extractErrorMetadata = (error: unknown): {
       isConnection: false,
     };
   }
+  if (error instanceof GoogleGenAiApiError) {
+    let type: string | undefined;
+    let message = error.message;
+    const parsed = tryParseJson(error.message);
+    if (typeof parsed === 'object' && parsed !== null) {
+      const nested = (parsed as { error?: { message?: unknown; status?: unknown } }).error;
+      if (typeof nested?.status === 'string') type = nested.status;
+      if (typeof nested?.message === 'string' && nested.message.length > 0) message = nested.message;
+    }
+    return {
+      status: error.status,
+      type,
+      message,
+      isTimeout: type === 'DEADLINE_EXCEEDED',
+      isConnection: false,
+    };
+  }
   if (error instanceof Error) {
     const isTimeout = error.name === 'TimeoutError' || /timed?\s*out/i.test(error.message);
-    return { message: error.message, isTimeout, isConnection: false };
+    const causeCode = typeof (error.cause as { code?: unknown } | undefined)?.code === 'string'
+      ? (error.cause as { code: string }).code
+      : '';
+    const isConnection = (error instanceof TypeError && /fetch failed/i.test(error.message))
+      || /^(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|UND_ERR_)/i.test(causeCode);
+    return { message: error.message, isTimeout, isConnection };
   }
   return { message: String(error), isTimeout: false, isConnection: false };
 };
 
-export const classifyLlmError = (error: unknown, signal?: AbortSignal): never => {
+export const classifyLlmError = (error: unknown, signal?: AbortSignal, fallbackRetryAfterMs?: number): never => {
   if (signal?.aborted) throw signal.reason ?? error;
   if (error instanceof ProviderError) throw error;
 
   const { status, code, param, type, retryAfterMs, message, isTimeout, isConnection } = extractErrorMetadata(error);
-  const retryOpts = retryAfterMs !== undefined ? { retryAfterMs } : {};
+  const resolvedRetryAfterMs = retryAfterMs ?? fallbackRetryAfterMs;
+  const retryOpts = resolvedRetryAfterMs !== undefined ? { retryAfterMs: resolvedRetryAfterMs } : {};
 
   if (isTimeout || status === 408 || status === 504)
     throw new ProviderError('transient', message, { cause: error, status, retryable: true, ...retryOpts });

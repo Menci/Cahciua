@@ -67,6 +67,8 @@ const CONTEXT_OVERFLOW_PATTERNS = [
   /too many tokens/i,
   /input[_ -]?too[_ -]?long/i,
   /exceeds the model's maximum/i,
+  /exceeds the maximum number of tokens/i,
+  /token count.*exceeds/i,
   /tokens? > \d+/i,
   /context window/i,
 ];

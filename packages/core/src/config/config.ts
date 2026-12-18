@@ -243,6 +243,18 @@ const AnthropicThinkingSchema = v.variant('type', [
   v.strictObject({ type: v.literal('disabled') }),
 ]);
 
+const GeminiThinkingSchema = v.pipe(
+  v.strictObject({
+    includeThoughts: v.optional(v.boolean()),
+    thinkingLevel: v.optional(v.picklist(['minimal', 'low', 'medium', 'high', 'xhigh'])),
+    thinkingBudget: v.optional(v.pipe(v.number(), v.integer(), v.minValue(-1))),
+  }),
+  v.check(
+    t => !(t.thinkingLevel !== undefined && t.thinkingBudget !== undefined),
+    'thinking.thinkingLevel and thinking.thinkingBudget cannot be set together',
+  ),
+);
+
 const OpenAiResponsesReasoningSchema = v.strictObject({
   effort: v.optional(nonEmptyString),
   summary: v.optional(v.picklist(['auto', 'concise', 'detailed'])),
@@ -265,6 +277,14 @@ const ModelEndpointSchema = v.variant('apiFormat', [
     betas: v.optional(v.array(nonEmptyString)),
     thinking: v.optional(AnthropicThinkingSchema),
     effort: v.optional(nonEmptyString),
+  }),
+  v.strictObject({
+    ...commonLlmEntries,
+    apiFormat: v.literal('gemini-generate-content'),
+    apiVersion: v.optional(nonEmptyString),
+    images: v.optional(LlmImagesSchema),
+    maxOutputTokens: v.optional(positiveInt),
+    thinking: v.optional(GeminiThinkingSchema),
   }),
   v.strictObject({
     ...commonLlmEntries,

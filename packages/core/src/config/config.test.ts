@@ -394,6 +394,11 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     expect(() => parseConfig(withPrimary({ apiFormat: 'openai-chat', stateful: true }))).toThrow();
     expect(() => parseConfig(withPrimary({ apiFormat: 'anthropic-messages', enablePromptCacheKey: false }))).toThrow();
     expect(() => parseConfig(withPrimary({ apiFormat: 'anthropic-messages', betas: [''] }))).toThrow();
+    expect(() => parseConfig(withPrimary({ apiFormat: 'gemini-generate-content', effort: 'high' }))).toThrow();
+    expect(() => parseConfig(withPrimary({
+      apiFormat: 'gemini-generate-content',
+      thinking: { thinkingLevel: 'high', thinkingBudget: 1024 },
+    }))).toThrow();
 
     expect(parseConfig(withPrimary({
       apiFormat: 'anthropic-messages',
@@ -405,6 +410,18 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       betas: ['feature-a-2026-01-01'],
       thinking: { type: 'adaptive' },
       effort: 'high',
+    });
+
+    expect(parseConfig(withPrimary({
+      apiFormat: 'gemini-generate-content',
+      apiVersion: 'v1beta',
+      maxOutputTokens: 8192,
+      thinking: { includeThoughts: true, thinkingLevel: 'high' },
+    })).models.get('primary')).toMatchObject({
+      apiFormat: 'gemini-generate-content',
+      apiVersion: 'v1beta',
+      maxOutputTokens: 8192,
+      thinking: { includeThoughts: true, thinkingLevel: 'high' },
     });
   });
 
