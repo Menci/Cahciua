@@ -3,13 +3,11 @@
   Cahciua
 </h1>
 
-Cahciua is a Telegram group-chat bot built around dual-channel MTProto (`userbot`
-ingress and `bot` outbound via `teleproto`) and a SQLite-backed unified event
-log. A mandatory Probe/Primary gate drives immutable-prefix stateful
-`AgentSession` backends, supporting builtin LLM APIs (OpenAI Chat Completions,
-Responses, Anthropic Messages) and ACP agents such as AGY. Shared
-content-addressed media-to-text descriptions and context compaction
-keep long-running group conversations bounded.
+Cahciua is an event-driven, agentic IM chatbot that uses a fast, low-cost probe
+model to decide when to act, then chats and works autonomously. It connects to
+Telegram via both a bot and a userbot account.
+
+Cahciua is the originator of the [Edelweiss](https://github.com/chiyuki0325/Edelweiss) family.
 
 ## Setup
 
