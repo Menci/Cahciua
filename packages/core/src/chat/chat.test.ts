@@ -624,7 +624,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.12 },
     }), { hasModeration: false }).decision).toBe('act');
 
-    // Directed exclusively to another human or bot vetoes conversational triggers
+    // Directed exclusively to another human or bot vetoes conversational triggers when expectation is low
     const otherVeto = evaluateProbeDecisions(makeProbeAnswers({
       directly_engaged: { type: 'predicate', name: 'directly_engaged', probability: 0.85 },
       chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.25 },
@@ -632,6 +632,24 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     }), { hasModeration: false });
     expect(otherVeto.decision).toBe('no_action');
     expect(otherVeto.reason).toContain('Directed to other person');
+
+    // High-confidence unanswered direct engagement overrides directed_to_other_person (e.g., quoting another user while @-mentioning the bot, or parallel chatter arriving right after a mention)
+    const strongDirectOverridesOther = evaluateProbeDecisions(makeProbeAnswers({
+      directly_engaged: { type: 'predicate', name: 'directly_engaged', probability: 0.99 },
+      chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.96 },
+      directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.99 },
+    }), { hasModeration: false });
+    expect(strongDirectOverridesOther.decision).toBe('act');
+    expect(strongDirectOverridesOther.reason).toContain('directly engaged');
+
+    // Hard stay-silent veto still overrides even strong direct engagement
+    const silentOverridesStrongDirect = evaluateProbeDecisions(makeProbeAnswers({
+      directly_engaged: { type: 'predicate', name: 'directly_engaged', probability: 0.99 },
+      chatbot_reply_expected: { type: 'predicate', name: 'chatbot_reply_expected', probability: 0.96 },
+      should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.92 },
+    }), { hasModeration: false });
+    expect(silentOverridesStrongDirect.decision).toBe('no_action');
+    expect(silentOverridesStrongDirect.reason).toContain('Stay-silent veto');
 
     // Stay-silent veto overrides conversational triggers, while spam moderation still triggers silent cleanup
     const silentSpam = evaluateProbeDecisions(makeProbeAnswers({

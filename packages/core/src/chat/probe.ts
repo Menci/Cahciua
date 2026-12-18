@@ -59,6 +59,8 @@ export interface ProbeDecisionThresholds {
   readonly directlyEngaged: number;
   readonly replyExpected: number;
   readonly directedToOther: number;
+  readonly strongDirectEngaged: number;
+  readonly strongDirectExpected: number;
   readonly staySilent: number;
   readonly stickerCue: number;
   readonly spamModeration: number;
@@ -68,14 +70,20 @@ export interface ProbeDecisionThresholds {
 // 319-sample stratified sticker-moment benchmark with gpt-6-luna-decisions:
 // - `replyExpected` uses a low threshold because group-chat base rates keep natural implicit
 //   chime-in probabilities in the 0.08-0.25 band while silent turns cluster near 0.00-0.06.
-// - `directedToOther` and `staySilent` act as single unified vetoes on conversational triggers
-//   (never blocking silent spam cleanup).
+// - `directedToOther` evaluates only the latest message, so a high-confidence unanswered
+//   direct call (`directlyEngaged >= strongDirectEngaged && replyExpected >= strongDirectExpected`)
+//   bypasses `directedToOther` — preventing false vetoes when a user quote-replies another human
+//   for context while `@`-mentioning the bot, or when parallel chatter arrives right after a mention.
+// - `staySilent` remains the unconditional hard veto on conversational triggers (never blocking
+//   silent spam cleanup).
 // - `stickerCue` never triggers `act` on its own; it sets advisory `encourageSticker` only on
 //   already-active conversational turns.
 export const DEFAULT_PROBE_DECISION_THRESHOLDS: ProbeDecisionThresholds = {
   directlyEngaged: 0.50,
   replyExpected: 0.08,
   directedToOther: 0.85,
+  strongDirectEngaged: 0.80,
+  strongDirectExpected: 0.70,
   staySilent: 0.85,
   stickerCue: 0.55,
   spamModeration: 0.80,
@@ -134,8 +142,9 @@ export const evaluateProbeDecisions = (
   const stats = `[${metricsParts.join(', ')}]`;
 
   const needsSpam = pSpam !== undefined && pSpam >= t.spamModeration;
+  const strongDirectEngagement = pEngaged >= t.strongDirectEngaged && pExpected >= t.strongDirectExpected;
   const blockedBySilent = pSilent >= t.staySilent;
-  const blockedByOther = pOther >= t.directedToOther;
+  const blockedByOther = pOther >= t.directedToOther && !strongDirectEngagement;
 
   const triggers: string[] = [];
   if (!blockedBySilent && !blockedByOther) {
@@ -226,6 +235,7 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
     const questions = await renderProbeDecisionQuestions({
       model: primaryModel,
       probeModel: probeModel.model,
+      ...(env.services.platform.botUsername ? { botUsername: env.services.platform.botUsername } : {}),
       hasModeration: env.config.tools.banSpammer,
     });
     const res = await retryProviderCall(

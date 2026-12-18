@@ -94,6 +94,7 @@ export interface ProbeVolatileTailParams {
 export interface ProbeDecisionQuestionsPromptParams {
   readonly model: string;
   readonly probeModel: string;
+  readonly botUsername?: string;
   readonly hasModeration?: boolean;
 }
 
@@ -367,6 +368,7 @@ export const renderProbeDecisionQuestions = async (
   const xml = await probeDecisionsTemplate({
     model: params.model,
     probeModel: params.probeModel,
+    ...(params.botUsername ? { botUsername: params.botUsername } : {}),
     hasModeration: params.hasModeration ?? false,
   });
   return parseDecisionQuestionsXml(xml);

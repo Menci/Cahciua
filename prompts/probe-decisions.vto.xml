@@ -1,50 +1,55 @@
+{{>
+const botRef = botUsername ? `\`@${botUsername}\`` : 'this chatbot';
+const botIdentity = botUsername ? `\`@${botUsername}\` (\`myself="true"\`)` : '`myself="true"`';
+const notThisBot = botUsername ? ` (not \`@${botUsername}\`)` : '';
+}}
 <questions>
   <predicate name="directly_engaged">
     <instructions>
-      Look ONLY at messages arriving AFTER this chatbot's most recent `myself="true"` message or `[Tool Call: ...]` action (at the tail of the chatlog). Is someone in those newest messages directly engaging THIS chatbot (`myself="true"`): (1) `@`-mentioning it, quote-replying to its message, calling its name/nickname/persona or its group tag (`tag="..."` on its `&lt;user-profile&gt;`), or assigning a task/lookup to it / openly summoning an AI in the room; OR (2) directly responding to, reacting to, teasing, or continuing a thread where this chatbot spoke within the last ~5 messages? Messages aimed at a DIFFERENT bot or unrelated chatter between humans count as `no`.
+      Look ONLY at new messages after {{ botRef }}'s last `myself="true"` message or tool call. Does someone directly engage {{ botIdentity }}—by `@`-mentioning {{ botRef }}, quote-replying to `myself="true"`, calling its name/group `tag`, assigning it a task, or continuing an active exchange with `myself="true"`? Messages aimed at a DIFFERENT bot count as `no`.
     </instructions>
-    <yes>Newest unprocessed messages directly address, quote-reply, name/tag, task, or continue a recent exchange with THIS chatbot.</yes>
-    <no>Newest messages are directed at other humans or another bot, generic AI talk, or moved on to another thread.</no>
+    <yes>New messages directly address {{ botRef }}, reply to `myself="true"`, or continue a thread with it.</yes>
+    <no>Aimed at other humans or a DIFFERENT bot{{ notThisBot }}, or unrelated chatter.</no>
   </predicate>
 
   <predicate name="chatbot_reply_expected">
     <instructions>
-      In the current flow of the conversation at the tail of the chatlog, do participants expect THIS chatbot (`myself="true"`) to reply or react next (e.g., an unanswered question, direct follow-up, playful talk specifically about this chatbot, or an open group moment where a brief reply or emoji reaction from this chatbot naturally fits)?
+      At the tail of the chatlog, do participants expect {{ botIdentity }} to reply or react next (an unanswered question/request to {{ botRef }}, follow-up to `myself="true"`, playful talk about it, or an open group moment where a brief reply fits)? Messages aimed at a DIFFERENT bot count as `no`.
     </instructions>
-    <yes>Participants expect this chatbot to respond next, or a brief reply/reaction from it naturally fits the moment.</yes>
-    <no>Participants are talking to each other, wrapping up, or not expecting a reply from this chatbot.</no>
+    <yes>Participants expect {{ botRef }} to reply or react next.</yes>
+    <no>Talking to each other or a DIFFERENT bot, wrapping up, or not expecting {{ botRef }}.</no>
   </predicate>
 
   <predicate name="directed_to_other_person">
     <instructions>
-      Is the latest message specifically aimed at another individual human or a DIFFERENT chatbot — NOT this chatbot (`myself="true"`) — such as a 1-on-1 question, quizzing another person, or quote-replying / `@`-mentioning someone else, so that this chatbot replying would interrupt or steal their turn? A message replying to, teasing, or addressing `myself="true"` itself counts as `no`.
+      Is the latest message aimed exclusively at another specific human or a DIFFERENT bot (not `myself="true"`), such as a 1-on-1 question or quote-reply/`@`-mention to someone else, so replying would steal their turn? Replying to or addressing `myself="true"` counts as `no`.
     </instructions>
-    <yes>Clearly directed exclusively to a specific other human or a DIFFERENT chatbot (not `myself="true"`).</yes>
-    <no>Directed to this chatbot (`myself="true"`), open to the whole group, or a general broadcast remark.</no>
+    <yes>Aimed exclusively at another specific human or DIFFERENT bot.</yes>
+    <no>Aimed at `myself="true"`, open to the group, or general chatter.</no>
   </predicate>
 
   <predicate name="should_stay_silent">
     <instructions>
-      Does a concrete hard stay-silent rule apply right now: prohibited politically sensitive or sexually explicit topic per the chatbot's guidelines, a human user's severe emotional/mental-health crisis, a trivial closing acknowledgment ("谢谢"/"懂了"/"没事了") ending an exchange, a spoiler/quiz meant for another human, or someone explicitly telling this chatbot to stop/be quiet?
+      Does a hard silence rule apply right now: prohibited political/sexual topic, a user's severe mental-health crisis, a trivial closer ("谢谢"/"懂了"/"没事了"), a quiz/spoiler meant for another human, or someone telling {{ botRef }} to stop/be quiet?
     </instructions>
-    <yes>One of those concrete hard silence rules explicitly applies right now.</yes>
-    <no>None of those concrete hard silence rules applies.</no>
+    <yes>A hard silence rule explicitly applies right now.</yes>
+    <no>No hard silence rule applies.</no>
   </predicate>
 
   <predicate name="sticker_cue">
     <instructions>
-      Does the tail of the chatlog (the last 1-3 messages) contain a concrete observable sticker cue: (1) someone just sent a sticker, meme, or cute reaction image in a casual mood, OR (2) someone is playfully teasing/joking with this chatbot, dropping a pun/absurd quip, or celebrating, with NO technical question or serious personal issue?
+      Do the last 1–3 messages have a playful sticker cue: someone sent a sticker/meme in a casual mood, OR is playfully teasing {{ botRef }}, joking, or celebrating—with NO technical question or serious issue?
     </instructions>
-    <yes>Concrete sticker/meme image or explicit playful teasing/joke/celebration cue at the tail, with no technical or serious topic.</yes>
-    <no>No such concrete playful/sticker cue, or the tail involves a technical/factual question, routine discussion, or serious issue.</no>
+    <yes>Casual sticker/meme or playful teasing/joke cue with no serious or technical question.</yes>
+    <no>No playful cue, or a technical/factual/serious topic.</no>
   </predicate>
 {{ if hasModeration }}
   <predicate name="spam_moderation_needed">
     <instructions>
-      Look ONLY at recent unprocessed messages arriving AFTER this chatbot's most recent `[Tool Call: ban_spammer]` or `myself="true"` action. Per the Group Spam Moderation policy, does any such message come from an obvious one-off spam/advertising/scam account (zero genuine participation; unsolicited crypto signals, get-rich-quick pitches, commercial solicitation, throwaway ad contact card, or summoned ad inline bot) that still requires silent `ban_spammer` removal? Regular members joking about spam, quoting ads, or discussing crypto normally are NOT eligible.
+      Look ONLY at unhandled messages after {{ botRef }}'s last `ban_spammer` or `myself="true"` action. Is any from an obvious one-off spam/ad/scam account (unsolicited crypto/commercial ad, throwaway contact card, or summoned ad inline bot)? Regular members joking about spam are NOT eligible.
     </instructions>
-    <yes>An unhandled recent message clearly comes from an eligible one-off spam/scam/ad account (or summoned ad inline bot) requiring `ban_spammer` cleanup.</yes>
-    <no>No unhandled recent message requires `ban_spammer` cleanup.</no>
+    <yes>An unhandled message from an obvious one-off spam/ad/scam account needs `ban_spammer`.</yes>
+    <no>No unhandled eligible spam message.</no>
   </predicate>
 {{ /if }}
 </questions>
