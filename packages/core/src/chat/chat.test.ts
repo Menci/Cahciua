@@ -216,9 +216,9 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
 
-    const mock = await startMockLlm((body, idx) => {
-      // Request 1: stateless Probe returns binary JSON { act: true }
-      if (idx === 1) {
+    const mock = await startMockLlm(body => {
+      // Stateless Probe calls pass no tools and expect binary JSON `{ act: true }`
+      if (!Array.isArray(body.tools) || body.tools.length === 0) {
         expect(body.store).toBe(false);
         return {
           id: 'resp_probe_1',
@@ -348,7 +348,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     expect(stores.window.load().windowEpochId).toBe(2);
     expect(stores.session('primary').load()).toBeNull();
 
-    // 3. /offline suppresses probe; /online resumes (also authorized via configured operatorUserIds without admin role)
+    // 3. /offline suppresses ordinary messages, auto-returns online on @mention or reply to bot, and /online resumes explicitly
     const privilegedNonAdmin: ChatUser = { id: 'u-op', displayName: 'Operator', username: 'op', isBot: false };
     const offlineMsg = makeEvent({
       type: 'message',
@@ -360,6 +360,86 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     });
     const { id: ev3 } = stores.events.persistEvent(offlineMsg);
     controller.handleEvent(ev3, offlineMsg);
+    await vi.waitFor(() => expect(stores.window.load().offline).toBe(true), { timeout: 2_000 });
+    await vi.waitFor(() => expect(sentMessages).toHaveLength(3), { timeout: 2_000 });
+    expect(sentMessages[2]!.text).toBe('Offline mode enabled. I will only respond when @mentioned or replied to, then automatically return online.');
+
+    // Ordinary chatter while offline is ignored and keeps offline=true
+    const ignoredChatter = makeEvent({
+      type: 'message',
+      messageId: '12a',
+      sender: alice,
+      plainText: 'random chat while offline',
+      content: [{ type: 'text', text: 'random chat while offline' }],
+      attachments: [],
+    });
+    const { id: ev3a } = stores.events.persistEvent(ignoredChatter);
+    controller.handleEvent(ev3a, ignoredChatter);
+    await new Promise(r => setTimeout(r, 80));
+    expect(stores.window.load().offline).toBe(true);
+    expect(mock.requests).toHaveLength(2);
+
+    // Direct @mention while offline automatically returns online and wakes Probe/Primary
+    const mentionWake = makeEvent({
+      type: 'message',
+      messageId: '12b',
+      sender: alice,
+      plainText: '@mybot wake up',
+      content: [{ type: 'text', text: '@mybot wake up' }],
+      attachments: [],
+    });
+    const { id: ev3b } = stores.events.persistEvent(mentionWake);
+    controller.handleEvent(ev3b, mentionWake);
+    await vi.waitFor(() => expect(stores.window.load().offline).toBe(false), { timeout: 2_000 });
+    await vi.waitFor(() => expect(sentMessages).toHaveLength(4), { timeout: 3_000 });
+
+    // Re-enter offline, then verify reply-to-bot also returns online automatically
+    const offlineMsg2 = makeEvent({
+      type: 'message',
+      messageId: '12c',
+      sender: admin,
+      plainText: '/offline',
+      content: [{ type: 'text', text: '/offline' }],
+      attachments: [],
+    });
+    const { id: ev3c } = stores.events.persistEvent(offlineMsg2);
+    controller.handleEvent(ev3c, offlineMsg2);
+    await vi.waitFor(() => expect(stores.window.load().offline).toBe(true), { timeout: 2_000 });
+
+    const botEcho = makeEvent({
+      type: 'message',
+      messageId: '501',
+      sender: botUser,
+      isSelfSent: true,
+      plainText: 'hey alice!',
+      content: [{ type: 'text', text: 'hey alice!' }],
+      attachments: [],
+    });
+    stores.events.persistEvent(botEcho);
+    const replyWake = makeEvent({
+      type: 'message',
+      messageId: '12d',
+      sender: alice,
+      replyToMessageId: '501',
+      plainText: 'following up on your reply',
+      content: [{ type: 'text', text: 'following up on your reply' }],
+      attachments: [],
+    });
+    const { id: ev3d } = stores.events.persistEvent(replyWake);
+    controller.handleEvent(ev3d, replyWake);
+    await vi.waitFor(() => expect(stores.window.load().offline).toBe(false), { timeout: 2_000 });
+
+    // Re-enter offline, then verify explicit /online restores online mode with aligned notice
+    const offlineMsg3 = makeEvent({
+      type: 'message',
+      messageId: '12e',
+      sender: admin,
+      plainText: '/offline',
+      content: [{ type: 'text', text: '/offline' }],
+      attachments: [],
+    });
+    const { id: ev3e } = stores.events.persistEvent(offlineMsg3);
+    controller.handleEvent(ev3e, offlineMsg3);
     await vi.waitFor(() => expect(stores.window.load().offline).toBe(true), { timeout: 2_000 });
 
     const onlineMsg = makeEvent({
@@ -373,6 +453,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     const { id: ev4 } = stores.events.persistEvent(onlineMsg);
     controller.handleEvent(ev4, onlineMsg);
     await vi.waitFor(() => expect(stores.window.load().offline).toBe(false), { timeout: 2_000 });
+    await vi.waitFor(() => expect(sentMessages.some(m => m.text === 'Online mode enabled.')).toBe(true), { timeout: 2_000 });
   });
 
   it('latches failure watermark strictly to evaluated frontier without swallowing concurrent new events', async () => {
@@ -1010,7 +1091,8 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     const { id: compactId } = stores.events.persistEvent(compactCmd);
     controller.handleEvent(compactId, compactCmd);
 
-    await vi.waitFor(() => expect(sentReplies.some(r => r.includes('Context compacted.'))).toBe(true), { timeout: 3_000 });
+    await vi.waitFor(() => expect(sentReplies.some(r => r.includes('Context compaction complete.'))).toBe(true), { timeout: 3_000 });
+    expect(sentReplies.some(r => r.includes('Compacting conversation context.'))).toBe(true);
     expect(stores.window.load().lastProcessedEventId).toBe(0);
   });
 

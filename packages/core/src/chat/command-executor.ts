@@ -56,13 +56,18 @@ export const executeChatSlashCommand = async (
     if (agent.hasUnfinishedTurn()) await agent.reset();
     stores.window.setOffline();
     if (eventId > 0) stores.window.advanceLastProcessedEventId(eventId);
-    await sendCommandReply(env, log, messageId, 'Switched to offline mode.');
+    await sendCommandReply(
+      env,
+      log,
+      messageId,
+      'Offline mode enabled. I will only respond when @mentioned or replied to, then automatically return online.',
+    );
     break;
 
   case 'online': {
     const latestId = stores.events.loadLatestEventId();
     stores.window.setOnline(latestId);
-    await sendCommandReply(env, log, messageId, 'Back online.');
+    await sendCommandReply(env, log, messageId, 'Online mode enabled.');
     break;
   }
 
@@ -91,14 +96,32 @@ export const executeChatSlashCommand = async (
   }
 
   case 'compact': {
-    const compacted = await agent.compact({ mode: 'manual' }, signal);
-    if (!isDisposed() && !signal.aborted) {
-      await sendCommandReply(
-        env,
-        log,
-        messageId,
-        compacted ? 'Context compacted.' : 'Nothing to compact in the current window.',
-      );
+    await sendCommandReply(
+      env,
+      log,
+      messageId,
+      'Compacting conversation context. Messages will not be processed until compaction completes.',
+    );
+    try {
+      const compacted = await agent.compact({ mode: 'manual' }, signal);
+      if (!isDisposed() && !signal.aborted) {
+        await sendCommandReply(
+          env,
+          log,
+          messageId,
+          compacted ? 'Context compaction complete.' : 'Nothing to compact.',
+        );
+      }
+    } catch (error) {
+      if (!isDisposed() && !signal.aborted) {
+        await sendCommandReply(
+          env,
+          log,
+          messageId,
+          'Context compaction failed. Check the logs for details.',
+        );
+      }
+      throw error;
     }
     break;
   }

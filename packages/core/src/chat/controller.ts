@@ -26,7 +26,7 @@ import { createSendMessageGuard } from './send-guard';
 import type { SendMessageGuardController } from './send-guard';
 import { createSubagentManager } from './subagent-manager';
 import { createChatTypingController } from './typing';
-import { classifyEventWakeup } from './wakeup';
+import { classifyEventWakeup, messageMentionsBot } from './wakeup';
 import type { ChatEnv } from '../env';
 
 /**
@@ -374,10 +374,23 @@ export const createChatController = (env: ChatEnv): ChatController => {
     if (!started) return;
 
     const window = stores.window.load();
-    if (window.offline) return;
     if (eventId > 0 && eventId <= window.lastProcessedEventId) return;
 
     const route = classifyEventWakeup(event, wakeupPolicy);
+
+    if (window.offline) {
+      if (route !== 'probe' || event.payload.type !== 'message') return;
+      const msg = event.payload;
+      const wakesFromOffline = messageMentionsBot(msg, services.platform.botUserId, services.platform.botUsername)
+        || (
+          msg.replyToMessageId !== undefined
+          && stores.events.loadMessageSnapshot(msg.replyToMessageId, eventId)?.sender?.id === services.platform.botUserId
+        );
+      if (!wakesFromOffline) return;
+      log.withFields({ eventId, messageId: msg.messageId })
+        .log('Waking from offline mode on direct @mention or reply');
+      stores.window.setOnline(Math.max(window.lastProcessedEventId, eventId - 1));
+    }
 
     if (eventId > failedAtEventId) failedAtEventId = 0;
     if (eventId > compactionStalledAtEventId) compactionStalledAtEventId = 0;

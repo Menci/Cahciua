@@ -1,4 +1,5 @@
-import type { ChatEvent } from '@cahciua/contracts';
+import { walkRichText } from '@cahciua/contracts';
+import type { ChatEvent, ChatMessagePayload } from '@cahciua/contracts';
 
 /**
  * Wakeup routing policy for inbound chat events:
@@ -50,4 +51,26 @@ export const classifyEventWakeup = (
   case 'sticker_pack_updated':
     return 'silent';
   }
+};
+
+const escapeRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** Checks whether a message explicitly mentions the bot via `tg://user?id=` link or `@username` text. */
+export const messageMentionsBot = (
+  payload: ChatMessagePayload,
+  botUserId: string,
+  botUsername?: string,
+): boolean => {
+  const mentionHref = `tg://user?id=${botUserId}`;
+  let mentioned = false;
+  walkRichText(payload.content, node => {
+    if (node.type === 'link' && node.href === mentionHref) {
+      mentioned = true;
+      return 'stop';
+    }
+  });
+  if (mentioned) return true;
+  if (!botUsername) return false;
+  return new RegExp(`(?:^|[^A-Za-z0-9_])@${escapeRegExp(botUsername)}(?![A-Za-z0-9_])`, 'i').test(payload.plainText);
 };
