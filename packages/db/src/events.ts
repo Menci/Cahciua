@@ -14,6 +14,7 @@ import type {
 } from '@cahciua/contracts';
 import { and, desc, eq, gte, inArray, isNotNull, lt, sql } from 'drizzle-orm';
 
+import { markChatFtsStaleFrom } from './chat-fts';
 import type { DB } from './client';
 import { loadLatestUserMemoryRevisionId } from './memories';
 import { agentSessions, chatWindows, events, probeLogs } from './schema';
@@ -267,6 +268,7 @@ export const persistEvent = (
           })
           .where(eq(events.id, existingSelf.id))
           .run();
+        markChatFtsStaleFrom(db, event.chatId, existingSelf.id);
         return { id: existingSelf.id, deduplicatedEcho: true };
       }
     } else {

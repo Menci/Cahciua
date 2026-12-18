@@ -14,6 +14,7 @@ import {
   persistMediaBlob,
   persistMediaDescription,
   runMigrations,
+  warmChatFts,
 } from '@cahciua/db';
 import { createLinkPreviewer } from '@cahciua/link-preview';
 import type { LinkPreviewConfig } from '@cahciua/link-preview';
@@ -59,6 +60,7 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
   const log = logger.withContext('runtime');
   const db = createDatabase(config.database.path, logger);
   runMigrations(db, logger);
+  warmChatFts(db, [...config.chats.keys()], logger);
 
   const acp = createAcpRuntime({ logger });
   const tasks = createBackgroundTaskManager({

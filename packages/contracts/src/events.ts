@@ -283,6 +283,11 @@ export interface ChatLinkPreview {
   image?: ChatLinkPreviewImage;
 }
 
+/**
+ * Initial message payload persisted in `events`.
+ * Keep `extractMessageFtsText` / `extractEventFtsText` in `packages/db/src/chat-fts.ts`
+ * in sync whenever adding new user-visible text fields (e.g. captions, previews, quotes).
+ */
 export interface ChatMessagePayload {
   type: 'message';
   messageId: string;
@@ -300,6 +305,11 @@ export interface ChatMessagePayload {
   isSelfSent?: boolean;
 }
 
+/**
+ * Message edit payload persisted in `events`.
+ * Keep `extractMessageFtsText` / `extractEventFtsText` in `packages/db/src/chat-fts.ts`
+ * in sync whenever adding new user-visible text fields.
+ */
 export interface ChatEditPayload {
   type: 'edit';
   messageId: string;
@@ -310,6 +320,10 @@ export interface ChatEditPayload {
   linkPreviews?: ChatLinkPreview[];
 }
 
+/**
+ * Append-only link-preview enrichment for a frozen message row.
+ * Keep `packages/db/src/chat-fts.ts` in sync whenever adding new enriched text fields.
+ */
 export interface ChatMessageEnrichPayload {
   type: 'message_enrich';
   messageId: string;
@@ -394,6 +408,11 @@ export type StickerPackUpdatedPayload =
     removed?: false;
   };
 
+/**
+ * Exhaustive union of persisted chat event payloads.
+ * Adding a new variant requires updating `extractEventFtsText` in
+ * `packages/db/src/chat-fts.ts` (enforced via an exhaustive `switch`).
+ */
 export type ChatEventPayload =
   | ChatMessagePayload
   | ChatEditPayload

@@ -806,18 +806,20 @@ describe('@cahciua/db stores and migrations', () => {
 
       const blocked = new Set(['u-blocked']);
 
-      // 1. messages view projection + cross-chat & blocked-user isolation
+      // 1. messages view projection (reflecting latest edit) + cross-chat & blocked-user isolation
       const msgRes = await chatA.events.querySql(
-        'SELECT message_id, sender_name, sender_contact_name, sender_username, sender_tag, text, attachment_count, sent_at FROM messages ORDER BY event_id ASC',
+        'SELECT message_id, sender_name, sender_contact_name, sender_username, sender_tag, text, is_edited, is_deleted, attachment_count, sent_at FROM messages ORDER BY event_id ASC',
         { blockedUserIds: blocked },
       );
       expect(msgRes.columns).toEqual([
         'message_id', 'sender_name', 'sender_contact_name', 'sender_username',
-        'sender_tag', 'text', 'attachment_count', 'sent_at',
+        'sender_tag', 'text', 'is_edited', 'is_deleted', 'attachment_count', 'sent_at',
       ]);
       expect(msgRes.rows).toHaveLength(1);
-      expect(msgRes.rows[0]!.slice(0, 7)).toEqual(['m1', 'Alice', 'Ali', 'alice', 'VIP', 'hello deepseek world', 1]);
-      expect(msgRes.rows[0]![7]).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+      expect(msgRes.rows[0]!.slice(0, 9)).toEqual([
+        'm1', 'Alice', 'Ali', 'alice', 'VIP', 'hello deepseek world (edited)', 1, 0, 1,
+      ]);
+      expect(msgRes.rows[0]![9]).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
       expect(msgRes.truncated).toBe(false);
 
       // 2. events view, non-recursive CTE, and json_each over attachments_json
