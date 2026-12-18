@@ -12,7 +12,7 @@ import type {
   RichTextNode,
   StoredChatEvent,
 } from '@cahciua/contracts';
-import { and, desc, eq, gte, inArray, isNotNull, lt, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNotNull, lt, sql } from 'drizzle-orm';
 
 import type { DB } from './client';
 import { loadLatestUserMemoryRevisionId } from './memories';
@@ -345,62 +345,6 @@ export const loadLatestEventId = (db: DB, chatId: string): number => {
     .where(eq(events.chatId, chatId))
     .get();
   return row?.latestId ?? 0;
-};
-
-export const loadMessageIdsBefore = (
-  db: DB,
-  chatId: string,
-  beforeMessageId?: string,
-  limit = 20,
-): string[] | null => {
-  let cutoffEventId: number | undefined;
-  if (beforeMessageId !== undefined) {
-    const anchor = db.select({ id: events.id })
-      .from(events)
-      .where(and(
-        eq(events.chatId, chatId),
-        eq(events.type, 'message'),
-        eq(events.messageId, beforeMessageId),
-      ))
-      .orderBy(events.id)
-      .limit(1)
-      .get();
-    if (!anchor) return null;
-    cutoffEventId = anchor.id;
-  }
-
-  const rows = db.select({ messageId: events.messageId })
-    .from(events)
-    .where(and(
-      eq(events.chatId, chatId),
-      eq(events.type, 'message'),
-      isNotNull(events.messageId),
-      ...(cutoffEventId !== undefined ? [lt(events.id, cutoffEventId)] : []),
-    ))
-    .orderBy(desc(events.id))
-    .limit(limit)
-    .all();
-
-  return rows.map(r => r.messageId!).reverse();
-};
-
-export const loadEventsByMessageIds = (db: DB, chatId: string, messageIds: string[]): StoredChatEvent[] => {
-  if (messageIds.length === 0) return [];
-  const idList = sql.join(messageIds.map(id => sql`${id}`), sql`, `);
-  return db.select().from(events)
-    .where(and(
-      eq(events.chatId, chatId),
-      or(
-        and(inArray(events.type, ['message', 'edit', 'message_enrich', 'reaction']), inArray(events.messageId, messageIds)),
-        and(
-          eq(events.type, 'delete'),
-          sql`exists (select 1 from json_each(json_extract(${events.payload}, '$.messageIds')) where json_each.value in (${idList}))`,
-        ),
-      ),
-    ))
-    .orderBy(events.id)
-    .all()
-    .map(toStoredChatEvent);
 };
 
 export const loadMessageSnapshot = (

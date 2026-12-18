@@ -780,4 +780,107 @@ describe('L4 tools and background tasks', () => {
     expect(platform.sendMessage).toHaveBeenCalledTimes(2);
     expect(reviewedDrafts).toHaveLength(3);
   });
+
+  it('exposes query_chat_db to both primary and subagent catalogs and returns structured rows or typed errors', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+    const tasks = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
+    cleanups.push(() => tasks.disposeAll());
+
+    stores.events.persistEvent({
+      receivedAtMs: 1_700_000_001_000,
+      timestampSec: 1_700_000_001,
+      utcOffsetMin: 480,
+      payload: {
+        type: 'message',
+        messageId: 'm42',
+        sender: { id: 'u1', displayName: 'Alice', username: 'alice', isBot: false },
+        plainText: 'hello sql world',
+        content: [{ type: 'text', text: 'hello sql world' }],
+        attachments: [],
+      },
+    });
+    stores.events.persistEvent({
+      receivedAtMs: 1_700_000_002_000,
+      timestampSec: 1_700_000_002,
+      utcOffsetMin: 480,
+      payload: {
+        type: 'message',
+        messageId: 'm43',
+        sender: { id: 'u-blocked', displayName: 'Blocked', isBot: false },
+        plainText: 'hidden',
+        content: [{ type: 'text', text: 'hidden' }],
+        attachments: [],
+      },
+    });
+
+    const platform: ChatPlatform = {
+      channelName: 'telegram',
+      botUserId: 'bot-1',
+      botUsername: 'mybot',
+      start: async () => {},
+      stop: async () => {},
+      sendMessage: vi.fn(async () => ({ messageId: '1', date: 1 })),
+      sendSticker: vi.fn(async () => ({ messageId: '2', date: 1 })),
+      setMessageReaction: vi.fn(async () => {}),
+      sendTypingAction: vi.fn(async () => {}),
+      setTypingPolling: vi.fn(),
+      downloadMessageMedia: vi.fn(async () => undefined),
+      banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
+    };
+
+    const sharedDeps = {
+      chatId: '-1001',
+      platform,
+      eventStore: stores.events,
+      toolOutputStore: stores.toolOutputs,
+      taskScope: tasks.createScope({ toolOutputStore: stores.toolOutputs, onCompleted: () => {} }),
+      runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+      toolsConfig: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+      maxToolTextBytes: 8_000,
+      blockedUserIds: new Set(['u-blocked']),
+      lookupCustomEmoji: stores.lookupCustomEmoji,
+      lookupMediaBlob: stores.lookupMediaBlob,
+      logger,
+    };
+
+    const primaryTools = createPrimaryTools({
+      ...sharedDeps,
+      memories: stores.memories,
+      stickerPacks: makeStubStickerPacks(),
+    });
+    expect(primaryTools.some(t => t.name === 'query_chat_db')).toBe(true);
+    expect(primaryTools.some(t => t.name === 'read_old_messages')).toBe(false);
+
+    const subagentTools = createSubagentTools({
+      ...sharedDeps,
+      allowedInternalTools: ['query_chat_db'],
+      messageMain: () => ({ ok: true }),
+      finalizeSubagent: () => ({ ok: true, status: 'finalized' }),
+    });
+    expect(subagentTools.some(t => t.name === 'query_chat_db')).toBe(true);
+
+    const subExec = createToolExecutor({ tools: subagentTools, toolOutputStore: stores.toolOutputs, maxToolTextBytes: 8_000, logger });
+    const okRes = await subExec.execute({
+      callId: 'q1',
+      name: 'query_chat_db',
+      args: { sql: 'SELECT message_id, sender_username, text FROM messages ORDER BY event_id ASC' },
+    });
+    expect(JSON.parse((okRes.content[0] as { text: string }).text)).toMatchObject({
+      columns: ['message_id', 'sender_username', 'text'],
+      rows: [['m42', 'alice', 'hello sql world']],
+      row_count: 1,
+      truncated: false,
+    });
+
+    const deniedRes = await subExec.execute({
+      callId: 'q2',
+      name: 'query_chat_db',
+      args: { sql: 'SELECT * FROM sqlite_master' },
+    });
+    expect(JSON.parse((deniedRes.content[0] as { text: string }).text)).toMatchObject({
+      kind: 'unauthorized',
+    });
+  });
 });

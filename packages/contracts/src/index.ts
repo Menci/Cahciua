@@ -194,9 +194,13 @@ export type {
   StickerPackViewPage,
   WindowStickerPacksSnapshot,
 } from './sticker-packs';
-export { DEFAULT_MEMORY_LIMITS } from './stores';
+export { ChatDbQueryError, DEFAULT_MEMORY_LIMITS } from './stores';
 export type {
   AgentSessionStore,
+  ChatDbQueryErrorKind,
+  ChatDbQueryOptions,
+  ChatDbQueryResult,
+  ChatDbQueryValue,
   CreateAgentSessionInput,
   EventStore,
   MemoryLimits,

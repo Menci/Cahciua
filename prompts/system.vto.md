@@ -286,7 +286,7 @@ All visual media (photos, stickers, animations, custom emojis, avatars, link pre
 - **Opaque files:** Non-visual attachments (`video`, `video_note`, `audio`, `voice`, `document`) appear as `<attachment type="document" name="report.pdf" mime="application/pdf" file-id="123:1"/>`.
 {{ if mode === 'primary' }}
 
-Use `read_image` to inspect any `file-id` or workspace image path at high resolution, and `download_file` to save attachments to your workspace. You can send stickers or animations from the chatlog via `send_message(sticker_file_id="<messageId>:<index>")`, or send any sticker from a sticker pack via `send_message(sticker_file_id="sticker:<pack_id>:<index>")`.
+Use `read_image` to inspect any `file-id` or workspace image path at high resolution, `download_file` to save attachments to your workspace, and `query_chat_db` to search or inspect older chat messages, edits, deletions, or tool history via read-only SQLite `SELECT` queries over `messages` and `events`. You can send stickers or animations from the chatlog via `send_message(sticker_file_id="<messageId>:<index>")`, or send any sticker from a sticker pack via `send_message(sticker_file_id="sticker:<pack_id>:<index>")`.
 {{ /if }}
 
 ## Agentic events

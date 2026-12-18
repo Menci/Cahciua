@@ -8,7 +8,6 @@ import type {
   MediaBlobPersister,
   MemoryLimits,
   PromptEnvelope,
-  StoredChatEvent,
   ToolCallResultPart,
   WindowStickerPacksSnapshot,
 } from '@cahciua/contracts';
@@ -22,10 +21,8 @@ import {
   truncateXmlPreview,
 } from './rich-text';
 import { renderWindowStickerPacksXml } from './sticker-packs';
-import { reduceChatEvents } from './timeline';
 import type {
   ReactionGroup,
-  ReduceChatEventsOptions,
   TimelineItem,
   TimelineResult,
 } from './timeline-types';
@@ -459,15 +456,6 @@ export interface RenderPromptOptions {
   readonly volatileTail?: string;
 }
 
-export type RenderOldMessagesOptions = Pick<
-  ReduceChatEventsOptions,
-  'botUserId' | 'blockedUserIds' | 'lookupMessageSnapshot' | 'lookupMessageLinkPreviews'
-> & {
-  readonly chatId: string;
-  readonly lookupCustomEmoji: CustomEmojiLookup;
-  readonly lookupMediaBlob: MediaBlobLookup;
-};
-
 /**
  * Renders a `TimelineResult` directly into a `PromptEnvelope` using compositional
  * semantic containers + `<image>` primitives, reactions inside `<reaction>`,
@@ -525,27 +513,4 @@ export const renderTimelinePrompt = (
       ? { volatileTail: [{ kind: 'text', text: options.volatileTail.trim() }] }
       : {}),
   };
-};
-
-/** Renders archived messages for `read_old_messages` without profile/avatar emission or secondary image budgeting. */
-export const renderOldMessages = (
-  events: readonly StoredChatEvent[],
-  options: RenderOldMessagesOptions,
-): ContentPart[] => {
-  const timeline = reduceChatEvents(events, {
-    botUserId: options.botUserId,
-    blockedUserIds: options.blockedUserIds,
-    includeProfiles: false,
-    lookupMessageSnapshot: options.lookupMessageSnapshot,
-    lookupMessageLinkPreviews: options.lookupMessageLinkPreviews,
-  });
-
-  const out: ContentPart[] = [];
-  for (const item of timeline.items) {
-    const rendered = renderTimelineItem(item, options);
-    if (rendered.length === 0) continue;
-    if (out.length > 0) appendSeparator(out, '\n');
-    appendParts(out, rendered);
-  }
-  return out;
 };

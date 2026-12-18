@@ -14,6 +14,7 @@ import type {
 
 import { createAgentSessionStore } from './agent-sessions';
 import { loadAvatar } from './avatars';
+import { queryChatDb } from './chat-db-query';
 import { createChatWindowStore } from './chat-windows';
 import type { ChatWindowStore } from './chat-windows';
 import { inTransaction } from './client';
@@ -21,11 +22,9 @@ import type { DB } from './client';
 import { loadCustomEmoji } from './custom-emojis';
 import {
   loadChatProfileBeforeEventId,
-  loadEventsByMessageIds,
   loadEventsFromId,
   loadLatestEventContent,
   loadLatestEventId,
-  loadMessageIdsBefore,
   loadMessageLinkPreviews,
   loadMessageSnapshot,
   messageExists,
@@ -58,8 +57,7 @@ export interface ChatStores {
 export const createEventStore = (db: DB, chatId: string): EventStore => ({
   loadEventsFromId: fromEventId => loadEventsFromId(db, chatId, fromEventId),
   loadLatestEventId: () => loadLatestEventId(db, chatId),
-  loadMessageIdsBefore: (beforeMessageId, limit) => loadMessageIdsBefore(db, chatId, beforeMessageId, limit),
-  loadEventsByMessageIds: messageIds => loadEventsByMessageIds(db, chatId, messageIds),
+  querySql: (sql, options) => queryChatDb(db, chatId, sql, options),
   persistEvent: event => persistEvent(db, { ...event, chatId }),
   loadMessageSnapshot: (messageId, beforeEventId) => loadMessageSnapshot(db, chatId, messageId, beforeEventId),
   loadMessageAttachments: messageId => loadLatestEventContent(db, chatId, messageId)?.attachments,

@@ -90,13 +90,44 @@ export interface MemoryStore {
   readonly loadChatBeforeEventId: (beforeEventId: number) => string | undefined;
 }
 
+export type ChatDbQueryValue = string | number | null;
+
+export interface ChatDbQueryOptions {
+  /** User IDs excluded from `messages` and blocked-sender `events` rows. */
+  readonly blockedUserIds?: ReadonlySet<string>;
+  /** Maximum rows returned (clamped internally to a hard cap). */
+  readonly maxRows?: number;
+  /** Execution timeout in milliseconds before terminating the query worker. */
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface ChatDbQueryResult {
+  readonly columns: readonly string[];
+  readonly rows: readonly (readonly ChatDbQueryValue[])[];
+  readonly truncated: boolean;
+  readonly durationMs: number;
+}
+
+export type ChatDbQueryErrorKind = 'invalid_sql' | 'unauthorized' | 'timeout';
+
+/** Typed error for user-facing SQL query rejections (syntax, authorization, timeout). */
+export class ChatDbQueryError extends Error {
+  readonly kind: ChatDbQueryErrorKind;
+
+  constructor(kind: ChatDbQueryErrorKind, message: string) {
+    super(message);
+    this.name = 'ChatDbQueryError';
+    this.kind = kind;
+  }
+}
+
 export interface EventStore {
   /** Loads all events in `[fromEventId, ∞)` ordered strictly by `events.id`. */
   loadEventsFromId: (fromEventId?: number) => StoredChatEvent[];
   loadLatestEventId: () => number;
-  /** Returns up to `limit` chronological message IDs strictly older than `beforeMessageId` (or `null` when `beforeMessageId` is not found). */
-  loadMessageIdsBefore: (beforeMessageId?: string, limit?: number) => string[] | null;
-  loadEventsByMessageIds: (messageIds: string[]) => StoredChatEvent[];
+  /** Runs an isolated, chat-scoped read-only SQLite SELECT query over projected `messages` and `events` views. */
+  querySql: (sql: string, options?: ChatDbQueryOptions) => Promise<ChatDbQueryResult>;
   persistEvent: (event: Omit<ChatEvent, 'chatId'>) => { id: number; deduplicatedEcho: boolean };
   loadMessageSnapshot: (messageId: string, beforeEventId?: number) => MessageSnapshot | undefined;
   loadMessageAttachments: (messageId: string) => ChatAttachment[] | undefined;

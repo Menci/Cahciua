@@ -100,7 +100,7 @@ export const SUBAGENT_INTERNAL_TOOL_NAMES = [
   'web_fetch',
   'download_file',
   'read_image',
-  'read_old_messages',
+  'query_chat_db',
   'read_tool_output',
 ] as const;
 

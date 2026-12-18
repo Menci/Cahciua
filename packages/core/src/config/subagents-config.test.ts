@@ -152,7 +152,7 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
                   backend: { model: 'fast' },
                 },
                 primary: {
-                  tools: ['web_search', 'read_old_messages'],
+                  tools: ['web_search', 'query_chat_db'],
                 },
               },
             },
@@ -175,7 +175,7 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
     expect(presets.get('primary')).toEqual({
       name: 'primary',
       backend: expect.objectContaining({ kind: 'acp', key: 'agy', endpoint: expect.objectContaining({ name: 'agy' }) }),
-      tools: ['web_search', 'read_old_messages'],
+      tools: ['web_search', 'query_chat_db'],
       description: 'Primary helper',
     });
   });

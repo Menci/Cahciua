@@ -71,7 +71,6 @@ export const reduceChatEvents = (
     lookupMessageLinkPreviews: options.lookupMessageLinkPreviews,
   });
   const profiles = createProfileTracker({
-    enabled: options.includeProfiles ?? true,
     initialChatProfile: options.initialChatProfile,
     initialChatMemory: options.initialChatMemory,
     lookupAvatar: options.lookupAvatar,

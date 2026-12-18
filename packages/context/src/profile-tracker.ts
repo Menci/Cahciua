@@ -24,7 +24,6 @@ const hasChatProfileContent = (profile: ChatProfile): boolean =>
   || profile.pinnedMessage !== undefined;
 
 export interface ProfileTrackerDeps {
-  readonly enabled: boolean;
   readonly initialChatProfile?: ChatProfile;
   readonly initialChatMemory?: string;
   readonly lookupAvatar?: (photoId: string) => ProfileAvatar | null;
@@ -45,7 +44,6 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
   };
 
   const buildInitialChatProfileItem = (utcOffsetMin?: number): TimelineItem | undefined => {
-    if (!deps.enabled) return undefined;
     const p = deps.initialChatProfile;
     const memory = nonEmpty(deps.initialChatMemory);
     if ((!p || !hasChatProfileContent(p)) && memory === undefined)
@@ -63,7 +61,7 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
   };
 
   const trackUserOnMessage = (sender: ChatUser | undefined, base: TimelineBase): TimelineItem | undefined => {
-    if (!deps.enabled || !sender) return undefined;
+    if (!sender) return undefined;
     const prev = seenUsers.get(sender.id);
     seenUsers.set(sender.id, sender);
 
@@ -108,7 +106,6 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
     base: TimelineBase,
     hasVisibleMessage: (messageId: string) => boolean,
   ): TimelineItem | undefined => {
-    if (!deps.enabled) return undefined;
     const prev = currentChatProfile;
     currentChatProfile = payload.profile;
 

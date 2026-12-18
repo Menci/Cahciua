@@ -1,6 +1,5 @@
 import { DEFAULT_MAX_TOOL_TEXT_BYTES } from '@cahciua/agent';
 import type { BackgroundTaskScope, ToolDefinition } from '@cahciua/agent';
-import { renderOldMessages } from '@cahciua/context';
 import type { CustomEmojiLookup } from '@cahciua/context';
 import { parseFileRef } from '@cahciua/contracts';
 import type {
@@ -29,6 +28,7 @@ import * as v from 'valibot';
 import { createBashTool } from './bash';
 import { createDownloadFileTool, createReadImageTool } from './media-tools';
 import { createEditMemoryTool } from './memory';
+import { createQueryChatDbTool } from './query-chat-db';
 import { createStickerPackTools } from './sticker-packs';
 import { createWebFetchTool, createWebSearchTool } from './web';
 
@@ -119,47 +119,6 @@ const createReadToolOutputTool = (deps: SharedToolsDeps): ToolDefinition => ({
       return { content: JSON.stringify({ error: `Tool output #${output_id} not found in this chat.` }) };
     const header = `[output_id=${slice.id} tool=${slice.toolName} chars=${slice.offset}..${slice.nextOffset}/${slice.totalChars} total_bytes=${slice.byteLength} has_more=${slice.hasMore}]`;
     return { content: `${header}\n${slice.content}` };
-  },
-});
-
-const ReadOldMessagesSchema = v.object({
-  message_ids: v.optional(v.pipe(v.array(v.string()), v.minLength(1), v.maxLength(50), v.description('Specific message IDs to retrieve.'))),
-  before_message_id: v.optional(v.pipe(v.string(), v.minLength(1), v.description('Load messages strictly older than this message ID.'))),
-  limit: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(50), v.description('Maximum number of historical messages to return (default 20).'))),
-});
-
-const createReadOldMessagesTool = (deps: SharedToolsDeps): ToolDefinition => ({
-  name: 'read_old_messages',
-  description: 'Read archived messages from earlier in this chat history by message IDs or before a message ID.',
-  schema: ReadOldMessagesSchema,
-  meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: true },
-  execute: input => {
-    const { message_ids, before_message_id, limit } = input as v.InferOutput<typeof ReadOldMessagesSchema>;
-    let targetEvents;
-    if (message_ids && message_ids.length > 0) {
-      targetEvents = deps.eventStore.loadEventsByMessageIds(message_ids);
-    } else {
-      const messageIds = deps.eventStore.loadMessageIdsBefore(before_message_id, limit ?? 20);
-      if (messageIds === null)
-        return { content: JSON.stringify({ error: `Message "${before_message_id}" not found in history.` }) };
-      targetEvents = messageIds.length > 0
-        ? deps.eventStore.loadEventsByMessageIds(messageIds)
-        : [];
-    }
-
-    if (targetEvents.length === 0)
-      return { content: 'No matching archived messages found.' };
-
-    const parts = renderOldMessages(targetEvents, {
-      chatId: deps.chatId,
-      botUserId: deps.platform.botUserId,
-      blockedUserIds: deps.blockedUserIds,
-      lookupCustomEmoji: deps.lookupCustomEmoji,
-      lookupMediaBlob: deps.lookupMediaBlob,
-      lookupMessageSnapshot: (msgId, beforeEventId) => deps.eventStore.loadMessageSnapshot(msgId, beforeEventId),
-      lookupMessageLinkPreviews: (msgId, beforeEventId) => deps.eventStore.loadMessageLinkPreviews(msgId, beforeEventId),
-    });
-    return { content: parts.length > 0 ? parts : 'No matching archived messages found.' };
   },
 });
 
@@ -498,7 +457,7 @@ const buildSharedToolMap = (deps: SharedToolsDeps): Map<SubagentInternalToolName
     map.set('web_fetch', createWebFetchTool(deps.toolsConfig.webFetch));
   map.set('download_file', createDownloadFileTool(deps));
   map.set('read_image', createReadImageTool(deps));
-  map.set('read_old_messages', createReadOldMessagesTool(deps));
+  map.set('query_chat_db', createQueryChatDbTool(deps));
   map.set('read_tool_output', createReadToolOutputTool(deps));
   return map;
 };

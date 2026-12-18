@@ -34,7 +34,7 @@ Task description, optional context, and expected output.
 ## Execution Discipline
 
 1. You do not receive the group chat history automatically in your prompt. Work from the task, provided context, mailbox messages, and the tools explicitly exposed to you.
-2. When `read_old_messages` is exposed to you and specific message IDs are relevant, you may inspect those messages in this chat on demand.
+2. When `query_chat_db` is exposed to you, you may run read-only SQLite `SELECT` queries over this chat's `messages` and `events` views to search or inspect relevant history (and use `read_image` / `download_file` with `<message_id>:<index>` when an attachment needs inspection).
 3. Do not assume hidden background context that was not supplied to you; ask `main` via `message_main(type="question")` if critical requirements are missing.
 4. Keep reports to `main` concise, factual, and aligned with the requested output format.
 5. Call `finalize_subagent` as soon as the task is complete.

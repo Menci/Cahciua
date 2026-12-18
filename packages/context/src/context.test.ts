@@ -10,7 +10,7 @@ import type {
 import { describe, expect, it } from 'vitest';
 
 import { applyContentImageBudget, applyPromptMediaBudget, computeDowngradeCount } from './media-budget';
-import { renderOldMessages, renderTimelinePrompt } from './render';
+import { renderTimelinePrompt } from './render';
 import { reduceChatEvents } from './timeline';
 import {
   estimateChatEventsTokens,
@@ -309,7 +309,7 @@ describe('L3 context engine', () => {
     expect(slicedText).toBe(g1);
   });
 
-  it('computes exact, headroom, and batch downgrade counts and renders read_image / read_old_messages uniformly', () => {
+  it('computes exact, headroom, and batch downgrade counts and renders read_image visual XML uniformly', () => {
     expect(computeDowngradeCount(10, 10, 'exact')).toBe(0);
     expect(computeDowngradeCount(12, 10, 'exact')).toBe(2);
     expect(computeDowngradeCount(12, 0, 'headroom')).toBe(12);
@@ -329,21 +329,6 @@ describe('L3 context engine', () => {
     expect(readImgParts[0]).toEqual({ kind: 'text', text: '<image path="/root/a.png" size="800x600" detail="high">' });
     expect(readImgParts[1]).toMatchObject({ kind: 'image', detail: 'high', meta: { kind: 'photo' } });
     expect(readImgParts[2]).toEqual({ kind: 'text', text: '</image>' });
-
-    const oldParts = renderOldMessages(
-      [makeEvent(1, { type: 'message', messageId: 'm1', sender: alice, plainText: 'old', content: [{ type: 'text', text: 'old' }], attachments: [] })],
-      {
-        chatId: '-1001',
-        botUserId: 'bot',
-        lookupCustomEmoji: () => null,
-        lookupMediaBlob: () => null,
-        lookupMessageSnapshot: () => undefined,
-        lookupMessageLinkPreviews: () => undefined,
-      },
-    );
-    const oldText = oldParts.map(p => (p.kind === 'text' ? p.text : '')).join('');
-    expect(oldText).toContain('<message id="m1"');
-    expect(oldText).not.toContain('<user-profile');
   });
 
   it('renders chat memory in initial chat-profile and user memory initial/updated/cleared transitions without spurious removals', () => {

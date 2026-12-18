@@ -1,8 +1,9 @@
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { imageCacheKey } from '@cahciua/contracts';
+import { ChatDbQueryError, imageCacheKey } from '@cahciua/contracts';
 import { createLogg } from '@guiiai/logg';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -719,29 +720,204 @@ describe('@cahciua/db stores and migrations', () => {
     });
   });
 
-  it('loads bounded message IDs strictly older than an anchor via loadMessageIdsBefore', () => {
-    const db = createDatabase(':memory:', logger);
-    runMigrations(db, logger);
-    const chat = createChatStores(db, '-1001');
+  it('runs isolated read-only chat SQL over messages/events views with row-level security, attack blocking, indexes, and timeout', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'chat-db-query-test-'));
+    const dbFile = join(tmpDir, 'test.db');
+    try {
+      const db = createDatabase(dbFile, logger);
+      runMigrations(db, logger);
 
-    for (let i = 1; i <= 5; i++) {
-      chat.events.persistEvent({
-        receivedAtMs: i * 1_000,
-        timestampSec: i,
-        utcOffsetMin: 0,
+      // Verify composite query indexes created by migration 0013
+      const idxNames = (db.$client.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'events'").all() as Array<{ name: string }>)
+        .map(r => r.name);
+      expect(idxNames).toEqual(expect.arrayContaining([
+        'events_chat_type_message_idx',
+        'events_chat_type_sender_id_idx',
+        'events_chat_type_timestamp_idx',
+      ]));
+
+      const chatA = createChatStores(db, '-1001');
+      const chatB = createChatStores(db, '-1002');
+
+      chatA.events.persistEvent({
+        receivedAtMs: 1_700_000_001_000,
+        timestampSec: 1_700_000_001,
+        utcOffsetMin: 480,
         payload: {
           type: 'message',
-          messageId: `m${i}`,
-          plainText: `msg ${i}`,
-          content: [{ type: 'text', text: `msg ${i}` }],
+          messageId: 'm1',
+          sender: { id: 'u1', displayName: 'Alice', contactName: 'Ali', username: 'alice', isBot: false, tag: 'VIP' },
+          plainText: 'hello deepseek world',
+          content: [{ type: 'text', text: 'hello deepseek world' }],
+          attachments: [{ type: 'photo', width: 100, height: 100 }],
+        },
+      });
+      chatA.events.persistEvent({
+        receivedAtMs: 1_700_000_002_000,
+        timestampSec: 1_700_000_002,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: 'm2',
+          sender: { id: 'u-blocked', displayName: 'BlockedUser', isBot: false },
+          plainText: 'should never appear',
+          content: [{ type: 'text', text: 'should never appear' }],
           attachments: [],
         },
       });
-    }
+      chatA.events.persistEvent({
+        receivedAtMs: 1_700_000_003_000,
+        timestampSec: 1_700_000_003,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'edit',
+          messageId: 'm1',
+          sender: { id: 'u1', displayName: 'Alice', isBot: false },
+          plainText: 'hello deepseek world (edited)',
+          content: [{ type: 'text', text: 'hello deepseek world (edited)' }],
+          attachments: [],
+        },
+      });
+      chatA.events.persistEvent({
+        receivedAtMs: 1_700_000_004_000,
+        timestampSec: 1_700_000_004,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'tool_call',
+          callId: 'c1',
+          name: 'bash',
+          args: '{"command":"ls"}',
+          result: [{ type: 'text', text: 'ok' }],
+        },
+      });
+      chatB.events.persistEvent({
+        receivedAtMs: 1_700_000_005_000,
+        timestampSec: 1_700_000_005,
+        utcOffsetMin: 480,
+        payload: {
+          type: 'message',
+          messageId: 'm99',
+          sender: { id: 'u2', displayName: 'Bob', isBot: false },
+          plainText: 'secret other chat message',
+          content: [{ type: 'text', text: 'secret other chat message' }],
+          attachments: [],
+        },
+      });
 
-    expect(chat.events.loadMessageIdsBefore(undefined, 2)).toEqual(['m4', 'm5']);
-    expect(chat.events.loadMessageIdsBefore('m4', 2)).toEqual(['m2', 'm3']);
-    expect(chat.events.loadMessageIdsBefore('m1', 5)).toEqual([]);
-    expect(chat.events.loadMessageIdsBefore('missing', 5)).toBeNull();
+      const blocked = new Set(['u-blocked']);
+
+      // 1. messages view projection + cross-chat & blocked-user isolation
+      const msgRes = await chatA.events.querySql(
+        'SELECT message_id, sender_name, sender_contact_name, sender_username, sender_tag, text, attachment_count, sent_at FROM messages ORDER BY event_id ASC',
+        { blockedUserIds: blocked },
+      );
+      expect(msgRes.columns).toEqual([
+        'message_id', 'sender_name', 'sender_contact_name', 'sender_username',
+        'sender_tag', 'text', 'attachment_count', 'sent_at',
+      ]);
+      expect(msgRes.rows).toHaveLength(1);
+      expect(msgRes.rows[0]!.slice(0, 7)).toEqual(['m1', 'Alice', 'Ali', 'alice', 'VIP', 'hello deepseek world', 1]);
+      expect(msgRes.rows[0]![7]).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+      expect(msgRes.truncated).toBe(false);
+
+      // 2. events view, non-recursive CTE, and json_each over attachments_json
+      const evRes = await chatA.events.querySql(
+        'WITH recent AS (SELECT id, type, message_id FROM events ORDER BY id ASC) SELECT type, COUNT(*) AS c FROM recent GROUP BY type ORDER BY type',
+        { blockedUserIds: blocked },
+      );
+      expect(evRes.rows).toEqual([['edit', 1], ['message', 1], ['tool_call', 1]]);
+
+      const jsonRes = await chatA.events.querySql(
+        "SELECT m.message_id, json_extract(a.value, '$.type') AS att_type FROM messages m, json_each(m.attachments_json) a",
+        { blockedUserIds: blocked },
+      );
+      expect(jsonRes.rows).toEqual([['m1', 'photo']]);
+
+      // 3. Streaming maxRows truncation
+      const truncRes = await chatA.events.querySql('SELECT id FROM events ORDER BY id ASC', {
+        blockedUserIds: blocked,
+        maxRows: 2,
+      });
+      expect(truncRes.rows).toHaveLength(2);
+      expect(truncRes.truncated).toBe(true);
+
+      // 4. All security attack vectors are denied with ChatDbQueryError('unauthorized')
+      const attacks = [
+        'SELECT * FROM main.events LIMIT 1',
+        'WITH messages AS (SELECT * FROM main.events) SELECT * FROM messages LIMIT 1',
+        'WITH events AS (SELECT * FROM main.events) SELECT * FROM events LIMIT 1',
+        'SELECT * FROM sqlite_master',
+        'SELECT * FROM sqlite_temp_master',
+        'SELECT * FROM chat_windows LIMIT 1',
+        'PRAGMA table_info(events)',
+        "ATTACH DATABASE ':memory:' AS x",
+        'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT * FROM c LIMIT 5',
+        'SELECT zeroblob(1000000000)',
+        "SELECT printf('%999999999s', 'a')",
+        'DELETE FROM events WHERE id = 1',
+        'DELETE FROM main.events WHERE id = 1',
+      ];
+      for (const attack of attacks) {
+        await expect(chatA.events.querySql(attack)).rejects.toMatchObject({
+          name: 'ChatDbQueryError',
+          kind: 'unauthorized',
+        });
+      }
+
+      // 5. Invalid SQL returns ChatDbQueryError('invalid_sql')
+      await expect(chatA.events.querySql('SELECT nonexistent_col FROM messages')).rejects.toMatchObject({
+        name: 'ChatDbQueryError',
+        kind: 'invalid_sql',
+      });
+
+      // 6. Verify :memory: databases run through the exact same isolated worker path
+      const memDb = createDatabase(':memory:', logger);
+      runMigrations(memDb, logger);
+      const memChat = createChatStores(memDb, '-2001');
+      memChat.events.persistEvent({
+        receivedAtMs: 1_000,
+        timestampSec: 1,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: 'mem1',
+          sender: { id: 'u1', displayName: 'MemUser', isBot: false },
+          plainText: 'in memory ok',
+          content: [{ type: 'text', text: 'in memory ok' }],
+          attachments: [],
+        },
+      });
+      const memRes = await memChat.events.querySql('SELECT message_id, text FROM messages');
+      expect(memRes.rows).toEqual([['mem1', 'in memory ok']]);
+      await expect(memChat.events.querySql('SELECT * FROM main.events')).rejects.toBeInstanceOf(ChatDbQueryError);
+      memDb.$client.close();
+
+      // 7. Hard timeout terminates runaway Cartesian join cleanly
+      for (let i = 10; i < 90; i++) {
+        chatA.events.persistEvent({
+          receivedAtMs: 1_700_000_000_000 + i * 1_000,
+          timestampSec: 1_700_000_000 + i,
+          utcOffsetMin: 0,
+          payload: {
+            type: 'message',
+            messageId: `m${i}`,
+            plainText: `row ${i}`,
+            content: [{ type: 'text', text: `row ${i}` }],
+            attachments: [],
+          },
+        });
+      }
+      await expect(chatA.events.querySql(
+        'SELECT COUNT(*) FROM messages a, messages b, messages c, messages d, messages e',
+        { timeoutMs: 500 },
+      )).rejects.toMatchObject({
+        name: 'ChatDbQueryError',
+        kind: 'timeout',
+      });
+
+      db.$client.close();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

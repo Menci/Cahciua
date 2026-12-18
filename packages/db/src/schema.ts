@@ -29,6 +29,9 @@ export const events = sqliteTable('events', {
 }, table => [
   index('events_chat_id_idx').on(table.chatId, table.id),
   index('events_chat_type_id_idx').on(table.chatId, table.type, table.id),
+  index('events_chat_type_message_idx').on(table.chatId, table.type, table.messageId),
+  index('events_chat_type_sender_id_idx').on(table.chatId, table.type, table.senderId, table.id),
+  index('events_chat_type_timestamp_idx').on(table.chatId, table.type, table.timestampSec),
   index('events_chat_message_idx').on(table.chatId, table.messageId),
 ]);
 

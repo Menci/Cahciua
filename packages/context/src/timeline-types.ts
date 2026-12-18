@@ -218,8 +218,6 @@ export interface ReduceChatEventsOptions {
   readonly blockedUserIds?: ReadonlySet<string>;
   readonly frozenCheckpoints?: readonly number[];
   readonly slice?: TimelineSliceOptions;
-  /** Defaults to `true`. Set `false` for `read_old_messages` so archived reads omit profile/avatar emissions. */
-  readonly includeProfiles?: boolean;
   readonly initialChatProfile?: ChatProfile;
   readonly initialChatMemory?: string;
   readonly lookupAvatar?: (photoId: string) => ProfileAvatar | null;

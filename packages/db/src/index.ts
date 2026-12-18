@@ -1,4 +1,13 @@
 export { loadAvatar, persistAvatar } from './avatars';
+export {
+  CHAT_DB_DEFAULT_MAX_ROWS,
+  CHAT_DB_DEFAULT_TIMEOUT_MS,
+  CHAT_DB_HARD_MAX_ROWS,
+  CHAT_DB_MAX_CELL_CHARS,
+  CHAT_DB_MAX_SQL_CHARS,
+  CHAT_DB_MAX_TIMEOUT_MS,
+  queryChatDb,
+} from './chat-db-query';
 export { createDatabase, runMigrations } from './client';
 export type { DB } from './client';
 export { loadCustomEmoji, persistCustomEmoji } from './custom-emojis';

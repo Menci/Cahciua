@@ -67,8 +67,8 @@ const formatDuration = (durationSec?: number): string | undefined =>
     : undefined;
 
 /**
- * Single closed visual-media XML builder shared by timeline rendering,
- * `read_old_messages`, and `read_image`. Builds the semantic container
+ * Single closed visual-media XML builder shared by timeline rendering and
+ * `read_image`. Builds the semantic container
  * (`<sticker>`, `<animation>`, `<custom-emoji>`, `<avatar>`, or bare `<image>`)
  * together with the inner `ImageContentPart` carrying typed `ImageMeta` (or
  * explicit `[...]` error text when unavailable).

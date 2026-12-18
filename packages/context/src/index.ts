@@ -8,13 +8,9 @@ export type {
 } from './media-budget';
 export {
   contentToToolResultParts,
-  renderOldMessages,
   renderTimelinePrompt,
 } from './render';
-export type {
-  RenderOldMessagesOptions,
-  RenderPromptOptions,
-} from './render';
+export type { RenderPromptOptions } from './render';
 export { formatTimestamp } from './rich-text';
 export { renderStickerPackListXml } from './sticker-packs';
 export {
