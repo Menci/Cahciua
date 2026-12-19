@@ -42,6 +42,7 @@ export interface BotClientOptions {
 export interface BotInfo {
   id: number;
   firstName: string;
+  lastName?: string;
   username?: string;
 }
 
@@ -247,6 +248,7 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     info = {
       id: Number(me.id),
       firstName: me.firstName ?? 'Bot',
+      ...(me.lastName ? { lastName: me.lastName } : {}),
       username: me.username === '' ? undefined : me.username,
     };
     log.withFields({

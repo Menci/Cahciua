@@ -19,6 +19,7 @@ import { createInboundPipeline } from './inbound-pipeline';
 import type { InboundItem } from './inbound-pipeline';
 import { captureIngressMetadata } from './ingress-meta';
 import { createMemberCache } from './member-cache';
+import type { TelegramUser } from './message';
 import { createMetadataResolver } from './message/resolve-metadata';
 import { createModerationService } from './moderation';
 import { createModerationApi } from './moderation-api';
@@ -86,6 +87,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     logger: deps.logger,
   });
   const knownChats = new Set<string>([...deps.configuredChatIds, ...deps.store.loadKnownChatIds()]);
+  const observedSelfSender = new Map<string, TelegramUser>();
 
   let heldInbound: InboundItem[] | undefined;
 
@@ -141,6 +143,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     getCommitQueue,
     configuredChatIds: deps.configuredChatIds,
     knownChats,
+    onBotSenderObserved: (chatId, sender) => { observedSelfSender.set(chatId, sender); },
     stopSignal: stopController.signal,
     logger: log,
   });
@@ -152,6 +155,8 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     store: deps.store,
     ...(deps.enricher ? { enricher: deps.enricher } : {}),
     adapter,
+    memberCache,
+    getObservedSelfSender: chatId => observedSelfSender.get(chatId),
     readFile: deps.readFile,
     recordSelfDelete: (chatId, messageId) => {
       inbound.markSelfDeleted(chatId, [messageId]);
@@ -225,7 +230,17 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       activeHandlers.onTyping(event.chatId, event.userId, isBot);
     });
     userbot.onWebPageUpdate(webPage => webPageTracker.handleWebPageUpdate(webPage, activeHandlers));
-    userbot.onParticipantUpdate(memberCache.applyUpdate);
+    userbot.onParticipantUpdate(event => {
+      memberCache.applyUpdate(event);
+      if (event.userId === botUserId) {
+        const cached = observedSelfSender.get(event.chatId);
+        if (cached?.tag !== undefined) {
+          const next = { ...cached };
+          delete next.tag;
+          observedSelfSender.set(event.chatId, next);
+        }
+      }
+    });
     userbot.onPinnedUpdate(update => {
       if (!knownChats.has(update.chatId)) return;
       dispatchOrHold({

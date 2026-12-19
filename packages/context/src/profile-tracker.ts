@@ -60,7 +60,11 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
     };
   };
 
-  const trackUserOnMessage = (sender: ChatUser | undefined, base: TimelineBase): TimelineItem | undefined => {
+  const trackUserOnMessage = (
+    sender: ChatUser | undefined,
+    base: TimelineBase,
+    isSelf = false,
+  ): TimelineItem | undefined => {
     if (!sender) return undefined;
     const prev = seenUsers.get(sender.id);
     seenUsers.set(sender.id, sender);
@@ -71,6 +75,7 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
         ...base,
         kind: 'user_profile_initial',
         user: sender,
+        ...(isSelf ? { isSelf: true } : {}),
         ...(sender.avatarPhotoId ? { avatar: resolveAvatar(sender.avatarPhotoId) } : {}),
         ...(memory ? { memory } : {}),
       };
@@ -96,6 +101,7 @@ export const createProfileTracker = (deps: ProfileTrackerDeps) => {
       kind: 'user_profile_updated',
       previous: prev,
       user: sender,
+      ...(isSelf ? { isSelf: true } : {}),
       ...(avatarChange ? { avatarChange } : {}),
       ...(memoryChange ? { memoryChange } : {}),
     };

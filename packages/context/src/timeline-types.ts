@@ -125,6 +125,7 @@ export type TimelineItem =
   | (TimelineBase & {
     readonly kind: 'user_profile_initial';
     readonly user: ChatUser;
+    readonly isSelf?: boolean;
     readonly avatar?: ProfileAvatar | null;
     readonly memory?: string;
   })
@@ -132,6 +133,7 @@ export type TimelineItem =
     readonly kind: 'user_profile_updated';
     readonly previous: ChatUser;
     readonly user: ChatUser;
+    readonly isSelf?: boolean;
     readonly avatarChange?: AvatarChange;
     readonly memoryChange?: MemoryChange;
   })

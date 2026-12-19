@@ -169,6 +169,7 @@ export interface InboundPipelineDeps {
   readonly getCommitQueue: (chatId: string) => PQueue;
   readonly configuredChatIds: ReadonlySet<string>;
   readonly knownChats: ReadonlySet<string>;
+  readonly onBotSenderObserved?: (chatId: string, sender: TelegramUser) => void;
   readonly stopSignal: AbortSignal;
   readonly logger: Logger;
 }
@@ -200,6 +201,7 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
     getCommitQueue,
     configuredChatIds,
     knownChats,
+    onBotSenderObserved,
     stopSignal,
     logger: log,
   } = deps;
@@ -530,7 +532,7 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
       }
 
       const isServiceMsg = adapter.adaptServiceEvent(msg) !== null;
-      const avatarSender = !isServiceMsg && msg.sender && msg.sender.id !== botUserId ? msg.sender : undefined;
+      const avatarSender = !isServiceMsg && msg.sender ? msg.sender : undefined;
       const avatarPhotoId = avatarSender?.avatarPhotoId;
       const avatar: InboundAvatarHint | undefined = avatarSender && avatarPhotoId
         ? {
@@ -609,14 +611,13 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
       const serviceEvent = adapter.adaptServiceEvent(withRole);
       const trackAvatar = isConfigured
         && serviceEvent === null
-        && withRole.sender != null
-        && withRole.sender.id !== botUserId;
+        && withRole.sender != null;
       const msg = trackAvatar
         ? resolveSenderAvatar(withRole, prepared.avatarReady)
         : withRole;
       const event = serviceEvent ?? adapter.adaptMessage(msg, prepared.linkPreviews);
       const persisted = store.persistEvent(event);
-      if (persisted.deduplicatedEcho || !isConfigured) return;
+      if (!isConfigured) return;
       if (trackAvatar && withRole.sender) {
         const key = userAvatarKey(withRole.chatId, withRole.sender.id);
         if (withRole.sender.avatarPhotoId === undefined)
@@ -624,6 +625,9 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
         else if (prepared.avatarReady === true)
           setLru(lastReadyUserAvatar, key, withRole.sender.avatarPhotoId, MAX_READY_USER_AVATARS);
       }
+      if (serviceEvent === null && msg.sender?.id === botUserId)
+        onBotSenderObserved?.(msg.chatId, msg.sender);
+      if (persisted.deduplicatedEcho) return;
       if (prepared.pendingWebPageId)
         webPageTracker.registerLateWebPageIfNeeded(msg.chatId, msg.messageId, prepared.pendingWebPageId, activeHandlers);
       activeHandlers.onEvent(msg.chatId, persisted.id, event);

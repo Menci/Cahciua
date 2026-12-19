@@ -691,4 +691,77 @@ describe('L3 context engine', () => {
     ]);
     expect(subagentToks).toBeGreaterThan(320);
   });
+
+  it('tracks the bot\'s own profile and emits <user-updated myself="true"> even on excludeSelfGenerated delta slices', () => {
+    const botV1: ChatUser = {
+      id: 'bot',
+      displayName: 'Cahciua',
+      username: 'cahciua_bot',
+      tag: 'Old Tag',
+      role: 'admin',
+      isBot: true,
+    };
+    const botV2: ChatUser = { ...botV1, tag: 'New Tag' };
+    const alice: ChatUser = { id: 'u1', displayName: 'Alice', isBot: false };
+
+    const events: StoredChatEvent[] = [
+      makeEvent(1, {
+        type: 'message',
+        messageId: 'b1',
+        sender: botV1,
+        isSelfSent: true,
+        plainText: 'first reply',
+        content: [{ type: 'text', text: 'first reply' }],
+        attachments: [],
+      }),
+      makeEvent(2, {
+        type: 'message',
+        messageId: 'u1',
+        sender: alice,
+        plainText: 'changed your tag',
+        content: [{ type: 'text', text: 'changed your tag' }],
+        attachments: [],
+      }),
+      makeEvent(3, {
+        type: 'message',
+        messageId: 'b2',
+        sender: botV2,
+        isSelfSent: true,
+        plainText: 'second reply',
+        content: [{ type: 'text', text: 'second reply' }],
+        attachments: [],
+      }),
+    ];
+
+    const fullTl = reduceChatEvents(events, {
+      botUserId: 'bot',
+      lookupMessageSnapshot: () => undefined,
+      lookupMessageLinkPreviews: () => undefined,
+    });
+    const fullText = flattenPromptEnvelope(renderTimelinePrompt(fullTl, {
+      chatId: '-1001',
+      lookupCustomEmoji: () => null,
+      lookupMediaBlob: () => null,
+    })).map(p => (p.kind === 'text' ? p.text : '')).join('');
+    expect(fullText).toContain('<user-profile uid="bot" myself="true" name="Cahciua" username="cahciua_bot" tag="Old Tag" role="admin"');
+    expect(fullText).toContain('<user-updated uid="bot" myself="true"');
+    expect(fullText).toContain('from-tag="Old Tag" to-tag="New Tag"');
+
+    // Incremental delta turn hides the self-sent <message> but still surfaces <user-updated myself="true">.
+    const deltaTl = reduceChatEvents(events, {
+      botUserId: 'bot',
+      frozenCheckpoints: [2],
+      slice: { afterEventId: 2, excludeSelfGenerated: true },
+      lookupMessageSnapshot: () => undefined,
+      lookupMessageLinkPreviews: () => undefined,
+    });
+    const deltaText = flattenPromptEnvelope(renderTimelinePrompt(deltaTl, {
+      chatId: '-1001',
+      lookupCustomEmoji: () => null,
+      lookupMediaBlob: () => null,
+    })).map(p => (p.kind === 'text' ? p.text : '')).join('');
+    expect(deltaText).toContain('<user-updated uid="bot" myself="true"');
+    expect(deltaText).toContain('from-tag="Old Tag" to-tag="New Tag"');
+    expect(deltaText).not.toContain('second reply');
+  });
 });

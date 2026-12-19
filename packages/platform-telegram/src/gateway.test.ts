@@ -1995,4 +1995,70 @@ describe('createTelegramGateway', () => {
 
     await gateway.stop();
   });
+
+  it('enriches the bot\'s own avatar on deduplicated echoes and stamps live memberCache tag/role onto synthetic self-sent messages', async () => {
+    const chatId = '-100888';
+    const mem = createMemoryPlatformStore();
+    const enrichedAvatars: string[] = [];
+    let nextId = 700;
+    const fake = createFakeClients({
+      channelAdmins: new Map([[chatId, [{ userId: 'bot1', role: 'admin', tag: 'Old Tag' }]]]),
+      onSend: (_cid, text) => ({ messageId: nextId++, date: 1_700_005_000, text }),
+    });
+    const enricher: InboundEnrichmentPipeline = {
+      enrichRequired: async () => {},
+      enrichBestEffort: async target => {
+        if (target.avatar) {
+          enrichedAvatars.push(target.avatar.photoId);
+          target.avatarReady = true;
+        }
+      },
+      enrichAvatar: async () => true,
+      enrichLateWebPage: async () => null,
+    };
+    const gateway = createTelegramGateway({
+      clients: fake.clients,
+      store: mem.store,
+      enricher,
+      readFile,
+      configuredChatIds: new Set([chatId]),
+      moderationEnabledChatIds: new Set(),
+      logger,
+    });
+    await gateway.start({ onEvent: () => {}, onTyping: () => {} });
+
+    await gateway.sendMessage(chatId, 'first');
+    expect(mem.events[0]!.event.payload).toMatchObject({
+      type: 'message',
+      isSelfSent: true,
+      sender: { id: 'bot1', role: 'admin', tag: 'Old Tag' },
+    });
+
+    // Authoritative userbot echo carries the bot's avatar; enriches and records observed self sender even though deduplicated.
+    fake.emitLiveMessage({
+      ...msg(chatId, 700, 'first', 'bot1'),
+      sender: { id: 'bot1', firstName: 'Cahciua', username: 'cahciua_bot', isBot: true, avatarPhotoId: 'bot-av-1', tag: 'Old Tag' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(enrichedAvatars).toEqual(['bot-av-1']);
+
+    // Admin updates bot's tag via live participant update; next synthetic send immediately reflects the new tag + observed avatar.
+    fake.emitParticipantUpdate({
+      kind: 'participant',
+      chatId,
+      userId: 'bot1',
+      role: 'admin',
+      tag: 'New Tag',
+      removed: false,
+    });
+    await gateway.sendMessage(chatId, 'second');
+    const second = mem.events.find(e => e.event.payload.type === 'message' && e.event.payload.messageId === '701');
+    expect(second?.event.payload).toMatchObject({
+      type: 'message',
+      isSelfSent: true,
+      sender: { id: 'bot1', role: 'admin', tag: 'New Tag', avatarPhotoId: 'bot-av-1' },
+    });
+
+    await gateway.stop();
+  });
 });

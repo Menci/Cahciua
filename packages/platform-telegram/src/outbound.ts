@@ -21,7 +21,8 @@ import type { BotClient, SentMessage } from './bot';
 import { mergeAttachmentEnrichments } from './inbound-pipeline';
 import { captureIngressMetadata } from './ingress-meta';
 import type { IngressTelegramMessage, IngressTelegramMessageEdit } from './ingress-meta';
-import type { Attachment } from './message';
+import type { MemberCache } from './member-cache';
+import type { Attachment, TelegramUser } from './message';
 import { parseTelegramMessageId } from './peer';
 import type { UserbotClient } from './userbot';
 
@@ -34,6 +35,8 @@ export interface TelegramOutboundDeps {
   readonly store: PlatformStore;
   readonly enricher?: InboundEnrichmentPipeline;
   readonly adapter: TelegramMessageAdapter;
+  readonly memberCache?: MemberCache;
+  readonly getObservedSelfSender?: (chatId: string) => TelegramUser | undefined;
   readonly readFile: (path: string) => Promise<Buffer>;
   readonly recordSelfDelete?: (chatId: string, messageId: number) => void;
 }
@@ -49,7 +52,36 @@ const NOT_EDITABLE_RPC_CODES = new Set(['MESSAGE_CANT_BE_EDITED', 'MEDIA_CAPTION
 
 /** Handles outbound Telegram message/media/sticker delivery, self-edits, self-deletes, and event persistence. */
 export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutbound => {
-  const { bot, userbot, botUserId, store, enricher, adapter, readFile, recordSelfDelete } = deps;
+  const {
+    bot,
+    userbot,
+    botUserId,
+    store,
+    enricher,
+    adapter,
+    memberCache,
+    getObservedSelfSender,
+    readFile,
+    recordSelfDelete,
+  } = deps;
+
+  const buildSelfSender = (chatId: string, contextLabel: string): TelegramUser => {
+    const info = bot.botInfo();
+    if (!info) throw new Error(`Bot info unavailable when recording ${contextLabel}`);
+    const observed = getObservedSelfSender?.(chatId);
+    const lastName = observed?.lastName ?? info.lastName;
+    const username = observed?.username ?? info.username;
+    const base: TelegramUser = {
+      id: botUserId,
+      firstName: observed?.firstName ?? info.firstName,
+      ...(lastName ? { lastName } : {}),
+      ...(username ? { username } : {}),
+      isBot: true,
+      ...(observed?.tag ? { tag: observed.tag } : {}),
+      ...(observed?.avatarPhotoId ? { avatarPhotoId: observed.avatarPhotoId } : {}),
+    };
+    return memberCache ? memberCache.applyToUser(chatId, base) : base;
+  };
 
   const verifyOwnMessage = async (
     chatId: string,
@@ -100,19 +132,11 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
   };
 
   const recordSelfEdit = (chatId: string, edited: SentMessage, editDate: number): void => {
-    const info = bot.botInfo();
-    if (!info) throw new Error('Bot info unavailable when recording self-edited message');
-
     const existingAttachments = store.loadLatestEventContent(chatId, String(edited.messageId))?.attachments ?? [];
     const synthetic: IngressTelegramMessageEdit = captureIngressMetadata({
       chatId,
       messageId: edited.messageId,
-      sender: {
-        id: botUserId,
-        firstName: info.firstName,
-        username: info.username,
-        isBot: true,
-      },
+      sender: buildSelfSender(chatId, 'self-edited message'),
       editDate,
       text: edited.text,
       entities: edited.entities ?? [],
@@ -130,18 +154,10 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
     replyToMessageId: number | undefined,
     attachments: Attachment[] = [],
   ): void => {
-    const info = bot.botInfo();
-    if (!info) throw new Error('Bot info unavailable when recording self-sent message');
-
     const synthetic: IngressTelegramMessage = captureIngressMetadata({
       chatId,
       messageId: sent.messageId,
-      sender: {
-        id: botUserId,
-        firstName: info.firstName,
-        username: info.username,
-        isBot: true,
-      },
+      sender: buildSelfSender(chatId, 'self-sent message'),
       date: sent.date,
       text: sent.text,
       entities: sent.entities ?? [],

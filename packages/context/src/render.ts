@@ -324,6 +324,7 @@ const renderTimelineItem = (
       children.push(renderMemoryXml(item.memory, memoryLimits.maxUserChars));
     return renderXmlParts(el('user-profile', {
       uid: item.user.id,
+      myself: item.isSelf ? true : undefined,
       name: originalName,
       'contact-name': contactName,
       username: nonEmpty(item.user.username),
@@ -336,6 +337,7 @@ const renderTimelineItem = (
   case 'user_profile_updated': {
     const attrs: XmlAttrs = {
       uid: item.user.id,
+      myself: item.isSelf ? true : undefined,
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
     };
     const diffField = (key: string, prev?: string, next?: string): void => {

@@ -108,9 +108,15 @@ export const reduceChatEvents = (
     switch (payload.type) {
     case 'message': {
       const recorded = ledger.recordMessage({ eventId: id, base, inSlice, payload });
-      if (!recorded.isSelfSent && !recorded.isBlocked) {
-        const userItem = profiles.trackUserOnMessage(payload.sender, base);
-        if (userItem) pushStatic(userItem, recorded.entry.emit);
+      if (!recorded.isBlocked) {
+        const userItem = profiles.trackUserOnMessage(payload.sender, base, recorded.isSelfSent);
+        if (userItem) {
+          // On incremental delta turns (`excludeSelfGenerated: true`), a self-sent
+          // message itself is omitted because the agent already saw its own tool
+          // call, yet changes to the bot's own profile (e.g. a group admin
+          // changing its tag, role, or avatar) must still surface.
+          pushStatic(userItem, recorded.isSelfSent ? inSlice : recorded.entry.emit);
+        }
       }
       working.push(recorded.entry);
       if (recorded.external) hasExternalContent = true;
