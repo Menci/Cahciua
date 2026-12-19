@@ -2,11 +2,11 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 
 import type { ToolDefinition } from '@cahciua/agent';
-import type { ChatToolsConfig, RuntimeConfig } from '@cahciua/contracts';
+import type { RuntimeConfig } from '@cahciua/contracts';
 import * as v from 'valibot';
 
-const DEFAULT_BASH_MAX_TIMEOUT_MS = 10 * 60 * 1_000;
-const MAX_BASH_TIMEOUT_MS = 60 * 60 * 1_000;
+const DEFAULT_BASH_TIMEOUT_SEC = 600;
+const MAX_BASH_TIMEOUT_SEC = 3600;
 const KILL_GRACE_MS = 2_000;
 const MAX_CAPTURE_BYTES = 1_048_576;
 
@@ -22,37 +22,37 @@ const killProcessGroup = (child: ChildProcess, signal: NodeJS.Signals): void => 
 
 const BashSchema = v.object({
   command: v.pipe(v.string(), v.minLength(1), v.description('Shell command to execute.')),
-  intention: v.optional(v.pipe(v.string(), v.description('Brief description of what this command is doing (shown if backgrounded).'))),
-  wait_ms: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(60_000), v.description('Milliseconds to wait synchronously before moving to background.'))),
-  timeout_sec: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(3600), v.description('Hard process timeout in seconds (default 600).'))),
+  timeout_sec: v.optional(v.pipe(
+    v.number(),
+    v.integer(),
+    v.minValue(1),
+    v.maxValue(MAX_BASH_TIMEOUT_SEC),
+    v.description(`Hard process timeout in seconds (default ${DEFAULT_BASH_TIMEOUT_SEC}, max ${MAX_BASH_TIMEOUT_SEC}).`),
+  )),
 });
 
 export interface BashToolDeps {
   readonly runtime: RuntimeConfig;
-  readonly toolsConfig: ChatToolsConfig;
 }
 
 export const createBashTool = (deps: BashToolDeps): ToolDefinition => ({
   name: 'bash',
-  description: 'Run a shell command. Waits up to `wait_ms` synchronously; longer commands continue in the background and notify you upon completion.',
+  description: 'Run a shell command and return its exit status and combined stdout/stderr output.',
   schema: BashSchema,
   meta: {
     concurrency: 'parallel',
     recordEvent: true,
     truncateOutput: true,
-    background: rawInput => {
-      const input = rawInput as v.InferOutput<typeof BashSchema>;
-      return {
-        waitMs: input.wait_ms ?? deps.toolsConfig.bash.defaultWaitMs,
-        maxTimeoutMs: Math.min(MAX_BASH_TIMEOUT_MS, (input.timeout_sec ?? DEFAULT_BASH_MAX_TIMEOUT_MS / 1000) * 1000),
-        preview: input.command,
-        ...(input.intention ? { intention: input.intention } : {}),
-      };
-    },
   },
   execute: async (input, ctx) => {
-    const { command } = input as v.InferOutput<typeof BashSchema>;
+    const { command, timeout_sec } = input as v.InferOutput<typeof BashSchema>;
     ctx.signal?.throwIfAborted();
+
+    const timeoutSec = Math.min(MAX_BASH_TIMEOUT_SEC, timeout_sec ?? DEFAULT_BASH_TIMEOUT_SEC);
+    const timeoutSignal = AbortSignal.timeout(timeoutSec * 1_000);
+    const combinedSignal = ctx.signal
+      ? AbortSignal.any([ctx.signal, timeoutSignal])
+      : timeoutSignal;
 
     const shellBin = deps.runtime.shell[0]!;
     const shellArgs = [...deps.runtime.shell.slice(1), command];
@@ -66,7 +66,6 @@ export const createBashTool = (deps: BashToolDeps): ToolDefinition => ({
     let droppedBytes = 0;
 
     const onData = (chunk: Buffer): void => {
-      ctx.progress?.appendOutput(chunk);
       if (chunk.length === 0) return;
       chunks.push(chunk);
       bufferedBytes += chunk.length;
@@ -91,7 +90,7 @@ export const createBashTool = (deps: BashToolDeps): ToolDefinition => ({
       killProcessGroup(child, 'SIGTERM');
       killGraceTimer = setTimeout(() => killProcessGroup(child, 'SIGKILL'), KILL_GRACE_MS);
     };
-    ctx.signal?.addEventListener('abort', onAbort, { once: true });
+    combinedSignal.addEventListener('abort', onAbort, { once: true });
 
     const outcome = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>(resolve => {
       let settled = false;
@@ -99,7 +98,7 @@ export const createBashTool = (deps: BashToolDeps): ToolDefinition => ({
         if (settled) return;
         settled = true;
         if (killGraceTimer) clearTimeout(killGraceTimer);
-        ctx.signal?.removeEventListener('abort', onAbort);
+        combinedSignal.removeEventListener('abort', onAbort);
         resolve(res);
       };
       child.once('error', error => finish({ code: null, signal: null, error }));
@@ -107,14 +106,17 @@ export const createBashTool = (deps: BashToolDeps): ToolDefinition => ({
     });
 
     if (outcome.error) throw outcome.error;
+    if (ctx.signal?.aborted) ctx.signal.throwIfAborted();
 
     const body = Buffer.concat(chunks).toString('utf8');
     const output = droppedBytes > 0
       ? `[... ${droppedBytes} earlier bytes dropped ...]\n${body}`
       : body;
-    const statusLine = outcome.signal
-      ? `Terminated by signal ${outcome.signal}.`
-      : `Exit code: ${outcome.code ?? -1}`;
+    const statusLine = timeoutSignal.aborted
+      ? `Timed out after ${timeoutSec}s.`
+      : outcome.signal
+        ? `Terminated by signal ${outcome.signal}.`
+        : `Exit code: ${outcome.code ?? -1}`;
     return {
       content: output.length > 0 ? `${statusLine}\n${output}` : statusLine,
     };

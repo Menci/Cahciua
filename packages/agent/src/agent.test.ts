@@ -1,9 +1,9 @@
 import { plainPrompt, ProviderError } from '@cahciua/contracts';
 import type {
   AcpTurnDriver,
-  BackgroundTaskCompletion,
   DriverLiveCompactionResult,
   HostStepResult,
+  HostToolNotification,
   LlmStepDriver,
   PromptEnvelope,
   TokenUsage,
@@ -15,7 +15,6 @@ import * as v from 'valibot';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createAgent } from './agent';
-import { createBackgroundTaskManager } from './background-task';
 import { runWithOverflowRecovery } from './compaction';
 import { createSerialExecutor } from './serial-executor';
 import { createToolExecutor } from './tool-executor';
@@ -38,6 +37,7 @@ interface FakeLlmDriverOptions {
     readonly userPrompt?: PromptEnvelope;
     readonly tools: readonly ToolSchema[];
   }) => HostStepResult | Promise<HostStepResult>;
+  readonly onToolNotifications?: (notifications: readonly HostToolNotification[]) => void;
   readonly onCompactLive?: () => DriverLiveCompactionResult | Promise<DriverLiveCompactionResult>;
   readonly onCompactCold?: () => { text: string; usage: TokenUsage } | Promise<{ text: string; usage: TokenUsage }>;
 }
@@ -65,6 +65,10 @@ const createFakeLlmDriver = (options: FakeLlmDriverOptions): {
         },
         async recordToolResults(results) {
           pendingChunks.push(JSON.stringify({ toolResults: results.length }));
+        },
+        async recordToolNotifications(notifications) {
+          options.onToolNotifications?.(notifications);
+          pendingChunks.push(JSON.stringify({ toolNotifications: notifications }));
         },
         getState: () => currentState,
         drainPendingChunks: () => pendingChunks.splice(0, pendingChunks.length),
@@ -525,74 +529,54 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     await lane.dispose();
   });
 
-  it('promotes any slow tool declaring meta.background transparently with live progress and independent lifecycle', async () => {
+  it('executes freeform tools with raw strings or lowered { input } objects and flags validation/runtime errors', async () => {
     const db = createDatabase(':memory:', logger);
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
 
-    const tasks = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 4 }, logger);
-    cleanups.push(() => tasks.disposeAll());
-
-    const completions: BackgroundTaskCompletion[] = [];
-    const scope = tasks.createScope({
-      toolOutputStore: stores.toolOutputs,
-      onCompleted: ev => completions.push(ev),
-    });
-
-    let finishWork!: () => void;
-    let observedSignalAborted = false;
-
-    const SlowSchema = v.object({ label: v.string(), wait_ms: v.number() });
-    const slowTool: ToolDefinition = {
-      name: 'slow_transfer',
-      description: 'generic slow tool',
-      schema: SlowSchema,
-      meta: {
-        concurrency: 'parallel',
-        recordEvent: true,
-        truncateOutput: false,
-        background: raw => {
-          const input = raw as v.InferOutput<typeof SlowSchema>;
-          return { waitMs: input.wait_ms, maxTimeoutMs: 5_000, preview: input.label, intention: 'transfer' };
-        },
+    const seenInputs: string[] = [];
+    const freeformTool: ToolDefinition = {
+      kind: 'freeform',
+      name: 'exec',
+      description: 'Run code',
+      format: { type: 'grammar', syntax: 'lark', definition: 'start: /\\s\\S*/' },
+      meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: false },
+      execute: input => {
+        seenInputs.push(input);
+        return { content: `ran:${input}` };
       },
-      execute: async (raw, ctx) => {
-        const input = raw as v.InferOutput<typeof SlowSchema>;
-        ctx.progress?.appendOutput(`starting ${input.label}\n`);
-        ctx.signal?.addEventListener('abort', () => { observedSignalAborted = true; }, { once: true });
-        await new Promise<void>(resolve => { finishWork = resolve; });
-        return { content: JSON.stringify({ ok: true, label: input.label }) };
+    };
+    const strictTool: ToolDefinition = {
+      name: 'strict_tool',
+      description: 'Strict schema tool',
+      schema: v.object({ count: v.number() }),
+      meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: false },
+      execute: () => {
+        throw new Error('boom');
       },
     };
 
     const exec = createToolExecutor({
-      tools: [slowTool],
+      tools: [freeformTool, strictTool],
       toolOutputStore: stores.toolOutputs,
       maxToolTextBytes: 9_000,
-      backgroundTasks: scope,
       logger,
     });
 
-    const turnAbort = new AbortController();
-    const res = await exec.execute(
-      { callId: 'c1', name: 'slow_transfer', args: { label: 'big.bin', wait_ms: 25 } },
-      { signal: turnAbort.signal },
-    );
-    const payload = JSON.parse((res.content[0] as { text: string }).text) as { status: string; task_id: number; tool: string; partial_output: string };
-    expect(payload).toMatchObject({ status: 'running_in_background', tool: 'slow_transfer', partial_output: 'starting big.bin\n' });
+    expect(exec.schemas[0]).toMatchObject({ kind: 'freeform', name: 'exec' });
 
-    turnAbort.abort(new Error('turn ended'));
-    expect(observedSignalAborted).toBe(false);
-    expect(scope.peekLiveOutput(payload.task_id)).toMatchObject({ output: 'starting big.bin\n' });
+    const direct = await exec.execute({ callId: 'c1', name: 'exec', args: 'text(1 + 1);' });
+    const lowered = await exec.execute({ callId: 'c2', name: 'exec', args: { input: 'text(2 + 2);' } });
+    expect(direct.isError).toBeUndefined();
+    expect((direct.content[0] as { text: string }).text).toBe('ran:text(1 + 1);');
+    expect((lowered.content[0] as { text: string }).text).toBe('ran:text(2 + 2);');
+    expect(seenInputs).toEqual(['text(1 + 1);', 'text(2 + 2);']);
 
-    finishWork();
-    await vi.waitFor(() => expect(completions).toHaveLength(1), { timeout: 2_000 });
-    expect(completions[0]).toMatchObject({
-      taskId: payload.task_id,
-      taskType: 'slow_transfer',
-      intention: 'transfer',
-      finalSummary: '{"ok":true,"label":"big.bin"}',
-    });
+    const badArgs = await exec.execute({ callId: 'c3', name: 'strict_tool', args: { count: 'nope' } });
+    expect(badArgs.isError).toBe(true);
+    const runtimeErr = await exec.execute({ callId: 'c4', name: 'strict_tool', args: { count: 1 } });
+    expect(runtimeErr.isError).toBe(true);
+    expect((runtimeErr.content[0] as { text: string }).text).toContain('boom');
   });
 
   it('binary-halves oversized cold compaction slices on context_overflow and honors onSendEntered fencing in compactLive', async () => {
@@ -851,5 +835,112 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     expect(t2).toMatchObject({ status: 'completed', lastFedCursor: 3, terminated: false });
     expect(fake.stepCount()).toBe(3);
     expect(deltaLoads).toBe(2);
+  });
+
+  it('delivers mid-turn tool notifications during tool execution and inference, and drops idle notifications', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1007');
+    const recordedNotifs: Array<readonly HostToolNotification[]> = [];
+
+    const execTool: ToolDefinition = {
+      kind: 'freeform',
+      name: 'exec',
+      description: 'Run code',
+      meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: false },
+      execute: (_input, ctx) => {
+        expect(ctx.callId).toBe('c_exec_1');
+        expect(agent.injectToolNotification({
+          callId: ctx.callId!,
+          cellId: '1',
+          toolName: 'exec',
+          text: 'sync-marker',
+        })).toBe(true);
+        return { content: 'Script completed\nWall time 0.0 seconds\nOutput:\ndone' };
+      },
+    };
+
+    const fake = createFakeLlmDriver({
+      onToolNotifications: notifs => {
+        recordedNotifs.push(notifs);
+      },
+      onStep: ({ stepNumber }) => {
+        if (stepNumber === 1) {
+          return {
+            text: '',
+            toolCalls: [{ callId: 'c_exec_1', name: 'exec', args: 'notify("sync-marker")', kind: 'freeform' }],
+            usage: usageOf(100),
+          };
+        }
+        if (stepNumber === 2) {
+          // Background cell notifies while model is generating a tool-less response -> must trigger step 3.
+          expect(agent.injectToolNotification({
+            callId: 'c_exec_1',
+            cellId: '1',
+            toolName: 'exec',
+            text: 'async-mid-step',
+          })).toBe(true);
+          return { text: 'waiting...', toolCalls: [], usage: usageOf(120) };
+        }
+        return { text: 'saw async marker', toolCalls: [], usage: usageOf(140) };
+      },
+    });
+
+    const agent = createAgent(
+      {
+        role: 'primary',
+        systemPrompt: 'sys',
+        tools: [execTool],
+        compaction: {
+          maxContextTokens: 100_000,
+          eager: false,
+          fallbackSystemPrompt: 'compact sys',
+          fallbackInstruction: 'summarize cold',
+        },
+        retry: { maxRetries: 0 },
+      },
+      {
+        driver: fake.driver,
+        sessionStore: stores.session('primary'),
+        toolOutputStore: stores.toolOutputs,
+        history: {
+          getEpoch: () => 1,
+          advanceCursor: () => {},
+          appendToolCall: () => {},
+          commitCompaction: () => {},
+          selectCompaction: () => null,
+        },
+        logger,
+      },
+    );
+
+    // Idle injection returns false (Codex inject_if_running semantics).
+    expect(agent.injectToolNotification({
+      callId: 'c_idle',
+      cellId: '1',
+      toolName: 'exec',
+      text: 'ignored-while-idle',
+    })).toBe(false);
+
+    const outcome = await agent.runTurn({
+      context: {
+        loadFullWindow: () => ({ cursor: 1, prompt: plainPrompt([{ kind: 'text', text: 'start' }]) }),
+        loadDelta: () => ({ cursor: 1, prompt: plainPrompt([]), hasExternalContent: false }),
+      },
+    });
+    expect(outcome).toMatchObject({ status: 'completed', lastFedCursor: 1, terminated: false });
+    expect(fake.stepCount()).toBe(3);
+    expect(recordedNotifs).toEqual([
+      [{ callId: 'c_exec_1', cellId: '1', toolName: 'exec', text: 'sync-marker' }],
+      [{ callId: 'c_exec_1', cellId: '1', toolName: 'exec', text: 'async-mid-step' }],
+    ]);
+
+    // Idle again after turn completion.
+    expect(agent.injectToolNotification({
+      callId: 'c_exec_1',
+      cellId: '1',
+      toolName: 'exec',
+      text: 'post-turn-idle',
+    })).toBe(false);
   });
 });

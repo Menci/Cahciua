@@ -2,6 +2,7 @@ import type {
   DecisionAnswer,
   DecisionQuestion,
   HostStepResult,
+  HostToolNotification,
   HostToolResult,
   ModelImageFormat,
   ModelImagesConfig,
@@ -177,6 +178,7 @@ export type LlmStepResult = HostStepResult;
  */
 export interface LlmConversation {
   recordToolResults: (results: readonly ToolResult[]) => Promise<void>;
+  recordToolNotifications: (notifications: readonly HostToolNotification[]) => Promise<void>;
   step: (params: LlmStepParams) => Promise<LlmStepResult>;
   getState: () => string | null;
   drainPendingChunks: () => string[];

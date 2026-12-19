@@ -1,5 +1,5 @@
-import { countContentImages, plainPrompt } from '@cahciua/contracts';
-import type { LlmStepDriver, PromptEnvelope, ToolCall } from '@cahciua/contracts';
+import { countContentImages, formatToolNotification, plainPrompt } from '@cahciua/contracts';
+import type { ContentPart, HostToolNotification, LlmStepDriver, PromptEnvelope, ToolCall } from '@cahciua/contracts';
 
 import { retryProviderCall } from './retry';
 import type { TurnAttemptInput, TurnAttemptOutcome, TurnRuntime } from './turn-context';
@@ -7,6 +7,22 @@ import type { TurnAttemptInput, TurnAttemptOutcome, TurnRuntime } from './turn-c
 export interface HostStepAttemptInput extends TurnAttemptInput {
   readonly isWarmStart: boolean;
 }
+
+const appendNotificationsToPrompt = (
+  envelope: PromptEnvelope,
+  notifications: readonly HostToolNotification[],
+): PromptEnvelope => {
+  const notifParts: ContentPart[] = notifications.map(n => ({
+    kind: 'text',
+    text: formatToolNotification(n),
+  }));
+  return {
+    stableGroups: envelope.stableGroups,
+    volatileTail: envelope.volatileTail
+      ? [...envelope.volatileTail, ...notifParts]
+      : notifParts,
+  };
+};
 
 /** Executes one host-driven LLM session attempt with step retries, mid-turn steering, watermarking, and tool-use quarantine. */
 export const runHostStepAttempt = async (
@@ -44,12 +60,33 @@ export const runHostStepAttempt = async (
     return 'steered';
   };
 
+  const persistToolNotifications = async (notifications: readonly HostToolNotification[]): Promise<void> => {
+    if (notifications.length === 0) return;
+    await session.recordToolNotifications(notifications);
+    const notifChunks = session.drainPendingChunks();
+    if (notifChunks.length > 0) {
+      sessionStore.inTransaction(() => {
+        sessionStore.update(row.id, { backendState: session.getState() });
+        sessionStore.appendChunks(row.id, notifChunks);
+      });
+    }
+  };
+
   try {
     while (true) {
       if (signal?.aborted) return { status: 'aborted' };
       rt.setPhase('thinking');
 
-      const promptToSend = pendingUserPrompt;
+      let promptToSend = pendingUserPrompt;
+      const preStepNotifs = rt.drainToolNotifications();
+      if (preStepNotifs.length > 0) {
+        if (promptToSend) {
+          promptToSend = appendNotificationsToPrompt(promptToSend, preStepNotifs);
+        } else {
+          await persistToolNotifications(preStepNotifs);
+        }
+      }
+
       const stepRequestedAt = Date.now();
       const stepRes = await retryProviderCall(
         () => session.step({
@@ -94,6 +131,14 @@ export const runHostStepAttempt = async (
       rt.appendAssistantText(stepRes.text);
 
       if (stepRes.toolCalls.length === 0) {
+        const arrivedNotifs = rt.drainToolNotifications();
+        if (arrivedNotifs.length > 0) {
+          await persistToolNotifications(arrivedNotifs);
+          nextCursor = currentFedCursor;
+          nextImages = currentImages;
+          continue;
+        }
+
         const reminder = rt.consumeCompletionReminder();
         if (reminder) {
           pendingUserPrompt = plainPrompt([{ kind: 'text', text: reminder }]);
@@ -138,6 +183,10 @@ export const runHostStepAttempt = async (
       }
 
       await session.recordToolResults(budgetedResults);
+      const arrivedNotifs = rt.drainToolNotifications();
+      if (arrivedNotifs.length > 0) {
+        await session.recordToolNotifications(arrivedNotifs);
+      }
       hasUnansweredToolCalls = false;
       currentImages += toolImages;
       nextImages = currentImages;
@@ -151,14 +200,17 @@ export const runHostStepAttempt = async (
         if (resultChunks.length > 0) sessionStore.appendChunks(row.id, resultChunks);
       });
 
-      if (shouldTerminate || shouldYield) {
+      if (shouldTerminate || (shouldYield && arrivedNotifs.length === 0)) {
         rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
         return { status: 'completed', lastFedCursor: currentFedCursor, terminated: shouldTerminate };
       }
 
       const steer = await tryQueueSteer();
       if (steer === 'steered') continue;
-      if (steer === 'reseed') return { status: 'reseed' };
+      if (steer === 'reseed') {
+        rt.requeueToolNotifications(arrivedNotifs);
+        return { status: 'reseed' };
+      }
     }
   } catch (error) {
     if (signal?.aborted) return { status: 'aborted' };

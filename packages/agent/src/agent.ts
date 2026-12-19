@@ -9,6 +9,7 @@ import {
 } from '@cahciua/contracts';
 import type {
   AgentSessionRecord,
+  HostToolNotification,
   PromptEnvelope,
   TokenUsage,
   UpdateAgentSessionPatch,
@@ -48,7 +49,7 @@ const hashSystemPrompt = (systemPrompt: string): string =>
  */
 export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
   const { role, systemPrompt, tools, compaction, retry, completionGuard } = config;
-  const { driver, sessionStore, toolOutputStore, history, backgroundTasks, describeImage, logger } = deps;
+  const { driver, sessionStore, toolOutputStore, history, describeImage, logger } = deps;
   const maxToolTextBytes = config.maxToolTextBytes ?? DEFAULT_MAX_TOOL_TEXT_BYTES;
   const systemHash = hashSystemPrompt(systemPrompt);
   const log = logger.withContext(`agent:${role}`);
@@ -68,7 +69,6 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
     tools,
     toolOutputStore,
     maxToolTextBytes,
-    ...(backgroundTasks ? { backgroundTasks } : {}),
     logger,
   });
 
@@ -107,6 +107,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
   // Monotonic event doorbell so new events arriving during async context/VLM work are never lost.
   let eventVersion = 0;
   let activeRemoteSteerTrigger: (() => void) | null = null;
+  const pendingToolNotifications: HostToolNotification[] = [];
 
   const setPhase = (next: AgentPhase): void => {
     if (phase === next) return;
@@ -267,6 +268,11 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
       log,
       signal,
       getEventVersion: () => eventVersion,
+      hasPendingToolNotifications: () => pendingToolNotifications.length > 0,
+      drainToolNotifications: () => pendingToolNotifications.splice(0, pendingToolNotifications.length),
+      requeueToolNotifications: notifications => {
+        if (notifications.length > 0) pendingToolNotifications.unshift(...notifications);
+      },
       registerRemoteSteerTrigger,
       setPhase,
       recordToolStart: (callId, name) => {
@@ -434,6 +440,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
       running = true;
       startedAt = turnStartedAt;
       activeTools.clear();
+      pendingToolNotifications.length = 0;
       activePhaseListener = options.onPhaseChange ?? null;
 
       log.withFields({
@@ -492,6 +499,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
       } finally {
         running = false;
         activeTools.clear();
+        pendingToolNotifications.length = 0;
         activeRemoteSteerTrigger = null;
         setPhase('idle');
         activePhaseListener = null;
@@ -503,6 +511,14 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
     notifyNewEvents(): void {
       eventVersion += 1;
       activeRemoteSteerTrigger?.();
+    },
+
+    injectToolNotification(notification: HostToolNotification): boolean {
+      if (!running) return false;
+      if (notification.text.trim().length === 0) return true;
+      pendingToolNotifications.push(notification);
+      activeRemoteSteerTrigger?.();
+      return true;
     },
 
     reset: resetSession,

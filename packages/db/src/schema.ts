@@ -274,3 +274,18 @@ export const stickerPackSheets = sqliteTable('sticker_pack_sheets', {
 }, table => [
   uniqueIndex('sticker_pack_sheets_pack_page_idx').on(table.packId, table.page),
 ]);
+
+/** Durable per-chat/scope JSON key-value store backing codemode `store()`/`load()` across compactions and restarts. */
+export const codemodeStore = sqliteTable('codemode_store', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: text('chat_id').notNull(),
+  scopeKey: text('scope_key').notNull(),
+  key: text('key').notNull(),
+  valueJson: text('value_json').notNull(),
+  byteSize: integer('byte_size').notNull(),
+  lastAccessedAt: integer('last_accessed_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, table => [
+  uniqueIndex('codemode_store_scope_key_idx').on(table.chatId, table.scopeKey, table.key),
+  index('codemode_store_lru_idx').on(table.chatId, table.scopeKey, table.lastAccessedAt, table.id),
+]);

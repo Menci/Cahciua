@@ -12,9 +12,10 @@ import type {
   Tool,
   ToolResultBlockParam,
 } from '@anthropic-ai/sdk/resources/messages/messages';
-import { ProviderError } from '@cahciua/contracts';
+import { buildCustomToolInputSchema, formatToolNotification, ProviderError, unwrapCustomToolInput } from '@cahciua/contracts';
 import type {
   ContentPart,
+  HostToolNotification,
   PromptEnvelope,
   TokenUsage,
   ToolCall,
@@ -152,7 +153,9 @@ const mapTools = (tools?: readonly ToolSchema[]): Tool[] | undefined => {
   return tools.map(tool => ({
     name: tool.name,
     description: tool.description,
-    input_schema: tool.parameters as Tool['input_schema'],
+    input_schema: (tool.kind === 'freeform'
+      ? buildCustomToolInputSchema(tool.format)
+      : tool.parameters) as Tool['input_schema'],
   }));
 };
 
@@ -168,7 +171,10 @@ const extractUsage = (message: Message): TokenUsage => {
   );
 };
 
-const extractResponse = (message: Message): { text: string; reasoning: string; toolCalls: ToolCall[] } => {
+const extractResponse = (
+  message: Message,
+  freeformTools?: ReadonlySet<string>,
+): { text: string; reasoning: string; toolCalls: ToolCall[] } => {
   const textParts: string[] = [];
   const reasoningParts: string[] = [];
   const toolCalls: ToolCall[] = [];
@@ -178,10 +184,13 @@ const extractResponse = (message: Message): { text: string; reasoning: string; t
     } else if (block.type === 'thinking') {
       reasoningParts.push(block.thinking);
     } else if (block.type === 'tool_use') {
+      const isFreeform = freeformTools?.has(block.name) ?? false;
+      const rawInput = (block.input ?? {}) as Record<string, unknown>;
       toolCalls.push({
         callId: block.id,
         name: block.name,
-        args: JSON.stringify(block.input ?? {}),
+        args: isFreeform ? unwrapCustomToolInput(rawInput) : JSON.stringify(rawInput),
+        ...(isFreeform ? { kind: 'freeform' as const } : {}),
       });
     }
   }
@@ -345,6 +354,17 @@ export const createAnthropicConversation = (
       pushChunk({ role: 'user', content: results.map(toToolResultBlock) });
     },
 
+    async recordToolNotifications(notifications: readonly HostToolNotification[]): Promise<void> {
+      if (notifications.length === 0) return;
+      pushChunk({
+        role: 'user',
+        content: notifications.map(notification => ({
+          type: 'text' as const,
+          text: formatToolNotification(notification),
+        })),
+      });
+    },
+
     async step(stepParams: LlmStepParams): Promise<LlmStepResult> {
       let latestStableIndices: number[] | undefined;
       let userMessageToPersist: StoredAnthropicMessage | undefined;
@@ -382,7 +402,10 @@ export const createAnthropicConversation = (
       // Persist raw assistant blocks verbatim so thinking/redacted_thinking signatures echo faithfully.
       pushChunk({ role: 'assistant', content: response.content as ContentBlock[] as ContentBlockParam[] });
 
-      const { text, reasoning, toolCalls } = extractResponse(response);
+      const freeformTools = new Set(
+        (stepParams.tools ?? []).filter(t => t.kind === 'freeform').map(t => t.name),
+      );
+      const { text, reasoning, toolCalls } = extractResponse(response, freeformTools);
       const usage = extractUsage(response);
       logLlmResponse(log, {
         label: stepParams.label,

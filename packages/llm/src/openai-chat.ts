@@ -1,6 +1,7 @@
-import { flattenPromptEnvelope, ProviderError } from '@cahciua/contracts';
+import { flattenPromptEnvelope, formatToolNotification, ProviderError } from '@cahciua/contracts';
 import type {
   ContentPart,
+  HostToolNotification,
   PromptEnvelope,
   TokenUsage,
   ToolCall,
@@ -11,6 +12,7 @@ import type {
   ChatCompletion,
   ChatCompletionContentPart,
   ChatCompletionCreateParamsNonStreaming,
+  ChatCompletionCustomTool,
   ChatCompletionFunctionTool,
   ChatCompletionMessage,
   ChatCompletionMessageParam,
@@ -87,16 +89,45 @@ const toolResultToMessages = (result: ToolResult): ChatCompletionMessageParam[] 
   return out;
 };
 
-const mapTools = (tools?: readonly ToolSchema[]): ChatCompletionFunctionTool[] | undefined => {
-  if (!tools || tools.length === 0) return undefined;
-  return tools.map(tool => ({
-    type: 'function',
-    function: {
-      name: tool.name,
-      description: tool.description,
-      parameters: tool.parameters,
+const mapChatCustomFormat = (
+  format: Extract<ToolSchema, { kind: 'freeform' }>['format'],
+): ChatCompletionCustomTool.Custom['format'] => {
+  if (!format) return undefined;
+  if (format.type === 'text') return { type: 'text' };
+  return {
+    type: 'grammar',
+    grammar: {
+      syntax: format.syntax === 'regex' ? 'regex' : 'lark',
+      definition: format.definition,
     },
-  }));
+  };
+};
+
+const mapTools = (
+  tools?: readonly ToolSchema[],
+): Array<ChatCompletionFunctionTool | ChatCompletionCustomTool> | undefined => {
+  if (!tools || tools.length === 0) return undefined;
+  return tools.map((tool): ChatCompletionFunctionTool | ChatCompletionCustomTool => {
+    if (tool.kind === 'freeform') {
+      const format = mapChatCustomFormat(tool.format);
+      return {
+        type: 'custom',
+        custom: {
+          name: tool.name,
+          description: tool.description,
+          ...(format ? { format } : {}),
+        },
+      };
+    }
+    return {
+      type: 'function',
+      function: {
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+      },
+    };
+  });
 };
 
 const extractUsage = (completion: ChatCompletion): TokenUsage => {
@@ -142,6 +173,13 @@ const extractResponse = (completion: ChatCompletion): {
         callId: call.id,
         name: call.function.name,
         args: call.function.arguments,
+      });
+    } else if (call.type === 'custom') {
+      toolCalls.push({
+        callId: call.id,
+        name: call.custom.name,
+        args: call.custom.input,
+        kind: 'freeform',
       });
     }
   }
@@ -286,6 +324,14 @@ export const createOpenAiChatConversation = (
       for (const msg of toolMsgs) pushMessage(msg);
       if (extraUserImages.length > 0)
         pushMessage({ role: 'user', content: extraUserImages });
+    },
+
+    async recordToolNotifications(notifications: readonly HostToolNotification[]): Promise<void> {
+      if (notifications.length === 0) return;
+      pushMessage({
+        role: 'user',
+        content: notifications.map(formatToolNotification).join('\n\n'),
+      });
     },
 
     async step(stepParams: LlmStepParams): Promise<LlmStepResult> {

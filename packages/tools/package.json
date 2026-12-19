@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@cahciua/agent": "workspace:*",
+    "@cahciua/codemode": "workspace:*",
     "@cahciua/context": "workspace:*",
     "@cahciua/contracts": "workspace:*",
     "@cahciua/media": "workspace:*",

@@ -1311,4 +1311,188 @@ describe('@cahciua/llm', () => {
       label: 'gem-blocked',
     })).rejects.toSatisfy((err: unknown) => isProviderError(err, 'payload_rejected'));
   });
+
+  it('sends native custom freeform tools on Responses/Chat Completions and lowers them on Anthropic/Gemini', async () => {
+    const freeformTool = {
+      kind: 'freeform' as const,
+      name: 'exec',
+      description: 'Run JS',
+      format: { type: 'grammar' as const, syntax: 'lark' as const, definition: 'start: /[\\s\\S]+/' },
+    };
+
+    // 1. OpenAI Responses: native type: 'custom', custom_tool_call, custom_tool_call_output
+    let respCalls = 0;
+    const respMock = await startMockServer(() => {
+      respCalls += 1;
+      if (respCalls === 1) {
+        return {
+          body: {
+            id: 'resp_ff_1',
+            status: 'completed',
+            output: [{ type: 'custom_tool_call', id: 'ctc_1', call_id: 'call_ff_1', name: 'exec', input: 'text("hi")' }],
+            usage: { input_tokens: 10, output_tokens: 5 },
+          },
+        };
+      }
+      return {
+        body: {
+          id: 'resp_ff_2',
+          status: 'completed',
+          output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }],
+          usage: { input_tokens: 15, output_tokens: 3 },
+        },
+      };
+    });
+    cleanups.push(respMock.close);
+
+    const respConv = createLlmConversation({
+      endpoint: { apiFormat: 'responses', apiBaseUrl: respMock.baseUrl, apiKey: 'k', model: 'gpt-6-luna', stateful: false },
+      system: 'sys',
+      logger,
+    });
+    const rStep1 = await respConv.step({ userPrompt: plainPrompt([{ kind: 'text', text: 'go' }]), tools: [freeformTool], label: 'ff-r1' });
+    expect(rStep1.toolCalls).toEqual([{ callId: 'call_ff_1', name: 'exec', args: 'text("hi")', kind: 'freeform' }]);
+    expect((respMock.requests[0]!.body.tools as Array<Record<string, unknown>>)[0]).toEqual({
+      type: 'custom',
+      name: 'exec',
+      description: 'Run JS',
+      format: { type: 'grammar', syntax: 'lark', definition: 'start: /[\\s\\S]+/' },
+    });
+    await respConv.recordToolResults([{ callId: 'call_ff_1', content: [{ kind: 'text', text: 'ok' }] }]);
+    await respConv.step({ tools: [freeformTool], label: 'ff-r2' });
+    const rInput2 = respMock.requests[1]!.body.input as Array<Record<string, unknown>>;
+    expect(rInput2.at(-1)).toEqual({ type: 'custom_tool_call_output', call_id: 'call_ff_1', output: 'ok' });
+
+    // 2. OpenAI Chat Completions: native ChatCompletionCustomTool + custom tool_call
+    const chatMock = await startMockServer(() => ({
+      body: {
+        id: 'chat_ff_1',
+        object: 'chat.completion',
+        choices: [{
+          index: 0,
+          finish_reason: 'tool_calls',
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{ id: 'tc_ff_1', type: 'custom', custom: { name: 'exec', input: 'text(1)' } }],
+          },
+        }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      },
+    }));
+    cleanups.push(chatMock.close);
+
+    const chatConv = createLlmConversation({
+      endpoint: { apiFormat: 'openai-chat', apiBaseUrl: chatMock.baseUrl, apiKey: 'k', model: 'gpt-6' },
+      system: 'sys',
+      logger,
+    });
+    const cStep1 = await chatConv.step({ userPrompt: plainPrompt([{ kind: 'text', text: 'go' }]), tools: [freeformTool], label: 'ff-c1' });
+    expect(cStep1.toolCalls).toEqual([{ callId: 'tc_ff_1', name: 'exec', args: 'text(1)', kind: 'freeform' }]);
+    expect((chatMock.requests[0]!.body.tools as Array<Record<string, unknown>>)[0]).toEqual({
+      type: 'custom',
+      custom: {
+        name: 'exec',
+        description: 'Run JS',
+        format: { type: 'grammar', grammar: { syntax: 'lark', definition: 'start: /[\\s\\S]+/' } },
+      },
+    });
+
+    // 3. Anthropic Messages: lowered { input: string } schema + unwrapped raw input
+    const anthMock = await startMockServer(() => ({
+      body: {
+        id: 'msg_ff_1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet-4-6',
+        content: [{ type: 'tool_use', id: 'tu_ff_1', name: 'exec', input: { input: 'text("anth")' } }],
+        stop_reason: 'tool_use',
+        usage: { input_tokens: 10, output_tokens: 5 },
+      },
+    }));
+    cleanups.push(anthMock.close);
+
+    const anthConv = createLlmConversation({
+      endpoint: { apiFormat: 'anthropic-messages', apiBaseUrl: anthMock.baseUrl, apiKey: 'k', model: 'claude-sonnet-4-6' },
+      system: 'sys',
+      logger,
+    });
+    const aStep1 = await anthConv.step({ userPrompt: plainPrompt([{ kind: 'text', text: 'go' }]), tools: [freeformTool], label: 'ff-a1' });
+    expect(aStep1.toolCalls).toEqual([{ callId: 'tu_ff_1', name: 'exec', args: 'text("anth")', kind: 'freeform' }]);
+    expect((anthMock.requests[0]!.body.tools as Array<Record<string, unknown>>)[0]!.input_schema).toEqual({
+      type: 'object',
+      additionalProperties: false,
+      required: ['input'],
+      properties: { input: { type: 'string', description: 'Lark grammar: start: /[\\s\\S]+/' } },
+    });
+
+    // 4. Gemini GenerateContent: lowered { input: string } parametersJsonSchema + unwrapped raw input
+    const gemMock = await startMockServer(() => ({
+      body: {
+        candidates: [{
+          finishReason: 'STOP',
+          content: {
+            role: 'model',
+            parts: [{ functionCall: { id: 'gfc_1', name: 'exec', args: { input: 'text("gem")' } } }],
+          },
+        }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+      },
+    }));
+    cleanups.push(gemMock.close);
+
+    const gemConv = createLlmConversation({
+      endpoint: { apiFormat: 'gemini-generate-content', apiBaseUrl: gemMock.baseUrl, apiKey: 'k', model: 'gemini-4-carbon' },
+      system: 'sys',
+      logger,
+    });
+    const gStep1 = await gemConv.step({ userPrompt: plainPrompt([{ kind: 'text', text: 'go' }]), tools: [freeformTool], label: 'ff-g1' });
+    expect(gStep1.toolCalls).toEqual([{ callId: 'gfc_1', name: 'exec', args: 'text("gem")', kind: 'freeform' }]);
+    const gemDecls = (gemMock.requests[0]!.body.tools as Array<{ functionDeclarations: Array<Record<string, unknown>> }>)[0]!.functionDeclarations;
+    expect(gemDecls[0]!.parametersJsonSchema).toEqual({
+      type: 'object',
+      additionalProperties: false,
+      required: ['input'],
+      properties: { input: { type: 'string', description: 'Lark grammar: start: /[\\s\\S]+/' } },
+    });
+
+    // Verify recordToolNotifications encodes protocol-valid user notifications across all 4 protocols.
+    const notif = { callId: 'call_ff_1', cellId: '1', toolName: 'exec', text: 'PING_42' };
+
+    await respConv.recordToolNotifications([notif]);
+    await respConv.step({ tools: [freeformTool], label: 'ff-r3' });
+    const rInput3 = respMock.requests[2]!.body.input as Array<Record<string, unknown>>;
+    expect(rInput3.at(-1)).toEqual({
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: '[exec notification (cell 1)]\nPING_42' }],
+    });
+
+    await chatConv.recordToolResults([{ callId: 'tc_ff_1', content: [{ kind: 'text', text: 'ok' }] }]);
+    await chatConv.recordToolNotifications([notif]);
+    await chatConv.step({ tools: [freeformTool], label: 'ff-c2' });
+    const cMsgs2 = chatMock.requests[1]!.body.messages as Array<Record<string, unknown>>;
+    expect(cMsgs2.at(-2)).toMatchObject({ role: 'tool', tool_call_id: 'tc_ff_1', content: 'ok' });
+    expect(cMsgs2.at(-1)).toEqual({ role: 'user', content: '[exec notification (cell 1)]\nPING_42' });
+
+    await anthConv.recordToolResults([{ callId: 'tu_ff_1', content: [{ kind: 'text', text: 'ok' }] }]);
+    await anthConv.recordToolNotifications([notif]);
+    await anthConv.step({ tools: [freeformTool], label: 'ff-a2' });
+    const aMsgs2 = anthMock.requests[1]!.body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    expect(aMsgs2.at(-1)!.role).toBe('user');
+    expect(aMsgs2.at(-1)!.content).toEqual([
+      { type: 'tool_result', tool_use_id: 'tu_ff_1', content: 'ok' },
+      { type: 'text', text: '[exec notification (cell 1)]\nPING_42', cache_control: { type: 'ephemeral' } },
+    ]);
+
+    await gemConv.recordToolResults([{ callId: 'gfc_1', content: [{ kind: 'text', text: 'ok' }] }]);
+    await gemConv.recordToolNotifications([notif]);
+    await gemConv.step({ tools: [freeformTool], label: 'ff-g2' });
+    const gContents2 = gemMock.requests[1]!.body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+    expect(gContents2.at(-1)!.role).toBe('user');
+    expect(gContents2.at(-1)!.parts).toEqual([
+      { functionResponse: { id: 'gfc_1', name: 'exec', response: { output: 'ok' } } },
+      { text: '[exec notification (cell 1)]\nPING_42' },
+    ]);
+  });
 });

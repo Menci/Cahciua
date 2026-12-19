@@ -78,6 +78,7 @@ export const createLlmConversation = (params: CreateLlmConversationParams): LlmC
       })));
       await inner.recordToolResults(encoded);
     },
+    recordToolNotifications: notifications => inner.recordToolNotifications(notifications),
     async step(stepParams) {
       const userPrompt = stepParams.userPrompt
         ? await encodePromptImages(stepParams.userPrompt, images)

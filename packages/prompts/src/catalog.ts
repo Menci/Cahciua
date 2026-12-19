@@ -10,7 +10,7 @@ import type {
   ImageDetail,
   ImageMeta,
   OutgoingSendDraft,
-  RunningBackgroundTaskSummary,
+  RunningCodeCellSummary,
 } from '@cahciua/contracts';
 import vento from 'ventojs';
 import autoTrim from 'ventojs/plugins/auto_trim.js';
@@ -33,7 +33,6 @@ export interface PrimarySystemPromptParams {
   readonly systemFiles: readonly SystemPromptFile[];
   readonly hasSubagents: boolean;
   readonly hasModeration?: boolean;
-  readonly bashDefaultWaitMs?: number;
 }
 
 export type PrimaryTurnTrigger =
@@ -45,7 +44,7 @@ export interface PrimaryVolatileTailParams {
   readonly model: string;
   readonly nowMs: number;
   readonly utcOffsetMin: number;
-  readonly activeTasks: readonly RunningBackgroundTaskSummary[];
+  readonly activeTasks: readonly RunningCodeCellSummary[];
   readonly activeSubagents: readonly ActiveSubagentInfo[];
   readonly trigger?: PrimaryTurnTrigger;
 }
@@ -86,7 +85,7 @@ export interface ProbeVolatileTailParams {
   readonly probeModel: string;
   readonly nowMs: number;
   readonly utcOffsetMin: number;
-  readonly activeTasks: readonly RunningBackgroundTaskSummary[];
+  readonly activeTasks: readonly RunningCodeCellSummary[];
   readonly activeSubagents: readonly ActiveSubagentInfo[];
   readonly mode?: ObserverPromptMode;
 }
@@ -117,7 +116,7 @@ export interface SendGuardVolatileTailParams {
   readonly guardModel: string;
   readonly nowMs: number;
   readonly utcOffsetMin: number;
-  readonly activeTasks: readonly RunningBackgroundTaskSummary[];
+  readonly activeTasks: readonly RunningCodeCellSummary[];
   readonly activeSubagents: readonly ActiveSubagentInfo[];
   readonly draft: OutgoingSendDraft;
   readonly mode?: ObserverPromptMode;
@@ -140,7 +139,7 @@ export interface SubagentVolatileTailParams {
   readonly model: string;
   readonly nowMs: number;
   readonly utcOffsetMin: number;
-  readonly activeTasks: readonly RunningBackgroundTaskSummary[];
+  readonly activeTasks: readonly RunningCodeCellSummary[];
 }
 
 export interface ImageToTextSystemPromptParams {
@@ -255,7 +254,6 @@ const renderChatSystemPrompt = async (params: {
   readonly systemFiles: readonly SystemPromptFile[];
   readonly hasSubagents: boolean;
   readonly hasModeration?: boolean;
-  readonly bashDefaultWaitMs?: number;
 }): Promise<string> => {
   const moderationPrompt = params.hasModeration
     ? await renderSpamModerationPrompt({
@@ -280,7 +278,6 @@ const renderChatSystemPrompt = async (params: {
     ...templateData,
     systemFiles,
     hasSubagents: params.hasSubagents,
-    ...(params.bashDefaultWaitMs !== undefined ? { bashDefaultWaitMs: params.bashDefaultWaitMs } : {}),
     moderationPrompt,
   });
 };

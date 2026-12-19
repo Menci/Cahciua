@@ -17,7 +17,7 @@ import {
   renderXmlText,
 } from '@cahciua/context';
 import type {
-  RunningBackgroundTaskSummary,
+  RunningCodeCellSummary,
   SubagentRecord,
 } from '@cahciua/contracts';
 import {
@@ -25,14 +25,18 @@ import {
   renderSubagentVolatileTail,
   SUBAGENT_COMPACTION_PROMPTS,
 } from '@cahciua/prompts';
-import { createSubagentTools, DEFAULT_MAX_TOOL_TEXT_BYTES } from '@cahciua/tools';
+import {
+  createSubagentToolset,
+  DEFAULT_MAX_TOOL_TEXT_BYTES,
+  formatUnobservedCellCompletion,
+} from '@cahciua/tools';
 import type { Logger } from '@guiiai/logg';
 
 import type { ChatEnv } from '../env';
 
 const MAX_COMPLETION_REMINDERS = 2;
 const SUBAGENT_COMPLETION_REMINDER = [
-  '[SYSTEM REMINDER] You ended your turn with plain text without calling `message_main` or `finalize_subagent`, and you have no running background tasks.',
+  '[SYSTEM REMINDER] You ended your turn with plain text without calling `message_main` or `finalize_subagent`, and you have no running code cells.',
   'The main agent cannot see your plain-text output.',
   'Call `finalize_subagent` if your task is complete, `message_main` if you need to report progress or ask a question, or continue using tools to finish the task.',
 ].join(' ');
@@ -217,7 +221,7 @@ const createSubagentContextSource = (params: {
   readonly record: SubagentRecord;
   readonly model: string;
   readonly missionHeader: string;
-  readonly getRunningTasks: () => RunningBackgroundTaskSummary[];
+  readonly getRunningTasks: () => RunningCodeCellSummary[];
 }): ContextSource => {
   const { env, record, model, missionHeader, getRunningTasks } = params;
   const buildVolatileTail = (): Promise<string> =>
@@ -265,7 +269,7 @@ const createSubagentContextSource = (params: {
   };
 };
 
-/** Mounts a live subagent `Agent` + `SerialExecutor` + background-task scope for an active record. */
+/** Mounts a live subagent `Agent` + `SerialExecutor` + codemode toolset for an active record. */
 export const mountSubagentRunner = async (
   params: MountSubagentRunnerParams,
 ): Promise<MountedSubagent> => {
@@ -296,33 +300,11 @@ export const mountSubagentRunner = async (
   let reportCounter = 0;
   let reportsBeforeTurn = 0;
 
-  const taskScope = env.services.tasks.createScope({
-    toolOutputStore: env.stores.toolOutputs,
-    logger: env.logger,
-    onCompleted: completion => {
-      if (runnerClosed || isDisposed()) return;
-      const latest = env.stores.subagents.load(record.subagentId);
-      if (!latest || latest.status !== 'active') return;
-      env.stores.subagents.appendEvent(record.subagentId, {
-        type: 'task_completed',
-        ...completion,
-      });
-      agent.notifyNewEvents();
-      lane.wake();
-    },
-  });
-
-  const getRunningTasks = (): RunningBackgroundTaskSummary[] =>
-    taskScope.list().filter(
-      (t): t is RunningBackgroundTaskSummary => t.status === 'running',
-    );
-
-  const tools = createSubagentTools({
+  const toolset = createSubagentToolset({
     chatId: env.chatId,
     platform: env.services.platform,
     eventStore: env.stores.events,
     toolOutputStore: env.stores.toolOutputs,
-    taskScope,
     runtime: env.services.runtime,
     toolsConfig: env.config.tools,
     maxToolTextBytes: DEFAULT_MAX_TOOL_TEXT_BYTES,
@@ -332,6 +314,32 @@ export const mountSubagentRunner = async (
     downloadPreviewImage: env.services.downloadPreviewImage,
     logger: env.logger,
     allowedInternalTools: record.configSnapshot.toolNames,
+    kvStore: env.stores.codemodeStore(role),
+    onNotify: ({ cellId, callId, text }) => {
+      if (runnerClosed || isDisposed()) return;
+      const delivered = agent.injectToolNotification({
+        callId,
+        cellId,
+        toolName: 'exec',
+        text,
+      });
+      if (!delivered) {
+        log.withFields({ subagentId: record.subagentId, cellId, callId })
+          .warn('Dropped code cell notify: no active turn');
+      }
+    },
+    onUnobservedCompletion: completion => {
+      if (runnerClosed || isDisposed()) return;
+      const latest = env.stores.subagents.load(record.subagentId);
+      if (!latest || latest.status !== 'active') return;
+      const payload = formatUnobservedCellCompletion(completion, env.stores.toolOutputs, DEFAULT_MAX_TOOL_TEXT_BYTES);
+      env.stores.subagents.appendEvent(record.subagentId, {
+        type: 'task_completed',
+        ...payload,
+      });
+      agent.notifyNewEvents();
+      lane.wake();
+    },
     messageMain: ({ type, message }) => {
       const current = env.stores.subagents.load(record.subagentId);
       if (!current || current.status !== 'active')
@@ -359,11 +367,13 @@ export const mountSubagentRunner = async (
     },
   });
 
+  const getRunningTasks = (): RunningCodeCellSummary[] => toolset.listActiveCells();
+
   const agent = createAgent(
     {
       role,
       systemPrompt,
-      tools,
+      tools: toolset.tools,
       compaction: {
         maxContextTokens: env.config.compaction.maxContextTokens,
         eager: false,
@@ -384,7 +394,6 @@ export const mountSubagentRunner = async (
       sessionStore: env.stores.session(role),
       toolOutputStore: env.stores.toolOutputs,
       history: createSubagentHistory(env, record.subagentId, missionHeader),
-      backgroundTasks: taskScope,
       describeImage: env.describeImage,
       logger: env.logger,
     },
@@ -403,7 +412,8 @@ export const mountSubagentRunner = async (
     runnerClosed = true;
     cleanupPromise = (async () => {
       try {
-        await taskScope.dispose();
+        await toolset.dispose();
+        if (closeRemote) await toolset.clearStore();
         await agent.dispose({ closeRemote });
       } finally {
         onUnmounted(record.subagentId);

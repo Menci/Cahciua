@@ -5,7 +5,7 @@ import {
 } from '@cahciua/agent';
 import type { Agent } from '@cahciua/agent';
 import { estimateTextTokens } from '@cahciua/context';
-import type { ActiveSubagentInfo, ChatEvent, RunningBackgroundTaskSummary } from '@cahciua/contracts';
+import type { ActiveSubagentInfo, ChatEvent, RunningCodeCellSummary } from '@cahciua/contracts';
 import { isDecisionEndpoint } from '@cahciua/llm';
 import {
   renderPrimaryColdCompactionPrompt,
@@ -15,7 +15,12 @@ import {
   renderSendGuardSystemPrompt,
 } from '@cahciua/prompts';
 import type { PrimaryTurnTrigger } from '@cahciua/prompts';
-import { createPrimaryTools, DEFAULT_MAX_TOOL_TEXT_BYTES } from '@cahciua/tools';
+import {
+  createPrimaryToolset,
+  DEFAULT_MAX_TOOL_TEXT_BYTES,
+  formatUnobservedCellCompletion,
+} from '@cahciua/tools';
+import type { CodemodeToolset } from '@cahciua/tools';
 
 import { executeChatSlashCommand } from './command-executor';
 import type { QueuedCommand } from './command-executor';
@@ -71,6 +76,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
 
   // Initialized once inside `rehydrateOnStart()` after `platform.start()` populates bot identity.
   let primary: Agent | null = null;
+  let primaryToolset: CodemodeToolset | null = null;
   let primaryModel = '';
   let probeSystemPrompt = '';
   let coldCompactionOverheadTokens = 0;
@@ -81,28 +87,8 @@ export const createChatController = (env: ChatEnv): ChatController => {
     && !event.payload.isSelfSent
     && parseChatSlashCommand(event.payload.plainText, services.platform.botUsername) !== null;
 
-  const taskScope = services.tasks.createScope({
-    toolOutputStore: stores.toolOutputs,
-    logger: env.logger,
-    onCompleted: completion => {
-      if (disposed) return;
-      const now = Date.now();
-      const event: ChatEvent = {
-        chatId,
-        receivedAtMs: now,
-        timestampSec: Math.floor(now / 1000),
-        utcOffsetMin: -new Date(now).getTimezoneOffset(),
-        payload: { type: 'task_completed', ...completion },
-      };
-      const { id } = stores.events.persistEvent(event);
-      handleEvent(id, event);
-    },
-  });
-
-  const getRunningTasks = (): RunningBackgroundTaskSummary[] =>
-    taskScope.list().filter(
-      (t): t is RunningBackgroundTaskSummary => t.status === 'running',
-    );
+  const getRunningTasks = (): RunningCodeCellSummary[] =>
+    primaryToolset?.listActiveCells() ?? [];
 
   const subagents = config.subagents
     ? createSubagentManager({
@@ -335,7 +321,10 @@ export const createChatController = (env: ChatEnv): ChatController => {
       await executeChatSlashCommand({
         env,
         agent: primary,
-        taskScope,
+        clearCodemode: async () => {
+          await primaryToolset?.terminateAllCells();
+          await primaryToolset?.clearStore();
+        },
         ...(subagents ? { subagents } : {}),
         getRunningTasks,
         getActiveSubagents,
@@ -461,7 +450,6 @@ export const createChatController = (env: ChatEnv): ChatController => {
         systemFiles: config.systemFiles,
         hasSubagents: Boolean(subagents),
         hasModeration: config.tools.banSpammer,
-        bashDefaultWaitMs: config.tools.bash.defaultWaitMs,
       }),
       renderProbeSystemPrompt({
         platform: services.platform.channelName,
@@ -514,30 +502,57 @@ export const createChatController = (env: ChatEnv): ChatController => {
           getActiveSubagents,
         })
       : undefined;
+    primaryToolset = createPrimaryToolset({
+      chatId,
+      platform: services.platform,
+      eventStore: stores.events,
+      toolOutputStore: stores.toolOutputs,
+      memories: stores.memories,
+      memoryLimits: services.memoryLimits,
+      stickerPacks: services.stickerPacks.control,
+      runtime: services.runtime,
+      toolsConfig: config.tools,
+      maxToolTextBytes: DEFAULT_MAX_TOOL_TEXT_BYTES,
+      blockedUserIds: config.blockedUserIds,
+      lookupCustomEmoji: stores.lookupCustomEmoji,
+      lookupMediaBlob: stores.lookupMediaBlob,
+      downloadPreviewImage: services.downloadPreviewImage,
+      logger: env.logger,
+      subagents,
+      ...(sendGuardController ? { sendGuard: sendGuardController.guard } : {}),
+      kvStore: stores.codemodeStore('primary'),
+      onNotify: ({ cellId, callId, text }) => {
+        if (disposed) return;
+        const delivered = primary?.injectToolNotification({
+          callId,
+          cellId,
+          toolName: 'exec',
+          text,
+        }) ?? false;
+        if (!delivered) {
+          log.withFields({ cellId, callId }).warn('Dropped code cell notify: no active turn');
+        }
+      },
+      onUnobservedCompletion: completion => {
+        if (disposed) return;
+        const now = Date.now();
+        const payload = formatUnobservedCellCompletion(completion, stores.toolOutputs, DEFAULT_MAX_TOOL_TEXT_BYTES);
+        const event: ChatEvent = {
+          chatId,
+          receivedAtMs: now,
+          timestampSec: Math.floor(now / 1000),
+          utcOffsetMin: -new Date(now).getTimezoneOffset(),
+          payload: { type: 'task_completed', ...payload },
+        };
+        const { id } = stores.events.persistEvent(event);
+        handleEvent(id, event);
+      },
+    });
     primary = createAgent(
       {
         role: 'primary',
         systemPrompt: primarySystemPrompt,
-        tools: createPrimaryTools({
-          chatId,
-          platform: services.platform,
-          eventStore: stores.events,
-          toolOutputStore: stores.toolOutputs,
-          memories: stores.memories,
-          memoryLimits: services.memoryLimits,
-          stickerPacks: services.stickerPacks.control,
-          taskScope,
-          runtime: services.runtime,
-          toolsConfig: config.tools,
-          maxToolTextBytes: DEFAULT_MAX_TOOL_TEXT_BYTES,
-          blockedUserIds: config.blockedUserIds,
-          lookupCustomEmoji: stores.lookupCustomEmoji,
-          lookupMediaBlob: stores.lookupMediaBlob,
-          downloadPreviewImage: services.downloadPreviewImage,
-          logger: env.logger,
-          subagents,
-          ...(sendGuardController ? { sendGuard: sendGuardController.guard } : {}),
-        }),
+        tools: primaryToolset.tools,
         compaction: {
           maxContextTokens: config.compaction.maxContextTokens,
           eager: true,
@@ -550,7 +565,6 @@ export const createChatController = (env: ChatEnv): ChatController => {
         sessionStore: stores.session('primary'),
         toolOutputStore: stores.toolOutputs,
         history: primaryHistory,
-        backgroundTasks: taskScope,
         describeImage: env.describeImage,
         logger: env.logger,
       },
@@ -576,7 +590,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
     await lane.dispose();
     const results = await Promise.allSettled([
       subagents?.dispose() ?? Promise.resolve(),
-      taskScope.dispose(),
+      primaryToolset?.dispose() ?? Promise.resolve(),
       primary?.dispose({ closeRemote: false }) ?? Promise.resolve(),
     ]);
     for (const res of results) {

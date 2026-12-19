@@ -3,7 +3,7 @@ import type {
   ActiveSubagentInfo,
   DecisionAnswer,
   OutgoingSendDraft,
-  RunningBackgroundTaskSummary,
+  RunningCodeCellSummary,
   SendMessageGuard,
   SendMessageGuardVerdict,
   TokenUsage,
@@ -209,7 +209,7 @@ export interface CreateSendMessageGuardParams {
   readonly systemPrompt: string;
   readonly model: ModelEndpoint;
   readonly maxRejectionsPerTurn: number;
-  readonly getActiveTasks: () => readonly RunningBackgroundTaskSummary[];
+  readonly getActiveTasks: () => readonly RunningCodeCellSummary[];
   readonly getActiveSubagents: () => readonly ActiveSubagentInfo[];
 }
 

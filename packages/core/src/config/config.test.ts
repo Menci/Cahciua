@@ -58,7 +58,6 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     expect(chat.maxAnimationFrames).toBe(5);
     expect(chat.tools).toEqual({
       banSpammer: false,
-      bash: { defaultWaitMs: 10000 },
     });
 
     const examplePath = resolve(__dirname, '../../../../config.example.yaml');
@@ -186,7 +185,6 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
             imageToText: { model: 'vision', maxConcurrency: 6 },
             maxAnimationFrames: 8,
             tools: {
-              bash: { defaultWaitMs: 25000 },
               web: { search: 'tavily', fetch: 'jina' },
             },
           },
@@ -233,7 +231,6 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
     expect(chat.maxAnimationFrames).toBe(3);
     expect(chat.tools).toEqual({
       banSpammer: true,
-      bash: { defaultWaitMs: 25000 },
       webFetch: { provider: 'jina', apiKey: 'jina-key' },
     });
   });

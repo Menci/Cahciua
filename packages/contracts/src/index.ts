@@ -1,13 +1,17 @@
 export {
   addTokenUsage,
+  buildCustomToolInputSchema,
   countContentImages,
   countPromptImages,
   emptyTokenUsage,
   flattenPromptEnvelope,
   plainPrompt,
+  unwrapCustomToolInput,
+  wrapCustomToolInput,
 } from './content';
 export type {
   ContentPart,
+  CustomToolFormatSpec,
   ImageContentPart,
   ImageDetail,
   ImageFrameStrip,
@@ -24,7 +28,7 @@ export type {
   DecisionPredicateCriteria,
   DecisionQuestion,
 } from './decisions';
-export { evaluateLiveCompactionOutput } from './driver';
+export { evaluateLiveCompactionOutput, formatToolNotification } from './driver';
 export type {
   AcpTurnDriver,
   AgentDriver,
@@ -33,6 +37,7 @@ export type {
   DriverLiveCompactionResult,
   HostStepResult,
   HostStepSession,
+  HostToolNotification,
   HostToolResult,
   LlmStepDriver,
   RemoteSteerOptions,
@@ -201,8 +206,12 @@ export type {
   ChatDbQueryOptions,
   ChatDbQueryResult,
   ChatDbQueryValue,
+  CodemodeKvSnapshot,
+  CodemodeKvStore,
   CreateAgentSessionInput,
   EventStore,
+  JsonPrimitive,
+  JsonValue,
   MemoryLimits,
   MemoryStore,
   SavedToolOutput,
@@ -221,12 +230,7 @@ export type {
   SubagentControl,
   SubagentInfo,
 } from './subagent';
-export type {
-  BackgroundTaskCompletion,
-  BackgroundTaskSummary,
-  FinishedBackgroundTaskSummary,
-  RunningBackgroundTaskSummary,
-} from './tasks';
+export type { RunningCodeCellSummary } from './tasks';
 export { previewForLog, truncateUtf8HeadTail } from './text-slice';
 export type {
   ChatToolsConfig,

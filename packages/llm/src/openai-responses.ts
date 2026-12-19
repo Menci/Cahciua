@@ -1,6 +1,7 @@
-import { flattenPromptEnvelope, isProviderError, ProviderError } from '@cahciua/contracts';
+import { flattenPromptEnvelope, formatToolNotification, isProviderError, ProviderError } from '@cahciua/contracts';
 import type {
   ContentPart,
+  HostToolNotification,
   PromptEnvelope,
   TokenUsage,
   ToolCall,
@@ -8,9 +9,11 @@ import type {
 } from '@cahciua/contracts';
 import OpenAI from 'openai';
 import type {
+  CustomTool,
   FunctionTool,
   Response as OpenAiResponse,
   ResponseCreateParamsNonStreaming,
+  ResponseCustomToolCallOutput,
   ResponseInputContent,
   ResponseInputItem,
   ResponseOutputItem,
@@ -85,35 +88,64 @@ const envelopeToUserItem = (envelope: PromptEnvelope): ResponseInputItem => {
   };
 };
 
-const toolResultToInputItem = (result: ToolResult): ResponseInputItem.FunctionCallOutput => {
+const toolResultToInputItem = (
+  result: ToolResult,
+  isCustomCall: boolean,
+): ResponseInputItem.FunctionCallOutput | ResponseCustomToolCallOutput => {
   const hasImage = result.content.some(part => part.kind === 'image');
-  if (!hasImage) {
-    const text = result.content
-      .filter((p): p is Extract<ContentPart, { kind: 'text' }> => p.kind === 'text')
-      .map(p => p.text)
-      .join('');
+  const output = !hasImage
+    ? result.content
+        .filter((p): p is Extract<ContentPart, { kind: 'text' }> => p.kind === 'text')
+        .map(p => p.text)
+        .join('')
+    : result.content.map(partToResponsesContent);
+
+  if (isCustomCall) {
     return {
-      type: 'function_call_output',
+      type: 'custom_tool_call_output',
       call_id: result.callId,
-      output: text,
+      output,
     };
   }
   return {
     type: 'function_call_output',
     call_id: result.callId,
-    output: result.content.map(partToResponsesContent),
+    output,
   };
 };
 
-const mapTools = (tools?: readonly ToolSchema[]): FunctionTool[] | undefined => {
+const mapCustomToolFormat = (
+  format: Extract<ToolSchema, { kind: 'freeform' }>['format'],
+): CustomTool['format'] => {
+  if (!format) return undefined;
+  if (format.type === 'text') return { type: 'text' };
+  return {
+    type: 'grammar',
+    syntax: format.syntax === 'regex' ? 'regex' : 'lark',
+    definition: format.definition,
+  };
+};
+
+const mapTools = (tools?: readonly ToolSchema[]): Array<FunctionTool | CustomTool> | undefined => {
   if (!tools || tools.length === 0) return undefined;
-  return tools.map(tool => ({
-    type: 'function',
-    name: tool.name,
-    description: tool.description,
-    parameters: tool.parameters,
-    strict: false,
-  }));
+  return tools.map((tool): FunctionTool | CustomTool => {
+    if (tool.kind === 'freeform') {
+      const format = mapCustomToolFormat(tool.format);
+      return {
+        type: 'custom',
+        name: tool.name,
+        description: tool.description,
+        ...(format ? { format } : {}),
+      };
+    }
+    return {
+      type: 'function',
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+      strict: false,
+    };
+  });
 };
 
 const mapReasoning = (endpoint: OpenAiResponsesEndpoint): ResponseCreateParamsNonStreaming['reasoning'] => {
@@ -195,6 +227,13 @@ const extractResponse = (response: OpenAiResponse): { text: string; reasoning: s
         callId: item.call_id,
         name: item.name,
         args: item.arguments,
+      });
+    } else if (item.type === 'custom_tool_call') {
+      toolCalls.push({
+        callId: item.call_id,
+        name: item.name,
+        args: item.input,
+        kind: 'freeform',
       });
     }
   }
@@ -289,10 +328,15 @@ export const createOpenAiResponsesConversation = (
   const log = params.logger.withContext('llm:responses');
 
   const history: ResponseInputItem[] = (params.initialChunks ?? []).map(raw => JSON.parse(raw) as ResponseInputItem);
+  const customCallIds = new Set<string>();
+  for (const item of history) {
+    if (item.type === 'custom_tool_call') customCallIds.add(item.call_id);
+  }
   const state = parseResponsesState(params.state, history.length);
   const pendingChunks: string[] = [];
 
   const pushItem = (item: ResponseInputItem): void => {
+    if (item.type === 'custom_tool_call') customCallIds.add(item.call_id);
     history.push(item);
     pendingChunks.push(JSON.stringify(item));
   };
@@ -328,7 +372,21 @@ export const createOpenAiResponsesConversation = (
   return {
     async recordToolResults(results: readonly ToolResult[]): Promise<void> {
       for (const result of results)
-        pushItem(toolResultToInputItem(result));
+        pushItem(toolResultToInputItem(result, customCallIds.has(result.callId)));
+    },
+
+    async recordToolNotifications(notifications: readonly HostToolNotification[]): Promise<void> {
+      // Emit notifications as user input items rather than duplicate `custom_tool_call_output` items
+      // sharing the same `call_id`: Responses translation proxies (e.g. Responses -> Chat/DeepSeek)
+      // reject a second tool output for an already-answered `call_id` with HTTP 400, and cross-reseed
+      // cells may reference a `call_id` absent from the reseeded history.
+      for (const notification of notifications) {
+        pushItem({
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: formatToolNotification(notification) }],
+        });
+      }
     },
 
     async step(stepParams: LlmStepParams): Promise<LlmStepResult> {

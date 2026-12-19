@@ -5,14 +5,12 @@ const formatPreview = (value) => {
 };
 
 const resolvedNowMs = nowMs ?? Date.now();
-const backgroundTaskItems = (activeTasks ?? []).map((t) => {
-  const elapsedSec = Math.max(0, Math.floor((resolvedNowMs - t.startedAtMs) / 1000));
-  const budget = t.timeoutMs !== undefined ? `${elapsedSec}s/${Math.round(t.timeoutMs / 1000)}s` : `${elapsedSec}s`;
-  const outputStats = t.bytes > 0 ? ` (${t.lines} lines, ${t.bytes} bytes)` : '';
-  const intention = t.intention ? ` [${t.intention}]` : '';
+const activeCellItems = (activeTasks ?? []).map((c) => {
+  const elapsedSec = Math.max(0, Math.floor((resolvedNowMs - c.startedAtMs) / 1000));
+  const toolsTag = c.activeTools.length > 0 ? ` [awaiting: ${c.activeTools.join(', ')}]` : '';
   return {
-    prefix: `#${t.id} [${t.toolName}] running ${budget}${outputStats}${intention}: `,
-    cmdPreview: formatPreview(t.preview),
+    prefix: `cell #${c.cellId} running ${elapsedSec}s${toolsTag}: `,
+    codePreview: formatPreview(c.preview),
   };
 });
 
@@ -40,10 +38,10 @@ Note: This is a playful moment where replying with a fitting sticker (standalone
 {{ if trigger?.kind === 'restart' }}
 Note: process restarted mid-turn; any tool call marked interrupted has unknown outcome. Inspect current state before retrying.
 {{ /if }}
-{{ if backgroundTaskItems.length > 0 }}
-Background tasks:
-{{ for item of backgroundTaskItems }}
-- {{ item.prefix }}`{{ item.cmdPreview }}`
+{{ if activeCellItems.length > 0 }}
+Running code cells (use `wait` with `cell_id` to inspect, await, or terminate):
+{{ for item of activeCellItems }}
+- {{ item.prefix }}`{{ item.codePreview }}`
 {{ /for }}
 {{ /if }}
 {{ if subagentItems.length > 0 }}
@@ -54,11 +52,11 @@ Subagents:
 {{ /if }}
 {{ else if mode === 'probe' || mode === 'probe_decisions' || mode === 'send_guard' || mode === 'send_guard_decisions' }}
 Current time: {{ timeNow }}
-{{ if backgroundTaskItems.length > 0 }}
+{{ if activeCellItems.length > 0 }}
 
-Background tasks:
-{{ for item of backgroundTaskItems }}
-- {{ item.prefix }}`{{ item.cmdPreview }}`
+Running code cells:
+{{ for item of activeCellItems }}
+- {{ item.prefix }}`{{ item.codePreview }}`
 {{ /for }}
 {{ /if }}
 {{ if subagentItems.length > 0 }}
@@ -82,10 +80,10 @@ Review the candidate outgoing message above. Respond ONLY with a raw JSON object
 {{ /if }}
 {{ else if mode === 'subagent' }}
 [{{ timeNow }}]
-{{ if backgroundTaskItems.length > 0 }}
-Background tasks:
-{{ for item of backgroundTaskItems }}
-- {{ item.prefix }}`{{ item.cmdPreview }}`
+{{ if activeCellItems.length > 0 }}
+Running code cells (use `wait` with `cell_id` to inspect, await, or terminate):
+{{ for item of activeCellItems }}
+- {{ item.prefix }}`{{ item.codePreview }}`
 {{ /for }}
 {{ /if }}
 {{ /if }}

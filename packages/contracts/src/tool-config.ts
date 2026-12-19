@@ -18,7 +18,6 @@ export interface WebFetchConfig {
 
 export interface ChatToolsConfig {
   banSpammer: boolean;
-  bash: { defaultWaitMs: number };
   webSearch?: WebSearchConfig;
   webFetch?: WebFetchConfig;
 }

@@ -95,7 +95,6 @@ export type SubagentToMainMessageType = 'update' | 'question' | 'result' | 'erro
 
 export const SUBAGENT_INTERNAL_TOOL_NAMES = [
   'bash',
-  'manage_task',
   'web_search',
   'web_fetch',
   'download_file',

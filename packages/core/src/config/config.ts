@@ -341,11 +341,6 @@ const RuntimeSchema = v.strictObject({
   readFileSizeLimit: v.optional(positiveInt, DEFAULT_FILE_SIZE_LIMIT),
 });
 
-const BackgroundTasksSchema = v.optional(v.strictObject({
-  maxOutputBytes: v.optional(positiveInt, 1_048_576),
-  maxTasksPerScope: v.optional(positiveInt, 20),
-}), () => ({ maxOutputBytes: 1_048_576, maxTasksPerScope: 20 }));
-
 const AgentBackendTargetSchema = v.union([
   v.strictObject({ model: nonEmptyString }),
   v.strictObject({ acp: nonEmptyString }),
@@ -401,9 +396,6 @@ const LinkPreviewSchema = v.optional(
 
 const ChatToolsSchema = v.strictObject({
   banSpammer: v.optional(v.boolean(), false),
-  bash: v.optional(v.strictObject({
-    defaultWaitMs: v.optional(nonNegativeInt, 10000),
-  }), () => ({ defaultWaitMs: 10000 })),
   web: v.nullish(v.strictObject({
     search: v.nullish(v.picklist(['tavily', 'microsoft-grounding', 'jina', 'exa'])),
     fetch: v.nullish(v.picklist(['jina'])),
@@ -454,7 +446,7 @@ const ChatSchema = v.strictObject({
   maxAnimationFrames: v.optional(positiveInt, 5),
   linkPreview: LinkPreviewSchema,
   subagents: SubagentsSchema,
-  tools: v.optional(ChatToolsSchema, () => ({ banSpammer: false, bash: { defaultWaitMs: 10000 } })),
+  tools: v.optional(ChatToolsSchema, () => ({ banSpammer: false })),
 });
 
 const MemorySchema = v.optional(
@@ -498,7 +490,6 @@ const RawConfigSchema = v.strictObject({
     path: v.optional(nonEmptyString, './data/cahciua.db'),
   }), () => ({ path: './data/cahciua.db' })),
   runtime: RuntimeSchema,
-  backgroundTasks: BackgroundTasksSchema,
   memory: MemorySchema,
   stickerPacks: StickerPacksSchema,
   chats: v.optional(v.record(nonEmptyString, ChatSchema), () => ({})),
@@ -507,7 +498,6 @@ const RawConfigSchema = v.strictObject({
 type RawConfig = v.InferOutput<typeof RawConfigSchema>;
 type RawWebProviders = RawConfig['web'];
 
-export type BackgroundTasksConfig = RawConfig['backgroundTasks'];
 export type TelegramConfig = RawConfig['telegram'];
 
 export interface ResolvedChatConfig {
@@ -533,7 +523,6 @@ export interface AppConfig {
   telegram: TelegramConfig;
   database: RawConfig['database'];
   runtime: RuntimeConfig;
-  backgroundTasks: BackgroundTasksConfig;
   memory: MemoryLimits;
   stickerPacks: StickerPackServiceConfig;
   chats: ReadonlyMap<string, ResolvedChatConfig>;
@@ -734,7 +723,6 @@ export const parseConfig = (
       ...(subagents ? { subagents } : {}),
       tools: {
         banSpammer: chat.tools.banSpammer,
-        bash: chat.tools.bash,
         ...webTools,
       },
     });
@@ -760,7 +748,6 @@ export const parseConfig = (
     telegram: parsed.telegram,
     database: parsed.database,
     runtime: parsed.runtime,
-    backgroundTasks: parsed.backgroundTasks,
     memory: parsed.memory,
     stickerPacks: {
       ...(resolvedStickerSummaryModel ? { summaryModel: resolvedStickerSummaryModel } : {}),

@@ -326,12 +326,18 @@ describe('prompts catalog spam moderation injection', () => {
       model: 'gpt-test',
       nowMs: 1_700_000_000_000,
       utcOffsetMin: 480,
-      activeTasks: [],
+      activeTasks: [{
+        cellId: '3',
+        startedAtMs: 1_699_999_990_000,
+        preview: 'const out = await tools.bash({ command: "pnpm test" });',
+        activeTools: ['bash'],
+      }],
       activeSubagents: [],
       trigger: { kind: 'probe', encourageSticker: true },
     });
     expect(primaryStickerTail).not.toContain('Hint:');
     expect(primaryStickerTail).toContain('playful moment where replying with a fitting sticker');
+    expect(primaryStickerTail).toContain('cell #3 running 10s [awaiting: bash]:');
 
     const guardLlmSys = await renderSendGuardSystemPrompt({ ...guardBase, mode: 'llm', hasModeration: true });
     expect(guardLlmSys).toContain('<candidate-outgoing-message>');

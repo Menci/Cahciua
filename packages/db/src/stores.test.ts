@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { ChatDbQueryError, imageCacheKey } from '@cahciua/contracts';
+import type { JsonValue } from '@cahciua/contracts';
 import { createLogg } from '@guiiai/logg';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -14,7 +15,7 @@ import { loadCustomEmoji, persistCustomEmoji } from './custom-emojis';
 import { loadMediaBlob, persistMediaBlob } from './media-blobs';
 import * as schema from './schema';
 import { createStickerPackStore } from './sticker-packs';
-import { createChatStores } from './stores';
+import { createChatStores, createSqliteCodemodeStore } from './stores';
 
 const logger = createLogg('db-test');
 
@@ -921,5 +922,78 @@ describe('@cahciua/db stores and migrations', () => {
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('persists codemode_store across compactions, clears primary on clearWindow, enforces true read/write LRU, and isolates concurrent snapshots', () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+
+    const primaryStore = stores.codemodeStore('primary');
+    const subagentStore = stores.codemodeStore('subagent:sa-1');
+
+    const readKey = (store: ReturnType<typeof stores.codemodeStore>, key: string): JsonValue | undefined => {
+      const snap = store.openSnapshot();
+      try {
+        return snap.get(key);
+      } finally {
+        snap.close();
+      }
+    };
+
+    primaryStore.commit(new Map<string, JsonValue>([
+      ['items', [1, 2, 3]],
+      ['note', 'before-compact'],
+    ]));
+    subagentStore.commit(new Map<string, JsonValue>([
+      ['sa_key', { ok: true }],
+    ]));
+
+    expect(readKey(primaryStore, 'items')).toEqual([1, 2, 3]);
+    expect(readKey(subagentStore, 'sa_key')).toEqual({ ok: true });
+
+    // Compaction preserves codemode_store so sliding-window verbatim store() calls remain loadable.
+    stores.window.advanceWindow({
+      cursorEventId: 10,
+      summary: 'compacted',
+      modelName: 'gpt-test',
+      usage: { inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    });
+    expect(readKey(primaryStore, 'items')).toEqual([1, 2, 3]);
+    expect(readKey(primaryStore, 'note')).toBe('before-compact');
+    expect(readKey(subagentStore, 'sa_key')).toEqual({ ok: true });
+
+    // Concurrent-cell copy-on-write snapshot isolation: snapA opened before commit sees pre-commit values.
+    const snapA = primaryStore.openSnapshot();
+    primaryStore.commit(new Map<string, JsonValue>([
+      ['note', 'mutated'],
+      ['added', 42],
+    ]));
+    expect(snapA.get('note')).toBe('before-compact');
+    expect(snapA.get('added')).toBeUndefined();
+    snapA.close();
+    expect(readKey(primaryStore, 'note')).toBe('mutated');
+    expect(readKey(primaryStore, 'added')).toBe(42);
+
+    // /clear clears primary store without touching subagent scopes.
+    stores.window.clearWindow(20);
+    expect(readKey(primaryStore, 'items')).toBeUndefined();
+    expect(readKey(primaryStore, 'note')).toBeUndefined();
+    expect(readKey(subagentStore, 'sa_key')).toEqual({ ok: true });
+
+    subagentStore.clear();
+    expect(readKey(subagentStore, 'sa_key')).toBeUndefined();
+
+    // True read/write LRU eviction: reading 'a' refreshes its recency ahead of 'b' even without writing.
+    const lruStore = createSqliteCodemodeStore(db, '-1001', 'lru-test', { maxKeys: 2 });
+    lruStore.commit(new Map<string, JsonValue>([['a', 1]]));
+    lruStore.commit(new Map<string, JsonValue>([['b', 2]]));
+    // Read-only commit touching 'a' refreshes last_accessed_at of 'a' above 'b'.
+    lruStore.commit(new Map(), new Set(['a']));
+    // Inserting 'c' evicts 'b' (least recently accessed), retaining 'a' and 'c'.
+    lruStore.commit(new Map<string, JsonValue>([['c', 3]]));
+    expect(readKey(lruStore, 'a')).toBe(1);
+    expect(readKey(lruStore, 'b')).toBeUndefined();
+    expect(readKey(lruStore, 'c')).toBe(3);
   });
 });

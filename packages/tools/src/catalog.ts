@@ -1,5 +1,11 @@
 import { DEFAULT_MAX_TOOL_TEXT_BYTES } from '@cahciua/agent';
-import type { BackgroundTaskScope, ToolDefinition } from '@cahciua/agent';
+import type { ToolDefinition } from '@cahciua/agent';
+import type {
+  CellExecutionLimits,
+  CodemodeDialect,
+  CodemodeNotificationEvent,
+  UnobservedCellCompletion,
+} from '@cahciua/codemode';
 import type { CustomEmojiLookup } from '@cahciua/context';
 import { parseFileRef } from '@cahciua/contracts';
 import type {
@@ -7,6 +13,7 @@ import type {
   ChatAttachment,
   ChatPlatform,
   ChatToolsConfig,
+  CodemodeKvStore,
   EventStore,
   MediaBlobLookup,
   MemoryLimits,
@@ -26,6 +33,8 @@ import type { Logger } from '@guiiai/logg';
 import * as v from 'valibot';
 
 import { createBashTool } from './bash';
+import { createCodemodeToolset } from './codemode-adapter';
+import type { CodemodeToolset } from './codemode-adapter';
 import { createDownloadFileTool, createReadImageTool } from './media-tools';
 import { createEditMemoryTool } from './memory';
 import { createQueryChatDbTool } from './query-chat-db';
@@ -39,7 +48,6 @@ export interface SharedToolsDeps {
   readonly platform: ChatPlatform;
   readonly eventStore: EventStore;
   readonly toolOutputStore: ToolOutputStore;
-  readonly taskScope: BackgroundTaskScope;
   readonly runtime: RuntimeConfig;
   readonly toolsConfig: ChatToolsConfig;
   readonly maxToolTextBytes: number;
@@ -65,32 +73,25 @@ export interface SubagentToolsDeps extends SharedToolsDeps {
   finalizeSubagent: (input: { message: string; result?: string }) => { ok: true; status: 'finalized' } | { error: string };
 }
 
+export interface ToolPartition {
+  readonly direct: readonly ToolDefinition[];
+  readonly nested: readonly ToolDefinition[];
+}
+
+export interface CodemodeToolsetOptions {
+  readonly kvStore: CodemodeKvStore;
+  readonly dialect?: CodemodeDialect;
+  readonly limits?: CellExecutionLimits;
+  readonly maxActiveCells?: number;
+  readonly onNotify?: (event: CodemodeNotificationEvent) => Promise<void> | void;
+  readonly onUnobservedCompletion?: (event: UnobservedCellCompletion) => Promise<void> | void;
+}
+
+export type PrimaryToolsetDeps = PrimaryToolsDeps & CodemodeToolsetOptions;
+export type SubagentToolsetDeps = SubagentToolsDeps & CodemodeToolsetOptions;
+
 const isStickerOrAnimation = (att: ChatAttachment): att is StickerOrAnimationAttachment =>
   att.type === 'sticker' || att.type === 'animation';
-
-const ManageTaskSchema = v.object({
-  action: v.pipe(v.picklist(['list', 'output', 'kill']), v.description('Operation to perform on background tasks.')),
-  task_id: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1), v.description('Task ID (required for `output` and `kill`).'))),
-  offset_chars: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0), v.description('Character offset for `output` inspection.'))),
-  limit_chars: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(32_000), v.description('Maximum characters to return for `output`.'))),
-});
-
-const createManageTaskTool = (deps: SharedToolsDeps): ToolDefinition => ({
-  name: 'manage_task',
-  description: 'List, inspect live output of, or kill background tasks in the current scope.',
-  schema: ManageTaskSchema,
-  meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: true },
-  execute: input => {
-    const { action, task_id, offset_chars, limit_chars } = input as v.InferOutput<typeof ManageTaskSchema>;
-    if (action === 'list')
-      return { content: JSON.stringify({ tasks: deps.taskScope.list() }) };
-    if (task_id === undefined)
-      return { content: JSON.stringify({ error: `\`task_id\` is required for action="${action}".` }) };
-    if (action === 'kill')
-      return { content: JSON.stringify(deps.taskScope.kill(task_id)) };
-    return { content: JSON.stringify(deps.taskScope.peekLiveOutput(task_id, offset_chars, limit_chars)) };
-  },
-});
 
 const ReadToolOutputSchema = v.object({
   output_id: v.pipe(v.number(), v.integer(), v.minValue(1), v.description('The `output_id` returned in a truncated tool result or `<task-completed>` event.')),
@@ -102,7 +103,7 @@ const READ_TOOL_OUTPUT_HEADER_RESERVE_BYTES = 200;
 
 const createReadToolOutputTool = (deps: SharedToolsDeps): ToolDefinition => ({
   name: 'read_tool_output',
-  description: 'Read a paginated slice of a previously truncated tool output or completed background task output.',
+  description: 'Read a paginated slice of a previously truncated tool output or completed background cell output.',
   schema: ReadToolOutputSchema,
   meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: false },
   execute: input => {
@@ -436,7 +437,7 @@ const createSubagentControlTools = (subagents: SubagentControl): ToolDefinition[
     },
     {
       name: 'kill_subagent',
-      description: 'Terminate an active subagent and its background tasks.',
+      description: 'Terminate an active subagent and its running code cells.',
       schema: KillSubagentSchema,
       meta: { concurrency: 'exclusive', recordEvent: true, truncateOutput: false },
       execute: async input => {
@@ -449,8 +450,7 @@ const createSubagentControlTools = (subagents: SubagentControl): ToolDefinition[
 
 const buildSharedToolMap = (deps: SharedToolsDeps): Map<SubagentInternalToolName, ToolDefinition> => {
   const map = new Map<SubagentInternalToolName, ToolDefinition>();
-  map.set('bash', createBashTool(deps));
-  map.set('manage_task', createManageTaskTool(deps));
+  map.set('bash', createBashTool({ runtime: deps.runtime }));
   if (deps.toolsConfig.webSearch)
     map.set('web_search', createWebSearchTool(deps.toolsConfig.webSearch));
   if (deps.toolsConfig.webFetch)
@@ -462,22 +462,39 @@ const buildSharedToolMap = (deps: SharedToolsDeps): Map<SubagentInternalToolName
   return map;
 };
 
-export const createPrimaryTools = (deps: PrimaryToolsDeps): ToolDefinition[] => {
-  const tools: ToolDefinition[] = [
+export const createPrimaryToolPartition = (deps: PrimaryToolsDeps): ToolPartition => {
+  const direct: ToolDefinition[] = [
     createSendMessageTool(deps),
     createReactTool(deps),
-    createEditMemoryTool(deps),
-    ...createStickerPackTools(deps.stickerPacks),
   ];
   if (deps.toolsConfig.banSpammer)
-    tools.push(createBanSpammerTool(deps));
+    direct.push(createBanSpammerTool(deps));
 
-  tools.push(...buildSharedToolMap(deps).values());
-
+  const nested: ToolDefinition[] = [
+    createEditMemoryTool(deps),
+    ...createStickerPackTools(deps.stickerPacks),
+    ...buildSharedToolMap(deps).values(),
+  ];
   if (deps.subagents)
-    tools.push(...createSubagentControlTools(deps.subagents));
+    nested.push(...createSubagentControlTools(deps.subagents));
 
-  return tools;
+  return { direct, nested };
+};
+
+export const createPrimaryToolset = (deps: PrimaryToolsetDeps): CodemodeToolset => {
+  const { direct, nested } = createPrimaryToolPartition(deps);
+  return createCodemodeToolset({
+    directTools: direct,
+    nestedTools: nested,
+    kvStore: deps.kvStore,
+    toolOutputStore: deps.toolOutputStore,
+    logger: deps.logger,
+    ...(deps.dialect ? { dialect: deps.dialect } : {}),
+    ...(deps.limits ? { limits: deps.limits } : {}),
+    ...(deps.maxActiveCells !== undefined ? { maxActiveCells: deps.maxActiveCells } : {}),
+    ...(deps.onNotify ? { onNotify: deps.onNotify } : {}),
+    ...(deps.onUnobservedCompletion ? { onUnobservedCompletion: deps.onUnobservedCompletion } : {}),
+  });
 };
 
 const MessageMainSchema = v.object({
@@ -491,15 +508,15 @@ const FinalizeSubagentSchema = v.object({
   result: v.optional(v.pipe(v.string(), v.description('Optional detailed deliverable.'))),
 });
 
-export const createSubagentTools = (deps: SubagentToolsDeps): ToolDefinition[] => {
+export const createSubagentToolPartition = (deps: SubagentToolsDeps): ToolPartition => {
   const sharedMap = buildSharedToolMap(deps);
   const allowed = new Set<SubagentInternalToolName>([...deps.allowedInternalTools, 'read_tool_output']);
-  const tools: ToolDefinition[] = [];
+  const nested: ToolDefinition[] = [];
   for (const [name, tool] of sharedMap) {
-    if (allowed.has(name)) tools.push(tool);
+    if (allowed.has(name)) nested.push(tool);
   }
 
-  tools.push(
+  const direct: ToolDefinition[] = [
     {
       name: 'message_main',
       description: 'Send a progress update or blocking question to the coordinator agent (`main`).',
@@ -528,7 +545,23 @@ export const createSubagentTools = (deps: SubagentToolsDeps): ToolDefinition[] =
         };
       },
     },
-  );
+  ];
 
-  return tools;
+  return { direct, nested };
+};
+
+export const createSubagentToolset = (deps: SubagentToolsetDeps): CodemodeToolset => {
+  const { direct, nested } = createSubagentToolPartition(deps);
+  return createCodemodeToolset({
+    directTools: direct,
+    nestedTools: nested,
+    kvStore: deps.kvStore,
+    toolOutputStore: deps.toolOutputStore,
+    logger: deps.logger,
+    ...(deps.dialect ? { dialect: deps.dialect } : {}),
+    ...(deps.limits ? { limits: deps.limits } : {}),
+    ...(deps.maxActiveCells !== undefined ? { maxActiveCells: deps.maxActiveCells } : {}),
+    ...(deps.onNotify ? { onNotify: deps.onNotify } : {}),
+    ...(deps.onUnobservedCompletion ? { onUnobservedCompletion: deps.onUnobservedCompletion } : {}),
+  });
 };

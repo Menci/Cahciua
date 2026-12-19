@@ -2,6 +2,7 @@ import type {
   AgentSessionRecord,
   AgentSessionRole,
   AgentSessionStore,
+  HostToolNotification,
   PromptEnvelope,
   RetryPolicy,
   TokenUsage,
@@ -42,6 +43,9 @@ export interface TurnRuntime {
   readonly log: Logger;
   readonly signal?: AbortSignal;
   readonly getEventVersion: () => number;
+  readonly hasPendingToolNotifications: () => boolean;
+  readonly drainToolNotifications: () => HostToolNotification[];
+  readonly requeueToolNotifications: (notifications: readonly HostToolNotification[]) => void;
   readonly registerRemoteSteerTrigger: (trigger: () => void) => () => void;
   readonly setPhase: (next: AgentPhase) => void;
   readonly recordToolStart: (callId: string, name: string) => void;

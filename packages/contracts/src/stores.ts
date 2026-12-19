@@ -70,6 +70,22 @@ export interface ToolOutputStore {
   readSlice: (id: number, offsetChars: number, limitChars: number, maxBytes?: number) => ToolOutputSlice | null;
 }
 
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonValue = JsonPrimitive | { readonly [key: string]: JsonValue } | readonly JsonValue[];
+
+/** Point-in-time isolated read view opened for one codemode cell. */
+export interface CodemodeKvSnapshot {
+  readonly get: (key: string) => JsonValue | undefined;
+  readonly close: () => void;
+}
+
+/** Durable per-scope JSON key-value store backing codemode `store()`/`load()` across compactions and restarts. */
+export interface CodemodeKvStore {
+  readonly openSnapshot: () => CodemodeKvSnapshot;
+  readonly commit: (writes: ReadonlyMap<string, JsonValue>, accessedKeys?: ReadonlySet<string>) => void;
+  readonly clear: () => void;
+}
+
 export interface MemoryLimits {
   readonly maxUserChars: number;
   readonly maxChatChars: number;

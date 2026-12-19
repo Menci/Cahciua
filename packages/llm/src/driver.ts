@@ -52,6 +52,7 @@ export const createLlmDriver = (params: CreateLlmDriverParams): LlmStepDriver =>
           dumpId: `${chatId}-${role}-${Date.now()}`,
         }),
         recordToolResults: results => conv.recordToolResults(results),
+        recordToolNotifications: notifications => conv.recordToolNotifications(notifications),
         getState: () => conv.getState(),
         drainPendingChunks: () => conv.drainPendingChunks(),
       };

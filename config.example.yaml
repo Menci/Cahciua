@@ -94,10 +94,6 @@ runtime:
   writeFileSizeLimit: 20971520
   readFileSizeLimit: 20971520
 
-backgroundTasks:
-  maxOutputBytes: 1048576
-  maxTasksPerScope: 20
-
 # Every key in `chats.entries` (or flat `chats`) is a configured chat ID.
 # Unconfigured chats are archived but never projected.
 chats:
@@ -164,13 +160,11 @@ chats:
       #     coder:
       #       description: "Shell and repository analysis"
       #       backend: { acp: "agy" }
-      #       tools: ["bash", "manage_task"]
+      #       tools: ["bash", "query_chat_db"]
 
       tools:
         # Enable per chat only; automatically includes built-in spam moderation policy for Probe and Primary.
         banSpammer: false
-        bash:
-          defaultWaitMs: 10000
         # web:
         #   search: "tavily" # tavily | microsoft-grounding | jina | exa
         #   fetch: "jina"

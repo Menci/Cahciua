@@ -1,4 +1,4 @@
-import type { ContentPart, ToolSchema } from '@cahciua/contracts';
+import type { ContentPart, CustomToolFormatSpec, ToolSchema } from '@cahciua/contracts';
 import { toJsonSchema } from '@valibot/to-json-schema';
 import type * as v from 'valibot';
 
@@ -13,22 +13,6 @@ export type ToolConcurrency = 'parallel' | 'exclusive';
  */
 export type ToolTurnControl = 'continue' | 'yield' | 'terminate';
 
-export interface ToolProgressHandle {
-  /** Appends incremental live output inspectable via `peekLiveOutput` while running. */
-  readonly appendOutput: (chunk: string | Buffer) => void;
-}
-
-export interface ToolBackgroundOptions {
-  /** Foreground wait budget in ms before promoting to background (`0` promotes immediately). */
-  readonly waitMs: number;
-  /** Optional hard timeout in ms enforced across foreground and background execution. */
-  readonly maxTimeoutMs?: number;
-  /** Human-readable preview shown in task lists and volatile tails. */
-  readonly preview: string;
-  /** Optional intent label carried into `<task-completed>`. */
-  readonly intention?: string;
-}
-
 export interface ToolMeta {
   /** `exclusive` tools serialize against sibling calls via a FIFO readers-writer gate. */
   readonly concurrency: ToolConcurrency;
@@ -36,8 +20,6 @@ export interface ToolMeta {
   readonly recordEvent: boolean;
   /** Whether text outputs exceeding `maxToolTextBytes` persist to `tool_outputs` and truncate (`false` for `read_tool_output`). */
   readonly truncateOutput: boolean;
-  /** Optional declarative backgrounding policy: when set and a `BackgroundTaskScope` is attached, slow executions promote to background transparently after `waitMs`. */
-  readonly background?: (input: unknown) => ToolBackgroundOptions | null;
 }
 
 export interface ToolOutput {
@@ -47,22 +29,41 @@ export interface ToolOutput {
 }
 
 export interface ToolExecutionContext {
+  readonly callId?: string;
   readonly signal?: AbortSignal;
-  readonly progress?: ToolProgressHandle;
 }
 
-export interface ToolDefinition<
+export interface FunctionToolDefinition<
   TSchema extends v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>> = v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
 > {
+  readonly kind?: 'function';
   readonly name: string;
   readonly description: string;
   readonly schema: TSchema;
+  /** Optional pre-built JSON Schema overriding `toJsonSchema(schema)` (used by externally specified dialect tools). */
+  readonly rawParameters?: Readonly<Record<string, unknown>>;
   readonly meta: ToolMeta;
   execute: (
     input: v.InferOutput<TSchema>,
     ctx: ToolExecutionContext,
   ) => Promise<ToolOutput> | ToolOutput;
 }
+
+export interface FreeformToolDefinition {
+  readonly kind: 'freeform';
+  readonly name: string;
+  readonly description: string;
+  readonly format?: CustomToolFormatSpec;
+  readonly meta: ToolMeta;
+  execute: (
+    input: string,
+    ctx: ToolExecutionContext,
+  ) => Promise<ToolOutput> | ToolOutput;
+}
+
+export type ToolDefinition<
+  TSchema extends v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>> = v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
+> = FunctionToolDefinition<TSchema> | FreeformToolDefinition;
 
 export interface ExecutedToolCall {
   readonly callId: string;
@@ -72,9 +73,26 @@ export interface ExecutedToolCall {
   readonly content: readonly ContentPart[];
   readonly turnControl: ToolTurnControl;
   readonly recordEvent: boolean;
+  /** True when the tool call was rejected (unknown tool / invalid arguments) or threw an execution error. */
+  readonly isError?: boolean;
 }
 
 export const toToolSchema = (tool: ToolDefinition): ToolSchema => {
+  if (tool.kind === 'freeform') {
+    return {
+      kind: 'freeform',
+      name: tool.name,
+      description: tool.description,
+      ...(tool.format ? { format: tool.format } : {}),
+    };
+  }
+  if (tool.rawParameters) {
+    return {
+      name: tool.name,
+      description: tool.description,
+      parameters: { ...tool.rawParameters },
+    };
+  }
   const jsonSchema = toJsonSchema(tool.schema, { errorMode: 'ignore' }) as Record<string, unknown>;
   const parameters = { ...jsonSchema };
   delete parameters.$schema;

@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
+import { buildCustomToolInputSchema } from '@cahciua/contracts';
 import type { ContentPart, ModelImagesConfig, ToolSchema } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
@@ -128,7 +129,9 @@ export const createLoopbackMcpServer = (deps: { logger: Logger }) => {
       tools: entry.binding.tools.map(tool => ({
         name: tool.name,
         description: tool.description,
-        inputSchema: tool.parameters as McpTool['inputSchema'],
+        inputSchema: (tool.kind === 'freeform'
+          ? buildCustomToolInputSchema(tool.format)
+          : tool.parameters) as McpTool['inputSchema'],
       })),
     }));
 

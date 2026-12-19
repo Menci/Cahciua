@@ -59,7 +59,7 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
                 },
                 coder: {
                   backend: { acp: 'agy' },
-                  tools: ['bash', 'manage_task'],
+                  tools: ['bash', 'query_chat_db'],
                 },
               },
             },
@@ -105,7 +105,7 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
     expect(chat1.subagents!.presets.get('coder')).toMatchObject({
       name: 'coder',
       backend: { kind: 'acp', key: 'agy', endpoint: { name: 'agy' } },
-      tools: ['bash', 'manage_task'],
+      tools: ['bash', 'query_chat_db'],
     });
 
     const chat2 = config.chats.get('-1002')!;
@@ -114,7 +114,7 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
     expect(chat2.subagents!.presets.get('coder')).toMatchObject({
       name: 'coder',
       backend: { kind: 'llm', key: 'primary', endpoint: { model: 'gpt-5' } },
-      tools: ['bash', 'manage_task'],
+      tools: ['bash', 'query_chat_db'],
     });
 
     expect(config.chats.get('-1003')!.subagents).toBeUndefined();

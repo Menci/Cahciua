@@ -82,17 +82,88 @@ export interface TokenUsage {
   cacheWriteTokens: number;
 }
 
-export interface ToolSchema {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-}
+export type CustomToolFormatSpec =
+  | { readonly type: 'text' }
+  | {
+    readonly type: 'grammar';
+    readonly syntax: 'lark' | 'regex' | (string & {});
+    readonly definition: string;
+  };
+
+export type ToolSchema =
+  | {
+    readonly kind?: 'function';
+    readonly name: string;
+    readonly description: string;
+    readonly parameters: Record<string, unknown>;
+  }
+  | {
+    readonly kind: 'freeform';
+    readonly name: string;
+    readonly description: string;
+    readonly format?: CustomToolFormatSpec;
+  };
 
 export interface ToolCall {
   readonly callId: string;
   readonly name: string;
+  /** Raw JSON arguments for function tools, or raw freeform input text when `kind === 'freeform'`. */
   readonly args: string;
+  readonly kind?: 'function' | 'freeform';
 }
+
+/**
+ * Lowers a freeform (`custom`) tool into a single-string JSON Schema function tool
+ * for providers/transports that do not support native custom tools (aligned with Floway).
+ */
+export const buildCustomToolInputSchema = (
+  format?: CustomToolFormatSpec,
+): Record<string, unknown> & { type: 'object' } => {
+  const definition = format?.type === 'grammar' ? format.definition : undefined;
+  const sourceSyntax = format?.type === 'grammar' && format.syntax !== '' ? format.syntax : undefined;
+  const syntax = sourceSyntax === 'lark'
+    ? 'Lark grammar'
+    : sourceSyntax === 'regex'
+      ? 'Regex'
+      : sourceSyntax === undefined
+        ? 'Grammar'
+        : `Grammar (${sourceSyntax})`;
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['input'],
+    properties: {
+      input: {
+        type: 'string',
+        ...(definition && definition.length > 0 ? { description: `${syntax}: ${definition}` } : {}),
+      },
+    },
+  };
+};
+
+export const wrapCustomToolInput = (input: string): string => JSON.stringify({ input });
+
+/**
+ * Unwraps a lowered single-string `{ input: string }` function call payload back into
+ * raw freeform text, preserving malformed payloads as raw text so the tool can report an error cleanly.
+ */
+export const unwrapCustomToolInput = (wrapped: string | Record<string, unknown>): string => {
+  if (typeof wrapped !== 'string') {
+    if (typeof wrapped.input === 'string') return wrapped.input;
+    return JSON.stringify(wrapped);
+  }
+  if (wrapped.length === 0) return '';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(wrapped);
+  } catch {
+    return wrapped;
+  }
+  if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) && typeof (parsed as Record<string, unknown>).input === 'string') {
+    return (parsed as Record<string, unknown>).input as string;
+  }
+  return wrapped;
+};
 
 export const plainPrompt = (parts: readonly ContentPart[]): PromptEnvelope => ({
   stableGroups: parts.length > 0 ? [parts] : [],

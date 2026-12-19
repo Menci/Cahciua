@@ -1,5 +1,4 @@
 import { createAcpDriver, createAcpRuntime } from '@cahciua/acp';
-import { createBackgroundTaskManager } from '@cahciua/agent';
 import type { AgentDriver, BackendRef } from '@cahciua/contracts';
 import {
   createChatStores,
@@ -63,10 +62,6 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
   warmChatFts(db, [...config.chats.keys()], logger);
 
   const acp = createAcpRuntime({ logger });
-  const tasks = createBackgroundTaskManager({
-    maxOutputBytes: config.backgroundTasks.maxOutputBytes,
-    maxTasksPerScope: config.backgroundTasks.maxTasksPerScope,
-  }, logger);
 
   const userbotSession = loadUserbotSession({
     ...(config.telegram.userbotSessionPath ? { userbotSessionPath: config.telegram.userbotSessionPath } : {}),
@@ -194,7 +189,6 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
   const services: RuntimeServices = {
     platform,
     runtime: config.runtime,
-    tasks,
     memoryLimits: config.memory,
     stickerPacks,
     createDriver,
@@ -295,7 +289,6 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
         }
       }
     });
-    await runStep('tasks.disposeAll', () => tasks.disposeAll());
     await runStep('acp.dispose', () => acp.dispose());
     await runStep('db.close', () => { db.$client.close(); });
 

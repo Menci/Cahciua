@@ -2,7 +2,6 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { createBackgroundTaskManager } from '@cahciua/agent';
 import { DEFAULT_MEMORY_LIMITS, flattenPromptEnvelope } from '@cahciua/contracts';
 import type { ChatEvent, ChatPlatform, ChatUser, DecisionAnswer, StoredChatEvent } from '@cahciua/contracts';
 import { createChatStores, createDatabase, runMigrations } from '@cahciua/db';
@@ -277,12 +276,6 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
     };
 
-    const tasks = createBackgroundTaskManager(
-      { maxOutputBytes: 64_000, maxTasksPerScope: 5 },
-      logger,
-    );
-    cleanups.push(() => tasks.disposeAll());
-
     const env: ChatEnv = {
       chatId: '-1001',
       config: {
@@ -295,12 +288,11 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxTokens: 24_000 },
         probe: { model: endpoint },
         maxAnimationFrames: 5,
-        tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+        tools: { banSpammer: false },
       },
       services: {
         platform,
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
-        tasks,
         memoryLimits: DEFAULT_MEMORY_LIMITS,
         stickerPacks: makeStubStickerPackService(),
         createDriver: (_ref, scope) => createLlmDriver({ endpoint, ...scope }),
@@ -504,11 +496,6 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       apiKey: 'k',
       model: 'gpt-test',
     };
-    const tasks = createBackgroundTaskManager(
-      { maxOutputBytes: 64_000, maxTasksPerScope: 5 },
-      logger,
-    );
-    cleanups.push(() => tasks.disposeAll());
 
     const controller = createChatController({
       chatId: '-1001',
@@ -522,7 +509,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxTokens: 24_000 },
         probe: { model: endpoint },
         maxAnimationFrames: 5,
-        tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+        tools: { banSpammer: false },
       },
       services: {
         platform: {
@@ -540,7 +527,6 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
           banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
         },
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
-        tasks,
         memoryLimits: DEFAULT_MEMORY_LIMITS,
         stickerPacks: makeStubStickerPackService(),
         createDriver: (_ref, scope) => createLlmDriver({ endpoint, ...scope }),
@@ -579,8 +565,6 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     runMigrations(db, logger);
     const storesA = createChatStores(db, '-1001');
     const storesB = createChatStores(db, '-1002');
-    const tasks = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
-    cleanups.push(() => tasks.disposeAll());
 
     const stubEndpoint: OpenAiResponsesEndpoint = {
       apiFormat: 'responses',
@@ -600,7 +584,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         compaction: { maxContextTokens: 100_000, keepMinMessages: 10, keepMaxMessages: 30, keepMaxTokens: 24_000 },
         probe: { model: stubEndpoint },
         maxAnimationFrames: 5,
-        tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+        tools: { banSpammer: false },
       },
       services: {
         platform: {
@@ -618,7 +602,6 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
           banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
         },
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
-        tasks,
         memoryLimits: DEFAULT_MEMORY_LIMITS,
         stickerPacks: makeStubStickerPackService(),
         createDriver: (_ref, scope) => createLlmDriver({ endpoint: stubEndpoint, ...scope }),
@@ -910,8 +893,6 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     const db = createDatabase(':memory:', logger);
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
-    const tasks = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
-    cleanups.push(() => tasks.disposeAll());
 
     const sentTexts: string[] = [];
     const primaryEndpoint: OpenAiResponsesEndpoint = {
@@ -941,7 +922,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         probe: { model: decisionEndpoint },
         sendGuard: { model: decisionEndpoint, maxRejectionsPerTurn: 1 },
         maxAnimationFrames: 5,
-        tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+        tools: { banSpammer: false },
       },
       services: {
         platform: {
@@ -962,7 +943,6 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
           banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
         },
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
-        tasks,
         memoryLimits: DEFAULT_MEMORY_LIMITS,
         stickerPacks: makeStubStickerPackService(),
         createDriver: (_ref, scope) => createLlmDriver({ endpoint: primaryEndpoint, ...scope }),
@@ -1007,8 +987,6 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     const db = createDatabase(':memory:', logger);
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
-    const tasks = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
-    cleanups.push(() => tasks.disposeAll());
 
     const sentReplies: string[] = [];
     const primaryEndpoint: OpenAiResponsesEndpoint = {
@@ -1029,7 +1007,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         compaction: { maxContextTokens: 100_000, keepMinMessages: 5, keepMaxMessages: 10, keepMaxTokens: 4_000 },
         probe: { model: primaryEndpoint },
         maxAnimationFrames: 5,
-        tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+        tools: { banSpammer: false },
       },
       services: {
         platform: {
@@ -1050,7 +1028,6 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
           banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
         },
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
-        tasks,
         memoryLimits: DEFAULT_MEMORY_LIMITS,
         stickerPacks: makeStubStickerPackService(),
         createDriver: (_ref, scope) => createLlmDriver({ endpoint: primaryEndpoint, ...scope }),
@@ -1161,8 +1138,6 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     const db = createDatabase(':memory:', logger);
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
-    const tasks = createBackgroundTaskManager({ maxOutputBytes: 64_000, maxTasksPerScope: 5 }, logger);
-    cleanups.push(() => tasks.disposeAll());
 
     const fakeBlob = Buffer.from([
       0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
@@ -1223,7 +1198,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         compaction: { maxContextTokens: 30_000, keepMinMessages: 2, keepMaxMessages: 2, keepMaxTokens: 4_000 },
         probe: { model: decisionEndpoint },
         maxAnimationFrames: 5,
-        tools: { banSpammer: false, bash: { defaultWaitMs: 5_000 } },
+        tools: { banSpammer: false },
       },
       services: {
         platform: {
@@ -1241,7 +1216,6 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
           banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
         },
         runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
-        tasks,
         memoryLimits: DEFAULT_MEMORY_LIMITS,
         stickerPacks: makeStubStickerPackService(),
         createDriver: (_ref, scope) => createLlmDriver({ endpoint: primaryEndpoint, ...scope }),
@@ -1283,5 +1257,143 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
 
     await vi.waitFor(() => expect(compactCalls).toBeGreaterThan(compactBeforeSilent), { timeout: 5_000 });
     expect(probeCalls).toBe(probeBeforeSilent);
+  });
+
+  it('executes freeform codemode exec via OpenAI Responses custom_tool_call and clears codemode_store on /clear', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+
+    let primaryStep = 0;
+    const mock = await startMockLlm((body, idx) => {
+      if (idx === 1) {
+        return {
+          id: 'resp_probe',
+          object: 'response',
+          status: 'completed',
+          output: [{ type: 'message', id: 'mp', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '{"act":true,"reason":"direct question"}', annotations: [] }] }],
+          usage: { input_tokens: 40, output_tokens: 10, total_tokens: 50 },
+        };
+      }
+      primaryStep += 1;
+      if (primaryStep === 1) {
+        const tools = body.tools as Array<Record<string, unknown>>;
+        expect(tools.some(t => t.type === 'custom' && t.name === 'exec')).toBe(true);
+        return {
+          id: 'resp_cm1',
+          object: 'response',
+          status: 'completed',
+          output: [{
+            type: 'custom_tool_call',
+            id: 'ctc_1',
+            call_id: 'call_cm1',
+            name: 'exec',
+            input: 'const out = await tools.bash({ command: "echo hi-codemode" }); store("k", "v1"); text(out.trim());',
+          }],
+          usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+        };
+      }
+      const input = body.input as Array<Record<string, unknown>>;
+      const customOut = input.find(item => item.type === 'custom_tool_call_output');
+      expect(customOut?.call_id).toBe('call_cm1');
+      expect(String(customOut?.output)).toContain('hi-codemode');
+      return {
+        id: 'resp_cm2',
+        object: 'response',
+        status: 'completed',
+        output: [{
+          type: 'function_call',
+          id: 'fc_cm2',
+          call_id: 'call_cm2',
+          name: 'send_message',
+          arguments: '{"text":"done via exec"}',
+        }],
+        usage: { input_tokens: 140, output_tokens: 15, total_tokens: 155 },
+      };
+    });
+    cleanups.push(mock.close);
+
+    const endpoint: OpenAiResponsesEndpoint = {
+      apiFormat: 'responses',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'k',
+      model: 'gpt-test',
+    };
+    const sentTexts: string[] = [];
+    const controller = createChatController({
+      chatId: '-1001',
+      config: {
+        primary: { kind: 'llm', key: 'primary', endpoint },
+        systemFiles: [],
+        sendTypingAction: false,
+        blockedUserIds: new Set(),
+        operatorUserIds: new Set(['u-admin']),
+        debounce: { initialDelayMs: 5, typingExtendMs: 5, maxDelayMs: 20 },
+        compaction: { maxContextTokens: 100_000, keepMinMessages: 5, keepMaxMessages: 10, keepMaxTokens: 4_000 },
+        probe: { model: endpoint },
+        maxAnimationFrames: 5,
+        tools: { banSpammer: false },
+      },
+      services: {
+        platform: {
+          channelName: 'telegram',
+          botUserId: 'bot-1',
+          botUsername: 'mybot',
+          start: async () => {},
+          stop: async () => {},
+          sendMessage: vi.fn(async (_cid, text) => {
+            sentTexts.push(text);
+            return { messageId: String(100 + sentTexts.length), date: 1 };
+          }),
+          sendSticker: vi.fn(async () => ({ messageId: '200', date: 1 })),
+          setMessageReaction: vi.fn(async () => {}),
+          sendTypingAction: vi.fn(async () => {}),
+          setTypingPolling: vi.fn(),
+          downloadMessageMedia: vi.fn(async () => undefined),
+          banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
+        },
+        runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+        memoryLimits: DEFAULT_MEMORY_LIMITS,
+        stickerPacks: makeStubStickerPackService(),
+        createDriver: (_ref, scope) => createLlmDriver({ endpoint, ...scope }),
+        logger,
+      },
+      stores,
+      logger,
+    });
+    cleanups.push(() => controller.dispose());
+    await controller.rehydrateOnStart();
+
+    const ev = makeEvent({
+      type: 'message',
+      messageId: 'm1',
+      sender: alice,
+      plainText: 'run bash in exec',
+      content: [{ type: 'text', text: 'run bash in exec' }],
+      attachments: [],
+    });
+    const { id } = stores.events.persistEvent(ev);
+    controller.handleEvent(id, ev);
+
+    await vi.waitFor(() => expect(sentTexts).toEqual(['done via exec']), { timeout: 3_000 });
+    const beforeClearSnap = stores.codemodeStore('primary').openSnapshot();
+    expect(beforeClearSnap.get('k')).toBe('v1');
+    beforeClearSnap.close();
+
+    // /clear removes primary codemode_store entries.
+    const clearEv = makeEvent({
+      type: 'message',
+      messageId: 'm2',
+      sender: admin,
+      plainText: '/clear',
+      content: [{ type: 'text', text: '/clear' }],
+      attachments: [],
+    });
+    const { id: clearId } = stores.events.persistEvent(clearEv);
+    controller.handleEvent(clearId, clearEv);
+    await vi.waitFor(() => expect(sentTexts).toHaveLength(2), { timeout: 3_000 });
+    const afterClearSnap = stores.codemodeStore('primary').openSnapshot();
+    expect(afterClearSnap.get('k')).toBeUndefined();
+    afterClearSnap.close();
   });
 });

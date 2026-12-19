@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import {
   countContentImages,
+  formatToolNotification,
   isProviderError,
   plainPrompt,
 } from '@cahciua/contracts';
@@ -83,6 +84,21 @@ export const runRemoteTurnAttempt = async (
       do {
         steerQueued = false;
         if (!steerActive || turnAbort.signal.aborted) return;
+
+        const notifications = rt.drainToolNotifications();
+        if (notifications.length > 0) {
+          const notifPrompt = plainPrompt(
+            notifications.map(n => ({ kind: 'text' as const, text: formatToolNotification(n) })),
+          );
+          await session.steer(notifPrompt, {
+            onRejected: err => {
+              log.withError(err).warn('Remote mid-turn tool notification steer rejected');
+            },
+          });
+          if (!steerActive || turnAbort.signal.aborted) return;
+        }
+
+        if (rt.getEventVersion() === seenEventVersion) continue;
         seenEventVersion = rt.getEventVersion();
         const steer = await rt.prepareSteerDelta({
           currentFedCursor,
@@ -180,7 +196,8 @@ export const runRemoteTurnAttempt = async (
               turnState: { status: 'running', pendingTools: [] },
             });
             unregisterSteer = rt.registerRemoteSteerTrigger(triggerSteer);
-            if (rt.getEventVersion() !== seenEventVersion) triggerSteer();
+            if (rt.getEventVersion() !== seenEventVersion || rt.hasPendingToolNotifications())
+              triggerSteer();
           },
           onToolCall: async ({ name, args, signal: callSignal }) => {
             const callId = `acp-${randomUUID()}`;

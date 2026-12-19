@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 
 import { inTransaction } from './client';
 import type { DB } from './client';
+import { clearCodemodeStore } from './codemode-store';
 import { chatWindows, compactions } from './schema';
 
 /**
@@ -136,16 +137,19 @@ export const createChatWindowStore = (db: DB, chatId: string): ChatWindowStore =
       return inTransaction(db, () => {
         const current = load();
         const now = Date.now();
+        const nextEpoch = current.windowEpochId + 1;
         const minProcessed = Math.max(0, nextCursorEventId - 1);
-        return upsertWindow({
+        const next = upsertWindow({
           ...current,
-          windowEpochId: current.windowEpochId + 1,
+          windowEpochId: nextEpoch,
           cursorEventId: nextCursorEventId,
           summary: null,
           lastProcessedEventId: Math.max(current.lastProcessedEventId, minProcessed),
           stickerPacksSnapshot: null,
           updatedAt: now,
         });
+        clearCodemodeStore(db, chatId, 'primary');
+        return next;
       });
     },
 

@@ -4,7 +4,7 @@ import type {
   ChatWindowRecord,
   DecisionAnswer,
   ProbeDecisionKind,
-  RunningBackgroundTaskSummary,
+  RunningCodeCellSummary,
   TokenUsage,
 } from '@cahciua/contracts';
 import { callDecisions, callLlm, isDecisionEndpoint } from '@cahciua/llm';
@@ -24,7 +24,7 @@ export interface RunProbeParams {
   readonly primaryModel: string;
   readonly systemPrompt: string;
   readonly window: ChatWindowRecord;
-  readonly activeTasks: readonly RunningBackgroundTaskSummary[];
+  readonly activeTasks: readonly RunningCodeCellSummary[];
   readonly activeSubagents: readonly ActiveSubagentInfo[];
   readonly signal?: AbortSignal;
 }

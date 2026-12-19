@@ -1,6 +1,7 @@
-import { flattenPromptEnvelope, ProviderError } from '@cahciua/contracts';
+import { buildCustomToolInputSchema, flattenPromptEnvelope, formatToolNotification, ProviderError, unwrapCustomToolInput } from '@cahciua/contracts';
 import type {
   ContentPart,
+  HostToolNotification,
   PromptEnvelope,
   TokenUsage,
   ToolCall,
@@ -133,7 +134,9 @@ const mapTools = (tools?: readonly ToolSchema[]): Tool[] | undefined => {
     functionDeclarations: tools.map(tool => ({
       name: tool.name,
       description: tool.description,
-      parametersJsonSchema: tool.parameters,
+      parametersJsonSchema: tool.kind === 'freeform'
+        ? buildCustomToolInputSchema(tool.format)
+        : tool.parameters,
     })),
   }];
 };
@@ -216,6 +219,7 @@ const registerModelTurnCalls = (
 const extractResponse = (
   response: GenerateContentResponse,
   turnIndex: number,
+  freeformTools?: ReadonlySet<string>,
 ): { text: string; reasoning: string; toolCalls: ToolCall[]; rawParts: Part[] } => {
   const candidate = response.candidates?.[0];
   if (!candidate) {
@@ -257,10 +261,13 @@ const extractResponse = (
       const callId = part.functionCall.id && part.functionCall.id.length > 0
         ? part.functionCall.id
         : syntheticCallId(turnIndex, partIndex);
+      const isFreeform = freeformTools?.has(name) ?? false;
+      const rawArgs = (part.functionCall.args ?? {}) as Record<string, unknown>;
       toolCalls.push({
         callId,
         name,
-        args: JSON.stringify(part.functionCall.args ?? {}),
+        args: isFreeform ? unwrapCustomToolInput(rawArgs) : JSON.stringify(rawArgs),
+        ...(isFreeform ? { kind: 'freeform' as const } : {}),
       });
     }
   }
@@ -385,6 +392,14 @@ export const createGeminiConversation = (
       pushChunk({ role: 'user', parts });
     },
 
+    async recordToolNotifications(notifications: readonly HostToolNotification[]): Promise<void> {
+      if (notifications.length === 0) return;
+      pushChunk({
+        role: 'user',
+        parts: notifications.map(notification => ({ text: formatToolNotification(notification) })),
+      });
+    },
+
     async step(stepParams: LlmStepParams): Promise<LlmStepResult> {
       const userContentToPersist: StoredGeminiContent | undefined = stepParams.userPrompt
         ? { role: 'user', parts: envelopeToGeminiParts(stepParams.userPrompt) }
@@ -413,7 +428,10 @@ export const createGeminiConversation = (
       }
 
       const modelTurnIndex = candidateHistory.length;
-      const { text, reasoning, toolCalls, rawParts } = extractResponse(response, modelTurnIndex);
+      const freeformTools = new Set(
+        (stepParams.tools ?? []).filter(t => t.kind === 'freeform').map(t => t.name),
+      );
+      const { text, reasoning, toolCalls, rawParts } = extractResponse(response, modelTurnIndex, freeformTools);
       const usage = extractUsage(response);
 
       if (userContentToPersist) pushChunk(userContentToPersist);

@@ -1,6 +1,7 @@
 import type {
   AgentSessionRole,
   AgentSessionStore,
+  CodemodeKvStore,
   CreateAgentSessionInput,
   CustomEmojiAsset,
   EventStore,
@@ -19,6 +20,7 @@ import { createChatWindowStore } from './chat-windows';
 import type { ChatWindowStore } from './chat-windows';
 import { inTransaction } from './client';
 import type { DB } from './client';
+import { createSqliteCodemodeStore } from './codemode-store';
 import { loadCustomEmoji } from './custom-emojis';
 import {
   loadChatProfileBeforeEventId,
@@ -47,6 +49,7 @@ export interface ChatStores {
   readonly toolOutputs: ToolOutputStore;
   readonly memories: MemoryStore;
   readonly session: (role?: AgentSessionRole) => AgentSessionStore;
+  readonly codemodeStore: (scopeKey: string) => CodemodeKvStore;
   readonly lookupAvatar: (photoId: string) => ProfileAvatar | null;
   readonly lookupCustomEmoji: (customEmojiId: string) => CustomEmojiAsset | null;
   readonly lookupMediaBlob: MediaBlobLookup;
@@ -79,6 +82,7 @@ export const createChatStores = (db: DB, chatId: string): ChatStores => ({
   toolOutputs: createToolOutputStore(db, chatId),
   memories: createMemoryStore(db, chatId),
   session: (role = 'primary') => createAgentSessionStore(db, chatId, role),
+  codemodeStore: scopeKey => createSqliteCodemodeStore(db, chatId, scopeKey),
   lookupAvatar: photoId => loadAvatar(db, photoId),
   lookupCustomEmoji: customEmojiId => loadCustomEmoji(db, customEmojiId),
   lookupMediaBlob: hash => loadMediaBlob(db, hash),
@@ -91,6 +95,7 @@ export {
   createChatWindowStore,
   createMemoryStore,
   createProbeStore,
+  createSqliteCodemodeStore,
   createSubagentStore,
 };
 export type {

@@ -1,17 +1,4 @@
 export { createAgent } from './agent';
-export { createBackgroundTaskManager } from './background-task';
-export type {
-  BackgroundTaskCompletion,
-  BackgroundTaskManager,
-  BackgroundTaskManagerConfig,
-  BackgroundTaskScope,
-  BackgroundTaskSummary,
-  CreateBackgroundTaskScopeParams,
-  FinishedBackgroundTaskSummary,
-  RunOrBackgroundParams,
-  RunOrBackgroundResult,
-  RunningBackgroundTaskSummary,
-} from './background-task';
 export { runWithOverflowRecovery } from './compaction';
 export type { CompactionTrigger, RunWithOverflowRecoveryParams } from './compaction';
 export { retryProviderCall } from './retry';
@@ -25,15 +12,16 @@ export type {
   ToolExecuteOptions,
   ToolExecutor,
 } from './tool-executor';
+export { toToolSchema } from './tool-types';
 export type {
   ExecutedToolCall,
-  ToolBackgroundOptions,
+  FreeformToolDefinition,
+  FunctionToolDefinition,
   ToolConcurrency,
   ToolDefinition,
   ToolExecutionContext,
   ToolMeta,
   ToolOutput,
-  ToolProgressHandle,
   ToolTurnControl,
 } from './tool-types';
 export type {

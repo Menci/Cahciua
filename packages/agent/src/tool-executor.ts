@@ -1,11 +1,10 @@
-import { previewForLog, truncateUtf8HeadTail } from '@cahciua/contracts';
+import { previewForLog, truncateUtf8HeadTail, unwrapCustomToolInput } from '@cahciua/contracts';
 import type { ContentPart, ToolOutputStore, ToolSchema } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 import * as v from 'valibot';
 
-import type { BackgroundTaskScope } from './background-task';
 import { toToolSchema } from './tool-types';
-import type { ExecutedToolCall, ToolConcurrency, ToolDefinition, ToolOutput, ToolTurnControl } from './tool-types';
+import type { ExecutedToolCall, ToolConcurrency, ToolDefinition, ToolTurnControl } from './tool-types';
 
 /** Unified single ceiling for DB-backed tool output truncation (below AGY's 10,163-byte MCP middle-truncation threshold). */
 export const DEFAULT_MAX_TOOL_TEXT_BYTES = 9_000;
@@ -28,8 +27,6 @@ export interface CreateToolExecutorParams {
   readonly toolOutputStore: ToolOutputStore;
   /** Single DB-backed output truncation ceiling in UTF-8 bytes. */
   readonly maxToolTextBytes: number;
-  /** Optional task scope enabling transparent foreground-to-background promotion for tools declaring `meta.background`. */
-  readonly backgroundTasks?: BackgroundTaskScope;
   readonly logger: Logger;
 }
 
@@ -170,6 +167,7 @@ export const createToolExecutor = (params: CreateToolExecutorParams): ToolExecut
       content: readonly ContentPart[],
       turnControl: ToolTurnControl,
       recordEvent: boolean,
+      isError?: boolean,
     ): Promise<ExecutedToolCall> => {
       const executed: ExecutedToolCall = {
         callId: call.callId,
@@ -179,6 +177,7 @@ export const createToolExecutor = (params: CreateToolExecutorParams): ToolExecut
         content,
         turnControl,
         recordEvent,
+        ...(isError ? { isError: true } : {}),
       };
       await options?.onToolEnd?.(executed);
       return executed;
@@ -192,70 +191,54 @@ export const createToolExecutor = (params: CreateToolExecutorParams): ToolExecut
         [{ kind: 'text', text: JSON.stringify({ error }) }],
         'continue',
         true,
+        true,
       );
     }
 
-    let rawInput: unknown;
-    if (typeof call.args === 'string') {
-      try {
-        rawInput = call.args.trim() === '' ? {} : JSON.parse(call.args);
-      } catch (error) {
-        const msg = `Invalid JSON arguments: ${error instanceof Error ? error.message : String(error)}`;
+    let validatedInput: unknown;
+    if (tool.kind === 'freeform') {
+      validatedInput = typeof call.args === 'string'
+        ? call.args
+        : unwrapCustomToolInput(call.args);
+    } else {
+      let rawInput: unknown;
+      if (typeof call.args === 'string') {
+        try {
+          rawInput = call.args.trim() === '' ? {} : JSON.parse(call.args);
+        } catch (error) {
+          const msg = `Invalid JSON arguments: ${error instanceof Error ? error.message : String(error)}`;
+          log.withFields({ tool: call.name, args: previewForLog(argsStr, 160), error: msg }).warn('Tool call rejected');
+          return await finalize(
+            [{ kind: 'text', text: JSON.stringify({ error: msg }) }],
+            'continue',
+            true,
+            true,
+          );
+        }
+      } else {
+        rawInput = call.args;
+      }
+
+      const parsed = v.safeParse(tool.schema, rawInput);
+      if (!parsed.success) {
+        const msg = `Invalid arguments: ${formatValidationIssues(parsed.issues)}`;
         log.withFields({ tool: call.name, args: previewForLog(argsStr, 160), error: msg }).warn('Tool call rejected');
         return await finalize(
           [{ kind: 'text', text: JSON.stringify({ error: msg }) }],
           'continue',
           true,
+          true,
         );
       }
-    } else {
-      rawInput = call.args;
-    }
-
-    const parsed = v.safeParse(tool.schema, rawInput);
-    if (!parsed.success) {
-      const msg = `Invalid arguments: ${formatValidationIssues(parsed.issues)}`;
-      log.withFields({ tool: call.name, args: previewForLog(argsStr, 160), error: msg }).warn('Tool call rejected');
-      return await finalize(
-        [{ kind: 'text', text: JSON.stringify({ error: msg }) }],
-        'continue',
-        true,
-      );
+      validatedInput = parsed.output;
     }
 
     const release = await gate.acquire(tool.meta.concurrency);
     try {
       options?.signal?.throwIfAborted();
-      const bgOpts = tool.meta.background?.(parsed.output) ?? null;
-      let output: ToolOutput;
-      if (bgOpts && params.backgroundTasks) {
-        const res = await params.backgroundTasks.runOrBackground({
-          toolName: tool.name,
-          preview: bgOpts.preview,
-          ...(bgOpts.intention ? { intention: bgOpts.intention } : {}),
-          waitMs: bgOpts.waitMs,
-          ...(bgOpts.maxTimeoutMs !== undefined ? { maxTimeoutMs: bgOpts.maxTimeoutMs } : {}),
-          foregroundSignal: options?.signal,
-          run: ctx => tool.execute(parsed.output, ctx),
-        });
-        output = res.backgrounded
-          ? {
-              content: JSON.stringify({
-                status: 'running_in_background',
-                task_id: res.taskId,
-                tool: res.toolName,
-                ...(res.partialOutput ? { partial_output: res.partialOutput } : {}),
-              }),
-            }
-          : res.output;
-      } else {
-        const signal = bgOpts?.maxTimeoutMs !== undefined
-          ? (options?.signal
-              ? AbortSignal.any([options.signal, AbortSignal.timeout(bgOpts.maxTimeoutMs)])
-              : AbortSignal.timeout(bgOpts.maxTimeoutMs))
-          : options?.signal;
-        output = await tool.execute(parsed.output, { signal });
-      }
+      const output = tool.kind === 'freeform'
+        ? await tool.execute(validatedInput as string, { callId: call.callId, signal: options?.signal })
+        : await tool.execute(validatedInput, { callId: call.callId, signal: options?.signal });
       const rawParts = normalizeParts(output.content);
       const finalParts = tool.meta.truncateOutput
         ? truncateIfNeeded(tool.name, rawParts, params.maxToolTextBytes, params.toolOutputStore)
@@ -281,6 +264,7 @@ export const createToolExecutor = (params: CreateToolExecutorParams): ToolExecut
         [{ kind: 'text', text: JSON.stringify({ error: message }) }],
         'continue',
         tool.meta.recordEvent,
+        true,
       );
     } finally {
       release();

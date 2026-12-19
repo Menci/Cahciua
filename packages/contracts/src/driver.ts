@@ -59,6 +59,24 @@ export interface HostToolResult {
   readonly content: readonly ContentPart[];
 }
 
+export interface HostToolNotification {
+  /** Originating tool call ID (e.g. `exec`'s `call_id`). */
+  readonly callId: string;
+  /** Originating tool name (e.g. `'exec'`). */
+  readonly toolName: string;
+  /** Optional originating execution cell identifier (e.g. `'1'`). */
+  readonly cellId?: string;
+  /** Notification body text (already output-budgeted). */
+  readonly text: string;
+}
+
+export const formatToolNotification = (notification: HostToolNotification): string => {
+  const header = notification.cellId !== undefined
+    ? `[${notification.toolName} notification (cell ${notification.cellId})]`
+    : `[${notification.toolName} notification]`;
+  return `${header}\n${notification.text}`;
+};
+
 export interface HostStepSession {
   readonly step: (params: {
     readonly userPrompt?: PromptEnvelope;
@@ -66,6 +84,8 @@ export interface HostStepSession {
     readonly signal?: AbortSignal;
   }) => Promise<HostStepResult>;
   readonly recordToolResults: (results: readonly HostToolResult[]) => Promise<void>;
+  /** Injects mid-turn tool notifications (e.g. Codex `exec` `notify(...)`) into the active conversation. */
+  readonly recordToolNotifications: (notifications: readonly HostToolNotification[]) => Promise<void>;
   readonly getState: () => string | null;
   readonly drainPendingChunks: () => string[];
 }

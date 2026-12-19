@@ -19,7 +19,6 @@ import * as v from 'valibot';
 
 import { createWorkspaceFileReader } from './runtime-file';
 
-const DOWNLOAD_WAIT_MS = 10_000;
 const DOWNLOAD_MAX_TIMEOUT_MS = 5 * 60 * 1_000;
 const WRITE_TIMEOUT_MS = 60_000;
 const READ_IMAGE_LOW_EDGE = 512;
@@ -183,24 +182,19 @@ const DownloadFileSchema = v.object({
 
 export const createDownloadFileTool = (deps: MediaToolsDeps): ToolDefinition => ({
   name: 'download_file',
-  description: 'Download a file attachment or media item from the chat into the workspace. Longer transfers continue in the background and notify you upon completion.',
+  description: 'Download a file attachment or media item from the chat into the workspace.',
   schema: DownloadFileSchema,
   meta: {
     concurrency: 'parallel',
     recordEvent: true,
     truncateOutput: false,
-    background: rawInput => {
-      const { file_id, path } = rawInput as v.InferOutput<typeof DownloadFileSchema>;
-      return {
-        waitMs: DOWNLOAD_WAIT_MS,
-        maxTimeoutMs: DOWNLOAD_MAX_TIMEOUT_MS,
-        preview: `${file_id} -> ${path}`,
-      };
-    },
   },
   execute: async (input, ctx) => {
     const { file_id, path } = input as v.InferOutput<typeof DownloadFileSchema>;
-    const { buffer } = await downloadByFileId(deps, file_id, ctx.signal);
+    const signal = ctx.signal
+      ? AbortSignal.any([ctx.signal, AbortSignal.timeout(DOWNLOAD_MAX_TIMEOUT_MS)])
+      : AbortSignal.timeout(DOWNLOAD_MAX_TIMEOUT_MS);
+    const { buffer } = await downloadByFileId(deps, file_id, signal);
 
     if (buffer.length > deps.runtime.writeFileSizeLimit) {
       return {
@@ -216,7 +210,7 @@ export const createDownloadFileTool = (deps: MediaToolsDeps): ToolDefinition => 
         input: buffer,
         timeout: WRITE_TIMEOUT_MS,
         maxBuffer: 1024,
-        ...(ctx.signal ? { cancelSignal: ctx.signal } : {}),
+        cancelSignal: signal,
       });
     } catch (error) {
       const stderr = error instanceof ExecaError && typeof error.stderr === 'string' ? error.stderr : '';

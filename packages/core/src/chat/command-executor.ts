@@ -1,5 +1,5 @@
-import type { Agent, BackgroundTaskScope } from '@cahciua/agent';
-import type { ActiveSubagentInfo, RunningBackgroundTaskSummary } from '@cahciua/contracts';
+import type { Agent } from '@cahciua/agent';
+import type { ActiveSubagentInfo, RunningCodeCellSummary } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
 import type { ChatSlashCommand } from './commands';
@@ -16,9 +16,9 @@ export interface QueuedCommand {
 export interface ExecuteSlashCommandDeps {
   readonly env: ChatEnv;
   readonly agent: Agent;
-  readonly taskScope: BackgroundTaskScope;
+  readonly clearCodemode: () => Promise<void>;
   readonly subagents?: SubagentManager;
-  readonly getRunningTasks: () => RunningBackgroundTaskSummary[];
+  readonly getRunningTasks: () => RunningCodeCellSummary[];
   readonly getActiveSubagents: () => ActiveSubagentInfo[];
   readonly isDisposed: () => boolean;
   readonly log: Logger;
@@ -45,7 +45,7 @@ export const executeChatSlashCommand = async (
   item: QueuedCommand,
   signal: AbortSignal,
 ): Promise<void> => {
-  const { env, agent, taskScope, subagents, getRunningTasks, getActiveSubagents, isDisposed, log } = deps;
+  const { env, agent, clearCodemode, subagents, getRunningTasks, getActiveSubagents, isDisposed, log } = deps;
   const { stores } = env;
   const { command, messageId, eventId, operator } = item;
 
@@ -72,7 +72,7 @@ export const executeChatSlashCommand = async (
   }
 
   case 'clear': {
-    taskScope.killAll();
+    await clearCodemode();
     if (subagents) await subagents.killAllActive();
     await agent.reset();
     const preReplyLatestId = stores.events.loadLatestEventId();
@@ -135,7 +135,7 @@ export const executeChatSlashCommand = async (
       `backend: ${agent.backendKind} (${agent.model})`,
       `window: epoch=${w.windowEpochId}, cursor=${w.cursorEventId}, processed=${w.lastProcessedEventId}, summary=${w.summary ? `${w.summary.length} chars` : 'none'}`,
       `session: warm=${stats.warm}, tokens=${stats.lastInputTokens}, images=${stats.activeImageCount}, steps=${stats.stepCount}`,
-      `running: ${getRunningTasks().length} tasks, ${getActiveSubagents().length} subagents`,
+      `running: ${getRunningTasks().length} code cells, ${getActiveSubagents().length} subagents`,
     ];
     await sendCommandReply(env, log, messageId, lines.join('\n'));
     break;

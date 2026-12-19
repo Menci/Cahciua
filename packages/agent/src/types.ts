@@ -3,6 +3,7 @@ import type {
   AgentSessionRole,
   AgentSessionStore,
   ContentPart,
+  HostToolNotification,
   ImageDescriber,
   PromptEnvelope,
   RetryPolicy,
@@ -12,7 +13,6 @@ import type {
 } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
-import type { BackgroundTaskScope } from './background-task';
 import type { CompactionMode, CompactionTrigger } from './compaction';
 import type { ToolDefinition } from './tool-types';
 
@@ -150,7 +150,6 @@ export interface AgentDeps {
   readonly sessionStore: AgentSessionStore;
   readonly toolOutputStore: ToolOutputStore;
   readonly history: AgentHistory;
-  readonly backgroundTasks?: BackgroundTaskScope;
   readonly describeImage?: ImageDescriber;
   readonly logger: Logger;
 }
@@ -201,6 +200,12 @@ export interface Agent {
   readonly runTurn: (options: RunAgentTurnOptions) => Promise<AgentTurnOutcome>;
   readonly compact: (trigger: CompactionTrigger, signal?: AbortSignal) => Promise<boolean>;
   readonly notifyNewEvents: () => void;
+  /**
+   * Injects a mid-turn tool notification (e.g. Codex `exec` `notify(...)`) into
+   * the active turn, matching Codex `inject_if_running`. Returns `false` when
+   * no turn is currently active.
+   */
+  readonly injectToolNotification: (notification: HostToolNotification) => boolean;
   readonly reset: () => Promise<void>;
   readonly dispose: (options?: { readonly closeRemote?: boolean }) => Promise<void>;
 }

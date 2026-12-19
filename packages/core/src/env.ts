@@ -1,4 +1,3 @@
-import type { BackgroundTaskManager } from '@cahciua/agent';
 import type {
   AgentDriver,
   AgentSessionRole,
@@ -25,7 +24,6 @@ export interface DriverScope {
 export interface RuntimeServices {
   readonly platform: ChatPlatform;
   readonly runtime: RuntimeConfig;
-  readonly tasks: BackgroundTaskManager;
   readonly memoryLimits: MemoryLimits;
   readonly stickerPacks: StickerPackService;
   readonly createDriver: (ref: BackendRef, scope: DriverScope) => AgentDriver;
