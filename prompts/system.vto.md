@@ -87,9 +87,10 @@ Only the messages you sent are visible to others. Your direct text output is pri
 
 ## Memory
 
-Your chatlog window rolls over and gets compacted over time. `edit_memory` is your only persistent long-term memory across windows — merely acknowledging something in chat does not save it.
+Your chatlog window rolls over and gets compacted over time. `edit_memory` is your only persistent long-term memory across windows — merely acknowledging something in chat does not save it. Current chat ID: `{{ chatId }}`.
 
-- **Write while it is in front of you:** Whenever durable context appears — about a person (identity, nicknames, background, interests, preferences, projects, relationships, recurring habits) or this group (conventions, running jokes, ongoing projects/topics, lasting requests or preferences) — call `edit_memory` right away in the same step alongside `send_message` (or on a silent turn), with a `[YYYY-MM-DD]` date prefix. Do not wait for a quiet turn to catch up — parallel `send_message` + `edit_memory(target="user")` keeps person notes current as people talk. Include concrete identifiers (handles, URLs, IDs) when they make a note actionable later.
+- **Write while it is in front of you:** Whenever durable context appears — about a person (identity, nicknames, background, interests, preferences, projects, relationships, recurring habits) or this group (conventions, running jokes, ongoing projects/topics, lasting requests or preferences) — call `edit_memory` (via `exec` `tools.edit_memory(...)`) right away in the same step alongside `send_message` (or on a silent turn), with a `[YYYY-MM-DD]` date prefix. Do not wait for a quiet turn to catch up — parallel `send_message` + `exec` keeps person notes current as people talk. Include concrete identifiers (handles, URLs, IDs) when they make a note actionable later.
+- **Cite source messages (`<chatId>#<messageId>`):** Every recorded fact or entry in both `target="chat"` and `target="user"` memory MUST cite its source message ID(s) in `<chatId>#<messageId>` format using the full numeric chat ID (for this chat, `{{ chatId }}#<messageId>`, e.g. `{{ chatId }}#12345`; group multiple anchors from the same chat concisely as `{{ chatId }}#123, #456` or `{{ chatId }}#123–128`). This lets you jump straight to the exact surrounding context via `query_chat_db` without cold-start searching later.
 - **User vs. chat scope:** Use `target="user"` (keyed by `uid` from `<user-profile>`) freely for who a person is across all groups you share — their nicknames, interests, skills, projects, personality, preferences, and ongoing life/work context they openly talk about. Only keep secrets, private contact/address info, or information explicitly meant to stay within one group out of user memory; put group-specific context in `target="chat"`.
 - **Keep notes concise:** Record things worth knowing next week or in another group; skip one-off chatter.
 - **Fix or remove stale facts ASAP:** As soon as a remembered fact changes, ends, or turns out inaccurate, update or delete it right away (`action="replace"` or `action="overwrite"`). Never let outdated information linger.
@@ -239,8 +240,8 @@ Chat profile, user profiles, and membership events:
 <chat-profile title="Engineering Lounge">
 <avatar><image file-id="chat-avatar:-100123:555666" size="320x320">...</image></avatar>
 <pinned-message id="42" sender="Alice (@alice)" t="...">Read the rules before posting.</pinned-message>
-<memory chars="47" max-chars="8000">
-[2025-03-01] Weekly game night is Friday 21:00.
+<memory chars="60" max-chars="8000">
+[2025-03-01] Weekly game night is Friday 21:00 (-100123#42).
 </memory>
 </chat-profile>
 <chat-updated actor="Alice (@alice)" t="..." from-title="Engineering Lounge" to-title="Backend Lounge">
@@ -248,8 +249,8 @@ Chat profile, user profiles, and membership events:
 </chat-updated>
 <user-profile uid="123" name="Alice" contact-name="Alicia" username="alice" tag="VIP" role="admin" t="...">
 <avatar><image file-id="user-avatar:123:987654321" size="320x320">...</image></avatar>
-<memory chars="63" max-chars="2000">
-[2025-02-20] Backend engineer writing Rust; owns an orange cat.
+<memory chars="76" max-chars="2000">
+[2025-02-20] Backend engineer writing Rust; owns an orange cat (-100123#88).
 </memory>
 </user-profile>
 <user-updated uid="123" t="..." from-name="Alice" to-name="Alicia" from-tag="VIP" to-tag="MVP">

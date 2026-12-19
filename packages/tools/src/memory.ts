@@ -5,6 +5,7 @@ import type { Logger } from '@guiiai/logg';
 import * as v from 'valibot';
 
 export interface CreateEditMemoryToolDeps {
+  readonly chatId: string;
   readonly memories: MemoryStore;
   readonly memoryLimits?: MemoryLimits;
   readonly logger: Logger;
@@ -58,7 +59,7 @@ export const createEditMemoryTool = (deps: CreateEditMemoryToolDeps): ToolDefini
 
   return {
     name: 'edit_memory',
-    description: 'Read or update your durable plain-text memory notes for this group chat (`target="chat"`) or a specific user across chats (`target="user"`).',
+    description: `Read or update your durable plain-text memory notes for this group chat (\`target="chat"\`, current chat ID \`${deps.chatId}\`) or a specific user across chats (\`target="user"\`). Cite source message IDs in \`<chatId>#<messageId>\` format (e.g. \`${deps.chatId}#12345\`) for every recorded fact so surrounding context can be queried directly.`,
     schema: EditMemorySchema,
     meta: { concurrency: 'exclusive', recordEvent: true, truncateOutput: false },
     execute: input => {

@@ -392,6 +392,11 @@ describe('L4 tools and codemode runtime', () => {
       lookupMediaBlob: stores.lookupMediaBlob,
       logger,
     });
+    const editMemoryTool = part.nested.find(t => t.name === 'edit_memory');
+    expect(editMemoryTool?.description).toContain('-1001');
+    expect(editMemoryTool?.description).toContain('<chatId>#<messageId>');
+    expect(editMemoryTool?.description).toContain('-1001#12345');
+
     const exec = createToolExecutor({
       tools: [...part.direct, ...part.nested],
       toolOutputStore: stores.toolOutputs,

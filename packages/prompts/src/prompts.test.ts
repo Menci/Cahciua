@@ -84,12 +84,15 @@ describe('prompts catalog spam moderation injection', () => {
     expect(liveAnchored).toContain('strictly BEFORE message id=42');
   });
 
-  it('includes dated memory guidance and ASAP stale cleanup in primary prompt while exposing memory XML to probe', async () => {
+  it('includes dated memory guidance, chatId#messageId citation requirement, and ASAP stale cleanup in primary prompt while exposing memory XML to probe', async () => {
     const primary = await renderPrimarySystemPrompt({ ...base, hasSubagents: false });
     const probe = await renderProbeSystemPrompt(probeBase);
 
     expect(primary).toContain('## Memory');
+    expect(primary).toContain('Current chat ID: `-100123`');
     expect(primary).toContain('edit_memory');
+    expect(primary).toContain('<chatId>#<messageId>');
+    expect(primary).toContain('-100123#<messageId>');
     expect(primary).toContain('ASAP');
     expect(primary).toContain('<memory chars=');
 
