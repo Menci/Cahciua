@@ -319,7 +319,7 @@ export const renderCandidateOutgoingMessageXml = (draft: OutgoingSendDraft): str
   const children: XmlChild[] = [draft.text];
   if (draft.attachments) {
     for (const att of draft.attachments) {
-      const name = att.fileName ?? att.path.split('/').pop();
+      const name = att.fileName ?? att.path?.split('/').pop();
       children.push(el('attachment', {
         type: att.type,
         ...(name ? { name } : {}),

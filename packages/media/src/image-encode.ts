@@ -24,6 +24,20 @@ export interface InspectedImage {
   readonly height?: number;
 }
 
+export interface InspectedImageDetails {
+  readonly format?: string;
+  readonly mimeType: string;
+  readonly width: number;
+  readonly height: number;
+  readonly hasAlpha: boolean;
+}
+
+export interface PreparedStickerWebp {
+  readonly data: Buffer;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface ResizedWebpImage {
   readonly data: Buffer;
   readonly width?: number;
@@ -158,6 +172,74 @@ export const inspectImage = async (data: Buffer): Promise<InspectedImage> => {
     ...(meta.width !== undefined ? { width: meta.width } : {}),
     ...(meta.height !== undefined ? { height: meta.height } : {}),
   };
+};
+
+const formatToMime = (format: string | undefined): string => {
+  switch (format?.toLowerCase()) {
+  case 'jpeg':
+  case 'jpg':
+    return 'image/jpeg';
+  case 'webp':
+    return 'image/webp';
+  case 'gif':
+    return 'image/gif';
+  default:
+    return 'image/png';
+  }
+};
+
+/** Reads pixel dimensions, MIME type, and whether any pixel actually has alpha < 255. */
+export const inspectImageWithAlpha = async (
+  data: Buffer,
+  fallbackMimeType?: string,
+): Promise<InspectedImageDetails> => {
+  const image = sharp(data);
+  const [meta, stats] = await Promise.all([image.metadata(), image.stats()]);
+  const width = meta.width ?? 0;
+  const height = meta.height ?? 0;
+  return {
+    ...(meta.format !== undefined ? { format: meta.format } : {}),
+    mimeType: meta.format ? formatToMime(meta.format) : (fallbackMimeType ?? 'image/png'),
+    width,
+    height,
+    hasAlpha: Boolean(meta.hasAlpha) && !stats.isOpaque,
+  };
+};
+
+const TELEGRAM_STICKER_EDGE = 512;
+const TELEGRAM_STATIC_STICKER_MAX_BYTES = 512 * 1024;
+const STICKER_WEBP_QUALITIES = [90, 82, 72, 60, 48] as const;
+
+/**
+ * Normalizes any raster image into Telegram's static sticker spec: WebP with
+ * alpha preserved, longest edge strictly 512px (other edge <= 512px), and
+ * size <= 512 KiB.
+ */
+export const prepareTelegramStickerWebp = async (data: Buffer): Promise<PreparedStickerWebp> => {
+  const meta = await sharp(data).metadata();
+  const swapped = meta.orientation !== undefined && meta.orientation >= 5 && meta.orientation <= 8;
+  const srcWidth = swapped ? meta.height : meta.width;
+  const srcHeight = swapped ? meta.width : meta.height;
+  if (!srcWidth || !srcHeight || srcWidth <= 0 || srcHeight <= 0)
+    throw new Error('Cannot convert invalid or empty image into a Telegram sticker.');
+
+  const scale = TELEGRAM_STICKER_EDGE / Math.max(srcWidth, srcHeight);
+  const targetWidth = Math.max(1, Math.min(TELEGRAM_STICKER_EDGE, Math.round(srcWidth * scale)));
+  const targetHeight = Math.max(1, Math.min(TELEGRAM_STICKER_EDGE, Math.round(srcHeight * scale)));
+  const finalWidth = srcWidth >= srcHeight ? TELEGRAM_STICKER_EDGE : targetWidth;
+  const finalHeight = srcHeight >= srcWidth ? TELEGRAM_STICKER_EDGE : targetHeight;
+
+  const resizedPipeline = sharp(data)
+    .rotate()
+    .resize(finalWidth, finalHeight, { fit: 'fill' });
+
+  for (const quality of STICKER_WEBP_QUALITIES) {
+    const webp = await resizedPipeline.clone().webp({ quality, alphaQuality: 100 }).toBuffer();
+    if (webp.byteLength <= TELEGRAM_STATIC_STICKER_MAX_BYTES)
+      return { data: webp, width: finalWidth, height: finalHeight };
+  }
+
+  throw new Error(`Converted WebP sticker still exceeds Telegram's ${TELEGRAM_STATIC_STICKER_MAX_BYTES}-byte limit.`);
 };
 
 /** Resizes an image to fit within `maxEdge` as WebP while reporting original pixel dimensions. */

@@ -8,7 +8,7 @@ models:
     openai:
       apiBaseUrl: "https://api.openai.com/v1"
       apiKey: "${OPENAI_API_KEY}"
-      apiFormat: "responses" # openai-chat | responses | anthropic-messages | gemini-generate-content
+      apiFormat: "responses" # openai-chat | responses | anthropic-messages | gemini-generate-content | openai-images
       timeoutSec: 120
       images:
         maxCount: 100
@@ -55,6 +55,20 @@ models:
       # betas: ["example-feature-2026-01-01"]
       # thinking: { type: "adaptive" }
       # effort: "high"
+
+    # Optional image generation / editing models referenced by per-chat `tools.imageGen`:
+    # nano-banana-3:
+    #   use: [gemini]
+    #   model: "gemini-nano-banana-3"
+    #   description: "Fast, cost-effective, high literal prompt adherence (exact colors/layout), strong anime/stylized illustration and photorealistic lighting, supports up to 10 reference images, native transparent RGBA background, and stable multi-turn localized edits without drifting untouched regions. Best default for general generation, multi-reference compositing, and iterative editing."
+    #
+    # gpt-image-2.6-flare:
+    #   apiBaseUrl: "https://api.openai.com/v1"
+    #   apiKey: "${OPENAI_API_KEY}"
+    #   apiFormat: "openai-images"
+    #   model: "gpt-image-2.6-flare"
+    #   timeoutSec: 180
+    #   description: "Fast GPT-Image 2.6 variant excelling at typography, dense text rendering, structured UI/diagrams, rich atmospheric composition, and reliable native transparent RGBA stickers/cutouts. Supports explicit quality (low–max); preserves reference fidelity natively (prefer 1–2 edit turns rather than long multi-round edit chains)."
 
 # Optional ACP backends (supported for primary and subagents; probe and media
 # description always use LLM endpoints from `models`).
@@ -165,6 +179,8 @@ chats:
       tools:
         # Enable per chat only; automatically includes built-in spam moderation policy for Probe and Primary.
         banSpammer: false
+        # Ordered model keys exposed to `generate_image` (first is default; supports `openai-images` and `gemini-generate-content`).
+        # imageGen: ["nano-banana-3", "gpt-image-2.6-flare"]
         # web:
         #   search: "tavily" # tavily | microsoft-grounding | jina | exa
         #   fetch: "jina"

@@ -9,7 +9,7 @@ import type {
   TokenUsage,
 } from '@cahciua/contracts';
 import { callDecisions, callLlm, isDecisionEndpoint } from '@cahciua/llm';
-import type { ModelEndpoint } from '@cahciua/llm';
+import type { ObserverEndpoint } from '@cahciua/llm';
 import { renderSendGuardDecisionQuestions, renderSendGuardVolatileTail } from '@cahciua/prompts';
 
 import {
@@ -45,7 +45,7 @@ const stripCodeBlocks = (html: string): string => html
 
 const INTERNAL_LEAK_TAG_RE = /<\/?(?:in-reply-to|candidate-outgoing-message|chat-profile|user-profile|sticker-packs?|link-preview-added|reaction-updated|message-edited|message-deleted|thinking|thought|tool_call|function_call)\b/i;
 const INTERNAL_PROTOCOL_RE = /\[Tool Call:|\bHEARTBEAT_OK\b/i;
-const RAW_SEND_JSON_RE = /^\s*\{\s*"(?:text|reply_to|still_working|attachments|sticker_file_id)"\s*:/;
+const RAW_SEND_JSON_RE = /^\s*\{\s*"(?:text|reply_to|still_working|attachments|sticker|sticker_file_id)"\s*:/;
 const QUOTED_LITERAL_NEWLINE_RE = /[`"'「『【(]\s*\\n\s*[`"'」』】)]/g;
 const LITERAL_NEWLINE_IN_PROSE_RE = /(?:[。！？!?.,;:~～\p{Script=Han}\p{Emoji_Presentation}\w])\\n(?:\s*\\n|\s*[\p{Script=Han}A-Za-z0-9])/u;
 const RAW_MARKDOWN_FENCE_RE = /(?:^|\n)\s*```/;
@@ -210,7 +210,7 @@ export interface CreateSendMessageGuardParams {
   readonly env: ChatEnv;
   readonly primaryModel: string;
   readonly systemPrompt: string;
-  readonly model: ModelEndpoint;
+  readonly model: ObserverEndpoint;
   readonly maxRejectionsPerTurn: number;
   readonly getActiveTasks: () => readonly RunningCodeCellSummary[];
   readonly getActiveSubagents: () => readonly ActiveSubagentInfo[];

@@ -83,4 +83,67 @@ describe('decisions / systemone and sendGuard config validation', () => {
     (badWebpSysOne.models.sysone as Record<string, unknown>).images = { format: 'webp' };
     expect(() => parseConfig(badWebpSysOne)).toThrow();
   });
+
+  it('validates openai-images endpoints, model descriptions, and per-chat tools.imageGen role restrictions', () => {
+    const raw = {
+      ...baseConfig(),
+      models: {
+        ...baseConfig().models,
+        nano: {
+          apiBaseUrl: 'https://generativelanguage.googleapis.com',
+          apiKey: 'gk',
+          model: 'gemini-3.1-flash-image-preview',
+          apiFormat: 'gemini-generate-content',
+          description: 'Fast multi-turn image editor',
+        },
+        gptImg: {
+          apiBaseUrl: 'https://example.test/v1',
+          apiKey: 'ok',
+          model: 'gpt-image-2.6',
+          apiFormat: 'openai-images',
+          description: 'Strong typography & transparent cutouts',
+        },
+      },
+      chats: {
+        '-1001': {
+          probe: { model: 'dec' },
+          tools: {
+            imageGen: ['nano', 'gptImg', 'nano'],
+          },
+        },
+      },
+    };
+
+    const parsed = parseConfig(raw);
+    const chat = parsed.chats.get('-1001')!;
+    expect(chat.imageGen?.map(m => [m.key, m.endpoint.apiFormat, m.endpoint.description])).toEqual([
+      ['nano', 'gemini-generate-content', 'Fast multi-turn image editor'],
+      ['gptImg', 'openai-images', 'Strong typography & transparent cutouts'],
+    ]);
+
+    // Rejects openai-images on primary, probe, sendGuard, imageToText, and stickerPacks.summaryModel.
+    const badPrimary = structuredClone(raw);
+    (badPrimary.chats['-1001'] as Record<string, unknown>).primary = { model: 'gptImg' };
+    expect(() => parseConfig(badPrimary)).toThrow(/only supports tools\.imageGen/);
+
+    const badProbe = structuredClone(raw);
+    badProbe.chats['-1001'].probe = { model: 'gptImg' };
+    expect(() => parseConfig(badProbe)).toThrow(/only supports tools\.imageGen/);
+
+    const badGuard = structuredClone(raw);
+    (badGuard.chats['-1001'] as Record<string, unknown>).sendGuard = { model: 'gptImg' };
+    expect(() => parseConfig(badGuard)).toThrow(/only supports tools\.imageGen/);
+
+    const badImgToText = structuredClone(raw);
+    (badImgToText.chats['-1001'] as Record<string, unknown>).imageToText = { model: 'gptImg' };
+    expect(() => parseConfig(badImgToText)).toThrow(/only supports tools\.imageGen/);
+
+    const badSummary = { ...structuredClone(raw), stickerPacks: { summaryModel: 'gptImg' } };
+    expect(() => parseConfig(badSummary)).toThrow(/only supports tools\.imageGen/);
+
+    // Rejects non-image-gen protocols inside tools.imageGen.
+    const badImageGen = structuredClone(raw);
+    badImageGen.chats['-1001'].tools.imageGen = ['primary'];
+    expect(() => parseConfig(badImageGen)).toThrow(/not an image generation protocol/);
+  });
 });

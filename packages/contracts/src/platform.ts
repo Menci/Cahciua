@@ -10,11 +10,13 @@ import type {
 import type { CustomEmojiMedia } from './media';
 import type { ResolvedPackSticker, StickerMediaFormat, StickerPackSticker } from './sticker-packs';
 
-export interface SendMessageAttachment {
-  path: string;
-  type: 'photo' | 'document' | 'video' | 'audio' | 'voice' | 'animation' | 'video_note';
-  fileName?: string;
-}
+export type SendMessageAttachment = {
+  readonly type: 'photo' | 'document' | 'video' | 'audio' | 'voice' | 'animation' | 'video_note';
+  readonly fileName?: string;
+} & (
+  | { readonly path: string; readonly buffer?: undefined }
+  | { readonly buffer: Buffer; readonly path?: undefined }
+);
 
 export type StickerOrAnimationAttachment = ChatAttachment & { type: 'sticker' | 'animation' };
 
@@ -24,7 +26,13 @@ export type SendStickerTarget =
     readonly sourceMessageId: string;
     readonly attachment: StickerOrAnimationAttachment;
   }
-  | ({ readonly kind: 'pack' } & ResolvedPackSticker);
+  | ({ readonly kind: 'pack' } & ResolvedPackSticker)
+  | {
+    readonly kind: 'upload';
+    readonly buffer: Buffer;
+    readonly width: number;
+    readonly height: number;
+  };
 
 export interface RemoteStickerPackItem extends StickerPackSticker {
   readonly download: (signal?: AbortSignal) => Promise<Buffer>;
@@ -266,6 +274,7 @@ export interface ChatPlatform {
   downloadChatAvatar?: (chatId: string, photoId: string) => Promise<Buffer | undefined>;
   getCustomEmojiInfo?: (customEmojiIds: string[]) => Promise<CustomEmojiMedia[]>;
   fetchStickerPack?: (packId: string, knownHash?: number) => Promise<RemoteStickerPackFetchResult>;
+  downloadPackSticker?: (packId: string, documentId: string, signal?: AbortSignal) => Promise<Buffer | undefined>;
   registerCommands?: (registration: PlatformCommandRegistration) => Promise<void>;
   banSpammer: (chatId: string, messageId: string) => Promise<BanSpammerResult>;
   listChatMembers?: (chatId: string, options?: ListChatMembersOptions) => Promise<ListChatMembersResult>;

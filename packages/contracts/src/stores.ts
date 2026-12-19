@@ -70,6 +70,33 @@ export interface ToolOutputStore {
   readSlice: (id: number, offsetChars: number, limitChars: number, maxBytes?: number) => ToolOutputSlice | null;
 }
 
+export interface SaveGeneratedImageInput {
+  readonly model: string;
+  readonly mimeType: string;
+  readonly width: number;
+  readonly height: number;
+  readonly hasAlpha: boolean;
+  readonly data: Buffer;
+}
+
+export interface StoredGeneratedImage {
+  readonly id: number;
+  readonly model: string;
+  readonly mimeType: string;
+  readonly width: number;
+  readonly height: number;
+  readonly hasAlpha: boolean;
+  readonly data: Buffer;
+  readonly byteLength: number;
+  readonly createdAt: number;
+}
+
+/** Chat-scoped durable store for lossless generated images addressed via `generated:<id>` FileRefs. */
+export interface GeneratedImageStore {
+  readonly save: (input: SaveGeneratedImageInput) => { readonly id: number; readonly byteLength: number };
+  readonly load: (id: number) => StoredGeneratedImage | null;
+}
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | { readonly [key: string]: JsonValue } | readonly JsonValue[];
 

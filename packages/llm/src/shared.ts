@@ -57,19 +57,42 @@ const tryParseJson = (text: string): unknown => {
   }
 };
 
+const normalizeFetchInit = async (
+  init?: RequestInit,
+): Promise<UndiciRequestInit> => {
+  if (!init) return { dispatcher: llmHttpAgent };
+  if (init.body instanceof FormData) {
+    // Node's global `FormData` belongs to a separate undici realm from the
+    // workspace `undici` package; serialize via global `Response` so
+    // `undiciFetch` sends valid multipart/form-data bytes with `llmHttpAgent`.
+    const serialized = new Response(init.body);
+    const body = Buffer.from(await serialized.arrayBuffer());
+    const headers = new Headers(init.headers);
+    const contentType = serialized.headers.get('content-type');
+    if (contentType) headers.set('content-type', contentType);
+    return {
+      ...(init as UndiciRequestInit),
+      headers: [...headers.entries()],
+      body,
+      dispatcher: llmHttpAgent,
+    };
+  }
+  return { ...(init as UndiciRequestInit), dispatcher: llmHttpAgent };
+};
+
 /**
  * Injects transparent wire-level request/response dumping into 1st-party SDK
  * clients via their `fetch` option without modifying `request-dump.ts`.
  */
-export const createDumpingFetch = (dumpCtx: DumpContext): typeof fetch =>
-  async (input, init) => {
+export const createDumpingFetch = (dumpCtx: DumpContext): typeof fetch => {
+  const dumpingFetch = (async (input, init) => {
     const dumpId = dumpCtx.dumpId;
     if (dumpId && typeof init?.body === 'string')
       dumpLlmPayload(dumpId, 'req', tryParseJson(init.body));
 
     const response = await undiciFetch(
       input as UndiciRequestInfo,
-      { ...(init as UndiciRequestInit | undefined), dispatcher: llmHttpAgent },
+      await normalizeFetchInit(init),
     ) as unknown as Response;
     dumpCtx.lastRetryAfterMs = response.ok ? undefined : parseRetryAfterMs(response.headers);
     if (!dumpId) return response;
@@ -85,7 +108,12 @@ export const createDumpingFetch = (dumpCtx: DumpContext): typeof fetch =>
       statusText: response.statusText,
       headers,
     });
-  };
+  }) as typeof fetch & { Response?: typeof Response };
+  // Advertise global `Response` so SDK FormData probes (`openai` uploads) match
+  // the global `FormData` serialized by `normalizeFetchInit`.
+  dumpingFetch.Response = Response;
+  return dumpingFetch;
+};
 
 const parseRetryAfterMs = (headers?: Headers): number | undefined => {
   if (!headers) return undefined;

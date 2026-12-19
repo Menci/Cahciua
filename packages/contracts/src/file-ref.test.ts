@@ -12,6 +12,7 @@ describe('file-ref', () => {
     { raw: 'custom-emoji:5368324170671202286', ref: { kind: 'custom_emoji', customEmojiId: '5368324170671202286' } },
     { raw: 'sticker:cahciua_flower:13', ref: { kind: 'sticker_pack_item', packId: 'cahciua_flower', index: 13 } },
     { raw: 'sticker-pack:cahciua_flower:p2', ref: { kind: 'sticker_pack_sheet', packId: 'cahciua_flower', page: 2 } },
+    { raw: 'generated:42', ref: { kind: 'generated_image', id: 42 } },
   ];
 
   it('round-trips every FileRef variant', () => {
@@ -43,6 +44,10 @@ describe('file-ref', () => {
       'sticker-pack:pack:p0',
       'sticker-pack:a:b:p1',
       'sticker-pack::p1',
+      'generated:',
+      'generated:0',
+      'generated:-1',
+      'generated:abc',
     ];
     for (const raw of invalid)
       expect(parseFileRef(raw)).toBeNull();

@@ -6,12 +6,14 @@ import type {
   ChatAttachment,
   ChatPlatform,
   EventStore,
+  GeneratedImageStore,
   ImageDetail,
   ImageFrameStrip,
   ImageMeta,
   MediaBlobLookup,
   PreviewImageDownloader,
   RuntimeConfig,
+  StickerPackControl,
 } from '@cahciua/contracts';
 import { deduplicateFramesWithTimestamps, extractFrames, resizeImageToWebp, stitchFrameStrip } from '@cahciua/media';
 import { ExecaError, execa } from 'execa';
@@ -34,11 +36,15 @@ export interface MediaToolsDeps {
   readonly lookupCustomEmoji: CustomEmojiLookup;
   readonly lookupMediaBlob: MediaBlobLookup;
   readonly downloadPreviewImage?: PreviewImageDownloader;
+  readonly generatedImages?: GeneratedImageStore;
+  readonly stickerPacks?: StickerPackControl;
 }
 
-interface DownloadedVisual {
+export interface DownloadedVisual {
   readonly buffer: Buffer;
   readonly meta: ImageMeta;
+  readonly mimeType?: string;
+  readonly fileName?: string;
   readonly isAnimatedFormat?: {
     readonly type: 'animation' | 'sticker';
     readonly isAnimatedSticker?: boolean;
@@ -48,6 +54,28 @@ interface DownloadedVisual {
   };
 }
 
+export const mimeTypeToExtension = (mimeType: string | undefined): string => {
+  const lower = mimeType?.toLowerCase();
+  if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpg';
+  if (lower === 'image/webp') return 'webp';
+  if (lower === 'image/gif') return 'gif';
+  if (lower === 'application/x-tgsticker') return 'tgs';
+  if (lower === 'video/webm') return 'webm';
+  return 'png';
+};
+
+export const extractStaticImageBuffer = async (
+  downloaded: DownloadedVisual,
+  signal?: AbortSignal,
+): Promise<Buffer> => {
+  if (!downloaded.isAnimatedFormat) return downloaded.buffer;
+  const extracted = await extractFrames(downloaded.buffer, downloaded.isAnimatedFormat, 3, signal);
+  const middle = extracted.frames[Math.floor(extracted.frames.length / 2)];
+  if (!middle)
+    throw new Error('Failed to extract a still frame from animated media.');
+  return middle;
+};
+
 const isAnimatedAttachment = (att: ChatAttachment): boolean =>
   att.type === 'animation'
   || (att.type === 'sticker' && (
@@ -56,14 +84,14 @@ const isAnimatedAttachment = (att: ChatAttachment): boolean =>
     || Boolean(att.frameTimestamps && att.frameTimestamps.length > 1)
   ));
 
-const downloadByFileId = async (
+export const downloadByFileId = async (
   deps: MediaToolsDeps,
   fileId: string,
   signal?: AbortSignal,
 ): Promise<DownloadedVisual> => {
   const ref = parseFileRef(fileId);
   if (!ref)
-    throw new Error(`Invalid file_id "${fileId}". Expected "<msgId>:<idx>", "<msgId>:lp:<idx>", "user-avatar:<uid>:<photoId>", "chat-avatar:<chatId>:<photoId>", or "custom-emoji:<id>".`);
+    throw new Error(`Invalid file_id "${fileId}". Expected "<msgId>:<idx>", "<msgId>:lp:<idx>", "generated:<id>", "sticker:<pack_id>:<idx>", "user-avatar:<uid>:<photoId>", "chat-avatar:<chatId>:<photoId>", or "custom-emoji:<id>".`);
 
   switch (ref.kind) {
   case 'attachment': {
@@ -94,7 +122,13 @@ const downloadByFileId = async (
         }
       : undefined;
 
-    return { buffer, meta, ...(animated ? { isAnimatedFormat: animated } : {}) };
+    return {
+      buffer,
+      meta,
+      ...(att.mimeType ? { mimeType: att.mimeType } : {}),
+      ...(att.fileName ? { fileName: att.fileName } : {}),
+      ...(animated ? { isAnimatedFormat: animated } : {}),
+    };
   }
 
   case 'link_preview': {
@@ -159,11 +193,59 @@ const downloadByFileId = async (
     };
   }
 
+  case 'generated_image': {
+    if (!deps.generatedImages)
+      throw new Error(`Generated image "${fileId}" is unavailable in this context.`);
+    const stored = deps.generatedImages.load(ref.id);
+    if (!stored)
+      throw new Error(`Generated image "${fileId}" was not found in this chat.`);
+    const ext = mimeTypeToExtension(stored.mimeType);
+    return {
+      buffer: stored.data,
+      meta: { kind: 'photo' },
+      mimeType: stored.mimeType,
+      fileName: `generated-${stored.id}.${ext}`,
+    };
+  }
+
   case 'sticker_pack_sheet':
     throw new Error(`Use \`view_sticker_pack(pack_id="${ref.packId}", page=${ref.page})\` to inspect sticker pack contact sheets.`);
 
-  case 'sticker_pack_item':
-    throw new Error(`Use \`view_sticker_pack(pack_id="${ref.packId}")\` to inspect pack stickers or \`send_message(sticker_file_id="${fileId}")\` to send.`);
+  case 'sticker_pack_item': {
+    if (!deps.stickerPacks || !deps.platform.downloadPackSticker)
+      throw new Error(`Use \`view_sticker_pack(pack_id="${ref.packId}")\` to inspect pack stickers or \`send_message(sticker="${fileId}")\` to send.`);
+    const resolved = await deps.stickerPacks.resolvePackSticker(ref.packId, ref.index, signal);
+    const buffer = await deps.platform.downloadPackSticker(resolved.packId, resolved.sticker.documentId, signal);
+    if (!buffer)
+      throw new Error(`Sticker "${fileId}" could not be downloaded from pack "${resolved.packId}".`);
+    const mimeType = resolved.sticker.format === 'animated'
+      ? 'application/x-tgsticker'
+      : resolved.sticker.format === 'video'
+        ? 'video/webm'
+        : 'image/webp';
+    return {
+      buffer,
+      meta: {
+        kind: 'sticker',
+        pack: resolved.title,
+        packId: resolved.packId,
+        ...(resolved.sticker.emoji ? { emoji: resolved.sticker.emoji } : {}),
+      },
+      mimeType,
+      fileName: `${resolved.packId}-${resolved.sticker.index}.${mimeTypeToExtension(mimeType)}`,
+      ...(resolved.sticker.format !== 'static'
+        ? {
+            isAnimatedFormat: {
+              type: 'sticker' as const,
+              isAnimatedSticker: resolved.sticker.format === 'animated',
+              isVideoSticker: resolved.sticker.format === 'video',
+              mimeType,
+              ...(resolved.sticker.durationSec !== undefined ? { duration: resolved.sticker.durationSec } : {}),
+            },
+          }
+        : {}),
+    };
+  }
   }
 };
 
@@ -171,7 +253,7 @@ const DownloadFileSchema = v.object({
   file_id: v.pipe(
     v.string(),
     v.minLength(1),
-    v.description('The `file-id` attribute of an `<attachment>` or `<image>` element (including link previews, avatars, and custom emojis).'),
+    v.description('The `file-id` of an `<attachment>` or `<image>` element (including `generated:<id>`, link previews, avatars, custom emojis, and pack stickers).'),
   ),
   path: v.pipe(
     v.string(),
@@ -226,7 +308,7 @@ const ReadImageSchema = v.object({
   file_id: v.optional(v.pipe(
     v.string(),
     v.minLength(1),
-    v.description('The `file-id` of an in-chat image, sticker, animation, avatar, link preview image, or custom emoji.'),
+    v.description('The `file-id` of an in-chat image, `generated:<id>`, sticker, animation, avatar, link preview image, or custom emoji.'),
   )),
   path: v.optional(v.pipe(
     v.string(),

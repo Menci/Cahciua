@@ -15,8 +15,8 @@ import type {
 } from '@cahciua/contracts';
 import { DEFAULT_LINK_PREVIEW_CONFIG } from '@cahciua/link-preview';
 import type { LinkPreviewConfig } from '@cahciua/link-preview';
-import { isDecisionEndpoint } from '@cahciua/llm';
-import type { LlmEndpoint, ModelEndpoint } from '@cahciua/llm';
+import { isDecisionEndpoint, isImageGenEndpoint, isImageGenOnlyEndpoint } from '@cahciua/llm';
+import type { ImageGenEndpoint, LlmEndpoint, ModelEndpoint, ObserverEndpoint } from '@cahciua/llm';
 import * as v from 'valibot';
 import { parse as parseYaml } from 'yaml';
 
@@ -26,8 +26,13 @@ const DEFAULT_STICKER_PACK_MAX_ANIM_FRAMES = 5;
 const DEFAULT_SEND_GUARD_MAX_REJECTIONS = 1;
 
 export interface SendGuardConfig {
-  readonly model: ModelEndpoint;
+  readonly model: ObserverEndpoint;
   readonly maxRejectionsPerTurn: number;
+}
+
+export interface ResolvedImageGenModel {
+  readonly key: string;
+  readonly endpoint: ImageGenEndpoint;
 }
 
 export interface StickerPackServiceConfig {
@@ -234,6 +239,7 @@ const commonLlmEntries = {
   apiBaseUrl: nonEmptyString,
   apiKey: v.string(),
   model: nonEmptyString,
+  description: v.optional(nonEmptyString),
   timeoutSec: v.optional(v.pipe(v.number(), v.minValue(1))),
 };
 
@@ -304,6 +310,10 @@ const ModelEndpointSchema = v.variant('apiFormat', [
     apiFormat: v.literal('systemone'),
     images: v.optional(NonWebpImagesSchema),
     enableLongContext: v.optional(v.boolean()),
+  }),
+  v.strictObject({
+    ...commonLlmEntries,
+    apiFormat: v.literal('openai-images'),
   }),
 ]);
 
@@ -400,6 +410,7 @@ const ChatToolsSchema = v.strictObject({
     search: v.nullish(v.picklist(['tavily', 'microsoft-grounding', 'jina', 'exa'])),
     fetch: v.nullish(v.picklist(['jina'])),
   })),
+  imageGen: v.nullish(v.array(nonEmptyString)),
 });
 
 const SubagentPresetNameSchema = v.pipe(
@@ -508,9 +519,10 @@ export interface ResolvedChatConfig {
   operatorUserIds: ReadonlySet<string>;
   debounce: DebounceConfig;
   compaction: CompactionConfig;
-  probe: { model: ModelEndpoint };
+  probe: { model: ObserverEndpoint };
   sendGuard?: SendGuardConfig;
   imageToText?: ImageMediaConfig;
+  imageGen?: readonly ResolvedImageGenModel[];
   maxAnimationFrames: number;
   linkPreview?: LinkPreviewConfig;
   subagents?: ResolvedSubagentsConfig;
@@ -551,18 +563,54 @@ const requireModel = (models: ReadonlyMap<string, ModelEndpoint>, name: string):
   return endpoint;
 };
 
+const requireObserverModel = (
+  models: ReadonlyMap<string, ModelEndpoint>,
+  name: string,
+  role: string,
+): ObserverEndpoint => {
+  const endpoint = requireModel(models, name);
+  if (isImageGenOnlyEndpoint(endpoint)) {
+    throw new Error(
+      `Model "${name}" uses "${endpoint.apiFormat}" which only supports tools.imageGen, not ${role}`,
+    );
+  }
+  return endpoint;
+};
+
 const requireLlmModel = (
   models: ReadonlyMap<string, ModelEndpoint>,
   name: string,
   role: string,
 ): LlmEndpoint => {
-  const endpoint = requireModel(models, name);
+  const endpoint = requireObserverModel(models, name, role);
   if (isDecisionEndpoint(endpoint)) {
     throw new Error(
       `Model "${name}" uses "${endpoint.apiFormat}" which only supports decision roles (probe, sendGuard), not ${role}`,
     );
   }
   return endpoint;
+};
+
+const resolveImageGenModels = (
+  chatId: string,
+  rawKeys: readonly string[] | null | undefined,
+  models: ReadonlyMap<string, ModelEndpoint>,
+): readonly ResolvedImageGenModel[] | undefined => {
+  if (!rawKeys || rawKeys.length === 0) return undefined;
+  const resolved: ResolvedImageGenModel[] = [];
+  const seen = new Set<string>();
+  for (const key of rawKeys) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const endpoint = requireModel(models, key);
+    if (!isImageGenEndpoint(endpoint)) {
+      throw new Error(
+        `Chat ${chatId}: tools.imageGen model "${key}" uses "${endpoint.apiFormat}", which is not an image generation protocol (expected "openai-images" or "gemini-generate-content").`,
+      );
+    }
+    resolved.push({ key, endpoint });
+  }
+  return resolved;
 };
 
 const requireAcp = (acp: ReadonlyMap<string, AcpEndpoint>, name: string): AcpEndpoint => {
@@ -658,13 +706,13 @@ export const parseConfig = (
     const primary = resolveBackendTarget(chat.primary, models, acp, 'primary');
 
     const probeModel = (() => {
-      if (chat.probe.model) return requireModel(models, chat.probe.model);
+      if (chat.probe.model) return requireObserverModel(models, chat.probe.model, 'probe');
       if (primary.kind === 'llm') return primary.endpoint;
       throw new Error(`Chat ${chatId}: probe.model is required when primary uses ACP`);
     })();
     const sendGuard: SendGuardConfig | undefined = chat.sendGuard
       ? {
-          model: requireModel(models, chat.sendGuard.model),
+          model: requireObserverModel(models, chat.sendGuard.model, 'sendGuard'),
           maxRejectionsPerTurn: chat.sendGuard.maxRejectionsPerTurn,
         }
       : undefined;
@@ -674,6 +722,7 @@ export const parseConfig = (
           maxConcurrency: chat.imageToText.maxConcurrency,
         }
       : undefined;
+    const imageGen = resolveImageGenModels(chatId, chat.tools.imageGen, models);
 
     if (imageToText?.model.images?.maxCount === 0) {
       throw new Error(
@@ -718,6 +767,7 @@ export const parseConfig = (
       probe: { model: probeModel },
       ...(sendGuard ? { sendGuard } : {}),
       ...(imageToText ? { imageToText } : {}),
+      ...(imageGen ? { imageGen } : {}),
       maxAnimationFrames: chat.maxAnimationFrames,
       ...(chat.linkPreview ? { linkPreview: chat.linkPreview } : {}),
       ...(subagents ? { subagents } : {}),

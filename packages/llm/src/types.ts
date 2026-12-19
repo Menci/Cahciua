@@ -1,11 +1,16 @@
 import type {
   DecisionAnswer,
   DecisionQuestion,
+  GeminiImageSize,
   HostStepResult,
   HostToolNotification,
   HostToolResult,
+  ImageGenAspectRatio,
+  ImageGenBackground,
+  ImageGenInputImage,
   ModelImageFormat,
   ModelImagesConfig,
+  OpenAiImageQuality,
   PromptEnvelope,
   TokenUsage,
   ToolSchema,
@@ -16,6 +21,7 @@ interface BaseLlmEndpoint<F extends ModelImageFormat = ModelImageFormat> {
   apiBaseUrl: string;
   apiKey: string;
   model: string;
+  description?: string;
   images?: ModelImagesConfig<F>;
   timeoutSec?: number;
 }
@@ -92,6 +98,16 @@ export interface SystemOneEndpoint extends BaseLlmEndpoint<'jpeg' | 'png'> {
   enableLongContext?: boolean;
 }
 
+/** OpenAI Images API (`POST /v1/images/generations` and `POST /v1/images/edits`) endpoint configuration. */
+export interface OpenAiImagesEndpoint {
+  apiFormat: 'openai-images';
+  apiBaseUrl: string;
+  apiKey: string;
+  model: string;
+  description?: string;
+  timeoutSec?: number;
+}
+
 export type LlmEndpoint =
   | AnthropicMessagesEndpoint
   | GeminiGenerateContentEndpoint
@@ -102,10 +118,46 @@ export type DecisionEndpoint =
   | OpenAiDecisionsEndpoint
   | SystemOneEndpoint;
 
-export type ModelEndpoint = LlmEndpoint | DecisionEndpoint;
+export type ObserverEndpoint = LlmEndpoint | DecisionEndpoint;
+
+export type ImageGenEndpoint =
+  | OpenAiImagesEndpoint
+  | GeminiGenerateContentEndpoint;
+
+export type ModelEndpoint = LlmEndpoint | DecisionEndpoint | OpenAiImagesEndpoint;
 
 export const isDecisionEndpoint = (endpoint: ModelEndpoint): endpoint is DecisionEndpoint =>
   endpoint.apiFormat === 'decisions' || endpoint.apiFormat === 'systemone';
+
+export const isImageGenOnlyEndpoint = (endpoint: ModelEndpoint): endpoint is OpenAiImagesEndpoint =>
+  endpoint.apiFormat === 'openai-images';
+
+export const isImageGenEndpoint = (endpoint: ModelEndpoint): endpoint is ImageGenEndpoint =>
+  endpoint.apiFormat === 'openai-images' || endpoint.apiFormat === 'gemini-generate-content';
+
+export interface ImageGenerateCallParams {
+  readonly endpoint: ImageGenEndpoint;
+  readonly prompt: string;
+  readonly inputImages?: readonly ImageGenInputImage[];
+  readonly aspectRatio?: ImageGenAspectRatio;
+  readonly background?: ImageGenBackground;
+  readonly size?: string;
+  readonly quality?: OpenAiImageQuality;
+  readonly imageSize?: GeminiImageSize;
+  readonly signal?: AbortSignal;
+  readonly logger: Logger;
+  readonly label: string;
+  readonly dumpId?: string;
+}
+
+export interface ImageGenerateCallResult {
+  readonly data: Buffer;
+  readonly mimeType: string;
+  readonly model: string;
+  readonly usage: TokenUsage;
+  readonly text?: string;
+  readonly revisedPrompt?: string;
+}
 
 export interface DecisionCallParams {
   readonly endpoint: DecisionEndpoint;

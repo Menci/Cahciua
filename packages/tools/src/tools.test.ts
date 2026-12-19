@@ -1,10 +1,18 @@
 import { crc32, deflateSync } from 'node:zlib';
 
-import { createToolExecutor } from '@cahciua/agent';
+import { createToolExecutor, toToolSchema } from '@cahciua/agent';
 import type { ToolDefinition } from '@cahciua/agent';
 import type { UnobservedCellCompletion } from '@cahciua/codemode';
-import type { ChatPlatform, StickerPackControl } from '@cahciua/contracts';
+import type {
+  ChatPlatform,
+  ImageGenControl,
+  ImageGenRequest,
+  SendMessageAttachment,
+  SendStickerTarget,
+  StickerPackControl,
+} from '@cahciua/contracts';
 import { createChatStores, createDatabase, runMigrations } from '@cahciua/db';
+import { inspectImageWithAlpha } from '@cahciua/media';
 import { createLogg } from '@guiiai/logg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -570,7 +578,7 @@ describe('L4 tools and codemode runtime', () => {
     const sentPack = await exec.execute({
       callId: 'sp4',
       name: 'send_message',
-      args: { sticker_file_id: 'sticker:cat_pack:7' },
+      args: { sticker: 'sticker:cat_pack:7' },
     });
     expect(JSON.parse((sentPack.content[0] as { text: string }).text)).toMatchObject({ ok: true, message_id: '501' });
     expect(sentTargets[0]).toMatchObject({
@@ -595,7 +603,7 @@ describe('L4 tools and codemode runtime', () => {
     await exec.execute({
       callId: 'sp5',
       name: 'send_message',
-      args: { sticker_file_id: 'm50:0' },
+      args: { sticker: 'm50:0' },
     });
     expect(usedPacks).toEqual(['cat_pack', 'cat_pack']);
 
@@ -618,7 +626,7 @@ describe('L4 tools and codemode runtime', () => {
     const badCaptionRes = await exec.execute({
       callId: 'sp6',
       name: 'send_message',
-      args: { sticker_file_id: 'sticker:cat_pack:7', text: 'nope' },
+      args: { sticker: 'sticker:cat_pack:7', text: 'nope' },
     });
     expect(badCaptionRes.turnControl).toBe('continue');
     expect((JSON.parse((badCaptionRes.content[0] as { text: string }).text) as { error?: string }).error)
@@ -697,14 +705,14 @@ describe('L4 tools and codemode runtime', () => {
     const packSticker = await exec.execute({
       callId: 'sg-pack',
       name: 'send_message',
-      args: { sticker_file_id: 'sticker:cat_pack:1' },
+      args: { sticker: 'sticker:cat_pack:1' },
     });
     expect(packSticker.turnControl).toBe('yield');
 
     const animOnly = await exec.execute({
       callId: 'sg-anim-only',
       name: 'send_message',
-      args: { sticker_file_id: '77:0' },
+      args: { sticker: '77:0' },
     });
     expect(animOnly.turnControl).toBe('yield');
     expect(platform.sendSticker).toHaveBeenCalledTimes(2);
@@ -714,7 +722,7 @@ describe('L4 tools and codemode runtime', () => {
     const blockedAnim = await exec.execute({
       callId: 'sg-anim-text',
       name: 'send_message',
-      args: { sticker_file_id: '77:0', text: 'Certainly! Here is a gif.' },
+      args: { sticker: '77:0', text: 'Certainly! Here is a gif.' },
     });
     expect(blockedAnim.turnControl).toBe('continue');
     expect(reviewedDrafts).toHaveLength(1);
@@ -1188,5 +1196,276 @@ describe('L4 tools and codemode runtime', () => {
 
     const rejectedDel = parseText(await executor.execute({ callId: 'c8', name: 'delete_own_message', args: { message_id: '200' } }));
     expect(rejectedDel).toMatchObject({ ok: false, reason: 'not_own_message' });
+  });
+
+  it('supports generate_image dynamic schema, protocol checks, generated:<id> round-trip, and unified send_message delivery', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+
+    const generatedPng = makePng(640, 320); // RGBA alpha=100 (transparent)
+    const packPng = makePng(64, 64);
+    const sentMessages: Array<{ text: string; attachments?: SendMessageAttachment[] }> = [];
+    const sentStickers: SendStickerTarget[] = [];
+
+    const platform: ChatPlatform = {
+      ...makeStubPlatform(),
+      sendMessage: vi.fn(async (_chatId, text, _replyTo, attachments) => {
+        sentMessages.push({ text, ...(attachments ? { attachments } : {}) });
+        return { messageId: String(900 + sentMessages.length), date: 1 };
+      }),
+      sendSticker: vi.fn(async (_chatId, target) => {
+        sentStickers.push(target);
+        return { messageId: String(1000 + sentStickers.length), date: 1 };
+      }),
+      downloadPackSticker: vi.fn(async () => packPng),
+    };
+
+    const stickerPacks: StickerPackControl = {
+      ...makeStubStickerPacks(),
+      resolvePackSticker: async (packId, index) => ({
+        packId,
+        title: 'Cat Pack',
+        sticker: { index, documentId: `doc-${index}`, format: 'static' as const, emoji: '🐱' },
+      }),
+    };
+
+    const recordedRequests: ImageGenRequest[] = [];
+    const dualImageGen: ImageGenControl = {
+      models: [
+        { key: 'nano-banana-3', model: 'gemini-3.1-flash-image-preview', protocol: 'gemini-generate-content', description: 'Fast editor' },
+        { key: 'gpt-image-2.6', model: 'gpt-image-2.6', protocol: 'openai-images', description: 'Best typography' },
+      ],
+      generate: async request => {
+        recordedRequests.push(request);
+        const key = request.modelKey ?? 'nano-banana-3';
+        return {
+          data: generatedPng,
+          mimeType: 'image/png',
+          modelKey: key,
+          model: key === 'gpt-image-2.6' ? 'gpt-image-2.6' : 'gemini-3.1-flash-image-preview',
+          ...(key === 'nano-banana-3' ? { text: 'Rendered cleanly.' } : { revisedPrompt: 'refined prompt' }),
+        };
+      },
+    };
+
+    // Dynamic schema trimming: single Gemini model omits `model` and OpenAI-only params.
+    const singleGeminiPart = createPrimaryToolPartition({
+      chatId: '-1001',
+      platform,
+      eventStore: stores.events,
+      toolOutputStore: stores.toolOutputs,
+      generatedImages: stores.generatedImages,
+      memories: stores.memories,
+      stickerPacks,
+      imageGen: { models: [dualImageGen.models[0]!], generate: dualImageGen.generate },
+      runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+      toolsConfig: { banSpammer: false },
+      maxToolTextBytes: 8_000,
+      blockedUserIds: new Set(),
+      lookupCustomEmoji: () => null,
+      lookupMediaBlob: stores.lookupMediaBlob,
+      logger,
+    });
+    const singleGenSchema = toToolSchema(singleGeminiPart.nested.find(t => t.name === 'generate_image')!);
+    expect(singleGenSchema.kind).not.toBe('freeform');
+    if (singleGenSchema.kind !== 'freeform') {
+      const props = Object.keys((singleGenSchema.parameters as { properties: Record<string, unknown> }).properties);
+      expect(props).not.toContain('model');
+      expect(props).not.toContain('quality');
+      expect(props).not.toContain('size');
+      expect(props).toContain('image_size');
+    }
+
+    // Dual-model partition + subagent inheritance.
+    const tmpFile = `/tmp/cahciua-test-sticker-${Date.now()}.png`;
+    const fs = await import('node:fs/promises');
+    await fs.writeFile(tmpFile, generatedPng);
+    cleanups.push(async () => { await fs.rm(tmpFile, { force: true }); });
+
+    const dualDeps = {
+      chatId: '-1001',
+      platform,
+      eventStore: stores.events,
+      toolOutputStore: stores.toolOutputs,
+      generatedImages: stores.generatedImages,
+      memories: stores.memories,
+      stickerPacks,
+      imageGen: dualImageGen,
+      runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+      toolsConfig: { banSpammer: false },
+      maxToolTextBytes: 8_000,
+      blockedUserIds: new Set<string>(),
+      lookupCustomEmoji: () => null,
+      lookupMediaBlob: stores.lookupMediaBlob,
+      logger,
+    };
+    const part = createPrimaryToolPartition(dualDeps);
+    const subPart = createSubagentToolPartition({
+      ...dualDeps,
+      allowedInternalTools: ['generate_image', 'read_image'],
+      messageMain: () => ({ ok: true }),
+      finalizeSubagent: () => ({ ok: true, status: 'finalized' }),
+    });
+    expect(subPart.nested.map(t => t.name)).toContain('generate_image');
+
+    const genTool = part.nested.find(t => t.name === 'generate_image')!;
+    expect(genTool.description).toContain('`nano-banana-3` (gemini-generate-content, default): Fast editor');
+    expect(genTool.description).toContain('`gpt-image-2.6` (openai-images): Best typography');
+
+    const exec = createToolExecutor({
+      tools: [...part.direct, ...part.nested],
+      toolOutputStore: stores.toolOutputs,
+      maxToolTextBytes: 8_000,
+      logger,
+    });
+
+    // Strict protocol validation rejects mismatched options without silently dropping them.
+    const badGemOpt = await exec.execute({
+      callId: 'ig-bad-1',
+      name: 'generate_image',
+      args: { model: 'nano-banana-3', prompt: 'cat', quality: 'high' },
+    });
+    expect(badGemOpt.isError).toBe(true);
+    expect((badGemOpt.content[0] as { text: string }).text).toContain('OpenAI image models');
+
+    const badOaiOpt = await exec.execute({
+      callId: 'ig-bad-2',
+      name: 'generate_image',
+      args: { model: 'gpt-image-2.6', prompt: 'cat', image_size: '2K' },
+    });
+    expect(badOaiOpt.isError).toBe(true);
+    expect((badOaiOpt.content[0] as { text: string }).text).toContain('Gemini image models');
+
+    const badSizeCombo = await exec.execute({
+      callId: 'ig-bad-3',
+      name: 'generate_image',
+      args: { model: 'gpt-image-2.6', prompt: 'cat', size: '1024x1024', aspect_ratio: '1:1' },
+    });
+    expect(badSizeCombo.isError).toBe(true);
+    expect((badSizeCombo.content[0] as { text: string }).text).toContain('Cannot specify both');
+
+    // Generate image -> saved as generated:1 with metadata + WebP preview image.
+    const genOut = await exec.execute({
+      callId: 'ig-1',
+      name: 'generate_image',
+      args: { prompt: 'cute transparent cat sticker', background: 'transparent', image_size: '2K' },
+    });
+    expect(genOut.isError).toBeFalsy();
+    const meta1 = JSON.parse((genOut.content[0] as { text: string }).text) as Record<string, unknown>;
+    expect(meta1).toMatchObject({
+      file_id: 'generated:1',
+      width: 640,
+      height: 320,
+      mime_type: 'image/png',
+      has_alpha: true,
+      model: 'nano-banana-3',
+      text: 'Rendered cleanly.',
+    });
+    expect(genOut.content.some(p => p.kind === 'image' && p.mimeType === 'image/webp')).toBe(true);
+
+    // Edit combining generated:1 + sticker:cat_pack:2 + workspace path.
+    const editOut = await exec.execute({
+      callId: 'ig-2',
+      name: 'generate_image',
+      args: {
+        model: 'gpt-image-2.6',
+        prompt: 'merge all three',
+        input_images: ['generated:1', 'sticker:cat_pack:2', tmpFile],
+        quality: 'high',
+      },
+    });
+    expect(editOut.isError).toBeFalsy();
+    expect(recordedRequests[1]!.inputImages).toHaveLength(3);
+    expect(recordedRequests[1]!.quality).toBe('high');
+
+    // read_image resolves generated:1 cleanly.
+    const readGen = await exec.execute({
+      callId: 'ig-read',
+      name: 'read_image',
+      args: { file_id: 'generated:1' },
+    });
+    expect(readGen.isError).toBeFalsy();
+    expect((readGen.content[0] as { text: string }).text).toContain('file-id="generated:1"');
+
+    // send_message delivery modes for generated:1 and local workspace path:
+    // 1. Photo attachment via file_id
+    await exec.execute({
+      callId: 'sm-photo',
+      name: 'send_message',
+      args: { text: 'look!', attachments: [{ type: 'photo', file_id: 'generated:1' }] },
+    });
+    expect(sentMessages[0]!.attachments?.[0]).toMatchObject({
+      type: 'photo',
+      fileName: 'generated-1.png',
+    });
+    expect(sentMessages[0]!.attachments?.[0]!.buffer?.equals(generatedPng)).toBe(true);
+
+    // 2. Lossless document attachment via file_id
+    await exec.execute({
+      callId: 'sm-doc',
+      name: 'send_message',
+      args: { attachments: [{ type: 'document', file_id: 'generated:1', file_name: 'raw.png' }] },
+    });
+    expect(sentMessages[1]!.attachments?.[0]).toMatchObject({
+      type: 'document',
+      fileName: 'raw.png',
+    });
+
+    // 3. Standalone WebP sticker via generated:1 (auto-converted to 512x256 RGBA WebP)
+    await exec.execute({
+      callId: 'sm-stk-gen',
+      name: 'send_message',
+      args: { sticker: 'generated:1' },
+    });
+    expect(sentStickers[0]!.kind).toBe('upload');
+    if (sentStickers[0]!.kind === 'upload') {
+      expect(sentStickers[0]!.width).toBe(512);
+      expect(sentStickers[0]!.height).toBe(256);
+      expect(await inspectImageWithAlpha(sentStickers[0]!.buffer)).toMatchObject({
+        format: 'webp',
+        width: 512,
+        height: 256,
+        hasAlpha: true,
+      });
+    }
+
+    // 4. Standalone WebP sticker via workspace image path
+    await exec.execute({
+      callId: 'sm-stk-path',
+      name: 'send_message',
+      args: { sticker: tmpFile },
+    });
+    expect(sentStickers[1]!.kind).toBe('upload');
+
+    // Rejects caption on converted sticker
+    const badConvertedCaption = await exec.execute({
+      callId: 'sm-stk-cap',
+      name: 'send_message',
+      args: { sticker: 'generated:1', text: 'no caption' },
+    });
+    expect(badConvertedCaption.turnControl).toBe('continue');
+    expect(sentStickers).toHaveLength(2);
+
+    // Codemode exec integration: tools.generate_image returns CallToolResult compatible with content(...).
+    const toolset = createPrimaryToolset({
+      ...dualDeps,
+      kvStore: stores.codemodeStore('primary'),
+    });
+    cleanups.push(() => toolset.dispose());
+    const outerExec = createToolExecutor({
+      tools: toolset.tools,
+      toolOutputStore: stores.toolOutputs,
+      maxToolTextBytes: 8_000,
+      logger,
+    });
+    const cmRes = await outerExec.execute({
+      callId: 'cm-ig-1',
+      name: 'exec',
+      args: 'const r = await tools.generate_image({ prompt: "from codemode" }); content(r.content);',
+    });
+    expect(cmRes.isError).toBeFalsy();
+    expect(cmRes.content.some(p => p.kind === 'image' && p.mimeType === 'image/webp')).toBe(true);
+    expect(cmRes.content.filter(p => p.kind === 'text').map(p => p.text).join('')).toContain('"file_id":"generated:3"');
   });
 });

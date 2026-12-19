@@ -6,12 +6,16 @@ export {
   encodeOutboundImage,
   encodePromptImages,
   inspectImage,
+  inspectImageWithAlpha,
+  prepareTelegramStickerWebp,
   resizeImageToWebp,
 } from './image-encode';
 export type {
   EncodedOutboundImage,
   EncodeOutboundImageOptions,
   InspectedImage,
+  InspectedImageDetails,
+  PreparedStickerWebp,
   ResizedWebpImage,
 } from './image-encode';
 export { renderStickerPackSheets } from './sticker-pack-sheet';

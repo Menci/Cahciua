@@ -309,13 +309,13 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       },
     ));
     expect(valid.chats.get('-1001')?.imageToText?.model.model).toBe('gpt-5-vision');
-    expect(valid.models.get('cappedProbe')?.images).toEqual({ maxCount: 5, format: 'webp', quality: 80 });
+    expect(valid.models.get('cappedProbe')).toMatchObject({ images: { maxCount: 5, format: 'webp', quality: 80 } });
 
     // Format-only images config without maxCount does not require imageToText.
     const formatOnly = parseConfig(withModels(
       { primary: { ...baseConfig().models.primary, images: { format: 'jpeg', quality: 85 } } },
     ));
-    expect(formatOnly.models.get('primary')?.images).toEqual({ format: 'jpeg', quality: 85 });
+    expect(formatOnly.models.get('primary')).toMatchObject({ images: { format: 'jpeg', quality: 85 } });
 
     // Profile inheritance deep-merges images sub-fields cleanly.
     const mergedProfile = parseConfig({
@@ -336,7 +336,7 @@ describe('config schema, profile expansion, and single-pass resolution', () => {
       },
       chats: { '-1001': { imageToText: { model: 'vision' } } },
     });
-    expect(mergedProfile.models.get('primary')?.images).toEqual({ maxCount: 20, format: 'jpeg', quality: 85 });
+    expect(mergedProfile.models.get('primary')).toMatchObject({ images: { maxCount: 20, format: 'jpeg', quality: 85 } });
 
     // Invalid images combinations: quality without format, quality with png, quality out of 1..100, text-only imageToText.
     expect(() => parseConfig(withModels(

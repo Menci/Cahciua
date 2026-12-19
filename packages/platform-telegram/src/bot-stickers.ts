@@ -257,6 +257,29 @@ export const createBotStickers = (deps: BotStickersDeps) => {
     return result.value;
   };
 
+  const sendUploadedSticker = async (
+    chatId: string,
+    sticker: { readonly buffer: Buffer; readonly width: number; readonly height: number },
+    opts?: SendOptions,
+  ): Promise<SentMessage> => {
+    const peer = await resolveChatPeer(chatId);
+    const sent = await client.sendFile(peer, {
+      file: namedBuffer(sticker.buffer, 'sticker.webp'),
+      attributes: [
+        new Api.DocumentAttributeSticker({
+          alt: '',
+          stickerset: new Api.InputStickerSetEmpty(),
+        }),
+        new Api.DocumentAttributeImageSize({
+          w: sticker.width,
+          h: sticker.height,
+        }),
+      ],
+      replyTo: opts?.replyToMessageId,
+    });
+    return toSent(sent);
+  };
+
   const downloadPackSticker = async (
     packId: string,
     documentId: string,
@@ -434,6 +457,7 @@ export const createBotStickers = (deps: BotStickersDeps) => {
   return {
     sendSticker,
     sendPackSticker,
+    sendUploadedSticker,
     downloadPackSticker,
     fetchStickerPack,
     getCustomEmojiInfo,

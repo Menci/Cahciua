@@ -5,6 +5,7 @@ import type {
   CreateAgentSessionInput,
   CustomEmojiAsset,
   EventStore,
+  GeneratedImageStore,
   MediaBlobLookup,
   MediaBlobPersister,
   MemoryStore,
@@ -32,6 +33,7 @@ import {
   messageExists,
   persistEvent,
 } from './events';
+import { createGeneratedImageStore } from './generated-images';
 import { loadMediaBlob, persistMediaBlob } from './media-blobs';
 import { createMemoryStore } from './memories';
 import { createProbeStore } from './probe-logs';
@@ -47,6 +49,7 @@ export interface ChatStores {
   readonly probe: ProbeStore;
   readonly subagents: SubagentStore;
   readonly toolOutputs: ToolOutputStore;
+  readonly generatedImages: GeneratedImageStore;
   readonly memories: MemoryStore;
   readonly session: (role?: AgentSessionRole) => AgentSessionStore;
   readonly codemodeStore: (scopeKey: string) => CodemodeKvStore;
@@ -80,6 +83,7 @@ export const createChatStores = (db: DB, chatId: string): ChatStores => ({
   probe: createProbeStore(db, chatId),
   subagents: createSubagentStore(db, chatId),
   toolOutputs: createToolOutputStore(db, chatId),
+  generatedImages: createGeneratedImageStore(db, chatId),
   memories: createMemoryStore(db, chatId),
   session: (role = 'primary') => createAgentSessionStore(db, chatId, role),
   codemodeStore: scopeKey => createSqliteCodemodeStore(db, chatId, scopeKey),
@@ -104,6 +108,7 @@ export type {
   CreateAgentSessionInput,
   CreateSubagentInput,
   EventStore,
+  GeneratedImageStore,
   MemoryStore,
   ProbeStore,
   SubagentStore,

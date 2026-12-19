@@ -32,6 +32,7 @@ import {
 } from '@cahciua/tools';
 import type { Logger } from '@guiiai/logg';
 
+import { createImageGenControl } from './image-gen';
 import type { ChatEnv } from '../env';
 
 const MAX_COMPLETION_REMINDERS = 2;
@@ -300,11 +301,18 @@ export const mountSubagentRunner = async (
   let reportCounter = 0;
   let reportsBeforeTurn = 0;
 
+  const imageGen = env.imageGen ?? (
+    env.config.imageGen
+      ? createImageGenControl({ chatId: env.chatId, models: env.config.imageGen, logger: env.logger })
+      : undefined
+  );
   const toolset = createSubagentToolset({
     chatId: env.chatId,
     platform: env.services.platform,
     eventStore: env.stores.events,
     toolOutputStore: env.stores.toolOutputs,
+    generatedImages: env.stores.generatedImages,
+    stickerPacks: env.services.stickerPacks.control,
     runtime: env.services.runtime,
     toolsConfig: env.config.tools,
     maxToolTextBytes: DEFAULT_MAX_TOOL_TEXT_BYTES,
@@ -312,6 +320,7 @@ export const mountSubagentRunner = async (
     lookupCustomEmoji: env.stores.lookupCustomEmoji,
     lookupMediaBlob: env.stores.lookupMediaBlob,
     downloadPreviewImage: env.services.downloadPreviewImage,
+    ...(imageGen ? { imageGen } : {}),
     logger: env.logger,
     allowedInternalTools: record.configSnapshot.toolNames,
     kvStore: env.stores.codemodeStore(role),

@@ -118,6 +118,19 @@ export type {
 } from './events';
 export { formatFileRef, parseFileRef } from './file-ref';
 export type { FileRef } from './file-ref';
+export { IMAGE_GEN_ASPECT_RATIOS } from './image-gen';
+export type {
+  GeminiImageSize,
+  ImageGenAspectRatio,
+  ImageGenBackground,
+  ImageGenControl,
+  ImageGenInputImage,
+  ImageGenModelInfo,
+  ImageGenProtocol,
+  ImageGenRequest,
+  ImageGenResult,
+  OpenAiImageQuality,
+} from './image-gen';
 export { imageCacheKey } from './media';
 export type {
   CustomEmojiAsset,
@@ -225,11 +238,14 @@ export type {
   CodemodeKvStore,
   CreateAgentSessionInput,
   EventStore,
+  GeneratedImageStore,
   JsonPrimitive,
   JsonValue,
   MemoryLimits,
   MemoryStore,
+  SaveGeneratedImageInput,
   SavedToolOutput,
+  StoredGeneratedImage,
   ToolOutputSlice,
   ToolOutputStore,
   UpdateAgentSessionPatch,

@@ -223,6 +223,22 @@ export const toolOutputs = sqliteTable('tool_outputs', {
   index('tool_outputs_chat_id_idx').on(table.chatId, table.id),
 ]);
 
+/** Lossless generated images stored per chat and addressed as `generated:<id>` FileRefs. */
+export const generatedImages = sqliteTable('generated_images', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  chatId: text('chat_id').notNull(),
+  model: text('model').notNull(),
+  mimeType: text('mime_type').notNull(),
+  width: integer('width').notNull(),
+  height: integer('height').notNull(),
+  hasAlpha: integer('has_alpha', { mode: 'boolean' }).notNull(),
+  data: blob('data', { mode: 'buffer' }).notNull(),
+  byteLength: integer('byte_length').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, table => [
+  index('generated_images_chat_id_idx').on(table.chatId, table.id),
+]);
+
 /** Immutable cross-chat user memory revisions referenced by `ChatUser.memoryRevisionId` for causal replay stability. */
 export const userMemoryRevisions = sqliteTable('user_memory_revisions', {
   id: integer('id').primaryKey({ autoIncrement: true }),

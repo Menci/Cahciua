@@ -25,6 +25,7 @@ import type { CodemodeToolset } from '@cahciua/tools';
 import { executeChatSlashCommand } from './command-executor';
 import type { QueuedCommand } from './command-executor';
 import { isAuthorizedOperator, parseChatSlashCommand } from './commands';
+import { createImageGenControl } from './image-gen';
 import { createPrimaryContextSource, createPrimaryHistory } from './primary-context';
 import { runProbe } from './probe';
 import { createSendMessageGuard } from './send-guard';
@@ -502,11 +503,17 @@ export const createChatController = (env: ChatEnv): ChatController => {
           getActiveSubagents,
         })
       : undefined;
+    const imageGen = env.imageGen ?? (
+      config.imageGen
+        ? createImageGenControl({ chatId, models: config.imageGen, logger: env.logger })
+        : undefined
+    );
     primaryToolset = createPrimaryToolset({
       chatId,
       platform: services.platform,
       eventStore: stores.events,
       toolOutputStore: stores.toolOutputs,
+      generatedImages: stores.generatedImages,
       memories: stores.memories,
       memoryLimits: services.memoryLimits,
       stickerPacks: services.stickerPacks.control,
@@ -517,6 +524,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
       lookupCustomEmoji: stores.lookupCustomEmoji,
       lookupMediaBlob: stores.lookupMediaBlob,
       downloadPreviewImage: services.downloadPreviewImage,
+      ...(imageGen ? { imageGen } : {}),
       logger: env.logger,
       subagents,
       ...(sendGuardController ? { sendGuard: sendGuardController.guard } : {}),

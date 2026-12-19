@@ -14,6 +14,7 @@ import {
   callLlm,
   createLlmConversation,
   createLlmDriver,
+  generateImage,
   getLlmBackendKind,
   isDecisionEndpoint,
 } from './index';
@@ -22,11 +23,13 @@ import type {
   GeminiGenerateContentEndpoint,
   OpenAiChatEndpoint,
   OpenAiDecisionsEndpoint,
+  OpenAiImagesEndpoint,
   OpenAiResponsesEndpoint,
   SystemOneEndpoint,
 } from './types';
 
 interface MultipartPart {
+  name: string;
   contentType: string;
   data: Buffer;
 }
@@ -36,6 +39,7 @@ interface RecordedRequest {
   headers: Record<string, string | string[] | undefined>;
   body: Record<string, unknown>;
   parts?: ReadonlyMap<string, MultipartPart>;
+  partsList?: readonly MultipartPart[];
 }
 
 const logger = createLogg('llm-test');
@@ -72,12 +76,13 @@ const makeWebp = async (width: number, height: number): Promise<Buffer> => {
 const parseMultipartBody = (
   raw: Buffer,
   contentType: string,
-): { body: Record<string, unknown>; parts: Map<string, MultipartPart> } => {
+): { body: Record<string, unknown>; parts: Map<string, MultipartPart>; partsList: MultipartPart[] } => {
   const boundaryMatch = /boundary=([^\s;]+)/i.exec(contentType);
   if (!boundaryMatch) throw new Error(`Missing multipart boundary in "${contentType}"`);
   const delimiter = Buffer.from(`--${boundaryMatch[1]!}`);
   const headerSep = Buffer.from('\r\n\r\n');
   const parts = new Map<string, MultipartPart>();
+  const partsList: MultipartPart[] = [];
   let requestBody: Record<string, unknown> = {};
 
   let offset = raw.indexOf(delimiter);
@@ -96,13 +101,16 @@ const parseMultipartBody = (
     const typeMatch = /content-type:\s*([^\r\n]+)/i.exec(headerText);
     const name = nameMatch?.[1];
     const partType = typeMatch?.[1]?.trim() ?? 'application/octet-stream';
-    if (name === 'request')
+    if (name === 'request') {
       requestBody = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
-    else if (name)
-      parts.set(name, { contentType: partType, data: Buffer.from(data) });
+    } else if (name) {
+      const part: MultipartPart = { name, contentType: partType, data: Buffer.from(data) };
+      parts.set(name, part);
+      partsList.push(part);
+    }
     offset = nextBoundary;
   }
-  return { body: requestBody, parts };
+  return { body: requestBody, parts, partsList };
 };
 
 const startMockServer = async (
@@ -117,10 +125,12 @@ const startMockServer = async (
       const contentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
       let parsed: Record<string, unknown>;
       let parts: ReadonlyMap<string, MultipartPart> | undefined;
+      let partsList: readonly MultipartPart[] | undefined;
       if (contentType.startsWith('multipart/form-data')) {
         const multi = parseMultipartBody(raw, contentType);
         parsed = multi.body;
         parts = multi.parts;
+        partsList = multi.partsList;
       } else {
         parsed = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
       }
@@ -129,6 +139,7 @@ const startMockServer = async (
         headers: req.headers,
         body: parsed,
         ...(parts ? { parts } : {}),
+        ...(partsList ? { partsList } : {}),
       };
       requests.push(record);
       const reply = handler(record);
@@ -1494,5 +1505,157 @@ describe('@cahciua/llm', () => {
       { functionResponse: { id: 'gfc_1', name: 'exec', response: { output: 'ok' } } },
       { text: '[exec notification (cell 1)]\nPING_42' },
     ]);
+  });
+
+  it('generates and edits images via 1st-party OpenAI Images and Gemini GenerateContent SDKs', async () => {
+    const outPng = makePng(16, 16);
+    const draftPng = makePng(4, 4);
+    const refPngA = makePng(8, 8);
+    const refPngB = makePng(10, 10);
+
+    let geminiCallCount = 0;
+    const mock = await startMockServer(req => {
+      if (req.url === '/v1/images/generations') {
+        return {
+          body: {
+            created: 1_700_000_000,
+            model: 'gpt-image-2.6',
+            output_format: 'png',
+            data: [{ b64_json: outPng.toString('base64'), revised_prompt: 'refined cat sticker' }],
+            usage: { input_tokens: 40, output_tokens: 120, total_tokens: 160 },
+          },
+        };
+      }
+      if (req.url === '/v1/images/edits') {
+        return {
+          body: {
+            created: 1_700_000_001,
+            model: 'gpt-image-2.6',
+            output_format: 'png',
+            data: [{ b64_json: outPng.toString('base64') }],
+            usage: { input_tokens: 90, output_tokens: 140, total_tokens: 230 },
+          },
+        };
+      }
+      if (req.url.includes(':generateContent')) {
+        geminiCallCount += 1;
+        if (geminiCallCount === 2) {
+          return {
+            body: {
+              candidates: [{ finishReason: 'IMAGE_SAFETY', finishMessage: 'blocked' }],
+              usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 0 },
+            },
+          };
+        }
+        return {
+          body: {
+            candidates: [{
+              finishReason: 'STOP',
+              content: {
+                role: 'model',
+                parts: [
+                  { thought: true, inlineData: { mimeType: 'image/png', data: draftPng.toString('base64') } },
+                  { text: 'Here is your transparent cutout.' },
+                  { inlineData: { mimeType: 'image/png', data: outPng.toString('base64') } },
+                ],
+              },
+            }],
+            usageMetadata: { promptTokenCount: 55, candidatesTokenCount: 200 },
+          },
+        };
+      }
+      return { status: 404, body: { error: { message: `unexpected ${req.url}` } } };
+    });
+    cleanups.push(mock.close);
+
+    // 1. OpenAI Images generate (aspect_ratio -> size + transparent -> png output_format)
+    const openAiImgEp: OpenAiImagesEndpoint = {
+      apiFormat: 'openai-images',
+      apiBaseUrl: `${mock.baseUrl}/v1`,
+      apiKey: 'sk-test',
+      model: 'gpt-image-2.6',
+    };
+    const genRes = await generateImage({
+      endpoint: openAiImgEp,
+      prompt: 'draw a cute cat sticker',
+      aspectRatio: '16:9',
+      quality: 'high',
+      background: 'transparent',
+      logger,
+      label: 'img-gen-openai',
+    });
+    expect(genRes.data.equals(outPng)).toBe(true);
+    expect(genRes.mimeType).toBe('image/png');
+    expect(genRes.revisedPrompt).toBe('refined cat sticker');
+    expect(mock.requests[0]!.url).toBe('/v1/images/generations');
+    expect(mock.requests[0]!.body).toMatchObject({
+      model: 'gpt-image-2.6',
+      prompt: 'draw a cute cat sticker',
+      size: '1536x1024',
+      quality: 'high',
+      background: 'transparent',
+      output_format: 'png',
+    });
+
+    // 2. OpenAI Images edit (multipart with multiple inputs + quality)
+    const editRes = await generateImage({
+      endpoint: openAiImgEp,
+      prompt: 'combine both characters',
+      inputImages: [
+        { data: refPngA, mimeType: 'image/png', fileName: 'a.png' },
+        { data: refPngB, mimeType: 'image/png', fileName: 'b.png' },
+      ],
+      quality: 'max',
+      logger,
+      label: 'img-edit-openai',
+    });
+    expect(editRes.data.equals(outPng)).toBe(true);
+    expect(mock.requests[1]!.url).toBe('/v1/images/edits');
+    const editParts = mock.requests[1]!.partsList ?? [];
+    const uploadedImages = editParts.filter(p => p.name === 'image[]' || p.name === 'image');
+    expect(uploadedImages).toHaveLength(2);
+    expect(uploadedImages[0]!.data.equals(refPngA)).toBe(true);
+    expect(uploadedImages[1]!.data.equals(refPngB)).toBe(true);
+    expect(mock.requests[1]!.parts?.get('quality')?.data.toString('utf8')).toBe('max');
+
+    // 3. Gemini GenerateContent image edit (skips thought draft image, sets imageConfig, classifies safety refusal)
+    const geminiImgEp: GeminiGenerateContentEndpoint = {
+      apiFormat: 'gemini-generate-content',
+      apiBaseUrl: mock.baseUrl,
+      apiKey: 'gk-test',
+      model: 'gemini-3.1-flash-image-preview',
+    };
+    const gemRes = await generateImage({
+      endpoint: geminiImgEp,
+      prompt: 'add sunglasses and make transparent',
+      inputImages: [{ data: refPngA, mimeType: 'image/png' }],
+      aspectRatio: '1:1',
+      imageSize: '2K',
+      background: 'transparent',
+      logger,
+      label: 'img-edit-gemini',
+    });
+    expect(gemRes.data.equals(outPng)).toBe(true);
+    expect(gemRes.text).toBe('Here is your transparent cutout.');
+    const gemReqBody = mock.requests[2]!.body as {
+      contents: Array<{ parts: Array<Record<string, unknown>> }>;
+      generationConfig: { responseModalities: string[]; imageConfig: Record<string, unknown> };
+    };
+    expect(gemReqBody.generationConfig.responseModalities).toEqual(['TEXT', 'IMAGE']);
+    expect(gemReqBody.generationConfig.imageConfig).toEqual({
+      aspectRatio: '1:1',
+      imageSize: '2K',
+      background: 'TRANSPARENT',
+    });
+    expect(gemReqBody.contents[0]!.parts[0]).toEqual({
+      inlineData: { mimeType: 'image/png', data: refPngA.toString('base64') },
+    });
+
+    await expect(generateImage({
+      endpoint: geminiImgEp,
+      prompt: 'blocked prompt',
+      logger,
+      label: 'img-blocked-gemini',
+    })).rejects.toSatisfy(err => isProviderError(err, 'payload_rejected'));
   });
 });

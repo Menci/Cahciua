@@ -759,4 +759,27 @@ describe('teleproto bot client', () => {
     await b.deleteMessage('-2002', 43);
     expect(client.invoke).toHaveBeenCalledWith(expect.any(Api.messages.DeleteMessages));
   });
+
+  it('uploads standalone static WebP stickers with InputStickerSetEmpty and image size attributes', async () => {
+    const b = bot();
+    const webp = Buffer.from('RIFF....WEBP');
+    client.sendFile.mockResolvedValueOnce(new Api.Message({
+      id: 88,
+      date: 200,
+      peerId: new Api.PeerChannel({ channelId: bigInt(1) }),
+      message: '',
+    }));
+
+    const sent = await b.sendUploadedSticker('-1001', { buffer: webp, width: 512, height: 320 }, { replyToMessageId: 12 });
+    expect(sent).toEqual({ messageId: 88, date: 200, text: '' });
+    const [, params] = client.sendFile.mock.calls[0] as [unknown, { file: Buffer & { name?: string }; attributes: Api.TypeDocumentAttribute[]; replyTo?: number }];
+    expect(params.file.name).toBe('sticker.webp');
+    expect(params.replyTo).toBe(12);
+    expect(params.attributes[0]).toBeInstanceOf(Api.DocumentAttributeSticker);
+    const stickerAttr = params.attributes[0] as Api.DocumentAttributeSticker;
+    expect(stickerAttr.alt).toBe('');
+    expect(stickerAttr.stickerset).toBeInstanceOf(Api.InputStickerSetEmpty);
+    expect(params.attributes[1]).toBeInstanceOf(Api.DocumentAttributeImageSize);
+    expect((params.attributes[1] as Api.DocumentAttributeImageSize)).toMatchObject({ w: 512, h: 320 });
+  });
 });

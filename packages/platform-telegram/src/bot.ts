@@ -97,6 +97,11 @@ export interface BotClient {
   sendAttachment(chatId: string, attachment: BotAttachment, options?: MediaSendOptions): Promise<SentMessage>;
   sendSticker(chatId: string, sticker: BotSticker, options?: StickerSendOptions): Promise<SentMessage>;
   sendPackSticker(chatId: string, sticker: { packId: string; documentId: string }, options?: SendOptions): Promise<SentMessage>;
+  sendUploadedSticker(
+    chatId: string,
+    sticker: { readonly buffer: Buffer; readonly width: number; readonly height: number },
+    options?: SendOptions,
+  ): Promise<SentMessage>;
   downloadPackSticker(packId: string, documentId: string, signal?: AbortSignal): Promise<Buffer | undefined>;
   fetchStickerPack(packId: string, knownHash?: number): Promise<RemoteStickerPackFetchResult>;
   sendMediaGroup(chatId: string, media: MediaGroupItem[], options?: SendOptions): Promise<SentMessage[]>;
@@ -402,6 +407,7 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     sendAttachment,
     sendSticker: stickers.sendSticker,
     sendPackSticker: stickers.sendPackSticker,
+    sendUploadedSticker: stickers.sendUploadedSticker,
     downloadPackSticker: stickers.downloadPackSticker,
     fetchStickerPack: stickers.fetchStickerPack,
     sendMediaGroup,

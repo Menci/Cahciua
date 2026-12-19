@@ -180,10 +180,12 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
       return { messageId: String(first.messageId), date: first.date };
     }
 
-    const buffers = await Promise.all(attachments.map(att => readFile(att.path)));
+    const buffers = await Promise.all(attachments.map(att => (
+      att.buffer !== undefined ? Promise.resolve(att.buffer) : readFile(att.path)
+    )));
     if (attachments.length === 1) {
       const att = attachments[0]!;
-      const fileName = att.fileName ?? att.path.split('/').pop();
+      const fileName = att.fileName ?? att.path?.split('/').pop();
       const sent = await bot.sendAttachment(chatId, { type: att.type, buffer: buffers[0]! }, {
         replyToMessageId: replyToNum,
         fileName,
@@ -196,7 +198,7 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
     const items = attachments.map((att, i) => ({
       type: (MEDIA_GROUP_TYPES.has(att.type) ? att.type : 'document') as 'photo' | 'video' | 'audio' | 'document',
       buffer: buffers[i]!,
-      fileName: att.fileName ?? att.path.split('/').pop(),
+      fileName: att.fileName ?? att.path?.split('/').pop(),
       caption: i === 0 && text ? text : undefined,
     }));
     const sentList = await bot.sendMediaGroup(chatId, items, { replyToMessageId: replyToNum });
@@ -243,6 +245,35 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
       const sent = await bot.sendPackSticker(
         chatId,
         { packId: sticker.packId, documentId: sticker.sticker.documentId },
+        { replyToMessageId: replyToNum },
+      );
+      recordSelfSent(chatId, sent, replyToNum, enriched);
+      return { messageId: String(sent.messageId), date: sent.date };
+    }
+
+    if (sticker.kind === 'upload') {
+      const baseAttachment: Attachment = {
+        type: 'sticker',
+        mimeType: 'image/webp',
+        width: sticker.width,
+        height: sticker.height,
+      };
+      let enriched: Attachment[] = [baseAttachment];
+      if (enricher) {
+        const enrichTarget: InboundRequiredEnrichTarget = {
+          chatId,
+          messageId: 'upload:sticker',
+          attachments: [baseAttachment],
+          customEmojis: [],
+          downloadMedia: async () => sticker.buffer,
+          attachmentEnrichments: [{}],
+        };
+        await enricher.enrichRequired(enrichTarget);
+        enriched = mergeAttachmentEnrichments([baseAttachment], enrichTarget.attachmentEnrichments);
+      }
+      const sent = await bot.sendUploadedSticker(
+        chatId,
+        { buffer: sticker.buffer, width: sticker.width, height: sticker.height },
         { replyToMessageId: replyToNum },
       );
       recordSelfSent(chatId, sent, replyToNum, enriched);

@@ -8,6 +8,7 @@
  * - `custom-emoji:<customEmojiId>`
  * - `sticker:<packId>:<index>` (1-based sticker index within pack)
  * - `sticker-pack:<packId>:p<page>` (1-based contact-sheet page)
+ * - `generated:<id>` (chat-scoped generated image)
  */
 export type FileRef =
   | { readonly kind: 'attachment'; readonly messageId: string; readonly index: number }
@@ -16,7 +17,8 @@ export type FileRef =
   | { readonly kind: 'chat_avatar'; readonly chatId: string; readonly photoId: string }
   | { readonly kind: 'custom_emoji'; readonly customEmojiId: string }
   | { readonly kind: 'sticker_pack_item'; readonly packId: string; readonly index: number }
-  | { readonly kind: 'sticker_pack_sheet'; readonly packId: string; readonly page: number };
+  | { readonly kind: 'sticker_pack_sheet'; readonly packId: string; readonly page: number }
+  | { readonly kind: 'generated_image'; readonly id: number };
 
 const NON_NEGATIVE_INT_PATTERN = /^\d+$/;
 
@@ -47,6 +49,8 @@ export const formatFileRef = (ref: FileRef): string => {
     return `sticker:${ref.packId}:${ref.index}`;
   case 'sticker_pack_sheet':
     return `sticker-pack:${ref.packId}:p${ref.page}`;
+  case 'generated_image':
+    return `generated:${ref.id}`;
   }
 };
 
@@ -96,6 +100,12 @@ export const parseFileRef = (raw: string): FileRef | null => {
     const page = parsePositiveIndex(rest.slice(sep + 2));
     if (page === null) return null;
     return { kind: 'sticker_pack_sheet', packId, page };
+  }
+
+  if (raw.startsWith('generated:')) {
+    const id = parsePositiveIndex(raw.slice('generated:'.length));
+    if (id === null) return null;
+    return { kind: 'generated_image', id };
   }
 
   const parts = raw.split(':');

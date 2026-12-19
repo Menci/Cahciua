@@ -996,4 +996,39 @@ describe('@cahciua/db stores and migrations', () => {
     expect(readKey(lruStore, 'b')).toBeUndefined();
     expect(readKey(lruStore, 'c')).toBe(3);
   });
+
+  it('persists and chat-scopes lossless generated images in generated_images', () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const chatA = createChatStores(db, '-1001');
+    const chatB = createChatStores(db, '-1002');
+
+    const payload = Buffer.from([137, 80, 78, 71, 1, 2, 3, 4]);
+    const saved = chatA.generatedImages.save({
+      model: 'gpt-image-2.6',
+      mimeType: 'image/png',
+      width: 1024,
+      height: 1024,
+      hasAlpha: true,
+      data: payload,
+    });
+    expect(saved.id).toBeGreaterThan(0);
+    expect(saved.byteLength).toBe(payload.byteLength);
+
+    const loaded = chatA.generatedImages.load(saved.id);
+    expect(loaded).toMatchObject({
+      id: saved.id,
+      model: 'gpt-image-2.6',
+      mimeType: 'image/png',
+      width: 1024,
+      height: 1024,
+      hasAlpha: true,
+      byteLength: payload.byteLength,
+    });
+    expect(loaded?.data.equals(payload)).toBe(true);
+
+    // Chat isolation: another chat cannot load chat A's generated image.
+    expect(chatB.generatedImages.load(saved.id)).toBeNull();
+    expect(chatA.generatedImages.load(999_999)).toBeNull();
+  });
 });

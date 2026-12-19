@@ -4,6 +4,7 @@ import type {
   BackendRef,
   ChatPlatform,
   ImageDescriber,
+  ImageGenControl,
   MemoryLimits,
   PreviewImageDownloader,
   RuntimeConfig,
@@ -38,5 +39,6 @@ export interface ChatEnv {
   readonly services: RuntimeServices;
   readonly stores: ChatStores;
   readonly describeImage?: ImageDescriber;
+  readonly imageGen?: ImageGenControl;
   readonly logger: Logger;
 }

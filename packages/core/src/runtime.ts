@@ -17,7 +17,7 @@ import {
 } from '@cahciua/db';
 import { createLinkPreviewer } from '@cahciua/link-preview';
 import type { LinkPreviewConfig } from '@cahciua/link-preview';
-import { callLlm, createLlmDriver, isDecisionEndpoint } from '@cahciua/llm';
+import { callLlm, createLlmDriver, isDecisionEndpoint, isImageGenOnlyEndpoint } from '@cahciua/llm';
 import type { LlmEndpoint } from '@cahciua/llm';
 import { createMediaDescriber } from '@cahciua/media';
 import type { ChatMediaPolicy, VisionModelCaller } from '@cahciua/media';
@@ -33,6 +33,7 @@ import type { Logger } from '@guiiai/logg';
 import { CHAT_SLASH_COMMANDS } from './chat/commands';
 import { createChatController } from './chat/controller';
 import type { ChatController } from './chat/controller';
+import { createImageGenControl } from './chat/image-gen';
 import { loadConfig } from './config/config';
 import type { AppConfig } from './config/config';
 import { createScopedFieldLogger, formatChatLabel, useLogger } from './config/logger';
@@ -158,7 +159,7 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
       const endpoint = config.models.get(ref.key);
       if (!endpoint)
         throw new Error(`Chat ${scope.chatId} (${scope.role}): unknown LLM model "${ref.key}"`);
-      if (isDecisionEndpoint(endpoint))
+      if (isDecisionEndpoint(endpoint) || isImageGenOnlyEndpoint(endpoint))
         throw new Error(`Chat ${scope.chatId} (${scope.role}): model "${ref.key}" (${endpoint.apiFormat}) cannot be used as a generative agent backend`);
       return createLlmDriver({ endpoint, ...scope });
     }
@@ -214,6 +215,11 @@ export const createChatRuntime = (config: AppConfig, logger: Logger): ChatRuntim
         ? {
             describeImage: ({ buffer, detail, meta, signal }) =>
               media.describeImage({ chatId, buffer, detail, meta, signal }),
+          }
+        : {}),
+      ...(chatCfg.imageGen
+        ? {
+            imageGen: createImageGenControl({ chatId, models: chatCfg.imageGen, logger: chatLogger }),
           }
         : {}),
       logger: chatLogger,

@@ -18,14 +18,19 @@ import type { UserbotClient } from './userbot';
 describe('createTelegramOutbound editOwnMessage & deleteOwnMessage', () => {
   const botEditMessage = vi.fn();
   const botDeleteMessage = vi.fn();
+  const botSendAttachment = vi.fn();
+  const botSendUploadedSticker = vi.fn();
   const userbotFetchMessage = vi.fn();
   const recordSelfDelete = vi.fn();
+  const readFileMock = vi.fn(async () => Buffer.alloc(0));
   const persistedEvents: ChatEvent[] = [];
 
   const bot = {
     botInfo: () => ({ id: 999, firstName: 'Cahciua', username: 'cahciua_bot' }),
     editMessage: botEditMessage,
     deleteMessage: botDeleteMessage,
+    sendAttachment: botSendAttachment,
+    sendUploadedSticker: botSendUploadedSticker,
   } as unknown as BotClient;
 
   const userbot = {
@@ -54,7 +59,7 @@ describe('createTelegramOutbound editOwnMessage & deleteOwnMessage', () => {
     botUserId: '999',
     store,
     adapter: createMessageAdapter(),
-    readFile: vi.fn(async () => Buffer.alloc(0)),
+    readFile: readFileMock,
     recordSelfDelete,
   });
 
@@ -187,5 +192,42 @@ describe('createTelegramOutbound editOwnMessage & deleteOwnMessage', () => {
     expect(persistedEvents).toHaveLength(1);
     expect(persistedEvents[0]!.payload).toEqual({ type: 'delete', messageIds: ['56'] });
     expect(onEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends in-memory buffer attachments without disk reads and uploads standalone WebP stickers', async () => {
+    const outbound = makeOutbound();
+    const imgBuf = Buffer.from([137, 80, 78, 71]);
+    botSendAttachment.mockResolvedValueOnce({ messageId: 71, date: 500, text: 'hi' });
+
+    const sentPhoto = await outbound.sendMessage('-1001', 'hi', '10', [
+      { type: 'photo', buffer: imgBuf, fileName: 'generated-1.png' },
+    ]);
+    expect(sentPhoto).toEqual({ messageId: '71', date: 500 });
+    expect(readFileMock).not.toHaveBeenCalled();
+    expect(botSendAttachment).toHaveBeenCalledWith(
+      '-1001',
+      { type: 'photo', buffer: imgBuf },
+      { replyToMessageId: 10, fileName: 'generated-1.png', caption: 'hi' },
+    );
+
+    const webpBuf = Buffer.from('RIFF....WEBP');
+    botSendUploadedSticker.mockResolvedValueOnce({ messageId: 72, date: 501, text: '' });
+    const sentSticker = await outbound.sendSticker(
+      '-1001',
+      { kind: 'upload', buffer: webpBuf, width: 512, height: 400 },
+      '10',
+    );
+    expect(sentSticker).toEqual({ messageId: '72', date: 501 });
+    expect(botSendUploadedSticker).toHaveBeenCalledWith(
+      '-1001',
+      { buffer: webpBuf, width: 512, height: 400 },
+      { replyToMessageId: 10 },
+    );
+    expect(persistedEvents.at(-1)!.payload).toMatchObject({
+      type: 'message',
+      messageId: '72',
+      isSelfSent: true,
+      attachments: [{ type: 'sticker', mimeType: 'image/webp', width: 512, height: 400 }],
+    });
   });
 });

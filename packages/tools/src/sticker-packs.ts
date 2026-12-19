@@ -102,7 +102,7 @@ export const createStickerPackTools = (stickerPacks: StickerPackControl): ToolDe
   },
   {
     name: 'view_sticker_pack',
-    description: 'Inspect one numbered contact-sheet page of a Telegram sticker pack so you can choose exact `#index` stickers to send via `send_message(sticker_file_id="sticker:<pack_id>:<index>")`.',
+    description: 'Inspect one numbered contact-sheet page of a Telegram sticker pack so you can choose exact `#index` stickers to send via `send_message(sticker="sticker:<pack_id>:<index>")`.',
     schema: ViewStickerPackSchema,
     meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: false },
     execute: async (input, ctx) => {

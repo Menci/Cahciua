@@ -308,6 +308,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       userbot.downloadChatProfilePhoto(chatId, { photoId }),
     getCustomEmojiInfo: ids => bot.getCustomEmojiInfo(ids),
     fetchStickerPack: (packId, knownHash) => bot.fetchStickerPack(packId, knownHash),
+    downloadPackSticker: (packId, documentId, signal) => bot.downloadPackSticker(packId, documentId, signal),
     registerCommands: registration => bot.registerCommands(registration),
     banSpammer: (chatId, messageId) => moderation.banSpammer(chatId, messageId),
     listChatMembers: directory.listChatMembers,

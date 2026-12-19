@@ -15,6 +15,8 @@ import type {
   ChatToolsConfig,
   CodemodeKvStore,
   EventStore,
+  GeneratedImageStore,
+  ImageGenControl,
   MediaBlobLookup,
   MemoryLimits,
   MemoryStore,
@@ -29,6 +31,7 @@ import type {
   SubagentInternalToolName,
   ToolOutputStore,
 } from '@cahciua/contracts';
+import { encodeOutboundImage, inspectImageWithAlpha, prepareTelegramStickerWebp } from '@cahciua/media';
 import type { Logger } from '@guiiai/logg';
 import * as v from 'valibot';
 
@@ -42,9 +45,17 @@ import {
 } from './chat-ops';
 import { createCodemodeToolset } from './codemode-adapter';
 import type { CodemodeToolset } from './codemode-adapter';
-import { createDownloadFileTool, createReadImageTool } from './media-tools';
+import { createGenerateImageTool } from './image-gen';
+import {
+  createDownloadFileTool,
+  createReadImageTool,
+  downloadByFileId,
+  extractStaticImageBuffer,
+  mimeTypeToExtension,
+} from './media-tools';
 import { createEditMemoryTool } from './memory';
 import { createQueryChatDbTool } from './query-chat-db';
+import { createWorkspaceFileReader } from './runtime-file';
 import { createStickerPackTools } from './sticker-packs';
 import { createWebFetchTool, createWebSearchTool } from './web';
 
@@ -62,6 +73,9 @@ export interface SharedToolsDeps {
   readonly lookupCustomEmoji: CustomEmojiLookup;
   readonly lookupMediaBlob: MediaBlobLookup;
   readonly downloadPreviewImage?: PreviewImageDownloader;
+  readonly generatedImages?: GeneratedImageStore;
+  readonly stickerPacks?: StickerPackControl;
+  readonly imageGen?: ImageGenControl;
   readonly logger: Logger;
 }
 
@@ -136,16 +150,19 @@ const SendMessageSchema = v.object({
   still_working: v.optional(v.pipe(v.boolean(), v.description('Set true if you have more foreground work to do after sending; false/omitted ends the turn.'))),
   attachments: v.optional(v.array(v.object({
     type: v.picklist(['document', 'photo', 'video', 'audio', 'voice', 'animation', 'video_note']),
-    path: v.pipe(v.string(), v.minLength(1)),
+    path: v.optional(v.pipe(v.string(), v.minLength(1), v.description('Workspace file path (mutually exclusive with `file_id`).'))),
+    file_id: v.optional(v.pipe(v.string(), v.minLength(1), v.description('Context `file-id` such as `generated:<id>` (mutually exclusive with `path`).'))),
     file_name: v.optional(v.string()),
   }))),
-  sticker_file_id: v.optional(v.pipe(
+  sticker: v.optional(v.pipe(
     v.string(),
-    v.description('In-context sticker/animation `file-id` (`<messageId>:<index>`) or sticker pack item (`sticker:<pack_id>:<index>` where `<index>` is the 1-based `#index` from `view_sticker_pack`).'),
+    v.description('Sticker or animation to send: pack item (`sticker:<pack_id>:<index>`), in-chat sticker/animation (`<messageId>:<index>`), or any image `file-id` (e.g. `generated:<id>`) or workspace image path (ideal when making or editing a sticker image — auto-converted to a standalone 512px WebP sticker with transparency preserved).'),
   )),
 });
 
 const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => {
+  const readWorkspaceFile = createWorkspaceFileReader(deps.runtime);
+
   const checkSendGuard = async (
     draft: OutgoingSendDraft,
     signal?: AbortSignal,
@@ -165,13 +182,35 @@ const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => {
     };
   };
 
+  const sendConvertedSticker = async (
+    sourceBuffer: Buffer,
+    replyTo: string | undefined,
+    stillWorking: boolean | undefined,
+  ) => {
+    const prepared = await prepareTelegramStickerWebp(sourceBuffer);
+    const sent = await deps.platform.sendSticker(
+      deps.chatId,
+      {
+        kind: 'upload',
+        buffer: prepared.data,
+        width: prepared.width,
+        height: prepared.height,
+      },
+      replyTo,
+    );
+    return {
+      content: JSON.stringify({ ok: true, message_id: sent.messageId }),
+      turnControl: (stillWorking ? 'continue' : 'yield') as 'continue' | 'yield',
+    };
+  };
+
   return {
     name: 'send_message',
-    description: 'Send a message to the current chat, optionally with file attachments or a sticker/animation via `sticker_file_id` (`<messageId>:<index>` or `sticker:<pack_id>:<index>`).',
+    description: 'Send a message to the current chat, optionally with file/generated-image `attachments` or a `sticker` (pack item `sticker:<pack_id>:<index>`, in-chat sticker/animation `<messageId>:<index>`, or any image `file-id` / workspace image path auto-converted to a standalone WebP sticker).',
     schema: SendMessageSchema,
     meta: { concurrency: 'exclusive', recordEvent: false, truncateOutput: false },
     execute: async (input, ctx) => {
-      const { text, reply_to, still_working, attachments, sticker_file_id } = input as v.InferOutput<typeof SendMessageSchema>;
+      const { text, reply_to, still_working, attachments, sticker } = input as v.InferOutput<typeof SendMessageSchema>;
       const replyTo = reply_to !== undefined && reply_to !== '' ? reply_to : undefined;
       if (replyTo !== undefined && !deps.eventStore.messageExists(replyTo)) {
         return {
@@ -183,12 +222,12 @@ const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => {
       const messageText = text ?? '';
       const hasText = messageText.trim().length > 0;
       const hasAttachments = (attachments?.length ?? 0) > 0;
-      const stickerFileId = sticker_file_id !== undefined && sticker_file_id !== '' ? sticker_file_id : undefined;
+      const stickerTarget = sticker !== undefined && sticker !== '' ? sticker : undefined;
 
-      if (stickerFileId !== undefined) {
+      if (stickerTarget !== undefined) {
         if (hasAttachments)
-          return { content: JSON.stringify({ error: 'Cannot combine `sticker_file_id` with `attachments`.' }), turnControl: 'continue' };
-        const ref = parseFileRef(stickerFileId);
+          return { content: JSON.stringify({ error: 'Cannot combine `sticker` with `attachments`.' }), turnControl: 'continue' };
+        const ref = parseFileRef(stickerTarget);
         if (ref?.kind === 'sticker_pack_item') {
           if (hasText)
             return { content: JSON.stringify({ error: 'Stickers do not support captions; send text separately.' }), turnControl: 'continue' };
@@ -205,46 +244,113 @@ const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => {
             turnControl: still_working ? 'continue' : 'yield',
           };
         }
-        if (ref?.kind !== 'attachment')
-          return { content: JSON.stringify({ error: `Invalid sticker_file_id "${stickerFileId}". Expected "<messageId>:<index>" or "sticker:<pack_id>:<index>".` }), turnControl: 'continue' };
-        const att = deps.eventStore.loadMessageAttachments(ref.messageId)?.[ref.index];
-        if (!att)
-          return { content: JSON.stringify({ error: `No attachment found for sticker_file_id "${stickerFileId}".` }), turnControl: 'continue' };
-        if (!isStickerOrAnimation(att))
-          return { content: JSON.stringify({ error: `Attachment "${stickerFileId}" has type "${att.type}", not "sticker" or "animation".` }), turnControl: 'continue' };
-        if (att.type === 'sticker' && hasText)
-          return { content: JSON.stringify({ error: 'Stickers do not support captions; send text separately.' }), turnControl: 'continue' };
+        if (ref?.kind === 'sticker_pack_sheet') {
+          return {
+            content: JSON.stringify({
+              error: `"${stickerTarget}" is a sticker pack contact sheet, not an individual sticker. Pick a specific item like "sticker:${ref.packId}:1".`,
+            }),
+            turnControl: 'continue',
+          };
+        }
+        if (ref?.kind === 'attachment') {
+          const att = deps.eventStore.loadMessageAttachments(ref.messageId)?.[ref.index];
+          if (!att)
+            return { content: JSON.stringify({ error: `No attachment found for sticker "${stickerTarget}".` }), turnControl: 'continue' };
+          if (isStickerOrAnimation(att)) {
+            if (att.type === 'sticker' && hasText)
+              return { content: JSON.stringify({ error: 'Stickers do not support captions; send text separately.' }), turnControl: 'continue' };
 
-        if (hasText) {
-          const blocked = await checkSendGuard({
-            text: messageText,
-            ...(replyTo !== undefined ? { replyToMessageId: replyTo } : {}),
-            animation: { sourceMessageId: ref.messageId },
-            ...(still_working !== undefined ? { stillWorking: still_working } : {}),
-          }, ctx.signal);
-          if (blocked) return blocked;
+            if (hasText) {
+              const blocked = await checkSendGuard({
+                text: messageText,
+                ...(replyTo !== undefined ? { replyToMessageId: replyTo } : {}),
+                animation: { sourceMessageId: ref.messageId },
+                ...(still_working !== undefined ? { stillWorking: still_working } : {}),
+              }, ctx.signal);
+              if (blocked) return blocked;
+            }
+
+            const sent = await deps.platform.sendSticker(
+              deps.chatId,
+              { kind: 'message', sourceMessageId: ref.messageId, attachment: att },
+              replyTo,
+              hasText ? messageText : undefined,
+            );
+            if (att.type === 'sticker' && att.stickerSetShortName)
+              deps.stickerPacks.recordPackUsed(att.stickerSetShortName);
+            return {
+              content: JSON.stringify({ ok: true, message_id: sent.messageId }),
+              turnControl: still_working ? 'continue' : 'yield',
+            };
+          }
+
+          if (hasText)
+            return { content: JSON.stringify({ error: 'Stickers do not support captions; send text separately.' }), turnControl: 'continue' };
+          const downloaded = await downloadByFileId(deps, stickerTarget, ctx.signal);
+          const staticBuf = await extractStaticImageBuffer(downloaded, ctx.signal);
+          return await sendConvertedSticker(staticBuf, replyTo, still_working);
         }
 
-        const sent = await deps.platform.sendSticker(
-          deps.chatId,
-          { kind: 'message', sourceMessageId: ref.messageId, attachment: att },
-          replyTo,
-          hasText ? messageText : undefined,
-        );
-        if (att.type === 'sticker' && att.stickerSetShortName)
-          deps.stickerPacks.recordPackUsed(att.stickerSetShortName);
-        return {
-          content: JSON.stringify({ ok: true, message_id: sent.messageId }),
-          turnControl: still_working ? 'continue' : 'yield',
-        };
+        if (hasText)
+          return { content: JSON.stringify({ error: 'Stickers do not support captions; send text separately.' }), turnControl: 'continue' };
+
+        const sourceBuffer = ref !== null
+          ? await extractStaticImageBuffer(await downloadByFileId(deps, stickerTarget, ctx.signal), ctx.signal)
+          : await readWorkspaceFile(stickerTarget, ctx.signal);
+        return await sendConvertedSticker(sourceBuffer, replyTo, still_working);
       }
 
       if (!hasText && !hasAttachments)
-        return { content: JSON.stringify({ error: 'Provide non-empty `text`, `attachments`, or `sticker_file_id`.' }), turnControl: 'continue' };
+        return { content: JSON.stringify({ error: 'Provide non-empty `text`, `attachments`, or `sticker`.' }), turnControl: 'continue' };
 
-      const normalized: SendMessageAttachment[] | undefined = attachments?.map(
-        ({ file_name, ...rest }) => ({ ...rest, ...(file_name !== undefined ? { fileName: file_name } : {}) }),
-      );
+      let normalized: SendMessageAttachment[] | undefined;
+      if (attachments && attachments.length > 0) {
+        normalized = [];
+        for (const att of attachments) {
+          const hasPath = att.path !== undefined;
+          const hasFileId = att.file_id !== undefined;
+          if (hasPath === hasFileId) {
+            return {
+              content: JSON.stringify({ error: 'Each attachment must provide exactly one of `path` or `file_id`.' }),
+              turnControl: 'continue',
+            };
+          }
+          if (hasPath) {
+            normalized.push({
+              type: att.type,
+              path: att.path!,
+              ...(att.file_name !== undefined ? { fileName: att.file_name } : {}),
+            });
+            continue;
+          }
+
+          const downloaded = await downloadByFileId(deps, att.file_id!, ctx.signal);
+          let buffer = downloaded.buffer;
+          let mimeType = downloaded.mimeType;
+          if (att.type === 'photo') {
+            const staticBuf = await extractStaticImageBuffer(downloaded, ctx.signal);
+            const inspected = await inspectImageWithAlpha(staticBuf, mimeType);
+            const encoded = await encodeOutboundImage(staticBuf, inspected.mimeType, undefined, {
+              passthroughFormats: ['png', 'jpeg'],
+              fallbackFormat: 'png',
+            });
+            buffer = encoded ? encoded.data : staticBuf;
+            mimeType = encoded ? encoded.mimeType : inspected.mimeType;
+          }
+          const defaultFileName = downloaded.fileName ?? `file.${mimeTypeToExtension(mimeType)}`;
+          const fileName = att.file_name ?? (
+            att.type === 'photo' && mimeType === 'image/png' && !/\.(png|jpe?g)$/i.test(defaultFileName)
+              ? `${defaultFileName.replace(/\.[^.]+$/, '')}.png`
+              : defaultFileName
+          );
+          normalized.push({
+            type: att.type,
+            buffer,
+            fileName,
+          });
+        }
+      }
+
       if (hasText) {
         const blocked = await checkSendGuard({
           text: messageText,
@@ -464,6 +570,13 @@ const buildSharedToolMap = (deps: SharedToolsDeps): Map<SubagentInternalToolName
     map.set('web_fetch', createWebFetchTool(deps.toolsConfig.webFetch));
   map.set('download_file', createDownloadFileTool(deps));
   map.set('read_image', createReadImageTool(deps));
+  if (deps.imageGen && deps.imageGen.models.length > 0 && deps.generatedImages) {
+    map.set('generate_image', createGenerateImageTool({
+      ...deps,
+      generatedImages: deps.generatedImages,
+      imageGen: deps.imageGen,
+    }));
+  }
   map.set('query_chat_db', createQueryChatDbTool(deps));
   if (deps.platform.listChatMembers)
     map.set('list_chat_members', createListChatMembersTool(deps));

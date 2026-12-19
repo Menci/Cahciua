@@ -36,8 +36,9 @@ export const DEFAULT_MAX_NESTED_TOOL_TEXT_BYTES = 512_000;
 
 /**
  * Matches Codex's MCP `CallToolResult` detector so multimodal nested tools
- * (`read_image`, `view_sticker_pack`) render as `Promise<CallToolResult>` in
- * `exec` declarations and work seamlessly with `content(...)` / `image(...)`.
+ * (`read_image`, `view_sticker_pack`, `generate_image`) render as
+ * `Promise<CallToolResult>` in `exec` declarations and work seamlessly with
+ * `content(...)` / `image(...)`.
  */
 const MCP_CALL_TOOL_RESULT_SCHEMA: JsonSchema = {
   type: 'object',
@@ -48,7 +49,7 @@ const MCP_CALL_TOOL_RESULT_SCHEMA: JsonSchema = {
   },
 };
 
-const DEFAULT_MULTIMODAL_TOOL_NAMES = new Set(['read_image', 'view_sticker_pack']);
+const DEFAULT_MULTIMODAL_TOOL_NAMES = new Set(['read_image', 'view_sticker_pack', 'generate_image']);
 
 const AnyObjectSchema = v.record(v.string(), v.unknown());
 

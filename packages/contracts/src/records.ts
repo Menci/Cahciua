@@ -99,6 +99,7 @@ export const SUBAGENT_INTERNAL_TOOL_NAMES = [
   'web_fetch',
   'download_file',
   'read_image',
+  'generate_image',
   'query_chat_db',
   'list_chat_members',
   'get_user_profile',
