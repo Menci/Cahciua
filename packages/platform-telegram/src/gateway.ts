@@ -14,6 +14,7 @@ import { createBotClient } from './bot';
 import type { BotClient } from './bot';
 import { createChatProfileSync } from './chat-profile-sync';
 import { loadContacts } from './contacts';
+import { createTelegramDirectory } from './directory';
 import { createInboundPipeline } from './inbound-pipeline';
 import type { InboundItem } from './inbound-pipeline';
 import { captureIngressMetadata } from './ingress-meta';
@@ -152,6 +153,17 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     ...(deps.enricher ? { enricher: deps.enricher } : {}),
     adapter,
     readFile: deps.readFile,
+    recordSelfDelete: (chatId, messageId) => {
+      inbound.markSelfDeleted(chatId, [messageId]);
+      inbound.persistDelete(captureIngressMetadata({ chatId, messageIds: [messageId] }));
+    },
+  });
+
+  const directory = createTelegramDirectory({
+    userbot,
+    bot,
+    ...(contactNames ? { contactNames } : {}),
+    logger: deps.logger,
   });
 
   const moderation = createModerationService({
@@ -165,6 +177,7 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     botUserId,
     enabledChatIds: deps.moderationEnabledChatIds,
     publishDeletions: (chatId, messageIds) => {
+      inbound.markSelfDeleted(chatId, messageIds);
       inbound.persistDelete(captureIngressMetadata({ chatId, messageIds }));
     },
     logger: deps.logger,
@@ -282,5 +295,10 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     fetchStickerPack: (packId, knownHash) => bot.fetchStickerPack(packId, knownHash),
     registerCommands: registration => bot.registerCommands(registration),
     banSpammer: (chatId, messageId) => moderation.banSpammer(chatId, messageId),
+    listChatMembers: directory.listChatMembers,
+    getUserProfile: directory.getUserProfile,
+    getChatInfo: directory.getChatInfo,
+    editOwnMessage: outbound.editOwnMessage,
+    deleteOwnMessage: outbound.deleteOwnMessage,
   };
 };

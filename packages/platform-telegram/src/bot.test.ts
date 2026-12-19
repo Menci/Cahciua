@@ -1,6 +1,6 @@
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
-import { FileReferenceExpiredError, ReactionInvalidError, StickersetInvalidError, UserNotParticipantError } from 'teleproto/errors';
+import { FileReferenceExpiredError, MessageNotModifiedError, ReactionInvalidError, StickersetInvalidError, UserNotParticipantError } from 'teleproto/errors';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createBotClient, DisallowedReactionError } from './bot';
@@ -12,6 +12,7 @@ const client = vi.hoisted(() => ({
   addEventHandler: vi.fn(),
   invoke: vi.fn<(req?: unknown) => Promise<unknown>>(async () => ({ chats: [new Api.Channel({ id: bigInt(1), accessHash: bigInt(123), title: 'chat', photo: new Api.ChatPhotoEmpty(), date: 0 })] })),
   sendMessage: vi.fn(),
+  editMessage: vi.fn(),
   sendFile: vi.fn(),
   uploadFile: vi.fn(),
   getStickerSet: vi.fn(),
@@ -28,6 +29,7 @@ vi.mock('teleproto', async importOriginal => ({
     addEventHandler = client.addEventHandler;
     invoke = client.invoke;
     sendMessage = client.sendMessage;
+    editMessage = client.editMessage;
     sendFile = client.sendFile;
     uploadFile = client.uploadFile;
     getStickerSet = client.getStickerSet;
@@ -722,5 +724,39 @@ describe('teleproto bot client', () => {
     expect(groupPeerUser).toBeInstanceOf(Api.BotCommandScopePeerUser);
     expect(groupPeerUser.peer).toBeInstanceOf(Api.InputPeerChat);
     expect((groupPeerUser.userId as Api.InputUser).userId.toString()).toBe('751414718');
+  });
+
+  it('edits messages via plain/rich HTML, treats MessageNotModified as unchanged, and deletes supergroup/basic-group messages', async () => {
+    const b = bot();
+    const edited = new Api.Message({
+      id: 42,
+      date: 100,
+      editDate: 150,
+      peerId: new Api.PeerChannel({ channelId: bigInt(1) }),
+      message: 'updated',
+    });
+    client.editMessage.mockResolvedValueOnce(edited);
+    await expect(b.editMessage('-1001', 42, '<b>updated</b>')).resolves.toEqual({
+      status: 'edited',
+      message: { messageId: 42, date: 100, text: 'updated' },
+      editDate: 150,
+    });
+    expect(client.editMessage).toHaveBeenCalledWith(expect.objectContaining({ className: 'InputPeerChannel' }), {
+      message: 42,
+      text: '<b>updated</b>',
+      parseMode: 'html',
+      linkPreview: false,
+    });
+
+    client.editMessage.mockRejectedValueOnce(new MessageNotModifiedError({} as never));
+    await expect(b.editMessage('-1001', 42, '<b>updated</b>')).resolves.toEqual({ status: 'unchanged' });
+
+    await expect(b.editMessage('-1001', 42, 'x'.repeat(5000))).rejects.toThrow(/too long/i);
+
+    await b.deleteMessage('-1001', 42);
+    expect(client.invoke).toHaveBeenCalledWith(expect.any(Api.channels.DeleteMessages));
+
+    await b.deleteMessage('-2002', 43);
+    expect(client.invoke).toHaveBeenCalledWith(expect.any(Api.messages.DeleteMessages));
   });
 });

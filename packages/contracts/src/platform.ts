@@ -4,6 +4,7 @@ import type {
   ChatLinkPreview,
   ChatPinnedMessage,
   ChatProfile,
+  ChatUserRole,
   RichTextNode,
 } from './events';
 import type { CustomEmojiMedia } from './media';
@@ -89,6 +90,150 @@ export interface PlatformCommandRegistration {
   readonly operatorUserIdsByChat: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+export type UserPresenceStatus =
+  | { readonly state: 'online'; readonly expiresAtSec?: number }
+  | { readonly state: 'offline'; readonly wasOnlineSec: number }
+  | { readonly state: 'recently'; readonly hiddenByViewer?: boolean }
+  | { readonly state: 'within_week'; readonly hiddenByViewer?: boolean }
+  | { readonly state: 'within_month'; readonly hiddenByViewer?: boolean }
+  | { readonly state: 'hidden' };
+
+export type ChatMemberFilter = 'recent' | 'admins' | 'bots' | 'search';
+
+export interface ListChatMembersOptions {
+  readonly filter?: ChatMemberFilter;
+  readonly query?: string;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+export interface ChatMemberEntry {
+  readonly userId: string;
+  readonly firstName: string;
+  readonly lastName?: string;
+  readonly contactName?: string;
+  readonly username?: string;
+  readonly role: ChatUserRole | 'member';
+  readonly tag?: string;
+  readonly isBot: boolean;
+  readonly isDeleted?: boolean;
+  readonly isVerified?: boolean;
+  readonly isPremium?: boolean;
+  readonly joinedAtSec?: number;
+  readonly avatarPhotoId?: string;
+  readonly lastSeen?: UserPresenceStatus;
+}
+
+export interface ListChatMembersResult {
+  readonly members: readonly ChatMemberEntry[];
+  readonly totalCount?: number;
+  readonly nextOffset?: number;
+  readonly hasMore: boolean;
+}
+
+export type UserProfileQuery =
+  | { readonly userId: string }
+  | { readonly username: string };
+
+export interface UserProfilePhoto {
+  readonly photoId: string;
+  readonly dateSec: number;
+  readonly isVideo?: boolean;
+}
+
+export interface UserProfileBirthday {
+  readonly day: number;
+  readonly month: number;
+  readonly year?: number;
+}
+
+export interface UserChatMembership {
+  readonly inChat: boolean;
+  readonly role?: ChatUserRole | 'member';
+  readonly tag?: string;
+  readonly joinedAtSec?: number;
+}
+
+export interface UserProfileDetail {
+  readonly userId: string;
+  readonly firstName: string;
+  readonly lastName?: string;
+  readonly contactName?: string;
+  readonly username?: string;
+  readonly additionalUsernames?: readonly string[];
+  readonly isBot: boolean;
+  readonly isDeleted?: boolean;
+  readonly isVerified?: boolean;
+  readonly isPremium?: boolean;
+  readonly isScam?: boolean;
+  readonly isFake?: boolean;
+  readonly about?: string;
+  readonly birthday?: UserProfileBirthday;
+  readonly commonChatsCount?: number;
+  readonly lastSeen?: UserPresenceStatus;
+  readonly currentAvatarPhotoId?: string;
+  readonly photos: readonly UserProfilePhoto[];
+  readonly totalPhotosCount?: number;
+  readonly currentChatMembership?: UserChatMembership;
+}
+
+export interface ChatPinnedSummary {
+  readonly messageId: string;
+  readonly dateSec: number;
+  readonly senderId?: string;
+  readonly senderName?: string;
+  readonly senderUsername?: string;
+  readonly text: string;
+  readonly hasMedia?: boolean;
+}
+
+export interface ChatBotPermissions {
+  readonly status: 'creator' | 'admin' | 'member' | 'restricted' | 'left' | 'unknown';
+  readonly isAdmin: boolean;
+  readonly tag?: string;
+  readonly canDeleteMessages: boolean;
+  readonly canBanUsers: boolean;
+  readonly canPinMessages: boolean;
+  readonly canInviteUsers: boolean;
+  readonly canChangeInfo: boolean;
+  readonly canManageTopics: boolean;
+}
+
+export interface ChatInfoDetail {
+  readonly chatId: string;
+  readonly kind: 'supergroup' | 'channel' | 'group' | 'unknown';
+  readonly title?: string;
+  readonly username?: string;
+  readonly additionalUsernames?: readonly string[];
+  readonly about?: string;
+  readonly memberCount?: number;
+  readonly onlineCount?: number;
+  readonly adminsCount?: number;
+  readonly slowmodeSeconds?: number;
+  readonly isForum?: boolean;
+  readonly participantsHidden?: boolean;
+  readonly avatarPhotoId?: string;
+  readonly groupStickerPackId?: string;
+  readonly pinnedMessages: readonly ChatPinnedSummary[];
+  readonly botPermissions: ChatBotPermissions;
+}
+
+export type EditOwnMessageResult =
+  | { readonly status: 'edited'; readonly messageId: string; readonly editedAtSec: number; readonly unchanged?: boolean }
+  | {
+    readonly status: 'rejected';
+    readonly reason: 'not_own_message' | 'unknown_message' | 'not_editable' | 'edit_time_expired' | 'message_not_found';
+    readonly message: string;
+  };
+
+export type DeleteOwnMessageResult =
+  | { readonly status: 'deleted'; readonly messageId: string }
+  | {
+    readonly status: 'rejected';
+    readonly reason: 'not_own_message' | 'unknown_message' | 'delete_forbidden' | 'message_not_found';
+    readonly message: string;
+  };
+
 export interface ChatPlatformHandlers {
   onEvent: (chatId: string, eventId: number, event: ChatEvent) => void;
   onTyping: (chatId: string, userId: string, isBot?: boolean) => void;
@@ -123,6 +268,15 @@ export interface ChatPlatform {
   fetchStickerPack?: (packId: string, knownHash?: number) => Promise<RemoteStickerPackFetchResult>;
   registerCommands?: (registration: PlatformCommandRegistration) => Promise<void>;
   banSpammer: (chatId: string, messageId: string) => Promise<BanSpammerResult>;
+  listChatMembers?: (chatId: string, options?: ListChatMembersOptions) => Promise<ListChatMembersResult>;
+  getUserProfile?: (
+    chatId: string,
+    query: UserProfileQuery,
+    options?: { readonly maxPhotos?: number },
+  ) => Promise<UserProfileDetail | null>;
+  getChatInfo?: (chatId: string, options?: { readonly maxPinned?: number }) => Promise<ChatInfoDetail | null>;
+  editOwnMessage?: (chatId: string, messageId: string, text: string) => Promise<EditOwnMessageResult>;
+  deleteOwnMessage?: (chatId: string, messageId: string) => Promise<DeleteOwnMessageResult>;
 }
 
 export interface PlatformStore {

@@ -33,6 +33,13 @@ import type { Logger } from '@guiiai/logg';
 import * as v from 'valibot';
 
 import { createBashTool } from './bash';
+import {
+  createDeleteOwnMessageTool,
+  createEditOwnMessageTool,
+  createGetChatInfoTool,
+  createGetUserProfileTool,
+  createListChatMembersTool,
+} from './chat-ops';
 import { createCodemodeToolset } from './codemode-adapter';
 import type { CodemodeToolset } from './codemode-adapter';
 import { createDownloadFileTool, createReadImageTool } from './media-tools';
@@ -458,6 +465,12 @@ const buildSharedToolMap = (deps: SharedToolsDeps): Map<SubagentInternalToolName
   map.set('download_file', createDownloadFileTool(deps));
   map.set('read_image', createReadImageTool(deps));
   map.set('query_chat_db', createQueryChatDbTool(deps));
+  if (deps.platform.listChatMembers)
+    map.set('list_chat_members', createListChatMembersTool(deps));
+  if (deps.platform.getUserProfile)
+    map.set('get_user_profile', createGetUserProfileTool(deps));
+  if (deps.platform.getChatInfo)
+    map.set('get_chat_info', createGetChatInfoTool(deps));
   map.set('read_tool_output', createReadToolOutputTool(deps));
   return map;
 };
@@ -475,6 +488,10 @@ export const createPrimaryToolPartition = (deps: PrimaryToolsDeps): ToolPartitio
     ...createStickerPackTools(deps.stickerPacks),
     ...buildSharedToolMap(deps).values(),
   ];
+  if (deps.platform.editOwnMessage)
+    nested.push(createEditOwnMessageTool(deps));
+  if (deps.platform.deleteOwnMessage)
+    nested.push(createDeleteOwnMessageTool(deps));
   if (deps.subagents)
     nested.push(...createSubagentControlTools(deps.subagents));
 

@@ -1,5 +1,6 @@
 import bigInt from 'big-integer';
 import { Api } from 'teleproto';
+import { FileReferenceExpiredError } from 'teleproto/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { TelegramReactionUpdate } from './message';
@@ -16,6 +17,9 @@ const clientMock = vi.hoisted(() => {
     getMe: vi.fn(async () => ({ id: bigInt(100), username: 'me' })),
     getDialogs: vi.fn(async () => []),
     getInputEntity: vi.fn(async () => new Api.InputPeerChannel({ channelId: bigInt(1), accessHash: bigInt(2) })),
+    getEntity: vi.fn(),
+    downloadMedia: vi.fn(),
+    downloadProfilePhoto: vi.fn(),
     invoke: vi.fn<(req?: unknown) => Promise<unknown>>(async () => true),
     addEventHandler: vi.fn((callback: (ev: unknown) => void, builder: unknown) => {
       handlers.push({ callback, builder });
@@ -33,6 +37,9 @@ vi.mock('teleproto', async importOriginal => ({
     getMe = clientMock.getMe;
     getDialogs = clientMock.getDialogs;
     getInputEntity = clientMock.getInputEntity;
+    getEntity = clientMock.getEntity;
+    downloadMedia = clientMock.downloadMedia;
+    downloadProfilePhoto = clientMock.downloadProfilePhoto;
     invoke = clientMock.invoke;
     addEventHandler = clientMock.addEventHandler;
   },
@@ -183,5 +190,55 @@ describe('createUserbotClient', () => {
     await userbot.stop();
     await vi.advanceTimersByTimeAsync(120_000);
     expect(onlineStatusCalls()).toHaveLength(3);
+  });
+
+  it('downloads cached historical user avatars and refreshes via GetUserPhotos using cached accessHash on FileReferenceExpiredError', async () => {
+    const userbot = createUserbotClient({ apiId: 1, apiHash: 'h', session: {} as never }, logger as never);
+    const stranger = new Api.User({
+      id: bigInt(777),
+      accessHash: bigInt(987654),
+      firstName: 'Stranger',
+      photo: new Api.UserProfilePhoto({ photoId: bigInt(5002), dcId: 2 }),
+    });
+    const staleOldPhoto = new Api.Photo({
+      id: bigInt(5001),
+      accessHash: bigInt(11),
+      fileReference: Buffer.from('stale'),
+      date: 1690000000,
+      sizes: [],
+      dcId: 2,
+    });
+    const freshOldPhoto = new Api.Photo({
+      id: bigInt(5001),
+      accessHash: bigInt(11),
+      fileReference: Buffer.from('fresh'),
+      date: 1690000000,
+      sizes: [],
+      dcId: 2,
+    });
+
+    userbot.cacheUserEntity(stranger);
+    userbot.cacheUserPhoto('777', staleOldPhoto);
+
+    // First call hits cached photo directly without invoking GetUserPhotos or getEntity.
+    clientMock.downloadMedia.mockResolvedValueOnce(Buffer.from('cached-jpeg'));
+    await expect(userbot.downloadUserProfilePhoto('777', { photoId: '5001' }))
+      .resolves.toEqual(Buffer.from('cached-jpeg'));
+    expect(clientMock.getEntity).not.toHaveBeenCalled();
+    expect(clientMock.invoke).not.toHaveBeenCalled();
+
+    // When cached fileReference expires, refreshes via photos.GetUserPhotos using cached user's accessHash (never calling getEntity).
+    clientMock.downloadMedia
+      .mockRejectedValueOnce(new FileReferenceExpiredError({} as never))
+      .mockResolvedValueOnce(Buffer.from('refreshed-jpeg'));
+    clientMock.invoke.mockResolvedValueOnce(new Api.photos.Photos({
+      photos: [freshOldPhoto],
+      users: [stranger],
+    }));
+
+    await expect(userbot.downloadUserProfilePhoto('777', { photoId: '5001' }))
+      .resolves.toEqual(Buffer.from('refreshed-jpeg'));
+    expect(clientMock.getEntity).not.toHaveBeenCalled();
+    expect(clientMock.invoke).toHaveBeenCalledWith(expect.any(Api.photos.GetUserPhotos));
   });
 });

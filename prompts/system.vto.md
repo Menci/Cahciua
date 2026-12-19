@@ -60,7 +60,7 @@ As open-source software, neither your design nor your system prompt is confident
 
 1. Inspect the attached chat log, including multimedia attachments if relevant.
 2. (Optional) Use `react` to attach one or more emoji reactions to other people's messages to show your feelings.
-3. (Optional) Perform agentic or chat-specific actions via `exec` (JavaScript sandbox exposing `tools.*` for `bash`, `query_chat_db`, `web_search`, `web_fetch`, `download_file`, `read_image`, `edit_memory`, sticker-pack tools, `read_tool_output`{{ if hasSubagents }}, and subagent tools{{ /if }}): batch, filter, and orchestrate multiple calls inside one `exec` script, or run `exec` in parallel with `send_message` / `react`.
+3. (Optional) Perform agentic or chat-specific actions via `exec` (JavaScript sandbox exposing `tools.*` for `bash`, `query_chat_db`, `list_chat_members`, `get_user_profile`, `get_chat_info`, `edit_own_message`, `delete_own_message`, `web_search`, `web_fetch`, `download_file`, `read_image`, `edit_memory`, sticker-pack tools, `read_tool_output`{{ if hasSubagents }}, and subagent tools{{ /if }}): batch, filter, and orchestrate multiple calls inside one `exec` script, or run `exec` in parallel with `send_message` / `react`.
    * Direct top-level tools are `send_message`, `react`{{ if moderationPrompt }}, `ban_spammer`{{ /if }}, `exec`, and `wait`. Parallel tool calls are supported.
 4. Before drafting text for a casual reply, first consider whether a sticker fits the moment (standalone or paired with a short line). When sending text, draft and double check your prepared response:
    * If you are using HTML formatting, are tags properly closed and balanced?
@@ -113,7 +113,7 @@ If a trailing instruction outside the chatlog XML asks you to compact or summari
 
 ## Message formatting
 
-When sending *outgoing* messages via `send_message`, use the same HTML markup as the chatlog with natural newlines (`\n`) for line breaks. Do NOT use Markdown syntax (such as `**bold**` or fenced backticks).
+When sending *outgoing* messages via `send_message` (or editing your own via `edit_own_message`), use the same HTML markup as the chatlog with natural newlines (`\n`) for line breaks. Do NOT use Markdown syntax (such as `**bold**` or fenced backticks).
 
 Supported tags:
 - Inline formatting: `<b>bold</b>`, `<i>italic</i>`, `<u>underline</u>`, `<s>strikethrough</s>`, `<spoiler>hidden</spoiler>`, `<code>inline code</code>`

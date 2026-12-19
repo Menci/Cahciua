@@ -1,15 +1,26 @@
 import type {
   ChatPlatform,
+  DeleteOwnMessageResult,
+  EditOwnMessageResult,
   InboundEnrichmentPipeline,
   InboundRequiredEnrichTarget,
   PlatformStore,
 } from '@cahciua/contracts';
+import {
+  MessageAuthorRequiredError,
+  MessageDeleteForbiddenError,
+  MessageEditTimeExpiredError,
+  MessageEmptyError,
+  MessageIdInvalidError,
+  MsgIdInvalidError,
+  RPCError,
+} from 'teleproto/errors';
 
 import type { TelegramMessageAdapter } from './adaptation';
 import type { BotClient, SentMessage } from './bot';
 import { mergeAttachmentEnrichments } from './inbound-pipeline';
 import { captureIngressMetadata } from './ingress-meta';
-import type { IngressTelegramMessage } from './ingress-meta';
+import type { IngressTelegramMessage, IngressTelegramMessageEdit } from './ingress-meta';
 import type { Attachment } from './message';
 import { parseTelegramMessageId } from './peer';
 import type { UserbotClient } from './userbot';
@@ -24,16 +35,94 @@ export interface TelegramOutboundDeps {
   readonly enricher?: InboundEnrichmentPipeline;
   readonly adapter: TelegramMessageAdapter;
   readonly readFile: (path: string) => Promise<Buffer>;
+  readonly recordSelfDelete?: (chatId: string, messageId: number) => void;
 }
 
 export interface TelegramOutbound {
   readonly sendMessage: ChatPlatform['sendMessage'];
   readonly sendSticker: ChatPlatform['sendSticker'];
+  readonly editOwnMessage: NonNullable<ChatPlatform['editOwnMessage']>;
+  readonly deleteOwnMessage: NonNullable<ChatPlatform['deleteOwnMessage']>;
 }
 
-/** Handles outbound Telegram message/media/sticker delivery and self-sent event persistence. */
+const NOT_EDITABLE_RPC_CODES = new Set(['MESSAGE_CANT_BE_EDITED', 'MEDIA_CAPTION_TOO_LONG', 'MESSAGE_EMPTY']);
+
+/** Handles outbound Telegram message/media/sticker delivery, self-edits, self-deletes, and event persistence. */
 export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutbound => {
-  const { bot, userbot, botUserId, store, enricher, adapter, readFile } = deps;
+  const { bot, userbot, botUserId, store, enricher, adapter, readFile, recordSelfDelete } = deps;
+
+  const verifyOwnMessage = async (
+    chatId: string,
+    messageIdNum: number,
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'not_own_message' | 'unknown_message'; readonly message: string }> => {
+    const messageIdStr = String(messageIdNum);
+    const archived = store.findModerationAuthor(chatId, messageIdStr);
+    if (archived) {
+      if (archived.userId !== botUserId) {
+        return {
+          ok: false,
+          reason: 'not_own_message',
+          message: `Message #${messageIdStr} was authored by user ${archived.userId}, not by this bot (${botUserId}).`,
+        };
+      }
+      return { ok: true };
+    }
+
+    let remote;
+    try {
+      remote = await userbot.fetchMessage(chatId, messageIdNum);
+    } catch (error) {
+      if (error instanceof MessageIdInvalidError || error instanceof MsgIdInvalidError) {
+        return {
+          ok: false,
+          reason: 'unknown_message',
+          message: `Message #${messageIdStr} was not found in this chat.`,
+        };
+      }
+      throw error;
+    }
+
+    if (!remote) {
+      return {
+        ok: false,
+        reason: 'unknown_message',
+        message: `Message #${messageIdStr} was not found in this chat.`,
+      };
+    }
+    if (remote.sender?.id !== botUserId) {
+      return {
+        ok: false,
+        reason: 'not_own_message',
+        message: `Message #${messageIdStr} was not authored by this bot (${botUserId}).`,
+      };
+    }
+    return { ok: true };
+  };
+
+  const recordSelfEdit = (chatId: string, edited: SentMessage, editDate: number): void => {
+    const info = bot.botInfo();
+    if (!info) throw new Error('Bot info unavailable when recording self-edited message');
+
+    const existingAttachments = store.loadLatestEventContent(chatId, String(edited.messageId))?.attachments ?? [];
+    const synthetic: IngressTelegramMessageEdit = captureIngressMetadata({
+      chatId,
+      messageId: edited.messageId,
+      sender: {
+        id: botUserId,
+        firstName: info.firstName,
+        username: info.username,
+        isBot: true,
+      },
+      editDate,
+      text: edited.text,
+      entities: edited.entities ?? [],
+      ...(edited.richContent ? { richContent: edited.richContent } : {}),
+      attachments: [],
+    });
+    const event = adapter.adaptEdit(synthetic);
+    event.payload.attachments = existingAttachments.map(att => ({ ...att }));
+    store.persistEvent(event);
+  };
 
   const recordSelfSent = (
     chatId: string,
@@ -156,5 +245,103 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
     return { messageId: String(sent.messageId), date: sent.date };
   };
 
-  return { sendMessage, sendSticker };
+  const editOwnMessage = async (
+    chatId: string,
+    messageId: string,
+    text: string,
+  ): Promise<EditOwnMessageResult> => {
+    const messageIdNum = parseTelegramMessageId(messageId);
+    const ownership = await verifyOwnMessage(chatId, messageIdNum);
+    if (!ownership.ok)
+      return { status: 'rejected', reason: ownership.reason, message: ownership.message };
+
+    try {
+      const result = await bot.editMessage(chatId, messageIdNum, text);
+      if (result.status === 'unchanged') {
+        return {
+          status: 'edited',
+          messageId: String(messageIdNum),
+          editedAtSec: Math.floor(Date.now() / 1000),
+          unchanged: true,
+        };
+      }
+      recordSelfEdit(chatId, result.message, result.editDate);
+      return {
+        status: 'edited',
+        messageId: String(result.message.messageId),
+        editedAtSec: result.editDate,
+      };
+    } catch (error) {
+      if (error instanceof MessageAuthorRequiredError) {
+        return {
+          status: 'rejected',
+          reason: 'not_own_message',
+          message: `Message #${messageIdNum} cannot be edited because it was not authored by this bot.`,
+        };
+      }
+      if (error instanceof MessageEditTimeExpiredError) {
+        return {
+          status: 'rejected',
+          reason: 'edit_time_expired',
+          message: `Message #${messageIdNum} is too old to edit on Telegram.`,
+        };
+      }
+      if (error instanceof MessageIdInvalidError || error instanceof MsgIdInvalidError) {
+        return {
+          status: 'rejected',
+          reason: 'message_not_found',
+          message: `Message #${messageIdNum} does not exist or cannot be edited.`,
+        };
+      }
+      if (
+        error instanceof MessageEmptyError
+        || (error instanceof RPCError && NOT_EDITABLE_RPC_CODES.has(error.errorMessage))
+      ) {
+        return {
+          status: 'rejected',
+          reason: 'not_editable',
+          message: `Message #${messageIdNum} cannot be edited with this text (${error.errorMessage}).`,
+        };
+      }
+      throw error;
+    }
+  };
+
+  const deleteOwnMessage = async (
+    chatId: string,
+    messageId: string,
+  ): Promise<DeleteOwnMessageResult> => {
+    const messageIdNum = parseTelegramMessageId(messageId);
+    // Hard ownership gate before touching Telegram: the bot may hold admin
+    // delete_messages rights in a group, so never issue DeleteMessages unless
+    // the author is verified to be botUserId.
+    const ownership = await verifyOwnMessage(chatId, messageIdNum);
+    if (!ownership.ok)
+      return { status: 'rejected', reason: ownership.reason, message: ownership.message };
+
+    try {
+      await bot.deleteMessage(chatId, messageIdNum);
+    } catch (error) {
+      if (error instanceof MessageDeleteForbiddenError) {
+        return {
+          status: 'rejected',
+          reason: 'delete_forbidden',
+          message: `Telegram denied deleting message #${messageIdNum} (e.g. older than the bot deletion window).`,
+        };
+      }
+      if (error instanceof MessageIdInvalidError || error instanceof MsgIdInvalidError) {
+        return {
+          status: 'rejected',
+          reason: 'message_not_found',
+          message: `Message #${messageIdNum} was not found or already deleted.`,
+        };
+      }
+      throw error;
+    }
+
+    recordSelfDelete?.(chatId, messageIdNum);
+    return { status: 'deleted', messageId: String(messageIdNum) };
+  };
+
+  return { sendMessage, sendSticker, editOwnMessage, deleteOwnMessage };
 };

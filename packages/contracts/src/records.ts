@@ -100,6 +100,9 @@ export const SUBAGENT_INTERNAL_TOOL_NAMES = [
   'download_file',
   'read_image',
   'query_chat_db',
+  'list_chat_members',
+  'get_user_profile',
+  'get_chat_info',
   'read_tool_output',
 ] as const;
 

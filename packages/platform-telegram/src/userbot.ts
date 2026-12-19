@@ -267,6 +267,10 @@ export interface UserbotClient {
   /** Latest message id per dialog, as listed when the client started. */
   dialogTopMessageIds(): ReadonlyMap<string, number>;
   fetchChannelAdmins: (chatId: string) => Promise<ChannelAdminEntry[] | null>;
+  cacheUserEntity: (entity: unknown) => void;
+  getCachedUser: (userId: string) => Api.User | undefined;
+  cacheUserPhoto: (userId: string, photo: Api.Photo) => void;
+  cacheChatPhoto: (photo: Api.Photo) => void;
   downloadMessageMedia(chatId: string, messageId: number, signal?: AbortSignal): Promise<Buffer | undefined>;
   downloadWebPagePhoto(chatId: string, messageId: number, webPageId?: string, signal?: AbortSignal): Promise<Buffer | undefined>;
   downloadUserProfilePhoto: (userId: string, options: DownloadUserProfilePhotoOptions) => Promise<Buffer | undefined>;
@@ -320,6 +324,11 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
   const CHAT_PHOTO_TTL_MS = 10 * 60 * 1_000;
   const MAX_CACHED_CHAT_PHOTOS = 512;
   const recentChatPhotos = new Map<string, { photo: Api.Photo; expiresAt: number }>();
+  const USER_PHOTO_TTL_MS = 10 * 60 * 1_000;
+  const MAX_CACHED_USER_PHOTOS = 1024;
+  const recentUserPhotos = new Map<string, { photo: Api.Photo; expiresAt: number }>();
+
+  const userPhotoKey = (userId: string, photoId: string): string => `${userId}:${photoId}`;
 
   const cacheUserEntity = (entity: unknown): void => {
     if (!(entity instanceof Api.User)) return;
@@ -329,11 +338,31 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
       setLru(recentUsers, id, entity, MAX_CACHED_USERS);
   };
 
+  const getCachedUser = (userId: string): Api.User | undefined =>
+    getLru(recentUsers, userId);
+
+  const cacheUserPhoto = (userId: string, photo: Api.Photo): void => {
+    const now = Date.now();
+    for (const [key, entry] of recentUserPhotos) {
+      if (entry.expiresAt <= now) recentUserPhotos.delete(key);
+    }
+    setLru(
+      recentUserPhotos,
+      userPhotoKey(userId, String(photo.id)),
+      { photo, expiresAt: now + USER_PHOTO_TTL_MS },
+      MAX_CACHED_USER_PHOTOS,
+    );
+  };
+
   const cacheChatPhoto = (photo: Api.Photo): void => {
+    const now = Date.now();
+    for (const [key, entry] of recentChatPhotos) {
+      if (entry.expiresAt <= now) recentChatPhotos.delete(key);
+    }
     setLru(
       recentChatPhotos,
       String(photo.id),
-      { photo, expiresAt: Date.now() + CHAT_PHOTO_TTL_MS },
+      { photo, expiresAt: now + CHAT_PHOTO_TTL_MS },
       MAX_CACHED_CHAT_PHOTOS,
     );
   };
@@ -743,6 +772,23 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     if (!/^\d+$/.test(userId))
       throw new Error(`Invalid Telegram user ID: ${userId}`);
     const { photoId: targetPhotoId, accessHash, signal } = opts;
+    signal?.throwIfAborted();
+
+    const cachedPhotoKey = userPhotoKey(userId, targetPhotoId);
+    const cachedPhoto = getLru(recentUserPhotos, cachedPhotoKey);
+    if (cachedPhoto) {
+      if (cachedPhoto.expiresAt > Date.now()) {
+        try {
+          const hit = await downloadPhotoMedia(cachedPhoto.photo, signal);
+          if (hit) return hit;
+        } catch (error) {
+          if (!(error instanceof FileReferenceExpiredError)) throw error;
+          recentUserPhotos.delete(cachedPhotoKey);
+        }
+      } else {
+        recentUserPhotos.delete(cachedPhotoKey);
+      }
+    }
 
     const downloadFromUser = async (user: Api.User): Promise<Buffer | undefined> => {
       if (user.photo instanceof Api.UserProfilePhoto && String(user.photo.photoId) === targetPhotoId)
@@ -750,35 +796,53 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
       return undefined;
     };
 
-    const cached = getLru(recentUsers, userId);
-    if (cached) {
-      const hit = await downloadFromUser(cached);
+    const cachedUser = getLru(recentUsers, userId);
+    if (cachedUser) {
+      const hit = await downloadFromUser(cachedUser);
       if (hit) return hit;
     }
 
-    const entityLike = accessHash
-      ? new Api.InputPeerUser({ userId: bigInt(userId), accessHash: bigInt(accessHash) })
-      : bigInt(userId);
-    const entity = await client.getEntity(entityLike);
-    if (!(entity instanceof Api.User)) return undefined;
-    cacheUserEntity(entity);
+    let inputUser = cachedUser ? toInputUser(cachedUser) : undefined;
+    if (!inputUser) {
+      const resolvedAccessHash = accessHash ?? (cachedUser?.accessHash != null ? String(cachedUser.accessHash) : undefined);
+      const entityLike = resolvedAccessHash
+        ? new Api.InputPeerUser({ userId: bigInt(userId), accessHash: bigInt(resolvedAccessHash) })
+        : bigInt(userId);
+      const entity = await client.getEntity(entityLike);
+      if (!(entity instanceof Api.User)) return undefined;
+      cacheUserEntity(entity);
 
-    const current = await downloadFromUser(entity);
-    if (current) return current;
+      const current = await downloadFromUser(entity);
+      if (current) return current;
 
-    const inputUser = toInputUser(entity);
+      inputUser = toInputUser(entity);
+    }
     if (!inputUser) return undefined;
 
     const history = await client.invoke(new Api.photos.GetUserPhotos({
       userId: inputUser,
       offset: 0,
       maxId: bigInt(0),
-      limit: 20,
+      limit: 100,
     }));
-    const matched = history.photos.find(
-      (photo): photo is Api.Photo => photo instanceof Api.Photo && String(photo.id) === targetPhotoId,
-    );
-    return matched ? await downloadPhotoMedia(matched, signal) : undefined;
+    let matched: Api.Photo | undefined;
+    for (const photo of history.photos) {
+      if (!(photo instanceof Api.Photo)) continue;
+      cacheUserPhoto(userId, photo);
+      if (String(photo.id) === targetPhotoId) matched = photo;
+    }
+    if (matched) return await downloadPhotoMedia(matched, signal);
+
+    // Fallback for personal/fallback profile photos returned only by users.GetFullUser.
+    const full = await client.invoke(new Api.users.GetFullUser({ id: inputUser }));
+    const candidates = [full.fullUser.profilePhoto, full.fullUser.personalPhoto, full.fullUser.fallbackPhoto];
+    for (const candidate of candidates) {
+      if (!(candidate instanceof Api.Photo)) continue;
+      cacheUserPhoto(userId, candidate);
+      if (String(candidate.id) === targetPhotoId)
+        return await downloadPhotoMedia(candidate, signal);
+    }
+    return undefined;
   };
 
   const downloadChatProfilePhoto = async (
@@ -852,6 +916,10 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
     fetchChatProfile,
     dialogTopMessageIds: () => topMessageIds,
     fetchChannelAdmins,
+    cacheUserEntity,
+    getCachedUser,
+    cacheUserPhoto,
+    cacheChatPhoto,
     downloadMessageMedia,
     downloadWebPagePhoto,
     downloadUserProfilePhoto,

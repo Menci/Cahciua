@@ -997,4 +997,196 @@ describe('L4 tools and codemode runtime', () => {
     cleanups.push(() => saToolset.dispose());
     expect(saToolset.tools.map(t => t.name)).toEqual(['message_main', 'finalize_subagent', 'exec', 'wait']);
   });
+
+  it('exposes Telegram directory and self-message tools with proper primary/subagent boundaries and sendGuard on edits', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+
+    const listChatMembers = vi.fn(async () => ({
+      totalCount: 2,
+      hasMore: false,
+      members: [{
+        userId: '42',
+        firstName: 'Alice',
+        lastName: 'Chen',
+        username: 'alice',
+        role: 'admin' as const,
+        tag: 'Mod',
+        isBot: false,
+        joinedAtSec: 1700000000,
+        avatarPhotoId: '888',
+        lastSeen: { state: 'offline' as const, wasOnlineSec: 1700001000 },
+      }],
+    }));
+    const getUserProfile = vi.fn(async () => ({
+      userId: '777',
+      firstName: 'Linus',
+      username: 'linus',
+      isBot: false,
+      about: 'Kernel',
+      birthday: { day: 28, month: 12, year: 1969 },
+      lastSeen: { state: 'online' as const, expiresAtSec: 1700005000 },
+      currentAvatarPhotoId: '5001',
+      totalPhotosCount: 2,
+      photos: [
+        { photoId: '5001', dateSec: 1700000200 },
+        { photoId: '5000', dateSec: 1680000000, isVideo: true },
+      ],
+      currentChatMembership: { inChat: false },
+    }));
+    const getChatInfo = vi.fn(async () => ({
+      chatId: '-1001',
+      kind: 'supergroup' as const,
+      title: 'Dev Group',
+      about: 'Bio',
+      memberCount: 50,
+      onlineCount: 8,
+      avatarPhotoId: '3001',
+      groupStickerPackId: 'dev_pack',
+      pinnedMessages: [{ messageId: '42', dateSec: 1700000100, senderId: '10', senderName: 'Mod', text: 'Rules' }],
+      botPermissions: {
+        status: 'admin' as const,
+        isAdmin: true,
+        canDeleteMessages: true,
+        canBanUsers: true,
+        canPinMessages: false,
+        canInviteUsers: false,
+        canChangeInfo: false,
+        canManageTopics: false,
+      },
+    }));
+    const editOwnMessage = vi.fn(async () => ({ status: 'edited' as const, messageId: '100', editedAtSec: 1700002000 }));
+    const deleteOwnMessage = vi.fn(async (_chatId: string, messageId: string) => (
+      messageId === '100'
+        ? { status: 'deleted' as const, messageId: '100' }
+        : { status: 'rejected' as const, reason: 'not_own_message' as const, message: 'Not bot message' }
+    ));
+
+    const platform: ChatPlatform = {
+      ...makeStubPlatform(),
+      listChatMembers,
+      getUserProfile,
+      getChatInfo,
+      editOwnMessage,
+      deleteOwnMessage,
+    };
+
+    const sendGuardReview = vi.fn(async (draft: { text: string; editingMessageId?: string }) => (
+      draft.text.includes('FORBIDDEN')
+        ? { allow: false as const, reason: 'Blocked phrasing', suggestion: 'Rewrite' }
+        : { allow: true as const }
+    ));
+
+    const shared = {
+      chatId: '-1001',
+      platform,
+      eventStore: stores.events,
+      toolOutputStore: stores.toolOutputs,
+      runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+      toolsConfig: { banSpammer: false },
+      maxToolTextBytes: 9_000,
+      blockedUserIds: new Set<string>(),
+      lookupCustomEmoji: () => null,
+      lookupMediaBlob: stores.lookupMediaBlob,
+      logger,
+    };
+
+    const primaryPart = createPrimaryToolPartition({
+      ...shared,
+      memories: stores.memories,
+      stickerPacks: makeStubStickerPacks(),
+      sendGuard: { review: sendGuardReview },
+    });
+    expect(primaryPart.direct.map(t => t.name)).toEqual(['send_message', 'react']);
+    expect(primaryPart.nested.map(t => t.name)).toEqual(expect.arrayContaining([
+      'list_chat_members',
+      'get_user_profile',
+      'get_chat_info',
+      'edit_own_message',
+      'delete_own_message',
+    ]));
+
+    // Subagents can receive the 3 read-only directory tools, never edit/delete.
+    const saPart = createSubagentToolPartition({
+      ...shared,
+      allowedInternalTools: ['list_chat_members', 'get_user_profile', 'get_chat_info'],
+      messageMain: () => ({ ok: true }),
+      finalizeSubagent: () => ({ ok: true, status: 'finalized' }),
+    });
+    expect(saPart.nested.map(t => t.name)).toEqual([
+      'list_chat_members',
+      'get_user_profile',
+      'get_chat_info',
+      'read_tool_output',
+    ]);
+
+    const executor = createToolExecutor({
+      tools: primaryPart.nested,
+      toolOutputStore: stores.toolOutputs,
+      maxToolTextBytes: 9_000,
+      logger,
+    });
+    const parseText = (res: { content: readonly { kind: string; text?: string }[] }) =>
+      JSON.parse(res.content.filter(p => p.kind === 'text').map(p => p.text).join(''));
+
+    const membersRes = parseText(await executor.execute({ callId: 'c1', name: 'list_chat_members', args: { filter: 'admins' } }));
+    expect(membersRes.members[0]).toMatchObject({
+      user_id: '42',
+      name: 'Alice Chen',
+      role: 'admin',
+      tag: 'Mod',
+      last_seen: new Date(1700001000 * 1000).toISOString(),
+      avatar_file_id: 'user-avatar:42:888',
+    });
+
+    const badProfileRes = parseText(await executor.execute({ callId: 'c2', name: 'get_user_profile', args: {} }));
+    expect(badProfileRes.error).toContain('Provide exactly one');
+
+    const profileRes = parseText(await executor.execute({ callId: 'c3', name: 'get_user_profile', args: { username: '@linus' } }));
+    expect(profileRes).toMatchObject({
+      found: true,
+      user_id: '777',
+      birthday: '1969-12-28',
+      last_seen: 'online',
+      avatar_file_id: 'user-avatar:777:5001',
+      photos: [
+        { file_id: 'user-avatar:777:5001', is_current: true },
+        { file_id: 'user-avatar:777:5000', is_video: true },
+      ],
+      current_chat: { in_chat: false },
+    });
+
+    const chatInfoRes = parseText(await executor.execute({ callId: 'c4', name: 'get_chat_info', args: {} }));
+    expect(chatInfoRes).toMatchObject({
+      chat_id: '-1001',
+      avatar_file_id: 'chat-avatar:-1001:3001',
+      bot_permissions: { is_admin: true, can_delete_messages: true, can_ban_users: true },
+      pinned_messages: [{ message_id: '42', text: 'Rules' }],
+    });
+
+    // edit_own_message runs sendGuard with editingMessageId and blocks rejected drafts.
+    const blockedEdit = parseText(await executor.execute({
+      callId: 'c5',
+      name: 'edit_own_message',
+      args: { message_id: '100', text: 'FORBIDDEN text' },
+    }));
+    expect(blockedEdit).toMatchObject({ ok: false, blocked_by_guard: true });
+    expect(sendGuardReview).toHaveBeenCalledWith({ text: 'FORBIDDEN text', editingMessageId: '100' }, undefined);
+    expect(editOwnMessage).not.toHaveBeenCalled();
+
+    const okEdit = parseText(await executor.execute({
+      callId: 'c6',
+      name: 'edit_own_message',
+      args: { message_id: '100', text: 'Fixed typo' },
+    }));
+    expect(okEdit).toMatchObject({ ok: true, message_id: '100' });
+    expect(editOwnMessage).toHaveBeenCalledWith('-1001', '100', 'Fixed typo');
+
+    const okDel = parseText(await executor.execute({ callId: 'c7', name: 'delete_own_message', args: { message_id: '100' } }));
+    expect(okDel).toEqual({ ok: true, message_id: '100' });
+
+    const rejectedDel = parseText(await executor.execute({ callId: 'c8', name: 'delete_own_message', args: { message_id: '200' } }));
+    expect(rejectedDel).toMatchObject({ ok: false, reason: 'not_own_message' });
+  });
 });

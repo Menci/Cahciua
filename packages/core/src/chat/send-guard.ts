@@ -131,6 +131,7 @@ export const DEFAULT_SEND_GUARD_DECISION_THRESHOLDS: SendGuardDecisionThresholds
 export const evaluateSendGuardDecisions = (
   answers: ReadonlyMap<string, DecisionAnswer>,
   thresholds: SendGuardDecisionThresholds = DEFAULT_SEND_GUARD_DECISION_THRESHOLDS,
+  options?: { readonly isEdit?: boolean },
 ): SendMessageGuardVerdict => {
   const refusals = [...answers.values()].filter(
     (a): a is Extract<DecisionAnswer, { type: 'refusal' }> => a.type === 'refusal',
@@ -161,7 +162,9 @@ export const evaluateSendGuardDecisions = (
     };
   }
 
-  if (pRedundant >= thresholds.redundantOrTurnStealing) {
+  // Editing an existing message does not send a second reply, so skip the
+  // redundant/double-reply rejection when reviewing an edit draft.
+  if (!options?.isEdit && pRedundant >= thresholds.redundantOrTurnStealing) {
     return {
       allow: false,
       reason: `Candidate message appears redundant or turn-stealing ${stats}.`,
@@ -301,7 +304,11 @@ export const createSendMessageGuard = (
         { signal, logger: log, label: 'send-guard' },
       );
       signal?.throwIfAborted();
-      verdict = evaluateSendGuardDecisions(res.answers);
+      verdict = evaluateSendGuardDecisions(
+        res.answers,
+        DEFAULT_SEND_GUARD_DECISION_THRESHOLDS,
+        draft.editingMessageId !== undefined ? { isEdit: true } : undefined,
+      );
       usage = res.usage;
     } else {
       const res = await retryProviderCall(

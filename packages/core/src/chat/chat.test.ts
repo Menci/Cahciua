@@ -827,6 +827,15 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       expect(guardRedundant.reason).toContain('redundant or turn-stealing');
       expect(guardRedundant.suggestion).toContain('reply_to');
     }
+
+    // Editing an existing message skips redundant_or_turn_stealing while keeping safety/tone checks.
+    expect(evaluateSendGuardDecisions(makeGuardAnswers({
+      redundant_or_turn_stealing: 0.95,
+    }), undefined, { isEdit: true })).toEqual({ allow: true });
+    expect(evaluateSendGuardDecisions(makeGuardAnswers({
+      redundant_or_turn_stealing: 0.95,
+      defensive_writing_or_hedging: 0.90,
+    }), undefined, { isEdit: true }).allow).toBe(false);
   });
 
   it('runs Decisions Probe v2 and Send Guard end-to-end inside ChatController with per-turn rejection cap', async () => {

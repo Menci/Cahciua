@@ -176,6 +176,7 @@ export interface InboundPipelineDeps {
 export interface InboundPipeline {
   readonly enqueueChat: (chatId: string, item: InboundItem, activeHandlers: ChatPlatformHandlers) => void;
   readonly persistDelete: (del: IngressTelegramMessageDelete) => { id: number; event: ChatEvent };
+  readonly markSelfDeleted: (chatId: string, messageIds: readonly number[]) => void;
   readonly recoverMissedMessages: (observedAtMs: number) => Promise<InboundItem[]>;
 }
 
@@ -203,12 +204,41 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
     logger: log,
   } = deps;
 
+  const SELF_DELETE_DEDUP_TTL_MS = 60_000;
   const lastReadyUserAvatar = new Map<string, string>();
   const recoveredTopByChat = new Map<string, number>();
   const recoveredMessageKeys = new Set<string>();
+  const selfDeletedIds = new Map<string, number>();
 
   const userAvatarKey = (chatId: string, userId: string): string => `${chatId}:${userId}`;
   const recoveredMessageKey = (chatId: string, messageId: number): string => `${chatId}:${messageId}`;
+
+  const pruneSelfDeleted = (now: number): void => {
+    for (const [key, expiresAt] of selfDeletedIds) {
+      if (expiresAt <= now) selfDeletedIds.delete(key);
+    }
+  };
+
+  const markSelfDeleted = (chatId: string, messageIds: readonly number[]): void => {
+    const now = Date.now();
+    pruneSelfDeleted(now);
+    const expiresAt = now + SELF_DELETE_DEDUP_TTL_MS;
+    for (const id of messageIds)
+      selfDeletedIds.set(recoveredMessageKey(chatId, id), expiresAt);
+  };
+
+  const consumeUnrecordedDeletes = (chatId: string, messageIds: readonly number[]): number[] => {
+    if (selfDeletedIds.size === 0) return [...messageIds];
+    const now = Date.now();
+    pruneSelfDeleted(now);
+    const remaining: number[] = [];
+    for (const id of messageIds) {
+      const key = recoveredMessageKey(chatId, id);
+      if (selfDeletedIds.delete(key)) continue;
+      remaining.push(id);
+    }
+    return remaining;
+  };
 
   const isRecoveredDuplicate = (chatId: string, messageId: number, fromRecovery?: boolean): boolean => {
     const recoveredTop = recoveredTopByChat.get(chatId);
@@ -631,7 +661,13 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
 
     if (item.kind === 'delete') {
       void commitQueue.add(() => {
-        const persisted = persistDelete(item.del);
+        const remainingIds = consumeUnrecordedDeletes(item.del.chatId, item.del.messageIds);
+        if (remainingIds.length === 0) return;
+        const persisted = persistDelete(
+          remainingIds.length === item.del.messageIds.length
+            ? item.del
+            : { ...item.del, messageIds: remainingIds },
+        );
         if (!configuredChatIds.has(item.del.chatId)) return;
         activeHandlers.onEvent(item.del.chatId, persisted.id, persisted.event);
       }).catch(error => {
@@ -713,6 +749,7 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
   return {
     enqueueChat,
     persistDelete,
+    markSelfDeleted,
     recoverMissedMessages,
   };
 };

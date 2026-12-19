@@ -9,6 +9,7 @@ import type {
 import type { Logger } from '@guiiai/logg';
 import bigInt from 'big-integer';
 import { Api, Rich, TelegramClient } from 'teleproto';
+import { MessageNotModifiedError } from 'teleproto/errors';
 import { StoreSession, StringSession } from 'teleproto/sessions';
 
 import { createBotCommands } from './bot-commands';
@@ -82,10 +83,16 @@ export interface BotSticker {
   downloadMedia: () => Promise<Buffer | undefined>;
 }
 
+export type BotEditMessageResult =
+  | { readonly status: 'edited'; readonly message: SentMessage; readonly editDate: number }
+  | { readonly status: 'unchanged' };
+
 export interface BotClient {
   start(): Promise<void>;
   stop(): Promise<void>;
   sendMessage(chatId: string, text: string, options?: SendOptions): Promise<SentMessage[]>;
+  editMessage(chatId: string, messageId: number, text: string): Promise<BotEditMessageResult>;
+  deleteMessage(chatId: string, messageId: number): Promise<void>;
   sendAttachment(chatId: string, attachment: BotAttachment, options?: MediaSendOptions): Promise<SentMessage>;
   sendSticker(chatId: string, sticker: BotSticker, options?: StickerSendOptions): Promise<SentMessage>;
   sendPackSticker(chatId: string, sticker: { packId: string; documentId: string }, options?: SendOptions): Promise<SentMessage>;
@@ -330,10 +337,66 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     await client.setTyping(await resolveChatPeer(chatId));
   };
 
+  const editMessage = async (
+    chatId: string,
+    messageId: number,
+    text: string,
+  ): Promise<BotEditMessageResult> => {
+    const prepared = prepareTelegramHtml(text);
+    if (prepared.mode === 'plain' && prepared.plainText.length > TELEGRAM_MAX_MESSAGE_LENGTH) {
+      throw new Error(
+        `Edited message text is too long (${prepared.plainText.length} chars; Telegram maximum is ${TELEGRAM_MAX_MESSAGE_LENGTH}).`,
+      );
+    }
+    const peer = await resolveChatPeer(chatId);
+    await warmMentionEntities(chatId, peer, prepared.mentionUserIds);
+    const linkPreviewOpts = decideLinkPreviewOptions(prepared.plainText, prepared.linkUrls, chatId);
+    try {
+      const edited = prepared.mode === 'rich'
+        ? await client.editMessage(peer, {
+          message: messageId,
+          richMessage: Rich.html(prepared.html),
+          ...linkPreviewOpts,
+        })
+        : await client.editMessage(peer, {
+          message: messageId,
+          text: prepared.html,
+          parseMode: 'html',
+          ...linkPreviewOpts,
+        });
+      return {
+        status: 'edited',
+        message: toSent(edited),
+        editDate: edited.editDate ?? Math.floor(Date.now() / 1000),
+      };
+    } catch (error) {
+      if (error instanceof MessageNotModifiedError)
+        return { status: 'unchanged' };
+      throw error;
+    }
+  };
+
+  const deleteMessage = async (chatId: string, messageId: number): Promise<void> => {
+    const peer = await resolveChatPeer(chatId);
+    if (peer instanceof Api.InputPeerChannel) {
+      await client.invoke(new Api.channels.DeleteMessages({
+        channel: peer,
+        id: [messageId],
+      }));
+      return;
+    }
+    await client.invoke(new Api.messages.DeleteMessages({
+      id: [messageId],
+      revoke: true,
+    }));
+  };
+
   return {
     start,
     stop,
     sendMessage,
+    editMessage,
+    deleteMessage,
     sendAttachment,
     sendSticker: stickers.sendSticker,
     sendPackSticker: stickers.sendPackSticker,

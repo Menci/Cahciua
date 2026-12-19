@@ -336,6 +336,7 @@ export const renderCandidateOutgoingMessageXml = (draft: OutgoingSendDraft): str
     'candidate-outgoing-message',
     {
       ...(draft.replyToMessageId ? { 'reply-to': draft.replyToMessageId } : {}),
+      ...(draft.editingMessageId ? { 'edit-message-id': draft.editingMessageId } : {}),
       ...(draft.stillWorking ? { 'still-working': 'true' } : {}),
     },
     children,

@@ -4,10 +4,11 @@ export interface OutgoingAnimationDraft {
   readonly sourceMessageId: string;
 }
 
-/** Candidate text-bearing outbound message passed to `SendMessageGuard.review` before delivery. */
+/** Candidate text-bearing outbound message or edit passed to `SendMessageGuard.review` before delivery. */
 export interface OutgoingSendDraft {
   readonly text: string;
   readonly replyToMessageId?: string;
+  readonly editingMessageId?: string;
   readonly attachments?: readonly SendMessageAttachment[];
   readonly animation?: OutgoingAnimationDraft;
   readonly stillWorking?: boolean;
