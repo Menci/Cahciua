@@ -411,4 +411,64 @@ describe('per-chat FTS5 search, edit/delete state, and security isolation', () =
     expect(res.rows).toEqual([['m1', 1, '内存库里的[菜花]贴纸']]);
     memDb.$client.close();
   });
+
+  it('preserves parent better-sqlite3 WAL/SHM locks across concurrent read-only queries and subsequent writes', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'cahciua-wal-lock-'));
+    try {
+      const dbPath = join(tmpDir, 'wal.db');
+      const db = createDatabase(dbPath, logger);
+      runMigrations(db, logger);
+      const chat = createChatStores(db, '-9001');
+
+      chat.events.persistEvent({
+        receivedAtMs: 1_000,
+        timestampSec: 1_700_000_001,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: 'w1',
+          sender: { id: 'u1', displayName: 'Alice', isBot: false },
+          plainText: 'before concurrent queries',
+          content: [{ type: 'text', text: 'before concurrent queries' }],
+          attachments: [],
+        },
+      });
+      expect(existsSync(`${dbPath}-wal`)).toBe(true);
+      expect(existsSync(`${dbPath}-shm`)).toBe(true);
+
+      // Concurrent child-process queries must never drop the parent process's POSIX fcntl WAL locks.
+      const [q1, q2] = await Promise.all([
+        chat.events.querySql('SELECT message_id FROM messages'),
+        chat.events.querySql("SELECT m.message_id FROM fts_search('concurrent', 'messages') s JOIN messages m ON m.event_id = s.event_id"),
+      ]);
+      expect(q1.rows).toEqual([['w1']]);
+      expect(q2.rows).toEqual([['w1']]);
+      expect(existsSync(`${dbPath}-wal`)).toBe(true);
+      expect(existsSync(`${dbPath}-shm`)).toBe(true);
+
+      // Subsequent writes on the parent connection must remain visible to new child queries and external readers.
+      chat.events.persistEvent({
+        receivedAtMs: 2_000,
+        timestampSec: 1_700_000_002,
+        utcOffsetMin: 0,
+        payload: {
+          type: 'message',
+          messageId: 'w2',
+          sender: { id: 'u1', displayName: 'Alice', isBot: false },
+          plainText: 'after concurrent queries',
+          content: [{ type: 'text', text: 'after concurrent queries' }],
+          attachments: [],
+        },
+      });
+
+      const q3 = await chat.events.querySql('SELECT message_id FROM messages ORDER BY event_id ASC');
+      expect(q3.rows).toEqual([['w1'], ['w2']]);
+      expect(existsSync(`${dbPath}-wal`)).toBe(true);
+      expect(existsSync(`${dbPath}-shm`)).toBe(true);
+
+      db.$client.close();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,4 +1,4 @@
-import { Worker } from 'node:worker_threads';
+import { spawn } from 'node:child_process';
 
 import { ChatDbQueryError } from '@cahciua/contracts';
 import type {
@@ -51,17 +51,20 @@ type QueryWorkerOutput =
     readonly message: string;
   };
 
-// Self-contained worker evaluated via `new Worker(source, { eval: true })` so it
-// works identically under `tsx`, Vitest, and single-file `tsdown` bundles without
-// extra entrypoints. Uses Node 24's built-in `node:sqlite` `setAuthorizer` with
-// two-layer randomized TEMP VIEWs to enforce chat-scoped row-level isolation at
-// SQLite's own compiler boundary (defeating CTE name-shadowing, PRAGMA, ATTACH,
-// sqlite_master, direct FTS shadow-table reads, and recursive CTE / memory-bomb DoS).
+// Self-contained child script evaluated via `spawn(process.execPath, ['--no-warnings', '-e', ...])`
+// so it works identically under `tsx`, Vitest, and single-file `tsdown` bundles without extra
+// entrypoints. Runs in a separate OS child process rather than an in-process `worker_threads`
+// thread: the parent uses `better-sqlite3` (its own statically bundled libsqlite3) while this
+// runner uses `node:sqlite` (Node's separate libsqlite3). On Linux, closing any FD to a shared
+// WAL/SHM inode within the same PID releases all POSIX `fcntl` locks held by the process on that
+// inode, causing subsequent connections to unlink `-wal`/`-shm` out from under the parent. A
+// distinct child PID gives OS-enforced POSIX lock isolation plus instant `SIGKILL` timeouts.
+// Uses Node 24's built-in `node:sqlite` `setAuthorizer` with two-layer randomized TEMP VIEWs to
+// enforce chat-scoped row-level isolation at SQLite's own compiler boundary.
 const SQLITE_QUERY_WORKER_SOURCE = `
 'use strict';
 const crypto = require('node:crypto');
 const url = require('node:url');
-const { parentPort, workerData } = require('node:worker_threads');
 const { DatabaseSync, constants: C } = require('node:sqlite');
 
 const sqlQuote = (value) => "'" + String(value).replace(/'/g, "''") + "'";
@@ -189,10 +192,19 @@ const normalizeCell = (value, maxCellChars) => {
   return text;
 };
 
-const run = () => {
+const replyAndExit = (payload) => {
+  if (typeof process.send === 'function') {
+    process.send(payload, () => process.exit(0));
+  } else {
+    process.exit(1);
+  }
+};
+
+const run = (workerData) => {
   const startedAt = Date.now();
   let db = null;
   let memFtsDb = null;
+  let payload;
   try {
     if (workerData.dbPath !== null) {
       db = new DatabaseSync(workerData.dbPath, { readOnly: true });
@@ -378,13 +390,13 @@ const run = () => {
       }
       rows.push(rawRow.map((cell) => normalizeCell(cell, workerData.maxCellChars)));
     }
-    parentPort.postMessage({
+    payload = {
       ok: true,
       columns,
       rows,
       truncated,
       durationMs: Date.now() - startedAt,
-    });
+    };
   } catch (err) {
     const message = err && typeof err.message === 'string' ? err.message : String(err);
     const errcode = err && typeof err.errcode === 'number' ? err.errcode : undefined;
@@ -395,7 +407,7 @@ const run = () => {
     } else if (isSqlite) {
       kind = 'invalid_sql';
     }
-    parentPort.postMessage({ ok: false, kind, message });
+    payload = { ok: false, kind, message };
   } finally {
     if (memFtsDb) {
       try {
@@ -412,9 +424,10 @@ const run = () => {
       }
     }
   }
+  replyAndExit(payload);
 };
 
-run();
+process.once('message', run);
 `;
 
 const clampInt = (value: number | undefined, fallback: number, min: number, max: number): number => {
@@ -425,7 +438,7 @@ const clampInt = (value: number | undefined, fallback: number, min: number, max:
 /**
  * Executes a single read-only SQLite `SELECT` against chat-scoped `messages`
  * and `events` views (plus optional `fts_search(query, scope)` table-valued
- * full-text search) inside an isolated worker thread with a hard timeout.
+ * full-text search) inside an isolated child process with a hard timeout.
  */
 export const queryChatDb = (
   db: DB,
@@ -476,12 +489,17 @@ export const queryChatDb = (
   };
 
   return new Promise<ChatDbQueryResult>((resolve, reject) => {
-    const worker = new Worker(SQLITE_QUERY_WORKER_SOURCE, {
-      eval: true,
-      workerData,
+    const child = spawn(process.execPath, ['--no-warnings', '-e', SQLITE_QUERY_WORKER_SOURCE], {
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      serialization: 'advanced',
     });
 
     let settled = false;
+    let stderrText = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrText.length < 2_048) stderrText += chunk.toString('utf8');
+    });
+
     const cleanup = (): void => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
@@ -493,9 +511,15 @@ export const queryChatDb = (
       cb();
     };
 
+    const killChild = (): void => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+    };
+
     const onAbort = (): void => {
       finish(() => {
-        void worker.terminate();
+        killChild();
         const reason: unknown = signal?.reason;
         reject(reason instanceof Error ? reason : new DOMException('Aborted', 'AbortError'));
       });
@@ -503,7 +527,7 @@ export const queryChatDb = (
 
     const timer = setTimeout(() => {
       finish(() => {
-        void worker.terminate();
+        killChild();
         reject(new ChatDbQueryError(
           'timeout',
           `SQL query timed out after ${timeoutMs}ms. Add narrower WHERE filters (event_id, message_id, sender_id, timestamp) or a smaller LIMIT.`,
@@ -513,7 +537,7 @@ export const queryChatDb = (
 
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    worker.on('message', (msg: QueryWorkerOutput) => {
+    child.on('message', (msg: QueryWorkerOutput) => {
       finish(() => {
         if (msg.ok) {
           resolve({
@@ -530,13 +554,26 @@ export const queryChatDb = (
       });
     });
 
-    worker.on('error', err => {
+    child.on('error', err => {
       finish(() => reject(err));
     });
 
-    worker.on('exit', code => {
-      if (!settled && code !== 0) {
-        finish(() => reject(new Error(`SQLite query worker exited unexpectedly with code ${code}`)));
+    child.on('exit', (code, exitSignal) => {
+      if (!settled) {
+        const detail = stderrText.trim();
+        const suffix = detail ? `: ${detail}` : '';
+        finish(() => reject(new Error(
+          `SQLite query child process exited unexpectedly (code=${String(code)}, signal=${String(exitSignal)})${suffix}`,
+        )));
+      }
+    });
+
+    child.send(workerData, err => {
+      if (err) {
+        finish(() => {
+          killChild();
+          reject(err);
+        });
       }
     });
   });
