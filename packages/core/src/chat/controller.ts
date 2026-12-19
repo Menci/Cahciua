@@ -5,7 +5,7 @@ import {
 } from '@cahciua/agent';
 import type { Agent } from '@cahciua/agent';
 import { estimateTextTokens } from '@cahciua/context';
-import type { ActiveSubagentInfo, ChatEvent, RunningCodeCellSummary } from '@cahciua/contracts';
+import type { ChatEvent, RunningCodeCellSummary, SubagentSummary } from '@cahciua/contracts';
 import { isDecisionEndpoint } from '@cahciua/llm';
 import {
   renderPrimaryColdCompactionPrompt,
@@ -99,7 +99,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
       })
     : undefined;
 
-  const getActiveSubagents = (): ActiveSubagentInfo[] => subagents?.listActiveInfo() ?? [];
+  const getActiveSubagents = (): SubagentSummary[] => subagents?.listActiveSummaries() ?? [];
 
   const primaryHistory = createPrimaryHistory({
     env,
@@ -526,7 +526,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
       downloadPreviewImage: services.downloadPreviewImage,
       ...(imageGen ? { imageGen } : {}),
       logger: env.logger,
-      subagents,
+      ...(subagents ? { collab: subagents.rootCollab } : {}),
       ...(sendGuardController ? { sendGuard: sendGuardController.guard } : {}),
       kvStore: stores.codemodeStore('primary'),
       onNotify: ({ cellId, callId, text }) => {

@@ -246,16 +246,9 @@ export const measureSubagentEventTokenCosts = (
     let newImages = 0;
 
     switch (p.type) {
-    case 'start':
-      text.ascii += 40;
-      break;
-    case 'instruction':
-      addTextCounts(text, p.message);
-      text.ascii += 60;
-      break;
-    case 'status_request':
-      if (p.message) addTextCounts(text, p.message);
-      text.ascii += 60;
+    case 'agent_message':
+      addTextCounts(text, p.content);
+      text.ascii += 85;
       break;
     case 'task_completed':
       addTextCounts(text, p.finalSummary);

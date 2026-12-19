@@ -4,6 +4,7 @@ import { createToolExecutor, toToolSchema } from '@cahciua/agent';
 import type { ToolDefinition } from '@cahciua/agent';
 import type { UnobservedCellCompletion } from '@cahciua/codemode';
 import type {
+  AgentCollabControl,
   ChatPlatform,
   ImageGenControl,
   ImageGenRequest,
@@ -63,6 +64,17 @@ const makeStubPlatform = (): ChatPlatform => ({
   setTypingPolling: () => {},
   downloadMessageMedia: vi.fn(async () => undefined),
   banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
+});
+
+const makeStubCollab = (overrides?: Partial<AgentCollabControl>): AgentCollabControl => ({
+  callerPath: '/root/worker',
+  depth: 1,
+  maxDepth: 3,
+  spawnAgent: async ({ taskName }) => ({ agentPath: `${overrides?.callerPath ?? '/root/worker'}/${taskName}` }),
+  messageAgent: async ({ target }) => ({ target }),
+  stopAgent: async target => (target === (overrides?.callerPath ?? '/root/worker') ? { ok: true, selfStop: true } : { ok: true }),
+  listAgents: () => ({ agents: [] }),
+  ...overrides,
 });
 
 const makeStubStickerPacks = (): StickerPackControl => ({
@@ -289,15 +301,21 @@ describe('L4 tools and codemode runtime', () => {
     });
     expect(Buffer.byteLength((sliceRes.content[0] as { text: string }).text, 'utf8')).toBeLessThanOrEqual(9_000);
 
-    // Subagent catalog unconditionally includes read_tool_output in nested and message_main/finalize_subagent in direct
+    // Subagent catalog unconditionally includes read_tool_output in nested and exposes collaboration tools in direct
     const saPart = createSubagentToolPartition({
       ...shared,
       allowedInternalTools: ['bash'],
-      messageMain: () => ({ ok: true }),
-      finalizeSubagent: () => ({ ok: true, status: 'finalized' }),
+      collab: makeStubCollab({ callerPath: '/root/worker', depth: 1, maxDepth: 3 }),
     });
     expect(saPart.nested.map(t => t.name)).toEqual(['bash', 'read_tool_output']);
-    expect(saPart.direct.map(t => t.name)).toEqual(['message_main', 'finalize_subagent']);
+    expect(saPart.direct.map(t => t.name)).toEqual(['spawn_agent', 'message_agent', 'stop_agent', 'list_agents']);
+
+    const leafPart = createSubagentToolPartition({
+      ...shared,
+      allowedInternalTools: ['bash'],
+      collab: makeStubCollab({ callerPath: '/root/a/b/c', depth: 3, maxDepth: 3 }),
+    });
+    expect(leafPart.direct.map(t => t.name)).toEqual(['message_agent', 'stop_agent', 'list_agents']);
 
     const saExec = createToolExecutor({
       tools: [...saPart.direct, ...saPart.nested],
@@ -305,8 +323,10 @@ describe('L4 tools and codemode runtime', () => {
       maxToolTextBytes: 9_000,
       logger,
     });
-    const fin = await saExec.execute({ callId: 'c3', name: 'finalize_subagent', args: { message: 'done' } });
-    expect(fin.turnControl).toBe('terminate');
+    const selfStop = await saExec.execute({ callId: 'c3', name: 'stop_agent', args: { target: '/root/worker' } });
+    expect(selfStop.turnControl).toBe('stop_batch');
+    const otherStop = await saExec.execute({ callId: 'c4', name: 'stop_agent', args: { target: '/root/other' } });
+    expect(otherStop.turnControl).toBe('continue');
   });
 
   it('enforces ban_spammer confidentiality notices and separates settled removals from operational failures', async () => {
@@ -830,8 +850,7 @@ describe('L4 tools and codemode runtime', () => {
     const subagentPart = createSubagentToolPartition({
       ...sharedDeps,
       allowedInternalTools: ['query_chat_db'],
-      messageMain: () => ({ ok: true }),
-      finalizeSubagent: () => ({ ok: true, status: 'finalized' }),
+      collab: makeStubCollab(),
     });
     expect(subagentPart.nested.some(t => t.name === 'query_chat_db')).toBe(true);
 
@@ -984,7 +1003,7 @@ describe('L4 tools and codemode runtime', () => {
     expect(formatted.outputId).toBeDefined();
     expect(stores.toolOutputs.readSlice(formatted.outputId!, 0, 2_000)?.content).toContain('Q'.repeat(1200));
 
-    // Subagent toolset mirrors mixed mode with message_main + finalize_subagent direct and allowed tools nested
+    // Subagent toolset mirrors mixed mode with collaboration tools direct and allowed tools nested
     const saToolset = createSubagentToolset({
       chatId: '-1001',
       platform,
@@ -997,13 +1016,12 @@ describe('L4 tools and codemode runtime', () => {
       lookupCustomEmoji: () => null,
       lookupMediaBlob: stores.lookupMediaBlob,
       allowedInternalTools: ['bash'],
-      kvStore: stores.codemodeStore('subagent:sa-1'),
-      messageMain: () => ({ ok: true }),
-      finalizeSubagent: () => ({ ok: true, status: 'finalized' }),
+      kvStore: stores.codemodeStore('subagent:1:root.worker'),
+      collab: makeStubCollab(),
       logger,
     });
     cleanups.push(() => saToolset.dispose());
-    expect(saToolset.tools.map(t => t.name)).toEqual(['message_main', 'finalize_subagent', 'exec', 'wait']);
+    expect(saToolset.tools.map(t => t.name)).toEqual(['spawn_agent', 'message_agent', 'stop_agent', 'list_agents', 'exec', 'wait']);
   });
 
   it('exposes Telegram directory and self-message tools with proper primary/subagent boundaries and sendGuard on edits', async () => {
@@ -1119,8 +1137,7 @@ describe('L4 tools and codemode runtime', () => {
     const saPart = createSubagentToolPartition({
       ...shared,
       allowedInternalTools: ['list_chat_members', 'get_user_profile', 'get_chat_info'],
-      messageMain: () => ({ ok: true }),
-      finalizeSubagent: () => ({ ok: true, status: 'finalized' }),
+      collab: makeStubCollab(),
     });
     expect(saPart.nested.map(t => t.name)).toEqual([
       'list_chat_members',
@@ -1304,8 +1321,7 @@ describe('L4 tools and codemode runtime', () => {
     const subPart = createSubagentToolPartition({
       ...dualDeps,
       allowedInternalTools: ['generate_image', 'read_image'],
-      messageMain: () => ({ ok: true }),
-      finalizeSubagent: () => ({ ok: true, status: 'finalized' }),
+      collab: makeStubCollab(),
     });
     expect(subPart.nested.map(t => t.name)).toContain('generate_image');
 

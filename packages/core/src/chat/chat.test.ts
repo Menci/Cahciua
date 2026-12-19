@@ -122,7 +122,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     const policy = { botUserId: 'bot-1', blockedUserIds: new Set(['u-blocked']) };
 
     expect(classifyEventWakeup(makeEvent({ type: 'task_completed', taskId: 1, taskType: 'bash', finalSummary: 'ok' }), policy)).toBe('direct_primary');
-    expect(classifyEventWakeup(makeEvent({ type: 'agent_message', fromAgentId: 'sa-1', messageType: 'result', content: 'done', final: true }), policy)).toBe('direct_primary');
+    expect(classifyEventWakeup(makeEvent({ type: 'agent_message', fromAgentPath: '/root/worker', messageType: 'result', content: 'done' }), policy)).toBe('direct_primary');
     expect(classifyEventWakeup(makeEvent({ type: 'message', messageId: '1', sender: alice, plainText: 'hi', content: [], attachments: [] }), policy)).toBe('probe');
     expect(classifyEventWakeup(makeEvent({ type: 'chat_profile', origin: 'live', actor: alice, profile: { title: 'New' } }), policy)).toBe('probe');
     expect(classifyEventWakeup(makeEvent({ type: 'chat_profile', origin: 'sync', profile: { title: 'Init' } }), policy)).toBe('silent');

@@ -359,7 +359,6 @@ const formatObservation = (obs: CellObservation): CodemodeCallResult => {
   };
   return {
     items: [header, ...obs.items],
-    turnControl: 'continue',
     ...(failed ? { isError: true } : {}),
   };
 };
@@ -369,7 +368,6 @@ const formatScriptFailureEnvelope = (message: string): CodemodeCallResult => ({
     { kind: 'text', text: 'Script failed\nWall time 0.0 seconds\nOutput:\n' },
     { kind: 'text', text: `Script error:\n${message}` },
   ],
-  turnControl: 'continue',
   isError: true,
 });
 
@@ -551,7 +549,6 @@ export const createCodexDialect = (options: CodexDialectOptions = {}): CodemodeD
               kind: 'text',
               text: 'exec expects raw JavaScript source text (non-empty). Provide JS only, optionally with first-line `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}`.',
             }],
-            turnControl: 'continue',
             isError: true,
           };
         }
@@ -562,7 +559,6 @@ export const createCodexDialect = (options: CodexDialectOptions = {}): CodemodeD
         } catch (err) {
           return {
             items: [{ kind: 'text', text: err instanceof Error ? err.message : String(err) }],
-            turnControl: 'continue',
             isError: true,
           };
         }
@@ -591,7 +587,6 @@ export const createCodexDialect = (options: CodexDialectOptions = {}): CodemodeD
         } catch (err) {
           return {
             items: [{ kind: 'text', text: err instanceof Error ? err.message : String(err) }],
-            turnControl: 'continue',
             isError: true,
           };
         }

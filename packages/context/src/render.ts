@@ -395,9 +395,8 @@ const renderTimelineItem = (
 
   case 'agent_message':
     return renderXmlParts(el('agent-message', {
-      from: item.fromAgentId,
+      from: item.fromAgentPath,
       type: item.messageType,
-      final: item.final,
       t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
     }, item.content, { block: true }));
 
@@ -433,15 +432,6 @@ const renderTimelineItem = (
       item.result,
     );
 
-  case 'subagent_inbox':
-    return renderXmlParts(el('mailbox-message', {
-      id: item.eventId,
-      from: 'main',
-      to: item.subagentId,
-      type: item.payload.type,
-      t: formatTimestamp(item.timestampSec, item.utcOffsetMin),
-    }, item.payload.message ?? '', { block: true }));
-
   case 'subagent_assistant':
     return [{ kind: 'text', text: item.text }];
   }
@@ -453,7 +443,6 @@ export interface RenderPromptOptions {
   readonly lookupMediaBlob: MediaBlobLookup;
   readonly memoryLimits?: MemoryLimits;
   readonly summary?: string;
-  readonly header?: string;
   readonly stickerPacks?: WindowStickerPacksSnapshot;
   readonly volatileTail?: string;
 }
@@ -478,13 +467,8 @@ export const renderTimelinePrompt = (
     return group;
   };
 
-  if (options.header && options.header.trim().length > 0) {
-    const g0 = ensureGroup(0);
-    appendParts(g0, [{ kind: 'text', text: options.header.trim() }]);
-  }
   if (options.summary && options.summary.trim().length > 0) {
     const g0 = ensureGroup(0);
-    if (g0.length > 0) appendSeparator(g0, '\n\n');
     appendParts(g0, [{ kind: 'text', text: `[Conversation summary]\n${options.summary.trim()}` }]);
   }
   if (options.stickerPacks) {

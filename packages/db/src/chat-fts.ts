@@ -114,7 +114,7 @@ export const extractEventFtsText = (payload: ChatEventPayload): string => {
     return parts.join('\n');
   }
   case 'agent_message':
-    return [payload.fromAgentId, payload.content].filter(Boolean).join('\n');
+    return [payload.fromAgentPath, payload.content].filter(Boolean).join('\n');
   case 'sticker_pack_updated': {
     const parts: string[] = [payload.packId, payload.title, payload.changes];
     if ('summary' in payload && payload.summary) parts.push(payload.summary);

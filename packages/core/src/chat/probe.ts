@@ -1,10 +1,10 @@
 import { retryProviderCall } from '@cahciua/agent';
 import type {
-  ActiveSubagentInfo,
   ChatWindowRecord,
   DecisionAnswer,
   ProbeDecisionKind,
   RunningCodeCellSummary,
+  SubagentSummary,
   TokenUsage,
 } from '@cahciua/contracts';
 import { callDecisions, callLlm, isDecisionEndpoint } from '@cahciua/llm';
@@ -25,7 +25,7 @@ export interface RunProbeParams {
   readonly systemPrompt: string;
   readonly window: ChatWindowRecord;
   readonly activeTasks: readonly RunningCodeCellSummary[];
-  readonly activeSubagents: readonly ActiveSubagentInfo[];
+  readonly activeSubagents: readonly SubagentSummary[];
   readonly signal?: AbortSignal;
 }
 

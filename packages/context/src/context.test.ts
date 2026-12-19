@@ -680,11 +680,19 @@ describe('L3 context engine', () => {
     expect(deltaOnly.perEvent[3]).toBe(0);
 
     const subagentToks = estimateSubagentEventsTokens([
-      { id: 1, chatId: '-1001', subagentId: 'sa-1', payload: { type: 'instruction', message: 'check logs' }, createdAt: 1 },
+      {
+        id: 1,
+        chatId: '-1001',
+        subagentRowId: 1,
+        agentPath: '/root/worker',
+        payload: { type: 'agent_message', fromAgentPath: '/root', messageType: 'task', content: 'check logs' },
+        createdAt: 1,
+      },
       {
         id: 2,
         chatId: '-1001',
-        subagentId: 'sa-1',
+        subagentRowId: 1,
+        agentPath: '/root/worker',
         payload: { type: 'tool_call', callId: 'c1', name: 'bash', args: '{}', result: [{ type: 'image', thumbnailHash: 'h1' }] },
         createdAt: 2,
       },

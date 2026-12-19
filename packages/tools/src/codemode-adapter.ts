@@ -295,7 +295,6 @@ export const createCodemodeToolset = (params: CreateCodemodeToolsetParams): Code
           return {
             value: { content: blocks, isError: false },
             ...(media.size > 0 ? { media } : {}),
-            turnControl: executed.turnControl,
           };
         }
 
@@ -304,7 +303,6 @@ export const createCodemodeToolset = (params: CreateCodemodeToolsetParams): Code
           .join('');
         return {
           value: tryParseJsonContainer(text),
-          turnControl: executed.turnControl,
         };
       },
     },
@@ -330,7 +328,7 @@ export const createCodemodeToolset = (params: CreateCodemodeToolsetParams): Code
           if (ctx.signal?.aborted) ctx.signal.throwIfAborted();
           return {
             content: toContentParts(res.items),
-            turnControl: res.turnControl,
+            ...(res.isError ? { isError: true } : {}),
           };
         },
       });
@@ -354,7 +352,7 @@ export const createCodemodeToolset = (params: CreateCodemodeToolsetParams): Code
           if (ctx.signal?.aborted) ctx.signal.throwIfAborted();
           return {
             content: toContentParts(res.items),
-            turnControl: res.turnControl,
+            ...(res.isError ? { isError: true } : {}),
           };
         },
       });

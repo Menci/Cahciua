@@ -63,7 +63,6 @@ export interface TurnRuntime {
     readonly signal?: AbortSignal;
   }) => Promise<SteerDeltaResult>;
   readonly addUsage: (usage: TokenUsage) => void;
-  readonly consumeCompletionReminder: () => string | null;
   readonly resetSession: () => Promise<void>;
   readonly clearAndAdvanceCursor: (fedCursor: number) => Promise<void>;
   readonly commitIdleAndCursor: (rowId: number, patch: UpdateAgentSessionPatch, fedCursor: number) => void;
@@ -78,6 +77,6 @@ export interface TurnAttemptInput {
 }
 
 export type TurnAttemptOutcome =
-  | { readonly status: 'completed'; readonly lastFedCursor: number; readonly terminated: boolean }
+  | { readonly status: 'completed'; readonly lastFedCursor: number; readonly finalText: string }
   | { readonly status: 'aborted' }
   | { readonly status: 'reseed'; readonly sessionNotFound?: true };

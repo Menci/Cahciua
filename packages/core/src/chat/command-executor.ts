@@ -1,5 +1,5 @@
 import type { Agent } from '@cahciua/agent';
-import type { ActiveSubagentInfo, RunningCodeCellSummary } from '@cahciua/contracts';
+import type { RunningCodeCellSummary, SubagentSummary } from '@cahciua/contracts';
 import type { Logger } from '@guiiai/logg';
 
 import type { ChatSlashCommand } from './commands';
@@ -19,7 +19,7 @@ export interface ExecuteSlashCommandDeps {
   readonly clearCodemode: () => Promise<void>;
   readonly subagents?: SubagentManager;
   readonly getRunningTasks: () => RunningCodeCellSummary[];
-  readonly getActiveSubagents: () => ActiveSubagentInfo[];
+  readonly getActiveSubagents: () => SubagentSummary[];
   readonly isDisposed: () => boolean;
   readonly log: Logger;
 }
@@ -73,7 +73,7 @@ export const executeChatSlashCommand = async (
 
   case 'clear': {
     await clearCodemode();
-    if (subagents) await subagents.killAllActive();
+    if (subagents) await subagents.clearAll();
     await agent.reset();
     const preReplyLatestId = stores.events.loadLatestEventId();
     const replyMessageId = await sendCommandReply(

@@ -3,7 +3,10 @@ import { basename, dirname, resolve } from 'node:path';
 import { loadEnvFile } from 'node:process';
 
 import type { AcpEndpoint } from '@cahciua/acp';
-import { DEFAULT_MEMORY_LIMITS, SUBAGENT_INTERNAL_TOOL_NAMES } from '@cahciua/contracts';
+import {
+  DEFAULT_MEMORY_LIMITS,
+  SUBAGENT_INTERNAL_TOOL_NAMES,
+} from '@cahciua/contracts';
 import type {
   ChatToolsConfig,
   MemoryLimits,
@@ -24,6 +27,9 @@ const DEFAULT_STICKER_PACK_WINDOW_LIMIT = 8;
 const DEFAULT_STICKER_PACK_SYNC_INTERVAL_MS = 30 * 60 * 1_000;
 const DEFAULT_STICKER_PACK_MAX_ANIM_FRAMES = 5;
 const DEFAULT_SEND_GUARD_MAX_REJECTIONS = 1;
+const DEFAULT_SUBAGENT_MAX_CONCURRENT = 5;
+const DEFAULT_SUBAGENT_MAX_DEPTH = 3;
+const DEFAULT_SUBAGENT_IDLE_TTL_MS = 24 * 60 * 60 * 1_000;
 
 export interface SendGuardConfig {
   readonly model: ObserverEndpoint;
@@ -68,17 +74,12 @@ export type AgentBackendConfig =
   | { readonly kind: 'llm'; readonly key: string; readonly endpoint: LlmEndpoint }
   | { readonly kind: 'acp'; readonly key: string; readonly endpoint: AcpEndpoint };
 
-export interface ResolvedSubagentPresetConfig {
-  name: string;
-  backend: AgentBackendConfig;
-  tools?: SubagentInternalToolName[];
-  description?: string;
-}
-
 export interface ResolvedSubagentsConfig {
   backend: AgentBackendConfig;
   maxConcurrent: number;
-  presets: ReadonlyMap<string, ResolvedSubagentPresetConfig>;
+  maxDepth: number;
+  idleTtlMs: number;
+  tools: SubagentInternalToolName[];
 }
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
@@ -413,23 +414,14 @@ const ChatToolsSchema = v.strictObject({
   imageGen: v.nullish(v.array(nonEmptyString)),
 });
 
-const SubagentPresetNameSchema = v.pipe(
-  v.string(),
-  v.regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'Subagent preset names must start with an alphanumeric character and contain only letters, digits, ".", "_", or "-"'),
-);
-
 const SubagentInternalToolNameSchema = v.picklist(SUBAGENT_INTERNAL_TOOL_NAMES);
-
-const SubagentPresetSchema = v.strictObject({
-  backend: v.optional(AgentBackendTargetSchema),
-  tools: v.optional(v.array(SubagentInternalToolNameSchema)),
-  description: v.optional(nonEmptyString),
-});
 
 const SubagentsSchema = v.nullish(v.strictObject({
   backend: v.optional(AgentBackendTargetSchema),
-  maxConcurrent: v.optional(positiveInt, 2),
-  presets: v.optional(v.record(SubagentPresetNameSchema, v.nullable(SubagentPresetSchema)), () => ({})),
+  maxConcurrent: v.optional(positiveInt, DEFAULT_SUBAGENT_MAX_CONCURRENT),
+  maxDepth: v.optional(positiveInt, DEFAULT_SUBAGENT_MAX_DEPTH),
+  idleTtlMs: v.optional(positiveInt, DEFAULT_SUBAGENT_IDLE_TTL_MS),
+  tools: v.optional(v.array(SubagentInternalToolNameSchema)),
 }));
 
 const SendGuardSchema = v.nullish(v.strictObject({
@@ -547,7 +539,6 @@ const MODEL_REPLACE_WHOLE_PATHS: readonly ReplaceWholePath[] = [
 const CHAT_REPLACE_WHOLE_PATHS: readonly ReplaceWholePath[] = [
   ['primary'],
   ['subagents', 'backend'],
-  ['subagents', 'presets', '*', 'backend'],
 ];
 
 const WEB_SEARCH_PROVIDER_KEY: Record<WebSearchConfig['provider'], keyof RawWebProviders> = {
@@ -637,20 +628,13 @@ const resolveSubagentsConfig = (
 ): ResolvedSubagentsConfig | undefined => {
   if (!raw) return undefined;
   const backend = raw.backend ? resolveBackendTarget(raw.backend, models, acp, 'subagents.backend') : primary;
-  const presets = new Map<string, ResolvedSubagentPresetConfig>();
-  for (const [name, rawPreset] of Object.entries(raw.presets)) {
-    if (!rawPreset) continue;
-    presets.set(name, {
-      name,
-      backend: rawPreset.backend ? resolveBackendTarget(rawPreset.backend, models, acp, `subagents.presets.${name}`) : backend,
-      ...(rawPreset.tools !== undefined ? { tools: [...new Set(rawPreset.tools)] } : {}),
-      ...(rawPreset.description !== undefined ? { description: rawPreset.description } : {}),
-    });
-  }
+  const tools = raw.tools !== undefined ? [...new Set(raw.tools)] : [...SUBAGENT_INTERNAL_TOOL_NAMES];
   return {
     backend,
     maxConcurrent: raw.maxConcurrent,
-    presets,
+    maxDepth: raw.maxDepth,
+    idleTtlMs: raw.idleTtlMs,
+    tools,
   };
 };
 
@@ -742,10 +726,6 @@ export const parseConfig = (
     if (subagents) {
       const subagentMaxImages = subagents.backend.endpoint.images?.maxCount;
       if (subagentMaxImages !== undefined) cappedRoles.push(`subagents.backend (images.maxCount=${subagentMaxImages})`);
-      for (const preset of subagents.presets.values()) {
-        const presetMaxImages = preset.backend.endpoint.images?.maxCount;
-        if (presetMaxImages !== undefined) cappedRoles.push(`subagents.presets.${preset.name} (images.maxCount=${presetMaxImages})`);
-      }
     }
     if (cappedRoles.length > 0 && !imageToText) {
       throw new Error(

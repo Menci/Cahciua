@@ -1,5 +1,5 @@
 import type { ImageDetail, ImageMeta } from './content';
-import type { SubagentToMainMessageType } from './records';
+import type { AgentMessageType } from './records';
 
 export type ChatUserRole = 'creator' | 'admin';
 
@@ -369,12 +369,11 @@ export interface ToolCallPayload {
   result?: ToolCallResultPart[];
 }
 
-export interface AgentMessagePayload {
+export interface AgentMessagePayload<T extends AgentMessageType = AgentMessageType> {
   type: 'agent_message';
-  fromAgentId: string;
-  messageType: SubagentToMainMessageType;
+  fromAgentPath: string;
+  messageType: T;
   content: string;
-  final: boolean;
 }
 
 export type StickerPackUpdatedPayload =
@@ -423,7 +422,7 @@ export type ChatEventPayload =
   | ChatProfilePayload
   | TaskCompletedPayload
   | ToolCallPayload
-  | AgentMessagePayload
+  | AgentMessagePayload<Exclude<AgentMessageType, 'task'>>
   | StickerPackUpdatedPayload;
 
 export type ChatEventType = ChatEventPayload['type'];

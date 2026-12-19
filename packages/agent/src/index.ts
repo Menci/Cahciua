@@ -28,7 +28,6 @@ export type {
   Agent,
   AgentActivity,
   AgentCompactionConfig,
-  AgentCompletionGuard,
   AgentConfig,
   AgentDeps,
   AgentHistory,

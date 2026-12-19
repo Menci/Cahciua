@@ -1,11 +1,11 @@
 import { retryProviderCall } from '@cahciua/agent';
 import type {
-  ActiveSubagentInfo,
   DecisionAnswer,
   OutgoingSendDraft,
   RunningCodeCellSummary,
   SendMessageGuard,
   SendMessageGuardVerdict,
+  SubagentSummary,
   TokenUsage,
 } from '@cahciua/contracts';
 import { callDecisions, callLlm, isDecisionEndpoint } from '@cahciua/llm';
@@ -213,7 +213,7 @@ export interface CreateSendMessageGuardParams {
   readonly model: ObserverEndpoint;
   readonly maxRejectionsPerTurn: number;
   readonly getActiveTasks: () => readonly RunningCodeCellSummary[];
-  readonly getActiveSubagents: () => readonly ActiveSubagentInfo[];
+  readonly getActiveSubagents: () => readonly SubagentSummary[];
 }
 
 export interface SendMessageGuardController {

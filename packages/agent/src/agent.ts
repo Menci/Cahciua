@@ -48,7 +48,7 @@ const hashSystemPrompt = (systemPrompt: string): string =>
  * recovery, and phase tracking.
  */
 export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
-  const { role, systemPrompt, tools, compaction, retry, completionGuard } = config;
+  const { role, systemPrompt, tools, compaction, retry } = config;
   const { driver, sessionStore, toolOutputStore, history, describeImage, logger } = deps;
   const maxToolTextBytes = config.maxToolTextBytes ?? DEFAULT_MAX_TOOL_TEXT_BYTES;
   const systemHash = hashSystemPrompt(systemPrompt);
@@ -224,7 +224,6 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
     let forceReseed = false;
     let sessionNotFoundRetried = false;
     let consecutiveZeroStepReseeds = 0;
-    let remindersSent = 0;
 
     const noteZeroStepReseed = (progressed: boolean): void => {
       if (progressed) {
@@ -331,13 +330,6 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
       addUsage: (usage: TokenUsage) => {
         Object.assign(totalUsage, addTokenUsage(totalUsage, usage));
       },
-      consumeCompletionReminder: () => {
-        const reminder = completionGuard?.(remindersSent) ?? null;
-        if (!reminder) return null;
-        remindersSent += 1;
-        log.withFields({ remindersSent, mode: driver.mode }).log('Completion guard triggered follow-up step');
-        return reminder;
-      },
       resetSession,
       clearAndAdvanceCursor,
       commitIdleAndCursor,
@@ -420,7 +412,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
         status: 'completed',
         usage: totalUsage,
         lastFedCursor: attempt.lastFedCursor,
-        terminated: attempt.terminated,
+        finalText: attempt.finalText,
       };
     }
   };
@@ -483,7 +475,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
             cursor: outcome.lastFedCursor,
           }).log('Turn completed');
 
-          if (compaction.eager && !outcome.terminated && !options.signal?.aborted)
+          if (compaction.eager && !options.signal?.aborted)
             await compact({ mode: 'threshold', maxContextTokens: compaction.maxContextTokens }, options.signal);
         } else {
           log.withFields({ status: 'aborted', ms }).log('Turn completed');

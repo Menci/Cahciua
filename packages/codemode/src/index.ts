@@ -52,7 +52,6 @@ export type {
   CodemodeToolHost,
   CodemodeToolResult,
   CodemodeToolSpec,
-  CodemodeTurnControl,
   CodeRunner,
   CustomToolFormatSpec,
   EnabledToolCatalogEntry,

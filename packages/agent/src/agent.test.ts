@@ -192,7 +192,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
         loadDelta: () => ({ cursor: 10, prompt: plainPrompt([]), hasExternalContent: false }),
       },
     });
-    expect(outcome1).toMatchObject({ status: 'completed', lastFedCursor: 10, terminated: false });
+    expect(outcome1).toMatchObject({ status: 'completed', lastFedCursor: 10 });
     expect(fake.stepCount()).toBe(1);
     expect(advancedCursor).toBe(10);
     expect(agent.getStats().activeImageCount).toBe(1);
@@ -294,7 +294,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     expect(stores.session('primary').load()).toBeNull();
   });
 
-  it('retries retryable rate_limited/transient provider errors with Retry-After and triggers completionGuard follow-up', async () => {
+  it('retries retryable rate_limited/transient provider errors with Retry-After and returns finalText', async () => {
     const db = createDatabase(':memory:', logger);
     runMigrations(db, logger);
     const stores = createChatStores(db, '-1001');
@@ -305,8 +305,6 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
           throw new ProviderError('rate_limited', 'slow down', { status: 429, retryAfterMs: 0 });
         if (stepNumber === 2)
           throw new ProviderError('transient', 'bad gateway', { status: 502 });
-        if (stepNumber === 3)
-          return { text: 'plain draft', toolCalls: [], usage: usageOf(150) };
         return { text: 'finalized answer', toolCalls: [], usage: usageOf(150) };
       },
     });
@@ -314,16 +312,15 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     const texts: string[] = [];
     const agent = createAgent(
       {
-        role: 'subagent:sa-1',
+        role: 'subagent:1:root.worker',
         systemPrompt: 'sys',
         tools: [],
         compaction: { maxContextTokens: 100_000, fallbackSystemPrompt: 's', fallbackInstruction: 'i' },
         retry: { maxRetries: 2, baseDelayMs: 5, maxDelayMs: 10 },
-        completionGuard: remindersSent => (remindersSent === 0 ? 'Please finalize your task.' : null),
       },
       {
         driver: fake.driver,
-        sessionStore: stores.session('subagent:sa-1'),
+        sessionStore: stores.session('subagent:1:root.worker'),
         toolOutputStore: stores.toolOutputs,
         history: {
           advanceCursor: () => {},
@@ -343,8 +340,90 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
       },
     });
     expect(outcome.status).toBe('completed');
-    expect(fake.stepCount()).toBe(4);
-    expect(texts).toEqual(['plain draft', 'finalized answer']);
+    if (outcome.status === 'completed') expect(outcome.finalText).toBe('finalized answer');
+    expect(fake.stepCount()).toBe(3);
+    expect(texts).toEqual(['finalized answer']);
+  });
+
+  it('honors stop_batch early-stop only when all sibling tools succeed and no new input arrived', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+
+    let sendShouldFail = true;
+    const sendTool: ToolDefinition = {
+      name: 'message_agent',
+      description: 'send',
+      schema: v.object({ target: v.string() }),
+      meta: { concurrency: 'exclusive', recordEvent: true, truncateOutput: false },
+      execute: () => (sendShouldFail
+        ? { content: JSON.stringify({ error: 'send failed' }), isError: true }
+        : { content: JSON.stringify({ target: '/root' }) }),
+    };
+    const stopSelfTool: ToolDefinition = {
+      name: 'stop_agent',
+      description: 'stop self',
+      schema: v.object({ target: v.string() }),
+      meta: { concurrency: 'exclusive', recordEvent: true, truncateOutput: false },
+      execute: () => ({ content: JSON.stringify({ ok: true }), turnControl: 'stop_batch' }),
+    };
+
+    const fake = createFakeLlmDriver({
+      onStep: ({ stepNumber }) => {
+        if (stepNumber === 1) {
+          return {
+            text: '',
+            toolCalls: [
+              { callId: 'c1', name: 'message_agent', args: JSON.stringify({ target: '/root' }) },
+              { callId: 'c2', name: 'stop_agent', args: JSON.stringify({ target: '/root/worker' }) },
+            ],
+            usage: usageOf(50),
+          };
+        }
+        if (stepNumber === 2) {
+          sendShouldFail = false;
+          return {
+            text: '',
+            toolCalls: [
+              { callId: 'c3', name: 'message_agent', args: JSON.stringify({ target: '/root' }) },
+              { callId: 'c4', name: 'stop_agent', args: JSON.stringify({ target: '/root/worker' }) },
+            ],
+            usage: usageOf(50),
+          };
+        }
+        throw new Error('Unexpected step 3 after successful stop_batch');
+      },
+    });
+
+    const agent = createAgent(
+      {
+        role: 'subagent:1:root.worker',
+        systemPrompt: 'sys',
+        tools: [sendTool, stopSelfTool],
+        compaction: { maxContextTokens: 100_000, fallbackSystemPrompt: 's', fallbackInstruction: 'i' },
+      },
+      {
+        driver: fake.driver,
+        sessionStore: stores.session('subagent:1:root.worker'),
+        toolOutputStore: stores.toolOutputs,
+        history: {
+          advanceCursor: () => {},
+          appendToolCall: () => {},
+          selectCompaction: () => null,
+          commitCompaction: () => {},
+        },
+        logger,
+      },
+    );
+
+    const outcome = await agent.runTurn({
+      context: {
+        loadFullWindow: () => ({ cursor: 1, prompt: plainPrompt([{ kind: 'text', text: 'task' }]) }),
+        loadDelta: () => ({ cursor: 1, prompt: plainPrompt([]), hasExternalContent: false }),
+      },
+    });
+    expect(outcome.status).toBe('completed');
+    expect(fake.stepCount()).toBe(2);
   });
 
   it('fences ACP lastFedCursor behind onSendEntered, retries pre-send failures, and quarantines post-send failures', async () => {
@@ -825,14 +904,14 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
 
     // Turn 1: silent exit must stop at step 1 without consuming event 2.
     const t1 = await agent.runTurn({ context: ctx });
-    expect(t1).toMatchObject({ status: 'completed', lastFedCursor: 1, terminated: false });
+    expect(t1).toMatchObject({ status: 'completed', lastFedCursor: 1 });
     expect(fake.stepCount()).toBe(1);
     expect(deltaLoads).toBe(0);
 
     // Turn 2: turn_start loads event 2 -> step 2 calls continuing `work` (event 3 arrives) -> steers into step 3
     // -> step 3 calls yielding `reply` (event 4 arrives) -> exits immediately without step 4 or consuming event 4.
     const t2 = await agent.runTurn({ context: ctx });
-    expect(t2).toMatchObject({ status: 'completed', lastFedCursor: 3, terminated: false });
+    expect(t2).toMatchObject({ status: 'completed', lastFedCursor: 3 });
     expect(fake.stepCount()).toBe(3);
     expect(deltaLoads).toBe(2);
   });
@@ -928,7 +1007,7 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
         loadDelta: () => ({ cursor: 1, prompt: plainPrompt([]), hasExternalContent: false }),
       },
     });
-    expect(outcome).toMatchObject({ status: 'completed', lastFedCursor: 1, terminated: false });
+    expect(outcome).toMatchObject({ status: 'completed', lastFedCursor: 1 });
     expect(fake.stepCount()).toBe(3);
     expect(recordedNotifs).toEqual([
       [{ callId: 'c_exec_1', cellId: '1', toolName: 'exec', text: 'sync-marker' }],

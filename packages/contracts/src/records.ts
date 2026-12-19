@@ -1,5 +1,5 @@
 import type { ToolCall } from './content';
-import type { TaskCompletedPayload, ToolCallPayload } from './events';
+import type { AgentMessagePayload, TaskCompletedPayload, ToolCallPayload } from './events';
 import type { WindowStickerPacksSnapshot } from './sticker-packs';
 
 /** Sole durable owner of a chat's active window epoch, compaction frontier, completion watermark, and offline flag. */
@@ -88,10 +88,7 @@ export interface ProbeLogRecord {
   createdAt: number;
 }
 
-/** Durable lifecycle state; live `'running' | 'idle'` is projected from in-memory runner state while `'active'`. */
-export type SubagentStatus = 'active' | 'finalized' | 'killed' | 'failed';
-
-export type SubagentToMainMessageType = 'update' | 'question' | 'result' | 'error';
+export type AgentMessageType = 'task' | 'message' | 'result' | 'error';
 
 export const SUBAGENT_INTERNAL_TOOL_NAMES = [
   'bash',
@@ -119,50 +116,29 @@ export interface SubagentConfigSnapshot {
   toolNames: SubagentInternalToolName[];
 }
 
-interface SubagentRecordBase {
+export interface SubagentRecord {
+  id: number;
   chatId: string;
-  subagentId: string;
-  preset: string | null;
+  agentPath: string;
+  parentPath: string;
+  depth: number;
   configSnapshot: SubagentConfigSnapshot;
-  /** Pinned immutable mission brief rendered as window header across compactions. */
-  task: string;
-  context: string | null;
-  expectedOutput: string | null;
-  /** Compaction window summary (never written by `finalize_subagent`). */
+  /** Verbatim copy of the initial task message stored on the row for volatile-tail status summaries. */
+  initialTask: string;
   windowSummary: string | null;
   /** Inclusive `subagent_events.id` where the current active window starts (`0` = start of subagent). */
   cursorEventId: number;
   /** Monotonic completion watermark mirroring `chat_windows.lastProcessedEventId`. */
   lastProcessedEventId: number;
+  /** Non-null once the name slot has been released (idle TTL or `/clear`), while keeping this row and its trace intact. */
+  retiredAt: number | null;
   createdAt: number;
   updatedAt: number;
 }
 
-export type SubagentRecord =
-  | (SubagentRecordBase & {
-    status: 'active';
-    errorMessage: null;
-    finalizedAt: null;
-  })
-  | (SubagentRecordBase & {
-    status: 'finalized' | 'killed';
-    errorMessage: null;
-    finalizedAt: number;
-  })
-  | (SubagentRecordBase & {
-    status: 'failed';
-    errorMessage: string;
-    finalizedAt: number;
-  });
-
-/**
- * Append-only, backend-independent timeline payload for a subagent.
- * The immutable mission brief lives on `SubagentRecord` (`task`/`context`/`expectedOutput`).
- */
+/** Append-only, backend-independent timeline payload for a spawned worker agent. */
 export type SubagentEventPayload =
-  | { type: 'start' }
-  | { type: 'instruction'; message: string }
-  | { type: 'status_request'; message?: string }
+  | AgentMessagePayload
   | TaskCompletedPayload
   | ToolCallPayload
   | { type: 'assistant'; text: string };
@@ -170,7 +146,8 @@ export type SubagentEventPayload =
 export interface SubagentEventRecord {
   id: number;
   chatId: string;
-  subagentId: string;
+  subagentRowId: number;
+  agentPath: string;
   payload: SubagentEventPayload;
   createdAt: number;
 }

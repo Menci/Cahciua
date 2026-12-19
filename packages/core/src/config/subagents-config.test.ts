@@ -1,3 +1,4 @@
+import { SUBAGENT_INTERNAL_TOOL_NAMES } from '@cahciua/contracts';
 import { describe, expect, it } from 'vitest';
 
 import { parseConfig } from './config';
@@ -30,7 +31,7 @@ const baseRaw = () => ({
 });
 
 describe('subagents config parsing, profile inheritance, and validation', () => {
-  it('disables subagents when omitted and inherits primary backend when enabled with minimal config', () => {
+  it('disables subagents when omitted and inherits primary backend and default toolset when enabled with minimal config', () => {
     const omitted = parseConfig(baseRaw()).chats.get('-1001')!;
     expect(omitted.subagents).toBeUndefined();
 
@@ -38,10 +39,13 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
       ...baseRaw(),
       chats: { '-1001': { subagents: {} } },
     }).chats.get('-1001')!;
-    expect(minimal.subagents?.backend).toMatchObject({ kind: 'llm', key: 'primary', endpoint: { model: 'gpt-5' } });
+    expect(minimal.subagents).toMatchObject({
+      backend: { kind: 'llm', key: 'primary', endpoint: { model: 'gpt-5' } },
+      tools: [...SUBAGENT_INTERNAL_TOOL_NAMES],
+    });
   });
 
-  it('resolves mixed LLM and ACP backends across default and presets, with profile inheritance and whole-backend replacement', () => {
+  it('resolves mixed LLM/ACP backends, maxDepth, and tool allowlists across profiles with whole-backend replacement', () => {
     const config = parseConfig({
       ...baseRaw(),
       chats: {
@@ -51,17 +55,9 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
             subagents: {
               backend: { acp: 'agy' },
               maxConcurrent: 3,
-              presets: {
-                research: {
-                  backend: { model: 'fast' },
-                  tools: ['web_search', 'web_fetch', 'web_search'],
-                  description: 'Web research helper',
-                },
-                coder: {
-                  backend: { acp: 'agy' },
-                  tools: ['bash', 'query_chat_db'],
-                },
-              },
+              maxDepth: 2,
+              idleTtlMs: 3_600_000,
+              tools: ['web_search', 'web_fetch', 'web_search'],
             },
           },
         },
@@ -73,12 +69,8 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
             use: ['base'],
             subagents: {
               backend: { model: 'fast' },
-              presets: {
-                coder: {
-                  backend: { model: 'primary' },
-                },
-                research: null,
-              },
+              maxDepth: 4,
+              tools: ['bash', 'query_chat_db'],
             },
           },
           '-1003': {
@@ -92,115 +84,24 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
     const chat1 = config.chats.get('-1001')!;
     expect(chat1.subagents!.backend).toMatchObject({ kind: 'acp', key: 'agy', endpoint: { name: 'agy', model: 'claude-sonnet-4-6' } });
     expect(chat1.subagents!.maxConcurrent).toBe(3);
-    expect(chat1.subagents!.presets.get('research')).toEqual({
-      name: 'research',
-      backend: expect.objectContaining({
-        kind: 'llm',
-        key: 'fast',
-        endpoint: expect.objectContaining({ model: 'gpt-5-mini' }),
-      }),
-      tools: ['web_search', 'web_fetch'],
-      description: 'Web research helper',
-    });
-    expect(chat1.subagents!.presets.get('coder')).toMatchObject({
-      name: 'coder',
-      backend: { kind: 'acp', key: 'agy', endpoint: { name: 'agy' } },
-      tools: ['bash', 'query_chat_db'],
-    });
+    expect(chat1.subagents!.maxDepth).toBe(2);
+    expect(chat1.subagents!.idleTtlMs).toBe(3_600_000);
+    expect(chat1.subagents!.tools).toEqual(['web_search', 'web_fetch']);
 
     const chat2 = config.chats.get('-1002')!;
     expect(chat2.subagents!.backend).toMatchObject({ kind: 'llm', key: 'fast', endpoint: { model: 'gpt-5-mini' } });
-    expect(chat2.subagents!.presets.has('research')).toBe(false);
-    expect(chat2.subagents!.presets.get('coder')).toMatchObject({
-      name: 'coder',
-      backend: { kind: 'llm', key: 'primary', endpoint: { model: 'gpt-5' } },
-      tools: ['bash', 'query_chat_db'],
-    });
+    expect(chat2.subagents!.maxConcurrent).toBe(3);
+    expect(chat2.subagents!.maxDepth).toBe(4);
+    expect(chat2.subagents!.idleTtlMs).toBe(3_600_000);
+    expect(chat2.subagents!.tools).toEqual(['bash', 'query_chat_db']);
 
     expect(config.chats.get('-1003')!.subagents).toBeUndefined();
   });
 
-  it('merges presets named "backend" or "primary" recursively while replacing nested backend targets whole', () => {
-    const config = parseConfig({
-      ...baseRaw(),
-      chats: {
-        profiles: {
-          base: {
-            probe: { model: 'probe' },
-            subagents: {
-              presets: {
-                backend: {
-                  backend: { acp: 'agy' },
-                  tools: ['bash'],
-                  description: 'Backend engineer',
-                },
-                primary: {
-                  backend: { acp: 'agy' },
-                  tools: ['web_search'],
-                  description: 'Primary helper',
-                },
-              },
-            },
-          },
-        },
-        entries: {
-          '-1001': {
-            use: ['base'],
-            subagents: {
-              presets: {
-                backend: {
-                  backend: { model: 'fast' },
-                },
-                primary: {
-                  tools: ['web_search', 'query_chat_db'],
-                },
-              },
-            },
-          },
-        },
-      },
-    });
-
-    const presets = config.chats.get('-1001')!.subagents!.presets;
-    expect(presets.get('backend')).toEqual({
-      name: 'backend',
-      backend: expect.objectContaining({
-        kind: 'llm',
-        key: 'fast',
-        endpoint: expect.objectContaining({ model: 'gpt-5-mini' }),
-      }),
-      tools: ['bash'],
-      description: 'Backend engineer',
-    });
-    expect(presets.get('primary')).toEqual({
-      name: 'primary',
-      backend: expect.objectContaining({ kind: 'acp', key: 'agy', endpoint: expect.objectContaining({ name: 'agy' }) }),
-      tools: ['web_search', 'query_chat_db'],
-      description: 'Primary helper',
-    });
-  });
-
-  it('rejects disallowed tools, invalid preset names, non-positive concurrency limits, and removed maxSteps keys', () => {
+  it('rejects disallowed tools, unknown subagents keys, and non-positive limits', () => {
     expect(() => parseConfig({
       ...baseRaw(),
-      chats: {
-        '-1001': {
-          subagents: {
-            presets: { helper: { tools: ['send_message'] } },
-          },
-        },
-      },
-    })).toThrow();
-
-    expect(() => parseConfig({
-      ...baseRaw(),
-      chats: {
-        '-1001': {
-          subagents: {
-            presets: { 'bad preset name': { description: 'spaces not allowed' } },
-          },
-        },
-      },
+      chats: { '-1001': { subagents: { tools: ['send_message'] } } },
     })).toThrow();
 
     expect(() => parseConfig({
@@ -214,7 +115,7 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
     })).toThrow();
   });
 
-  it('requires imageToText when subagent default or preset backends set images.maxCount', () => {
+  it('requires imageToText when subagents.backend sets images.maxCount', () => {
     const raw = baseRaw();
     const withCappedSubagent = {
       ...raw,
@@ -224,9 +125,7 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
       },
       chats: {
         '-1001': {
-          subagents: {
-            presets: { research: { backend: { model: 'fast' } } },
-          },
+          subagents: { backend: { model: 'fast' } },
         },
       },
     };
@@ -237,13 +136,11 @@ describe('subagents config parsing, profile inheritance, and validation', () => 
       chats: {
         '-1001': {
           imageToText: { model: 'primary' },
-          subagents: {
-            presets: { research: { backend: { model: 'fast' } } },
-          },
+          subagents: { backend: { model: 'fast' } },
         },
       },
     });
-    expect(valid.chats.get('-1001')?.subagents?.presets.get('research')?.backend).toMatchObject({
+    expect(valid.chats.get('-1001')?.subagents?.backend).toMatchObject({
       kind: 'llm',
       key: 'fast',
       endpoint: { images: { maxCount: 2 } },

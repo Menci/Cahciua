@@ -1,4 +1,5 @@
 import type {
+  AgentMessageType,
   ChatAttachment,
   ChatExternalReply,
   ChatForwardInfo,
@@ -11,8 +12,6 @@ import type {
   MessageSnapshot,
   ProfileAvatar,
   RichTextNode,
-  SubagentEventRecord,
-  SubagentToMainMessageType,
   ToolCallResultPart,
 } from '@cahciua/contracts';
 
@@ -157,10 +156,9 @@ export type TimelineItem =
   })
   | (TimelineBase & {
     readonly kind: 'agent_message';
-    readonly fromAgentId: string;
-    readonly messageType: SubagentToMainMessageType;
+    readonly fromAgentPath: string;
+    readonly messageType: AgentMessageType;
     readonly content: string;
-    readonly final: boolean;
   })
   | (TimelineBase & {
     readonly kind: 'sticker_pack_updated';
@@ -199,12 +197,6 @@ export type TimelineItem =
     readonly result?: readonly ToolCallResultPart[];
   })
   | (TimelineBase & {
-    readonly kind: 'subagent_inbox';
-    readonly subagentId: string;
-    readonly eventId: number;
-    readonly payload: Extract<SubagentEventRecord['payload'], { type: 'instruction' | 'status_request' }>;
-  })
-  | (TimelineBase & {
     readonly kind: 'subagent_assistant';
     readonly text: string;
   });
@@ -229,7 +221,6 @@ export interface ReduceChatEventsOptions {
 }
 
 export interface ReduceSubagentEventsOptions {
-  readonly subagentId: string;
   readonly slice?: TimelineSliceOptions;
   readonly utcOffsetMin?: number;
 }

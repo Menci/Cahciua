@@ -1,4 +1,4 @@
-import { countContentImages, formatToolNotification, plainPrompt } from '@cahciua/contracts';
+import { countContentImages, formatToolNotification } from '@cahciua/contracts';
 import type { ContentPart, HostToolNotification, LlmStepDriver, PromptEnvelope, ToolCall } from '@cahciua/contracts';
 
 import { retryProviderCall } from './retry';
@@ -139,17 +139,9 @@ export const runHostStepAttempt = async (
           continue;
         }
 
-        const reminder = rt.consumeCompletionReminder();
-        if (reminder) {
-          pendingUserPrompt = plainPrompt([{ kind: 'text', text: reminder }]);
-          nextCursor = currentFedCursor;
-          nextImages = currentImages;
-          continue;
-        }
-
         // Do not steer on clean turn exit: leave trailing events to the outer scheduler (e.g. Probe gating).
         rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
-        return { status: 'completed', lastFedCursor: currentFedCursor, terminated: false };
+        return { status: 'completed', lastFedCursor: currentFedCursor, finalText: stepRes.text };
       }
 
       const executed = await toolExecutor.executeBatch(stepRes.toolCalls, {
@@ -164,8 +156,9 @@ export const runHostStepAttempt = async (
       });
       if (signal?.aborted) return { status: 'aborted' };
 
-      const shouldTerminate = executed.some(r => r.turnControl === 'terminate');
-      const shouldYield = !shouldTerminate && executed.every(r => r.turnControl === 'yield');
+      const anyError = executed.some(r => r.isError);
+      const shouldStopBatch = !anyError && executed.some(r => r.turnControl === 'stop_batch');
+      const shouldYieldAll = !anyError && executed.every(r => r.turnControl === 'yield');
 
       const budgetedResults = await Promise.all(executed.map(async item => ({
         callId: item.callId,
@@ -175,9 +168,9 @@ export const runHostStepAttempt = async (
       const toolImages = budgetedResults.reduce((sum, r) => sum + countContentImages(r.content), 0);
       if (ledger.exceedsWatermark(currentImages, toolImages)) {
         ledger.logReseed('tool_result', currentImages, toolImages);
-        if (shouldTerminate || shouldYield) {
+        if (shouldYieldAll || (shouldStopBatch && rt.getEventVersion() === seenEventVersion && !rt.hasPendingToolNotifications())) {
           await rt.clearAndAdvanceCursor(currentFedCursor);
-          return { status: 'completed', lastFedCursor: currentFedCursor, terminated: shouldTerminate };
+          return { status: 'completed', lastFedCursor: currentFedCursor, finalText: '' };
         }
         return { status: 'reseed' };
       }
@@ -200,9 +193,9 @@ export const runHostStepAttempt = async (
         if (resultChunks.length > 0) sessionStore.appendChunks(row.id, resultChunks);
       });
 
-      if (shouldTerminate || (shouldYield && arrivedNotifs.length === 0)) {
+      if (shouldYieldAll && arrivedNotifs.length === 0) {
         rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
-        return { status: 'completed', lastFedCursor: currentFedCursor, terminated: shouldTerminate };
+        return { status: 'completed', lastFedCursor: currentFedCursor, finalText: '' };
       }
 
       const steer = await tryQueueSteer();
@@ -210,6 +203,11 @@ export const runHostStepAttempt = async (
       if (steer === 'reseed') {
         rt.requeueToolNotifications(arrivedNotifs);
         return { status: 'reseed' };
+      }
+
+      if (shouldStopBatch && arrivedNotifs.length === 0) {
+        rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
+        return { status: 'completed', lastFedCursor: currentFedCursor, finalText: '' };
       }
     }
   } catch (error) {

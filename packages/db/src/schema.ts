@@ -8,10 +8,10 @@ import type {
   StickerPackSticker,
   SubagentConfigSnapshot,
   SubagentEventPayload,
-  SubagentStatus,
   ToolCall,
   WindowStickerPacksSnapshot,
 } from '@cahciua/contracts';
+import { sql } from 'drizzle-orm';
 import { blob, index, integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 /** Append-only chat timeline ordered strictly by monotonic `events.id`. */
@@ -181,34 +181,34 @@ export const customEmojis = sqliteTable('custom_emojis', {
 export const subagents = sqliteTable('subagents', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   chatId: text('chat_id').notNull(),
-  subagentId: text('subagent_id').notNull(),
-  status: text('status').notNull().$type<SubagentStatus>(),
-  preset: text('preset'),
+  agentPath: text('agent_path').notNull(),
+  parentPath: text('parent_path').notNull(),
+  depth: integer('depth').notNull(),
   configSnapshot: text('config_snapshot', { mode: 'json' }).notNull().$type<SubagentConfigSnapshot>(),
-  task: text('task').notNull(),
-  context: text('context'),
-  expectedOutput: text('expected_output'),
+  initialTask: text('initial_task').notNull(),
   windowSummary: text('window_summary'),
-  errorMessage: text('error_message'),
   cursorEventId: integer('cursor_event_id').notNull().default(0),
   lastProcessedEventId: integer('last_processed_event_id').notNull().default(0),
+  retiredAt: integer('retired_at'),
   createdAt: integer('created_at').notNull(),
   updatedAt: integer('updated_at').notNull(),
-  finalizedAt: integer('finalized_at'),
 }, table => [
-  uniqueIndex('subagents_chat_subagent_id_idx').on(table.chatId, table.subagentId),
-  index('subagents_chat_status_idx').on(table.chatId, table.status),
+  uniqueIndex('subagents_chat_live_agent_path_idx')
+    .on(table.chatId, table.agentPath)
+    .where(sql`${table.retiredAt} IS NULL`),
+  index('subagents_chat_retired_idx').on(table.chatId, table.retiredAt, table.id),
 ]);
 
-/** Append-only, backend-independent timeline for each subagent ordered by `subagent_events.id`. */
+/** Append-only, backend-independent timeline for each subagent generation ordered by `subagent_events.id`. */
 export const subagentEvents = sqliteTable('subagent_events', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   chatId: text('chat_id').notNull(),
-  subagentId: text('subagent_id').notNull(),
+  subagentRowId: integer('subagent_row_id').notNull().references(() => subagents.id, { onDelete: 'cascade' }),
+  agentPath: text('agent_path').notNull(),
   payload: text('payload', { mode: 'json' }).notNull().$type<SubagentEventPayload>(),
   createdAt: integer('created_at').notNull(),
 }, table => [
-  index('subagent_events_chat_subagent_id_idx').on(table.chatId, table.subagentId, table.id),
+  index('subagent_events_row_id_idx').on(table.subagentRowId, table.id),
 ]);
 
 /** Full text of truncated tool outputs stored per chat for paginated `read_tool_output` access. */

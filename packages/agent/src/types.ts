@@ -61,7 +61,7 @@ export type AgentTurnOutcome =
     readonly status: 'completed';
     readonly usage: TokenUsage;
     readonly lastFedCursor: number;
-    readonly terminated: boolean;
+    readonly finalText: string;
   }
   | { readonly status: 'aborted' };
 
@@ -126,13 +126,6 @@ export interface AgentCompactionConfig {
   readonly fallbackInstruction: string;
 }
 
-/**
- * Optional policy evaluated when a turn finishes without terminating.
- * Returning a non-empty reminder string injects a follow-up prompt within the
- * same turn; returning `null` accepts completion.
- */
-export type AgentCompletionGuard = (remindersSent: number) => string | null;
-
 /** Immutable static specification and policy for an `Agent`. */
 export interface AgentConfig {
   readonly role: AgentSessionRole;
@@ -141,7 +134,6 @@ export interface AgentConfig {
   readonly compaction: AgentCompactionConfig;
   readonly maxToolTextBytes?: number;
   readonly retry?: RetryPolicy;
-  readonly completionGuard?: AgentCompletionGuard;
 }
 
 /** Scoped runtime collaborators injected into `createAgent`. */

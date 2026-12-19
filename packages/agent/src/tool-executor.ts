@@ -250,8 +250,9 @@ export const createToolExecutor = (params: CreateToolExecutorParams): ToolExecut
         args: previewForLog(argsStr, 160),
         result: previewToolContent(finalParts),
         ...(turnControl !== 'continue' ? { turnControl } : {}),
+        ...(output.isError ? { isError: true } : {}),
       }).log('Tool call');
-      return await finalize(finalParts, turnControl, tool.meta.recordEvent);
+      return await finalize(finalParts, turnControl, tool.meta.recordEvent, output.isError);
     } catch (error) {
       if (options?.signal?.aborted) throw error;
       const message = error instanceof Error ? error.message : String(error);

@@ -38,13 +38,10 @@ export interface CodemodeMediaBlob {
   readonly meta?: Readonly<Record<string, unknown>>;
 }
 
-export type CodemodeTurnControl = 'continue' | 'yield' | 'terminate';
-
 export interface CodemodeToolResult {
   readonly value: unknown;
   /** Optional opaque handle -> binary media map so JS can forward media without copying huge base64 strings. */
   readonly media?: ReadonlyMap<string, CodemodeMediaBlob>;
-  readonly turnControl?: CodemodeTurnControl;
   readonly isError?: boolean;
 }
 
@@ -141,7 +138,6 @@ export interface CodemodeCallRequest {
 
 export interface CodemodeCallResult {
   readonly items: readonly CodemodeOutputItem[];
-  readonly turnControl: CodemodeTurnControl;
   readonly isError?: boolean;
 }
 

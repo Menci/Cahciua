@@ -15,9 +15,8 @@ const activeCellItems = (activeTasks ?? []).map((c) => {
 });
 
 const subagentItems = (activeSubagents ?? []).map((s) => {
-  const sinceMs = s.status === 'running' ? s.startedAt : s.updatedAt;
+  const sinceMs = s.status === 'running' && s.startedAt !== undefined ? s.startedAt : s.updatedAt;
   const ageSec = Math.max(0, Math.floor((resolvedNowMs - sinceMs) / 1000));
-  const presetTag = s.preset ? ` [${s.preset}]` : '';
   const detailParts = [s.backend];
   if (s.status === 'running') {
     if (s.currentTool) detailParts.push(`tool: ${s.currentTool}`);
@@ -25,17 +24,17 @@ const subagentItems = (activeSubagents ?? []).map((s) => {
     detailParts.push(`${s.toolCallCount} ${s.toolCallCount === 1 ? 'tool' : 'tools'}`);
   }
   return {
-    prefix: `${s.subagentId} ${s.status} ${ageSec}s${presetTag} (${detailParts.join(', ')}): `,
-    taskPreview: formatPreview(s.task),
+    prefix: `${s.agentPath} ${s.status} ${ageSec}s (${detailParts.join(', ')}): `,
+    taskPreview: formatPreview(s.taskPreview),
   };
 });
 }}
-{{ if mode === 'primary' }}
+{{ if mode === 'primary' || mode === 'subagent' }}
 [{{ timeNow }}]
-{{ if trigger?.kind === 'probe' && trigger.encourageSticker }}
+{{ if mode === 'primary' && trigger?.kind === 'probe' && trigger.encourageSticker }}
 Note: This is a playful moment where replying with a fitting sticker (standalone or with a short line) would land well.
 {{ /if }}
-{{ if trigger?.kind === 'restart' }}
+{{ if mode === 'primary' && trigger?.kind === 'restart' }}
 Note: process restarted mid-turn; any tool call marked interrupted has unknown outcome. Inspect current state before retrying.
 {{ /if }}
 {{ if activeCellItems.length > 0 }}
@@ -77,13 +76,5 @@ Review the candidate outgoing message above. Respond ONLY with a raw JSON object
 {{ else if mode === 'send_guard_decisions' }}
 
 {{ candidateMessageXml }}
-{{ /if }}
-{{ else if mode === 'subagent' }}
-[{{ timeNow }}]
-{{ if activeCellItems.length > 0 }}
-Running code cells (use `wait` with `cell_id` to inspect, await, or terminate):
-{{ for item of activeCellItems }}
-- {{ item.prefix }}`{{ item.codePreview }}`
-{{ /for }}
 {{ /if }}
 {{ /if }}

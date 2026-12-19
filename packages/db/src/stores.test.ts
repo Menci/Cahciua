@@ -6,8 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { ChatDbQueryError, imageCacheKey } from '@cahciua/contracts';
 import type { JsonValue } from '@cahciua/contracts';
 import { createLogg } from '@guiiai/logg';
-import Database from 'better-sqlite3';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
+import type Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createDatabase, runMigrations } from './client';
@@ -160,22 +159,59 @@ describe('@cahciua/db stores and migrations', () => {
     });
     expect(stores.probe.loadCheckpoints(3)).toEqual([42, 60]);
 
-    // SubagentStore atomic create + events
-    expect(stores.subagents.nextSubagentId()).toBe('sa-1');
+    // SubagentStore lifecycle
     const sa = stores.subagents.create({
-      subagentId: 'sa-1',
+      agentPath: '/root/worker',
+      parentPath: '/root',
+      depth: 1,
       configSnapshot: { backendRef: { kind: 'llm', key: 'primary' }, toolNames: ['bash', 'read_tool_output'] },
-      task: 'investigate',
+      initialTask: 'investigate',
     });
-    expect(sa.status).toBe('active');
-    expect(stores.subagents.nextSubagentId()).toBe('sa-2');
+    expect(sa.agentPath).toBe('/root/worker');
+    expect(sa.parentPath).toBe('/root');
+    expect(sa.depth).toBe(1);
+    expect(sa.retiredAt).toBeNull();
+    expect(stores.subagents.loadAllLive()).toHaveLength(1);
+    expect(stores.subagents.loadLive('/root/worker')?.id).toBe(sa.id);
 
-    const initialEvents = stores.subagents.loadEventsFromId('sa-1');
+    const initialEvents = stores.subagents.loadEventsFromId(sa.id);
     expect(initialEvents).toHaveLength(1);
-    expect(initialEvents[0]!.payload).toEqual({ type: 'start' });
+    expect(initialEvents[0]!.subagentRowId).toBe(sa.id);
+    expect(initialEvents[0]!.payload).toEqual({
+      type: 'agent_message',
+      fromAgentPath: '/root',
+      messageType: 'task',
+      content: 'investigate',
+    });
 
-    stores.subagents.appendEvent('sa-1', { type: 'instruction', message: 'check logs' });
-    expect(stores.subagents.loadEventsFromId('sa-1')).toHaveLength(2);
+    stores.subagents.appendEvent(sa.id, {
+      type: 'agent_message',
+      fromAgentPath: '/root',
+      messageType: 'message',
+      content: 'check logs',
+    });
+    expect(stores.subagents.loadEventsFromId(sa.id)).toHaveLength(2);
+
+    const retired = stores.subagents.retireAllLive(9999);
+    expect(retired).toHaveLength(1);
+    expect(retired[0]!.id).toBe(sa.id);
+    expect(retired[0]!.retiredAt).toBe(9999);
+    expect(stores.subagents.loadAllLive()).toEqual([]);
+    expect(stores.subagents.loadLive('/root/worker')).toBeNull();
+    expect(stores.subagents.loadById(sa.id).retiredAt).toBe(9999);
+    expect(stores.subagents.loadEventsFromId(sa.id)).toHaveLength(2);
+
+    const sa2 = stores.subagents.create({
+      agentPath: '/root/worker',
+      parentPath: '/root',
+      depth: 1,
+      configSnapshot: { backendRef: { kind: 'llm', key: 'primary' }, toolNames: ['bash'] },
+      initialTask: 'second run',
+    });
+    expect(sa2.id).not.toBe(sa.id);
+    expect(stores.subagents.loadLive('/root/worker')?.id).toBe(sa2.id);
+    expect(stores.subagents.loadEventsFromId(sa2.id)).toHaveLength(1);
+    expect(stores.subagents.loadEventsFromId(sa.id)).toHaveLength(2);
 
     // Custom emoji ready & error cache
     persistCustomEmoji(db, {
@@ -214,8 +250,9 @@ describe('@cahciua/db stores and migrations', () => {
   });
 
   it('migrates a populated 0005 database losslessly through 0006_clean_room_schema.sql', () => {
-    const sqlite = new Database(':memory:');
-    sqlite.pragma('foreign_keys = ON');
+    const db = createDatabase(':memory:', logger);
+    const sqlite = db.$client;
+    sqlite.pragma('foreign_keys = OFF');
     for (const file of [
       '0000_init.sql',
       '0001_avatars.sql',
@@ -272,8 +309,24 @@ describe('@cahciua/db stores and migrations', () => {
     runSqlFile(sqlite, '0006_clean_room_schema.sql');
     runSqlFile(sqlite, '0007_memories.sql');
     runSqlFile(sqlite, '0008_sticker_packs.sql');
+    runSqlFile(sqlite, '0009_agent_steps.sql');
+    runSqlFile(sqlite, '0010_user_tag.sql');
+    runSqlFile(sqlite, '0011_drop_legacy_archive.sql');
+    runSqlFile(sqlite, '0012_media_blobs.sql');
+    runSqlFile(sqlite, '0013_events_query_indexes.sql');
+    runSqlFile(sqlite, '0014_codemode_store.sql');
+    runSqlFile(sqlite, '0015_generated_images.sql');
 
-    const db = drizzle(sqlite, { schema });
+    sqlite.exec(`
+      INSERT INTO events (id, chat_id, type, received_at, timestamp, utc_offset_min, is_self_sent, payload)
+      VALUES
+        (5, '-1001', 'agent_message', 4000, 4, 0, 0, '{"type":"agent_message","fromAgentId":"sa-1","messageType":"update","content":"halfway","final":false}'),
+        (6, '-1001', 'agent_message', 5000, 5, 0, 0, '{"type":"agent_message","fromAgentId":"sa-1","messageType":"result","content":"finished","final":true}');
+    `);
+
+    runSqlFile(sqlite, '0016_subagent_tree.sql');
+    sqlite.pragma('foreign_keys = ON');
+
     const stores = createChatStores(db, '-1001');
 
     expect(stores.window.load()).toMatchObject({
@@ -300,24 +353,30 @@ describe('@cahciua/db stores and migrations', () => {
       { id: 3, decision: 'no_action', window_epoch_id: 2 },
     ]);
 
-    const sa = stores.subagents.load('sa-1');
-    expect(sa).toMatchObject({
-      status: 'active',
-      windowSummary: 'sa summary',
-      cursorEventId: 11,
-      lastProcessedEventId: 10,
-      configSnapshot: {
-        backendRef: { kind: 'llm', key: 'primary' },
-        toolNames: ['bash'],
+    expect(stores.subagents.loadAllLive()).toEqual([]);
+    const retiredSubagents = sqlite
+      .prepare('SELECT id, agent_path, parent_path, depth, retired_at FROM subagents WHERE chat_id = ? ORDER BY id ASC')
+      .all('-1001');
+    expect(retiredSubagents).toEqual([
+      { id: 1, agent_path: '/root/sa_1', parent_path: '/root', depth: 1, retired_at: 2000 },
+      { id: 2, agent_path: '/root/sa_failed', parent_path: '/root', depth: 1, retired_at: 2000 },
+    ]);
+    const preservedSubagentEvents = stores.subagents.loadEventsFromId(1);
+    expect(preservedSubagentEvents).toHaveLength(2);
+    expect(preservedSubagentEvents.map(e => ({ agentPath: e.agentPath, payload: e.payload }))).toEqual([
+      {
+        agentPath: '/root/sa_1',
+        payload: { type: 'agent_message', fromAgentPath: '/root', messageType: 'task', content: 'check' },
       },
-    });
-    const saFailed = stores.subagents.load('sa-failed');
-    expect(saFailed?.status).toBe('failed');
-    if (saFailed?.status === 'failed') expect(saFailed.errorMessage).toBe('unknown error');
-    const saEvents = stores.subagents.loadEventsFromId('sa-1');
-    expect(saEvents.map(e => ({ id: e.id, payload: e.payload }))).toEqual([
-      { id: 10, payload: { type: 'start' } },
-      { id: 20, payload: { type: 'instruction', message: 'also check tests' } },
+      {
+        agentPath: '/root/sa_1',
+        payload: { type: 'agent_message', fromAgentPath: '/root', messageType: 'message', content: 'also check tests' },
+      },
+    ]);
+    const migratedAgentEvents = stores.events.loadEventsFromId(5);
+    expect(migratedAgentEvents.map(e => e.event.payload)).toEqual([
+      { type: 'agent_message', fromAgentPath: '/root/sa_1', messageType: 'message', content: 'halfway' },
+      { type: 'agent_message', fromAgentPath: '/root/sa_1', messageType: 'result', content: 'finished' },
     ]);
 
     const desc = sqlite.prepare('SELECT hash, alt_text FROM media_descriptions WHERE hash = ?').get('abc');

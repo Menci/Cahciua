@@ -1,70 +1,59 @@
-import type { SubagentStatus } from './records';
+export type AgentLiveStatus = 'running' | 'queued' | 'idle';
 
-export type LiveSubagentStatus = Exclude<SubagentStatus, 'active'> | 'running' | 'idle';
+export interface ListedAgentEntry {
+  readonly agentPath: string;
+  readonly status: AgentLiveStatus;
+}
 
-interface SubagentInfoBase {
-  readonly subagentId: string;
-  readonly preset?: string;
+/** Live subagent summary shared by volatile-tail status blocks and `/status`. */
+export interface SubagentSummary {
+  readonly agentPath: string;
+  readonly status: AgentLiveStatus;
   readonly backend: string;
-  readonly task: string;
-  readonly createdAt: number;
+  readonly taskPreview: string;
+  readonly startedAt?: number;
   readonly updatedAt: number;
+  readonly currentTool?: string;
+  readonly lastTool?: string;
+  readonly toolCallCount: number;
 }
 
-/** Canonical subagent view shared by `list_subagents` and volatile-tail status summaries. */
-export type SubagentInfo =
-  | (SubagentInfoBase & {
-    readonly status: 'running';
-    readonly startedAt: number;
-    readonly currentTool?: string;
-    readonly lastTool?: string;
-    readonly toolCallCount: number;
-  })
-  | (SubagentInfoBase & {
-    readonly status: 'idle';
-    readonly lastTool?: string;
-    readonly toolCallCount: number;
-  })
-  | (SubagentInfoBase & {
-    readonly status: 'finalized' | 'killed';
-    readonly finalizedAt: number;
-  })
-  | (SubagentInfoBase & {
-    readonly status: 'failed';
-    readonly errorMessage: string;
-    readonly finalizedAt: number;
-  });
-
-export type ActiveSubagentInfo = Extract<SubagentInfo, { readonly status: 'running' | 'idle' }>;
-
-export interface StartSubagentInput {
-  readonly task: string;
-  readonly context?: string;
-  readonly expectedOutput?: string;
-  readonly preset?: string;
+export interface SpawnAgentInput {
+  readonly taskName: string;
+  readonly message: string;
 }
 
-export type StartSubagentResult =
-  | { readonly subagentId: string; readonly status: 'running' }
+export type SpawnAgentResult =
+  | { readonly agentPath: string }
   | { readonly error: string };
 
-export type MessageSubagentInput =
-  | { readonly subagentId: string; readonly type: 'instruction'; readonly message: string }
-  | { readonly subagentId: string; readonly type: 'status_request'; readonly message?: string };
+export interface MessageAgentInput {
+  readonly target: string;
+  readonly message: string;
+}
 
-export type MessageSubagentResult =
-  | { readonly ok: true; readonly status: LiveSubagentStatus }
+export type MessageAgentResult =
+  | { readonly target: string }
   | { readonly error: string };
 
-export type KillSubagentResult =
-  | { readonly ok: true }
+export type StopAgentResult =
+  | { readonly ok: true; readonly selfStop?: true }
   | { readonly error: string };
 
-/** Shared subagent control contract implemented by `SubagentManager` and consumed by tools. */
-export interface SubagentControl {
-  readonly presets: ReadonlyArray<{ readonly name: string; readonly description?: string }>;
-  start: (input: StartSubagentInput) => Promise<StartSubagentResult>;
-  message: (input: MessageSubagentInput) => Promise<MessageSubagentResult>;
-  list: () => SubagentInfo[];
-  kill: (subagentId: string) => Promise<KillSubagentResult>;
+export type ListAgentsResult =
+  | { readonly agents: readonly ListedAgentEntry[] }
+  | { readonly error: string };
+
+/**
+ * Caller-scoped multi-agent collaboration contract bound to `callerPath`
+ * (`/root` for primary chat sessions, `/root/...` for spawned workers).
+ */
+export interface AgentCollabControl {
+  readonly callerPath: string;
+  readonly depth: number;
+  readonly maxDepth: number;
+  spawnAgent: (input: SpawnAgentInput) => Promise<SpawnAgentResult>;
+  messageAgent: (input: MessageAgentInput) => Promise<MessageAgentResult>;
+  stopAgent: (target: string) => Promise<StopAgentResult>;
+  listAgents: (pathPrefix?: string) => ListAgentsResult;
 }

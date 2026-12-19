@@ -187,10 +187,9 @@ export const reduceChatEvents = (
       pushStatic({
         ...base,
         kind: 'agent_message',
-        fromAgentId: payload.fromAgentId,
+        fromAgentPath: payload.fromAgentPath,
         messageType: payload.messageType,
         content: payload.content,
-        final: payload.final,
       }, inSlice, true);
       break;
 
@@ -268,7 +267,7 @@ export const reduceChatEvents = (
 /** Converts durable append-only subagent domain events into a `TimelineResult`. */
 export const reduceSubagentEvents = (
   events: readonly SubagentEventRecord[],
-  options: ReduceSubagentEventsOptions,
+  options: ReduceSubagentEventsOptions = {},
 ): TimelineResult => {
   const afterEventId = options.slice?.afterEventId;
   const excludeSelfGenerated = options.slice?.excludeSelfGenerated ?? false;
@@ -291,18 +290,13 @@ export const reduceSubagentEvents = (
 
     const payload = record.payload;
     switch (payload.type) {
-    case 'start':
-      // Mission brief is pinned as the window header on SubagentRecord; `start` only opens the timeline.
-      hasExternalContent = true;
-      break;
-    case 'instruction':
-    case 'status_request':
+    case 'agent_message':
       items.push({
         ...base,
-        kind: 'subagent_inbox',
-        subagentId: options.subagentId,
-        eventId: record.id,
-        payload,
+        kind: 'agent_message',
+        fromAgentPath: payload.fromAgentPath,
+        messageType: payload.messageType,
+        content: payload.content,
       });
       hasExternalContent = true;
       break;

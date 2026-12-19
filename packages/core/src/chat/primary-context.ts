@@ -5,7 +5,7 @@ import {
   estimateTextTokens,
   measureChatEventTokenCosts,
 } from '@cahciua/context';
-import type { ActiveSubagentInfo, ChatEvent, RunningCodeCellSummary } from '@cahciua/contracts';
+import type { ChatEvent, RunningCodeCellSummary, SubagentSummary } from '@cahciua/contracts';
 import { renderPrimaryLiveCompactionPrompt, renderPrimaryVolatileTail } from '@cahciua/prompts';
 import type { PrimaryTurnTrigger } from '@cahciua/prompts';
 
@@ -167,7 +167,7 @@ export interface PrimaryContextDeps {
   readonly env: ChatEnv;
   readonly getPrimaryModel: () => string;
   readonly getRunningTasks: () => RunningCodeCellSummary[];
-  readonly getActiveSubagents: () => ActiveSubagentInfo[];
+  readonly getActiveSubagents: () => SubagentSummary[];
 }
 
 export const createPrimaryContextSource = (

@@ -166,15 +166,11 @@ chats:
       #   # Choose either `model:` (from `models`) or `acp:` (from `acp`); defaults to `primary`.
       #   backend:
       #     model: "primary"
-      #   maxConcurrent: 2
-      #   presets:
-      #     research:
-      #       description: "Focused web research and synthesis"
-      #       tools: ["web_search", "web_fetch"]
-      #     coder:
-      #       description: "Shell and repository analysis"
-      #       backend: { acp: "agy" }
-      #       tools: ["bash", "query_chat_db"]
+      #   maxConcurrent: 5
+      #   maxDepth: 3
+      #   idleTtlMs: 86400000
+      #   # Allowed nested tools (defaults to all subagent-eligible internal tools; `read_tool_output` is always included).
+      #   # tools: ["bash", "web_search", "web_fetch", "query_chat_db"]
 
       tools:
         # Enable per chat only; automatically includes built-in spam moderation policy for Probe and Primary.

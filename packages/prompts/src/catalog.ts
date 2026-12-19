@@ -5,12 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { el, formatTimestamp, renderXmlText } from '@cahciua/context';
 import type { XmlChild } from '@cahciua/context';
 import type {
-  ActiveSubagentInfo,
   DecisionQuestion,
   ImageDetail,
   ImageMeta,
   OutgoingSendDraft,
   RunningCodeCellSummary,
+  SubagentSummary,
 } from '@cahciua/contracts';
 import vento from 'ventojs';
 import autoTrim from 'ventojs/plugins/auto_trim.js';
@@ -45,7 +45,7 @@ export interface PrimaryVolatileTailParams {
   readonly nowMs: number;
   readonly utcOffsetMin: number;
   readonly activeTasks: readonly RunningCodeCellSummary[];
-  readonly activeSubagents: readonly ActiveSubagentInfo[];
+  readonly activeSubagents: readonly SubagentSummary[];
   readonly trigger?: PrimaryTurnTrigger;
 }
 
@@ -86,7 +86,7 @@ export interface ProbeVolatileTailParams {
   readonly nowMs: number;
   readonly utcOffsetMin: number;
   readonly activeTasks: readonly RunningCodeCellSummary[];
-  readonly activeSubagents: readonly ActiveSubagentInfo[];
+  readonly activeSubagents: readonly SubagentSummary[];
   readonly mode?: ObserverPromptMode;
 }
 
@@ -117,7 +117,7 @@ export interface SendGuardVolatileTailParams {
   readonly nowMs: number;
   readonly utcOffsetMin: number;
   readonly activeTasks: readonly RunningCodeCellSummary[];
-  readonly activeSubagents: readonly ActiveSubagentInfo[];
+  readonly activeSubagents: readonly SubagentSummary[];
   readonly draft: OutgoingSendDraft;
   readonly mode?: ObserverPromptMode;
 }
@@ -130,9 +130,11 @@ export interface SendGuardDecisionQuestionsPromptParams {
 }
 
 export interface SubagentSystemPromptParams {
-  readonly subagentId: string;
+  readonly agentPath: string;
+  readonly parentPath: string;
+  readonly depth: number;
+  readonly maxDepth: number;
   readonly model: string;
-  readonly preset?: string;
 }
 
 export interface SubagentVolatileTailParams {
@@ -140,6 +142,7 @@ export interface SubagentVolatileTailParams {
   readonly nowMs: number;
   readonly utcOffsetMin: number;
   readonly activeTasks: readonly RunningCodeCellSummary[];
+  readonly activeSubagents: readonly SubagentSummary[];
 }
 
 export interface ImageToTextSystemPromptParams {
@@ -406,9 +409,12 @@ export const renderSendGuardDecisionQuestions = async (
 
 export const renderSubagentSystemPrompt = (params: SubagentSystemPromptParams): Promise<string> =>
   subagentSystemTemplate({
-    subagentId: params.subagentId,
+    agentPath: params.agentPath,
+    parentPath: params.parentPath,
+    depth: params.depth,
+    maxDepth: params.maxDepth,
+    remainingDepth: Math.max(0, params.maxDepth - params.depth),
     model: params.model,
-    preset: params.preset,
   });
 
 export const renderSubagentVolatileTail = (params: SubagentVolatileTailParams): Promise<string> =>
@@ -418,7 +424,7 @@ export const renderSubagentVolatileTail = (params: SubagentVolatileTailParams): 
     timeNow: formatTimestamp(Math.floor(params.nowMs / 1000), params.utcOffsetMin),
     nowMs: params.nowMs,
     activeTasks: params.activeTasks,
-    activeSubagents: [],
+    activeSubagents: params.activeSubagents,
   });
 
 export const renderImageToTextSystemPrompt = (params: ImageToTextSystemPromptParams): Promise<string> =>
@@ -441,7 +447,7 @@ export const renderStickerPackSummarySystemPrompt = (
 
 const SUBAGENT_COMPACTION_BODY = [
   'Output ONLY a concise, high-detail plain-text progress summary preserving:',
-  '1. Original mission, constraints, and all instructions from main.',
+  '1. Original task assignment, constraints, and all messages from parent, children, and peers.',
   '2. Concrete findings, file paths, commands run, tool outputs, and decisions already made.',
   '3. Open work, pending questions, and exact next steps so execution can resume cleanly.',
   'If a previous summary is present, merge it cleanly without losing still-relevant facts.',

@@ -9,6 +9,7 @@ import type {
 import type { CustomEmojiLookup } from '@cahciua/context';
 import { parseFileRef } from '@cahciua/contracts';
 import type {
+  AgentCollabControl,
   BanSpammerResult,
   ChatAttachment,
   ChatPlatform,
@@ -27,7 +28,6 @@ import type {
   SendMessageGuard,
   StickerOrAnimationAttachment,
   StickerPackControl,
-  SubagentControl,
   SubagentInternalToolName,
   ToolOutputStore,
 } from '@cahciua/contracts';
@@ -83,15 +83,14 @@ export interface PrimaryToolsDeps extends SharedToolsDeps {
   readonly memories: MemoryStore;
   readonly memoryLimits?: MemoryLimits;
   readonly stickerPacks: StickerPackControl;
-  readonly subagents?: SubagentControl;
+  readonly collab?: AgentCollabControl;
   readonly sendGuard?: SendMessageGuard;
 }
 
 export interface SubagentToolsDeps extends SharedToolsDeps {
   /** Allowed internal tools; `read_tool_output` is always included unconditionally so truncated outputs remain readable. */
   readonly allowedInternalTools: readonly SubagentInternalToolName[];
-  messageMain: (input: { type: 'update' | 'question'; message: string }) => { ok: true } | { error: string };
-  finalizeSubagent: (input: { message: string; result?: string }) => { ok: true; status: 'finalized' } | { error: string };
+  readonly collab: AgentCollabControl;
 }
 
 export interface ToolPartition {
@@ -479,86 +478,126 @@ const createBanSpammerTool = (deps: PrimaryToolsDeps): ToolDefinition => ({
   },
 });
 
-const createSubagentControlTools = (subagents: SubagentControl): ToolDefinition[] => {
-  const presetDesc = subagents.presets.length > 0
-    ? `Available presets: ${subagents.presets.map(p => (p.description ? `${p.name} (${p.description})` : p.name)).join(', ')}.`
-    : 'Optional preset name.';
+const SpawnAgentSchema = v.object({
+  task_name: v.pipe(
+    v.string(),
+    v.minLength(1),
+    v.description('Task name for the new agent. Use lowercase letters, digits, and underscores.'),
+  ),
+  message: v.pipe(
+    v.string(),
+    v.minLength(1),
+    v.description('Initial plain-text task for the new agent.'),
+  ),
+});
 
-  const StartSubagentSchema = v.object({
-    task: v.pipe(v.string(), v.minLength(1), v.description('Clear task assignment for the subagent.')),
-    context: v.optional(v.pipe(v.string(), v.description('Relevant background context (subagents do not automatically see group chat history).'))),
-    expected_output: v.optional(v.pipe(v.string(), v.description('Expected deliverable or format.'))),
-    preset: v.optional(v.pipe(v.string(), v.minLength(1), v.description(presetDesc))),
-  });
+const MessageAgentSchema = v.object({
+  target: v.pipe(
+    v.string(),
+    v.minLength(1),
+    v.description('Relative or canonical task name to message (from spawn_agent).'),
+  ),
+  message: v.pipe(
+    v.string(),
+    v.minLength(1),
+    v.description('Message text to send to the target agent.'),
+  ),
+});
 
-  const MessageSubagentSchema = v.object({
-    subagent_id: v.pipe(v.string(), v.minLength(1), v.description('Target subagent ID (e.g. `sa-1`).')),
-    type: v.picklist(['instruction', 'status_request']),
-    message: v.optional(v.pipe(v.string(), v.description('Instruction text (required for `instruction`, optional for `status_request`).'))),
-  });
+const StopAgentSchema = v.object({
+  target: v.pipe(
+    v.string(),
+    v.minLength(1),
+    v.description('Relative or canonical task name of the worker to stop.'),
+  ),
+});
 
-  const ListSubagentsSchema = v.object({});
+const ListAgentsSchema = v.object({
+  path_prefix: v.optional(v.pipe(
+    v.string(),
+    v.minLength(1),
+    v.description('Task-path prefix filter without a trailing slash. Omit to list all live agents.'),
+  )),
+});
 
-  const KillSubagentSchema = v.object({
-    subagent_id: v.pipe(v.string(), v.minLength(1), v.description('Target subagent ID to terminate.')),
-  });
+const createAgentCollabTools = (collab: AgentCollabControl): ToolDefinition[] => {
+  const remainingDepth = collab.maxDepth - collab.depth;
+  const tools: ToolDefinition[] = [];
 
-  return [
-    {
-      name: 'start_subagent',
-      description: 'Spawn an isolated background worker subagent for longer or focused tasks.',
-      schema: StartSubagentSchema,
+  if (remainingDepth > 0) {
+    const spawnDescription = [
+      'Spawn a worker to handle the specified task. Its canonical path is your path followed by its task name.',
+      'Workers start with a clean context (no chat history) and report results using message_agent.',
+      `Your path is ${collab.callerPath} (remaining spawn depth: ${remainingDepth}).`,
+      ...(remainingDepth === 1
+        ? ['Spawned children reach the max depth and cannot spawn further agents.']
+        : []),
+    ].join(' ');
+
+    tools.push({
+      name: 'spawn_agent',
+      description: spawnDescription,
+      schema: SpawnAgentSchema,
       meta: { concurrency: 'exclusive', recordEvent: true, truncateOutput: false },
       execute: async input => {
-        const { task, context, expected_output, preset } = input as v.InferOutput<typeof StartSubagentSchema>;
-        const res = await subagents.start({
-          task,
-          ...(context ? { context } : {}),
-          ...(expected_output ? { expectedOutput: expected_output } : {}),
-          ...(preset ? { preset } : {}),
-        });
-        return { content: JSON.stringify(res) };
+        const { task_name, message } = input as v.InferOutput<typeof SpawnAgentSchema>;
+        const res = await collab.spawnAgent({ taskName: task_name, message });
+        return 'error' in res
+          ? { content: JSON.stringify(res), isError: true }
+          : { content: JSON.stringify({ task_name: res.agentPath }) };
+      },
+    });
+  }
+
+  tools.push(
+    {
+      name: 'message_agent',
+      description: 'Send a message to an agent. An idle worker starts a new turn in its existing conversation. Messages to /root wake the chat session.',
+      schema: MessageAgentSchema,
+      meta: { concurrency: 'exclusive', recordEvent: true, truncateOutput: false },
+      execute: async input => {
+        const { target, message } = input as v.InferOutput<typeof MessageAgentSchema>;
+        const res = await collab.messageAgent({ target, message });
+        return 'error' in res
+          ? { content: JSON.stringify(res), isError: true }
+          : { content: JSON.stringify({ target: res.target }) };
       },
     },
     {
-      name: 'message_subagent',
-      description: 'Send a follow-up instruction or status request to an active subagent.',
-      schema: MessageSubagentSchema,
+      name: 'stop_agent',
+      description: "Stop a worker's current turn and release its slot. A message resumes the worker. If one is already queued, the worker can reclaim the slot immediately. Target your own path to finish after this batch unless new input is waiting or a send failed.",
+      schema: StopAgentSchema,
       meta: { concurrency: 'exclusive', recordEvent: true, truncateOutput: false },
       execute: async input => {
-        const { subagent_id, type, message } = input as v.InferOutput<typeof MessageSubagentSchema>;
-        if (type === 'instruction') {
-          if (!message || message.trim().length === 0)
-            return { content: JSON.stringify({ error: '`message` is required when type="instruction".' }) };
-          const res = await subagents.message({ subagentId: subagent_id, type: 'instruction', message });
-          return { content: JSON.stringify(res) };
-        }
-        const res = await subagents.message({
-          subagentId: subagent_id,
-          type: 'status_request',
-          ...(message ? { message } : {}),
-        });
-        return { content: JSON.stringify(res) };
+        const { target } = input as v.InferOutput<typeof StopAgentSchema>;
+        const res = await collab.stopAgent(target);
+        if ('error' in res)
+          return { content: JSON.stringify(res), isError: true };
+        return res.selfStop
+          ? { content: JSON.stringify({ ok: true }), turnControl: 'stop_batch' }
+          : { content: JSON.stringify({ ok: true }) };
       },
     },
     {
-      name: 'list_subagents',
-      description: 'List active and recent subagents for this chat.',
-      schema: ListSubagentsSchema,
+      name: 'list_agents',
+      description: 'List live agents in the current root thread tree. Optionally filter by task-path prefix.',
+      schema: ListAgentsSchema,
       meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: false },
-      execute: () => ({ content: JSON.stringify({ subagents: subagents.list() }) }),
-    },
-    {
-      name: 'kill_subagent',
-      description: 'Terminate an active subagent and its running code cells.',
-      schema: KillSubagentSchema,
-      meta: { concurrency: 'exclusive', recordEvent: true, truncateOutput: false },
-      execute: async input => {
-        const { subagent_id } = input as v.InferOutput<typeof KillSubagentSchema>;
-        return { content: JSON.stringify(await subagents.kill(subagent_id)) };
+      execute: input => {
+        const { path_prefix } = input as v.InferOutput<typeof ListAgentsSchema>;
+        const res = collab.listAgents(path_prefix);
+        if ('error' in res)
+          return { content: JSON.stringify(res), isError: true };
+        return {
+          content: JSON.stringify({
+            agents: res.agents.map(a => ({ agent_name: a.agentPath, agent_status: a.status })),
+          }),
+        };
       },
     },
-  ];
+  );
+
+  return tools;
 };
 
 const buildSharedToolMap = (deps: SharedToolsDeps): Map<SubagentInternalToolName, ToolDefinition> => {
@@ -595,6 +634,8 @@ export const createPrimaryToolPartition = (deps: PrimaryToolsDeps): ToolPartitio
   ];
   if (deps.toolsConfig.banSpammer)
     direct.push(createBanSpammerTool(deps));
+  if (deps.collab)
+    direct.push(...createAgentCollabTools(deps.collab));
 
   const nested: ToolDefinition[] = [
     createEditMemoryTool(deps),
@@ -605,8 +646,6 @@ export const createPrimaryToolPartition = (deps: PrimaryToolsDeps): ToolPartitio
     nested.push(createEditOwnMessageTool(deps));
   if (deps.platform.deleteOwnMessage)
     nested.push(createDeleteOwnMessageTool(deps));
-  if (deps.subagents)
-    nested.push(...createSubagentControlTools(deps.subagents));
 
   return { direct, nested };
 };
@@ -627,17 +666,6 @@ export const createPrimaryToolset = (deps: PrimaryToolsetDeps): CodemodeToolset 
   });
 };
 
-const MessageMainSchema = v.object({
-  type: v.picklist(['update', 'question']),
-  message: v.pipe(v.string(), v.minLength(1), v.description('Concise update or question for main.')),
-  still_working: v.optional(v.pipe(v.boolean(), v.description('Set true to keep executing immediately after sending an update; false/omitted pauses to wait for main.'))),
-});
-
-const FinalizeSubagentSchema = v.object({
-  message: v.pipe(v.string(), v.minLength(1), v.description('Concise summary of the outcome for main.')),
-  result: v.optional(v.pipe(v.string(), v.description('Optional detailed deliverable.'))),
-});
-
 export const createSubagentToolPartition = (deps: SubagentToolsDeps): ToolPartition => {
   const sharedMap = buildSharedToolMap(deps);
   const allowed = new Set<SubagentInternalToolName>([...deps.allowedInternalTools, 'read_tool_output']);
@@ -646,36 +674,7 @@ export const createSubagentToolPartition = (deps: SubagentToolsDeps): ToolPartit
     if (allowed.has(name)) nested.push(tool);
   }
 
-  const direct: ToolDefinition[] = [
-    {
-      name: 'message_main',
-      description: 'Send a progress update or blocking question to the coordinator agent (`main`).',
-      schema: MessageMainSchema,
-      meta: { concurrency: 'exclusive', recordEvent: true, truncateOutput: false },
-      execute: input => {
-        const { type, message, still_working } = input as v.InferOutput<typeof MessageMainSchema>;
-        const res = deps.messageMain({ type, message });
-        return {
-          content: JSON.stringify(res),
-          turnControl: 'ok' in res && !still_working ? 'yield' : 'continue',
-        };
-      },
-    },
-    {
-      name: 'finalize_subagent',
-      description: 'Submit the final result to `main` and conclude this subagent session.',
-      schema: FinalizeSubagentSchema,
-      meta: { concurrency: 'exclusive', recordEvent: true, truncateOutput: false },
-      execute: input => {
-        const { message, result } = input as v.InferOutput<typeof FinalizeSubagentSchema>;
-        const res = deps.finalizeSubagent({ message, ...(result !== undefined ? { result } : {}) });
-        return {
-          content: JSON.stringify(res),
-          turnControl: 'ok' in res ? 'terminate' : 'continue',
-        };
-      },
-    },
-  ];
+  const direct = createAgentCollabTools(deps.collab);
 
   return { direct, nested };
 };

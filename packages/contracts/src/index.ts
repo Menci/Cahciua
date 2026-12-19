@@ -178,6 +178,7 @@ export type {
 } from './platform';
 export { SUBAGENT_INTERNAL_TOOL_NAMES } from './records';
 export type {
+  AgentMessageType,
   AgentSessionRecord,
   AgentSessionRole,
   AgentSessionTurnState,
@@ -193,8 +194,6 @@ export type {
   SubagentInternalToolName,
   SubagentRecord,
   SubagentRole,
-  SubagentStatus,
-  SubagentToMainMessageType,
 } from './records';
 export {
   DEFAULT_MAX_RETRIES,
@@ -251,15 +250,16 @@ export type {
   UpdateAgentSessionPatch,
 } from './stores';
 export type {
-  ActiveSubagentInfo,
-  KillSubagentResult,
-  LiveSubagentStatus,
-  MessageSubagentInput,
-  MessageSubagentResult,
-  StartSubagentInput,
-  StartSubagentResult,
-  SubagentControl,
-  SubagentInfo,
+  AgentCollabControl,
+  AgentLiveStatus,
+  ListAgentsResult,
+  ListedAgentEntry,
+  MessageAgentInput,
+  MessageAgentResult,
+  SpawnAgentInput,
+  SpawnAgentResult,
+  StopAgentResult,
+  SubagentSummary,
 } from './subagent';
 export type { RunningCodeCellSummary } from './tasks';
 export { previewForLog, truncateUtf8HeadTail } from './text-slice';

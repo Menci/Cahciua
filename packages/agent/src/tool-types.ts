@@ -8,10 +8,10 @@ export type ToolConcurrency = 'parallel' | 'exclusive';
  * Post-tool turn continuation control:
  *
  * - `continue` (default): feed result back to the model for another step.
- * - `yield`: early-stop the turn when every tool in the batch yields (e.g. `send_message`/`react`/`message_main` with `still_working: false`), saving a round-trip.
- * - `terminate`: hard-stop the turn regardless of sibling calls (e.g. `finalize_subagent`).
+ * - `yield`: on `host_step`, early-stop when every tool in the batch succeeds with `yield` and no tool notifications arrived (e.g. `send_message` / `react`), saving a round-trip; ignored on `remote_turn`.
+ * - `stop_batch`: on `host_step`, early-stop after this batch when no sibling tool errored, no new external input steered, and no tool notifications arrived (e.g. `stop_agent` targeting self); ignored on `remote_turn`.
  */
-export type ToolTurnControl = 'continue' | 'yield' | 'terminate';
+export type ToolTurnControl = 'continue' | 'yield' | 'stop_batch';
 
 export interface ToolMeta {
   /** `exclusive` tools serialize against sibling calls via a FIFO readers-writer gate. */
@@ -26,6 +26,8 @@ export interface ToolOutput {
   content: string | ContentPart[];
   /** Defaults to `'continue'`. */
   turnControl?: ToolTurnControl;
+  /** Marks a domain-level tool failure propagated to `ExecutedToolCall.isError`, suppressing `host_step` batch early-stop (`yield` / `stop_batch`). */
+  isError?: boolean;
 }
 
 export interface ToolExecutionContext {
@@ -73,7 +75,7 @@ export interface ExecutedToolCall {
   readonly content: readonly ContentPart[];
   readonly turnControl: ToolTurnControl;
   readonly recordEvent: boolean;
-  /** True when the tool call was rejected (unknown tool / invalid arguments) or threw an execution error. */
+  /** True when the tool call was rejected (unknown tool / invalid arguments), returned `ToolOutput.isError`, or threw an execution error. */
   readonly isError?: boolean;
 }
 
