@@ -34,6 +34,7 @@ export type {
   AgentPhase,
   AgentStats,
   AgentToolCallRecord,
+  AgentTurnEvent,
   AgentTurnOutcome,
   CompactionBatchSlice,
   CompactionSelection,

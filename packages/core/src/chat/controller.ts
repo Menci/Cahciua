@@ -3,7 +3,7 @@ import {
   createSerialExecutor,
   runWithOverflowRecovery,
 } from '@cahciua/agent';
-import type { Agent } from '@cahciua/agent';
+import type { Agent, AgentTurnEvent } from '@cahciua/agent';
 import { estimateTextTokens } from '@cahciua/context';
 import type { ChatEvent, RunningCodeCellSummary, SubagentSummary } from '@cahciua/contracts';
 import { isDecisionEndpoint } from '@cahciua/llm';
@@ -182,6 +182,23 @@ export const createChatController = (env: ChatEnv): ChatController => {
     return { route: 'none', maxEventId };
   };
 
+  const handleTypingEvent = (event: AgentTurnEvent): void => {
+    switch (event.type) {
+    case 'step_completed':
+      typing.onStepCompleted(event.stepNumber, event.willContinue);
+      break;
+    case 'tool_started':
+      if (event.name === 'send_message') typing.onSendMessageStarted();
+      break;
+    case 'tool_ended':
+      if (event.name === 'send_message') typing.onSendMessageEnded(event.turnControl === 'continue');
+      break;
+    case 'turn_ended':
+      typing.onRunEnded();
+      break;
+    }
+  };
+
   const runPrimaryTurn = async (trigger: PrimaryTurnTrigger, signal: AbortSignal): Promise<void> => {
     const agent = primary;
     if (!agent) return;
@@ -191,13 +208,10 @@ export const createChatController = (env: ChatEnv): ChatController => {
         context: createPrimaryContextSource(primaryContextDeps, trigger),
         triggerLabel: trigger.kind,
         signal,
-        onPhaseChange: phase => {
-          if (phase === 'thinking' || phase === 'running_tools') typing.start();
-          else typing.stop();
-        },
+        onEvent: handleTypingEvent,
       });
     } finally {
-      typing.stop();
+      typing.onRunEnded();
     }
   };
 
@@ -594,7 +608,7 @@ export const createChatController = (env: ChatEnv): ChatController => {
     if (disposed) return;
     disposed = true;
     cancelDebounce();
-    typing.stop();
+    typing.onRunEnded();
     await lane.dispose();
     const results = await Promise.allSettled([
       subagents?.dispose() ?? Promise.resolve(),

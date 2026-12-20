@@ -30,6 +30,7 @@ import type {
   AgentDeps,
   AgentPhase,
   AgentStats,
+  AgentTurnEvent,
   AgentTurnOutcome,
   ContextSource,
   RunAgentTurnOptions,
@@ -102,7 +103,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
   let lastTool: string | undefined;
   let toolCallCount = 0;
   const activeTools = new Map<string, string>();
-  let activePhaseListener: ((next: AgentPhase) => void) | null = null;
+  let activeEventListener: ((event: AgentTurnEvent) => void) | null = null;
 
   // Monotonic event doorbell so new events arriving during async context/VLM work are never lost.
   let eventVersion = 0;
@@ -110,9 +111,11 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
   const pendingToolNotifications: HostToolNotification[] = [];
 
   const setPhase = (next: AgentPhase): void => {
-    if (phase === next) return;
     phase = next;
-    activePhaseListener?.(next);
+  };
+
+  const emitEvent = (event: AgentTurnEvent): void => {
+    activeEventListener?.(event);
   };
 
   const registerRemoteSteerTrigger = (trigger: () => void): (() => void) => {
@@ -218,6 +221,7 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
 
   const executeUnifiedTurn = async (
     context: ContextSource,
+    completeStep: (willContinue: boolean) => void,
     signal?: AbortSignal,
   ): Promise<AgentTurnOutcome> => {
     const totalUsage = emptyTokenUsage();
@@ -274,10 +278,12 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
       },
       registerRemoteSteerTrigger,
       setPhase,
+      completeStep,
       recordToolStart: (callId, name) => {
         activeTools.set(callId, name);
         toolCallCount += 1;
         setPhase('running_tools');
+        emitEvent({ type: 'tool_started', callId, name });
       },
       recordToolCompletion: (rowId, pendingTools, executed, counts) => {
         sessionStore.inTransaction(() => {
@@ -288,6 +294,12 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
             stepCount: counts.stepCount,
             turnState: { status: 'running', pendingTools: [...pendingTools.values()] },
           });
+        });
+        emitEvent({
+          type: 'tool_ended',
+          callId: executed.callId,
+          name: executed.name,
+          turnControl: executed.turnControl,
         });
       },
       recordModelStep: step => {
@@ -433,7 +445,21 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
       startedAt = turnStartedAt;
       activeTools.clear();
       pendingToolNotifications.length = 0;
-      activePhaseListener = options.onPhaseChange ?? null;
+      activeEventListener = options.onEvent ?? null;
+
+      let turnStepNumber = 0;
+      const completeStep = (willContinue: boolean): void => {
+        if (willContinue && options.signal?.aborted) return;
+        turnStepNumber += 1;
+        emitEvent({ type: 'step_completed', stepNumber: turnStepNumber, willContinue });
+      };
+
+      let turnEndedEmitted = false;
+      const emitTurnEnded = (): void => {
+        if (turnEndedEmitted) return;
+        turnEndedEmitted = true;
+        emitEvent({ type: 'turn_ended' });
+      };
 
       log.withFields({
         ...(options.triggerLabel ? { trigger: options.triggerLabel } : {}),
@@ -456,9 +482,11 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
         const outcome = await runWithOverflowRecovery({
           label: role,
           logger,
-          run: () => executeUnifiedTurn(options.context, options.signal),
+          run: () => executeUnifiedTurn(options.context, completeStep, options.signal),
           onOverflow: () => compact({ mode: 'overflow' }, options.signal),
         });
+        // Notify observers before post-turn eager compaction so UI indicators (e.g. typing) stop immediately.
+        emitTurnEnded();
 
         const ms = Date.now() - turnStartedAt;
         if (outcome.status === 'completed') {
@@ -489,12 +517,13 @@ export const createAgent = (config: AgentConfig, deps: AgentDeps): Agent => {
         }
         throw error;
       } finally {
+        emitTurnEnded();
         running = false;
         activeTools.clear();
         pendingToolNotifications.length = 0;
         activeRemoteSteerTrigger = null;
         setPhase('idle');
-        activePhaseListener = null;
+        activeEventListener = null;
       }
     },
 

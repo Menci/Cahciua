@@ -321,6 +321,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     await vi.waitFor(() => expect(sentMessages).toHaveLength(1), { timeout: 3_000 });
     expect(sentMessages[0]).toEqual({ text: 'hey alice!', replyTo: undefined });
     expect(mock.requests).toHaveLength(2);
+    expect(platform.sendTypingAction).not.toHaveBeenCalled();
     expect(stores.window.load().lastProcessedEventId).toBe(ev1);
 
     // 2. Authorized /clear resets warm session & advances windowEpochId
@@ -1274,6 +1275,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     const stores = createChatStores(db, '-1001');
 
     let primaryStep = 0;
+    const timeline: string[] = [];
     const mock = await startMockLlm((body, idx) => {
       if (idx === 1) {
         return {
@@ -1286,6 +1288,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       }
       primaryStep += 1;
       if (primaryStep === 1) {
+        timeline.push('step1');
         const tools = body.tools as Array<Record<string, unknown>>;
         expect(tools.some(t => t.type === 'custom' && t.name === 'exec')).toBe(true);
         return {
@@ -1302,6 +1305,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
           usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
         };
       }
+      timeline.push('step2');
       const input = body.input as Array<Record<string, unknown>>;
       const customOut = input.find(item => item.type === 'custom_tool_call_output');
       expect(customOut?.call_id).toBe('call_cm1');
@@ -1334,7 +1338,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
       config: {
         primary: { kind: 'llm', key: 'primary', endpoint },
         systemFiles: [],
-        sendTypingAction: false,
+        sendTypingAction: true,
         blockedUserIds: new Set(),
         operatorUserIds: new Set(['u-admin']),
         debounce: { initialDelayMs: 5, typingExtendMs: 5, maxDelayMs: 20 },
@@ -1351,12 +1355,15 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
           start: async () => {},
           stop: async () => {},
           sendMessage: vi.fn(async (_cid, text) => {
+            timeline.push(`send:${text}`);
             sentTexts.push(text);
             return { messageId: String(100 + sentTexts.length), date: 1 };
           }),
           sendSticker: vi.fn(async () => ({ messageId: '200', date: 1 })),
           setMessageReaction: vi.fn(async () => {}),
-          sendTypingAction: vi.fn(async () => {}),
+          sendTypingAction: vi.fn(async () => {
+            timeline.push('typing');
+          }),
           setTypingPolling: vi.fn(),
           downloadMessageMedia: vi.fn(async () => undefined),
           banSpammer: vi.fn(async () => ({ status: 'rejected' as const, reason: 'disabled_chat' as const })),
@@ -1385,6 +1392,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     controller.handleEvent(id, ev);
 
     await vi.waitFor(() => expect(sentTexts).toEqual(['done via exec']), { timeout: 3_000 });
+    expect(timeline).toEqual(['step1', 'typing', 'step2', 'send:done via exec']);
     const beforeClearSnap = stores.codemodeStore('primary').openSnapshot();
     expect(beforeClearSnap.get('k')).toBe('v1');
     beforeClearSnap.close();

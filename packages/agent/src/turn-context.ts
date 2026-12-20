@@ -48,6 +48,7 @@ export interface TurnRuntime {
   readonly requeueToolNotifications: (notifications: readonly HostToolNotification[]) => void;
   readonly registerRemoteSteerTrigger: (trigger: () => void) => () => void;
   readonly setPhase: (next: AgentPhase) => void;
+  readonly completeStep: (willContinue: boolean) => void;
   readonly recordToolStart: (callId: string, name: string) => void;
   readonly recordToolCompletion: (
     rowId: number,

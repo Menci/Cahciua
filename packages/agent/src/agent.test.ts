@@ -19,7 +19,7 @@ import { runWithOverflowRecovery } from './compaction';
 import { createSerialExecutor } from './serial-executor';
 import { createToolExecutor } from './tool-executor';
 import type { ToolDefinition } from './tool-types';
-import type { AgentHistory, AgentPhase, AgentToolCallRecord } from './types';
+import type { AgentHistory, AgentToolCallRecord, AgentTurnEvent } from './types';
 
 const logger = createLogg('agent-test');
 
@@ -173,9 +173,9 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
       },
     );
 
-    const phases: AgentPhase[] = [];
+    const events: AgentTurnEvent[] = [];
     const outcome1 = await agent.runTurn({
-      onPhaseChange: p => phases.push(p),
+      onEvent: ev => events.push(ev),
       context: {
         loadFullWindow: () => ({
           cursor: 10,
@@ -197,7 +197,12 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
     expect(advancedCursor).toBe(10);
     expect(agent.getStats().activeImageCount).toBe(1);
     expect(agent.getStats().warm).toBe(true);
-    expect(phases).toEqual(['compacting', 'idle', 'thinking', 'running_tools', 'yielding', 'idle']);
+    expect(events).toEqual([
+      { type: 'tool_started', callId: 'call_1', name: 'reply' },
+      { type: 'tool_ended', callId: 'call_1', name: 'reply', turnControl: 'yield' },
+      { type: 'step_completed', stepNumber: 1, willContinue: false },
+      { type: 'turn_ended' },
+    ]);
     expect(agent.getActivity()).toMatchObject({ running: false, phase: 'idle', lastTool: 'reply', toolCallCount: 1 });
 
     // Compaction: Phase 1 live fails because model attempted tool call -> falls back to Phase 2 cold.
@@ -1021,5 +1026,214 @@ describe('agent runtime, compaction, retry, quarantine, and serial executor', ()
       toolName: 'exec',
       text: 'post-turn-idle',
     })).toBe(false);
+  });
+
+  it('emits accurate turn lifecycle events across host_step reseed/eager-compaction and remote_turn turns', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1008');
+
+    const trace: string[] = [];
+    const imgTool: ToolDefinition = {
+      name: 'fetch_img',
+      description: 'Fetch an image',
+      schema: v.object({}),
+      meta: { concurrency: 'parallel', recordEvent: false, truncateOutput: false },
+      execute: () => ({
+        content: [{ kind: 'image', data: Buffer.from('img'), mimeType: 'image/webp' }],
+        turnControl: 'continue',
+      }),
+    };
+    const sendTool: ToolDefinition = {
+      name: 'send_message',
+      description: 'Send',
+      schema: v.object({}),
+      meta: { concurrency: 'exclusive', recordEvent: false, truncateOutput: false },
+      execute: () => ({ content: '{"ok":true}', turnControl: 'yield' }),
+    };
+
+    let hostStep = 0;
+    let fullWindowLoads = 0;
+    const hostFake = createFakeLlmDriver({
+      maxImagesAllowed: 1,
+      onStep: () => {
+        hostStep += 1;
+        if (hostStep === 1) {
+          return {
+            text: '',
+            toolCalls: [{ callId: 'c1', name: 'fetch_img', args: '{}' }],
+            usage: usageOf(100),
+          };
+        }
+        return {
+          text: '',
+          toolCalls: [{ callId: 'c2', name: 'send_message', args: '{}' }],
+          usage: usageOf(500),
+        };
+      },
+      onCompactLive: () => {
+        trace.push('eager_compact');
+        return { ok: true, summary: 'summary', usage: usageOf(50) };
+      },
+    });
+
+    const hostAgent = createAgent(
+      {
+        role: 'primary',
+        systemPrompt: 'sys',
+        tools: [imgTool, sendTool],
+        compaction: {
+          maxContextTokens: 400,
+          eager: true,
+          fallbackSystemPrompt: 'compact sys',
+          fallbackInstruction: 'compact cold',
+        },
+        retry: { maxRetries: 0 },
+      },
+      {
+        driver: hostFake.driver,
+        sessionStore: stores.session('primary'),
+        toolOutputStore: stores.toolOutputs,
+        history: {
+          getEpoch: () => 1,
+          advanceCursor: () => {},
+          appendToolCall: () => {},
+          selectCompaction: () => ({
+            nextCursor: 5,
+            allowLive: true,
+            livePrompt: 'summarize',
+            buildColdBatch: () => null,
+          }),
+          commitCompaction: () => {},
+        },
+        describeImage: async () => 'img-desc',
+        logger,
+      },
+    );
+
+    const hostOutcome = await hostAgent.runTurn({
+      onEvent: ev => {
+        if (ev.type === 'step_completed') trace.push(`step:${ev.stepNumber}:${ev.willContinue}`);
+        else if (ev.type === 'tool_started') trace.push(`start:${ev.name}`);
+        else if (ev.type === 'tool_ended') trace.push(`end:${ev.name}:${ev.turnControl}`);
+        else trace.push('turn_ended');
+      },
+      context: {
+        loadFullWindow: () => {
+          fullWindowLoads += 1;
+          return {
+            cursor: 5,
+            prompt: plainPrompt([
+              { kind: 'text', text: '<image>' },
+              { kind: 'image', data: Buffer.from('seed-img'), mimeType: 'image/webp' },
+              { kind: 'text', text: '</image>' },
+            ]),
+          };
+        },
+        loadDelta: () => ({ cursor: 5, prompt: plainPrompt([]), hasExternalContent: false }),
+      },
+    });
+    expect(hostOutcome.status).toBe('completed');
+    expect(fullWindowLoads).toBe(2);
+    // Watermark reseed after step 1 keeps step numbering across the turn, and turn_ended fires before eager compaction.
+    expect(trace).toEqual([
+      'start:fetch_img',
+      'end:fetch_img:continue',
+      'step:1:true',
+      'start:send_message',
+      'end:send_message:yield',
+      'step:2:false',
+      'turn_ended',
+      'eager_compact',
+    ]);
+
+    // Remote ACP driver: yield-only step 1 never continues; continue tool enters step 2.
+    const stores2 = createChatStores(db, '-1009');
+    let remoteRunIdx = 0;
+    const acpDriver: AcpTurnDriver = {
+      mode: 'remote_turn',
+      kind: 'acp:agy',
+      model: 'agy-test',
+      acquireSession: async () => ({
+        isHealthy: () => true,
+        getState: () => 's1',
+        steer: async () => true,
+        runTurn: async (_prompt, opts) => {
+          remoteRunIdx += 1;
+          opts.onSendEntered?.();
+          if (remoteRunIdx === 1) {
+            await opts.onToolCall({ name: 'send_message', args: {} });
+            return { text: '', usage: usageOf(50) };
+          }
+          await opts.onToolCall({ name: 'fetch_img', args: {} });
+          await opts.onToolCall({ name: 'send_message', args: {} });
+          return { text: '', usage: usageOf(80) };
+        },
+      }),
+      compactLive: async () => ({ ok: false, reason: 'unused' }),
+      compactCold: async () => ({ text: 'summary', usage: usageOf(20) }),
+      dispose: async () => {},
+    };
+
+    const remoteAgent = createAgent(
+      {
+        role: 'primary',
+        systemPrompt: 'sys',
+        tools: [imgTool, sendTool],
+        compaction: {
+          maxContextTokens: 100_000,
+          eager: false,
+          fallbackSystemPrompt: 'compact sys',
+          fallbackInstruction: 'compact cold',
+        },
+        retry: { maxRetries: 0 },
+      },
+      {
+        driver: acpDriver,
+        sessionStore: stores2.session('primary'),
+        toolOutputStore: stores2.toolOutputs,
+        history: {
+          getEpoch: () => 1,
+          advanceCursor: () => {},
+          appendToolCall: () => {},
+          selectCompaction: () => null,
+          commitCompaction: () => {},
+        },
+        logger,
+      },
+    );
+
+    const runRemoteEvents = async (): Promise<string[]> => {
+      const seq: string[] = [];
+      await remoteAgent.runTurn({
+        onEvent: ev => {
+          if (ev.type === 'step_completed') seq.push(`step:${ev.stepNumber}:${ev.willContinue}`);
+          else if (ev.type === 'tool_started') seq.push(`start:${ev.name}`);
+          else if (ev.type === 'tool_ended') seq.push(`end:${ev.name}:${ev.turnControl}`);
+          else seq.push('turn_ended');
+        },
+        context: {
+          loadFullWindow: () => ({ cursor: 1, prompt: plainPrompt([{ kind: 'text', text: 'hi' }]) }),
+          loadDelta: () => ({ cursor: 2, prompt: plainPrompt([{ kind: 'text', text: 'next' }]), hasExternalContent: true }),
+        },
+      });
+      return seq;
+    };
+
+    expect(await runRemoteEvents()).toEqual([
+      'start:send_message',
+      'end:send_message:yield',
+      'step:1:false',
+      'turn_ended',
+    ]);
+    expect(await runRemoteEvents()).toEqual([
+      'start:fetch_img',
+      'end:fetch_img:continue',
+      'step:1:true',
+      'start:send_message',
+      'end:send_message:yield',
+      'step:2:false',
+      'turn_ended',
+    ]);
   });
 });

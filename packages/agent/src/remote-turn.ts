@@ -43,6 +43,8 @@ export const runRemoteTurnAttempt = async (
   let sendEntered = false;
   let reseedRequested = false;
   let stepRecorded = false;
+  let inFlightToolCalls = 0;
+  let batchHadContinue = false;
   const pendingTools = new Map<string, ToolCall>();
   const turnToolCalls: ToolCall[] = [];
   const turnRequestedAt = Date.now();
@@ -192,6 +194,7 @@ export const runRemoteTurnAttempt = async (
         },
         onToolCall: async ({ name, args, signal: callSignal }) => {
           const callId = `acp-${randomUUID()}`;
+          inFlightToolCalls += 1;
           currentSteps += 1;
           const callRecord: ToolCall = { callId, name, args: JSON.stringify(args) };
           pendingTools.set(callId, callRecord);
@@ -202,33 +205,50 @@ export const runRemoteTurnAttempt = async (
           });
 
           const effectiveSignal = callSignal ?? turnAbort.signal;
-          const executed = await toolExecutor.execute(
-            { callId, name, args },
-            {
-              signal: effectiveSignal,
-              onToolStart: rt.recordToolStart,
-              onToolEnd: item => {
-                rt.recordToolCompletion(row.id, pendingTools, item, {
-                  activeImageCount: currentImages,
-                  stepCount: currentSteps,
-                });
+          let completedNormally = false;
+          try {
+            const executed = await toolExecutor.execute(
+              { callId, name, args },
+              {
+                signal: effectiveSignal,
+                onToolStart: rt.recordToolStart,
+                onToolEnd: item => {
+                  rt.recordToolCompletion(row.id, pendingTools, item, {
+                    activeImageCount: currentImages,
+                    stepCount: currentSteps,
+                  });
+                },
               },
-            },
-          );
+            );
 
-          const budgeted = await ledger.budgetPartsZeroCap(executed.content, effectiveSignal);
-          const imgs = countContentImages(budgeted);
+            const budgeted = await ledger.budgetPartsZeroCap(executed.content, effectiveSignal);
+            const imgs = countContentImages(budgeted);
 
-          if (ledger.exceedsWatermark(currentImages, imgs)) {
-            ledger.logReseed('tool_result', currentImages, imgs);
-            reseedRequested = true;
-            turnAbort.abort(new Error('Image watermark exceeded; re-seeding'));
-            return [{ kind: 'text', text: 'Image budget exceeded; session is re-seeding with full context.' }];
-          } else if (imgs > 0) {
-            currentImages += imgs;
-            sessionStore.update(row.id, { activeImageCount: currentImages });
+            let exceededWatermark = false;
+            if (ledger.exceedsWatermark(currentImages, imgs)) {
+              exceededWatermark = true;
+              ledger.logReseed('tool_result', currentImages, imgs);
+              reseedRequested = true;
+              turnAbort.abort(new Error('Image watermark exceeded; re-seeding'));
+            } else if (imgs > 0) {
+              currentImages += imgs;
+              sessionStore.update(row.id, { activeImageCount: currentImages });
+            }
+
+            if (executed.isError || executed.turnControl === 'continue')
+              batchHadContinue = true;
+            completedNormally = true;
+
+            if (exceededWatermark)
+              return [{ kind: 'text', text: 'Image budget exceeded; session is re-seeding with full context.' }];
+            return budgeted;
+          } finally {
+            inFlightToolCalls -= 1;
+            if (completedNormally && inFlightToolCalls === 0 && batchHadContinue) {
+              batchHadContinue = false;
+              rt.completeStep(true);
+            }
           }
-          return budgeted;
         },
       }),
       {
@@ -251,7 +271,9 @@ export const runRemoteTurnAttempt = async (
     }
 
     rt.appendAssistantText(res.text);
-    return await finalizeRemoteIdle(res.text, res.usage.inputTokens);
+    const outcome = await finalizeRemoteIdle(res.text, res.usage.inputTokens);
+    rt.completeStep(false);
+    return outcome;
   } catch (error) {
     await stopAndDrainSteer();
     if (reseedRequested) return { status: 'reseed' };

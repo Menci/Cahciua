@@ -136,11 +136,13 @@ export const runHostStepAttempt = async (
           await persistToolNotifications(arrivedNotifs);
           nextCursor = currentFedCursor;
           nextImages = currentImages;
+          rt.completeStep(true);
           continue;
         }
 
         // Do not steer on clean turn exit: leave trailing events to the outer scheduler (e.g. Probe gating).
         rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
+        rt.completeStep(false);
         return { status: 'completed', lastFedCursor: currentFedCursor, finalText: stepRes.text };
       }
 
@@ -170,8 +172,10 @@ export const runHostStepAttempt = async (
         ledger.logReseed('tool_result', currentImages, toolImages);
         if (shouldYieldAll || (shouldStopBatch && rt.getEventVersion() === seenEventVersion && !rt.hasPendingToolNotifications())) {
           await rt.clearAndAdvanceCursor(currentFedCursor);
+          rt.completeStep(false);
           return { status: 'completed', lastFedCursor: currentFedCursor, finalText: '' };
         }
+        rt.completeStep(true);
         return { status: 'reseed' };
       }
 
@@ -195,20 +199,28 @@ export const runHostStepAttempt = async (
 
       if (shouldYieldAll && arrivedNotifs.length === 0) {
         rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
+        rt.completeStep(false);
         return { status: 'completed', lastFedCursor: currentFedCursor, finalText: '' };
       }
 
       const steer = await tryQueueSteer();
-      if (steer === 'steered') continue;
+      if (steer === 'steered') {
+        rt.completeStep(true);
+        continue;
+      }
       if (steer === 'reseed') {
         rt.requeueToolNotifications(arrivedNotifs);
+        rt.completeStep(true);
         return { status: 'reseed' };
       }
 
       if (shouldStopBatch && arrivedNotifs.length === 0) {
         rt.commitIdleAndCursor(row.id, {}, currentFedCursor);
+        rt.completeStep(false);
         return { status: 'completed', lastFedCursor: currentFedCursor, finalText: '' };
       }
+
+      rt.completeStep(true);
     }
   } catch (error) {
     if (signal?.aborted) return { status: 'aborted' };

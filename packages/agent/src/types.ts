@@ -14,7 +14,7 @@ import type {
 import type { Logger } from '@guiiai/logg';
 
 import type { CompactionMode, CompactionTrigger } from './compaction';
-import type { ToolDefinition } from './tool-types';
+import type { ToolDefinition, ToolTurnControl } from './tool-types';
 
 export interface ContextWindowSnapshot {
   readonly cursor: number;
@@ -65,8 +65,15 @@ export type AgentTurnOutcome =
   }
   | { readonly status: 'aborted' };
 
-/** Role-agnostic execution phase exposed for external observers (e.g. typing indicator, status views). */
+/** Role-agnostic execution phase exposed for external observers (e.g. status views). */
 export type AgentPhase = 'idle' | 'compacting' | 'thinking' | 'running_tools' | 'yielding';
+
+/** Role-agnostic lifecycle events emitted during `Agent.runTurn`. */
+export type AgentTurnEvent =
+  | { readonly type: 'step_completed'; readonly stepNumber: number; readonly willContinue: boolean }
+  | { readonly type: 'tool_started'; readonly callId: string; readonly name: string }
+  | { readonly type: 'tool_ended'; readonly callId: string; readonly name: string; readonly turnControl: ToolTurnControl }
+  | { readonly type: 'turn_ended' };
 
 export interface AgentToolCallRecord {
   readonly callId: string;
@@ -168,8 +175,8 @@ export interface RunAgentTurnOptions {
   readonly context: ContextSource;
   readonly triggerLabel?: string;
   readonly signal?: AbortSignal;
-  /** Invoked whenever the agent transitions between `idle`, `compacting`, `thinking`, `running_tools`, and `yielding`. */
-  readonly onPhaseChange?: (phase: AgentPhase) => void;
+  /** Invoked for turn lifecycle events (step completion, tool start/end, turn end). */
+  readonly onEvent?: (event: AgentTurnEvent) => void;
 }
 
 /**
