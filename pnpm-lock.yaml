@@ -188,6 +188,18 @@ importers:
         specifier: ^0.38.0
         version: 0.38.4(@opentelemetry/api@1.10.0)(@types/better-sqlite3@7.6.13)(better-sqlite3@11.10.0)
 
+  packages/github-auth-proxy:
+    dependencies:
+      '@guiiai/logg':
+        specifier: ^1.2.11
+        version: 1.2.11
+      valibot:
+        specifier: ^1.6.0
+        version: 1.6.0(typescript@5.9.3)
+      yaml:
+        specifier: ^2.8.2
+        version: 2.8.2
+
   packages/link-preview:
     dependencies:
       '@cahciua/contracts':

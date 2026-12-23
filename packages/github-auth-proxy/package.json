@@ -1,0 +1,22 @@
+{
+  "name": "@cahciua/github-auth-proxy",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": "./src/index.ts",
+      "types": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "start": "tsx src/cli.ts start",
+    "init-certs": "tsx src/cli.ts init-certs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@guiiai/logg": "^1.2.11",
+    "valibot": "^1.6.0",
+    "yaml": "^2.8.2"
+  }
+}
