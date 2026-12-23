@@ -26,6 +26,7 @@ import {
   createSubagentToolset,
 } from './catalog';
 import { formatUnobservedCellCompletion } from './codemode-adapter';
+import { createWebSearchTool } from './web';
 
 const logger = createLogg('tools-test');
 
@@ -1624,5 +1625,65 @@ describe('L4 tools and codemode runtime', () => {
     const restricted = await exec.execute({ callId: 'f-res', name: 'forward_messages', args: { message_ids: ['101'] } });
     expect(restricted.turnControl).toBe('continue');
     expect(restricted.content).toMatchObject([{ kind: 'text', text: expect.stringContaining('forwards_restricted') }]);
+  });
+
+  it('caps web_search snippets at 600 chars uniformly and sends maxLength to microsoft-grounding', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    try {
+      // 1. microsoft-grounding sends maxLength: 600 and preserves concise passages.
+      fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({
+        webResults: [
+          { title: 'Result A', url: 'https://example.com/a', content: 'short passage', lastUpdatedAt: '2026-12-20' },
+          { title: 'Result B', url: 'https://example.com/b', content: '😀'.repeat(700) },
+        ],
+      }), { status: 200 }));
+
+      const msExec = createToolExecutor({
+        tools: [createWebSearchTool({ provider: 'microsoft-grounding', apiKey: 'ms-key' })],
+        toolOutputStore: stores.toolOutputs,
+        maxToolTextBytes: 8_000,
+        logger,
+      });
+      const msRes = await msExec.execute({ callId: 'w1', name: 'web_search', args: { query: 'test query' } });
+      const [, msInit] = fetchSpy.mock.calls[0]!;
+      expect(JSON.parse(String(msInit?.body))).toEqual({
+        query: 'test query',
+        maxResults: 5,
+        maxLength: 600,
+        contentFormat: 'passage',
+      });
+      const msText = msRes.content.filter(p => p.kind === 'text').map(p => p.text).join('');
+      const msParsed = JSON.parse(msText) as { results: Array<{ title: string; snippet: string }> };
+      expect(msParsed.results[0]!.snippet).toBe('short passage');
+      expect(Array.from(msParsed.results[1]!.snippet)).toHaveLength(601);
+      expect(msParsed.results[1]!.snippet.endsWith('…')).toBe(true);
+
+      // 2. exa sends contents.text.maxCharacters: 600.
+      fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({
+        results: [{ title: 'Exa A', url: 'https://example.com/e', text: 'x'.repeat(900) }],
+      }), { status: 200 }));
+      const exaExec = createToolExecutor({
+        tools: [createWebSearchTool({ provider: 'exa', apiKey: 'exa-key' })],
+        toolOutputStore: stores.toolOutputs,
+        maxToolTextBytes: 8_000,
+        logger,
+      });
+      const exaRes = await exaExec.execute({ callId: 'w2', name: 'web_search', args: { query: 'exa query' } });
+      const [, exaInit] = fetchSpy.mock.calls[1]!;
+      expect(JSON.parse(String(exaInit?.body))).toMatchObject({
+        query: 'exa query',
+        numResults: 5,
+        contents: { text: { maxCharacters: 600 } },
+      });
+      const exaText = exaRes.content.filter(p => p.kind === 'text').map(p => p.text).join('');
+      const exaParsed = JSON.parse(exaText) as { results: Array<{ snippet: string }> };
+      expect(exaParsed.results[0]!.snippet).toBe(`${'x'.repeat(600)}…`);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

@@ -12,6 +12,7 @@ interface WebSearchResultItem {
 
 const SEARCH_TIMEOUT_MS = 15_000;
 const SEARCH_MAX_RESULTS = 5;
+const SEARCH_MAX_SNIPPET_CHARS = 600;
 const JINA_PAGE_TIMEOUT_SEC = 15;
 const JINA_FETCH_TIMEOUT_MS = 30_000;
 
@@ -43,6 +44,13 @@ const postSearchJson = async <T>(
 const nonEmptyString = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() !== '' ? value : undefined;
 
+const truncateSnippet = (text: string, maxChars: number): string => {
+  const trimmed = text.trim();
+  const chars = Array.from(trimmed);
+  if (chars.length <= maxChars) return trimmed;
+  return `${chars.slice(0, maxChars).join('').trimEnd()}…`;
+};
+
 const toResultItem = (
   title: unknown,
   url: unknown,
@@ -54,7 +62,7 @@ const toResultItem = (
   return [{
     title,
     url,
-    snippet: typeof snippet === 'string' ? snippet : '',
+    snippet: typeof snippet === 'string' ? truncateSnippet(snippet, SEARCH_MAX_SNIPPET_CHARS) : '',
     ...(age ? { page_age: age } : {}),
   }];
 };
@@ -78,11 +86,14 @@ const searchWeb = async (
     return (data.results ?? []).flatMap(r => toResultItem(r.title, r.url, r.content, r.published_date));
   }
   case 'microsoft-grounding': {
+    // Passing `maxLength` activates Microsoft Web IQ's query-focused passage
+    // extraction instead of returning ~2.5 KB raw page chunks per result.
     const data = await postSearchJson<{
       webResults?: { title?: unknown; url?: unknown; content?: unknown; crawledAt?: unknown; lastUpdatedAt?: unknown }[];
     }>('https://api.microsoft.ai/v3/search/web', { 'x-apikey': config.apiKey }, {
       query,
       maxResults: SEARCH_MAX_RESULTS,
+      maxLength: SEARCH_MAX_SNIPPET_CHARS,
       contentFormat: 'passage',
     }, signal);
     return (data.webResults ?? []).flatMap(r =>
@@ -108,7 +119,7 @@ const searchWeb = async (
       query,
       numResults: SEARCH_MAX_RESULTS,
       type: 'auto',
-      contents: { text: true },
+      contents: { text: { maxCharacters: SEARCH_MAX_SNIPPET_CHARS } },
     }, signal);
     return (data.results ?? []).flatMap(r => toResultItem(r.title, r.url, r.text, r.publishedDate));
   }
@@ -172,7 +183,7 @@ const WebSearchSchema = v.object({
 
 export const createWebSearchTool = (config: WebSearchConfig): ToolDefinition => ({
   name: 'web_search',
-  description: 'Search the web. Returns up to 5 results with title, URL, and a relevant snippet/passage.',
+  description: 'Search the web. Returns up to 5 results with title, URL, and a concise query-focused excerpt (up to ~600 chars each). Use web_fetch when you need full page details.',
   schema: WebSearchSchema,
   meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: true },
   execute: async (input, ctx) => {
@@ -188,7 +199,7 @@ const WebFetchSchema = v.object({
 
 export const createWebFetchTool = (config: WebFetchConfig): ToolDefinition => ({
   name: 'web_fetch',
-  description: 'Fetch a web page by URL and return its content as clean, readable Markdown.',
+  description: 'Fetch a web page by URL and return its content as clean, readable Markdown. Inside exec, extract or slice the relevant section when a page is long rather than printing the whole document.',
   schema: WebFetchSchema,
   meta: { concurrency: 'parallel', recordEvent: true, truncateOutput: true },
   execute: async (input, ctx) => {
