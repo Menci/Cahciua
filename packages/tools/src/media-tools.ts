@@ -98,7 +98,7 @@ export const downloadByFileId = async (
     const attachments = deps.eventStore.loadMessageAttachments(ref.messageId);
     const att = attachments?.[ref.index];
     if (!att) throw new Error(`No attachment found for "${fileId}".`);
-    const buffer = await deps.platform.downloadMessageMedia(deps.chatId, ref.messageId);
+    const buffer = await deps.platform.downloadMessageMedia(deps.chatId, ref.messageId, ref.index);
     if (!buffer) throw new Error(`Attachment "${fileId}" is no longer available to download.`);
 
     const meta: ImageMeta = att.type === 'sticker'

@@ -634,6 +634,7 @@ describe('L4 tools and codemode runtime', () => {
       name: 'read_image',
       args: { file_id: 'm50:0' },
     });
+    expect(platform.downloadMessageMedia).toHaveBeenCalledWith('-1001', 'm50', 0);
     expect(readSticker.content[0]).toEqual({
       kind: 'text',
       text: '<sticker pack="Cat Pack" pack-id="cat_pack"><image file-id="m50:0" size="32x32" detail="high">',
@@ -641,6 +642,37 @@ describe('L4 tools and codemode runtime', () => {
     expect(readSticker.content[1]).toMatchObject({
       kind: 'image',
       meta: { kind: 'sticker', pack: 'Cat Pack', packId: 'cat_pack' },
+    });
+
+    // Multi-attachment message (e.g. rich message with multiple photos) forwards exact attachmentIndex.
+    stores.events.persistEvent({
+      receivedAtMs: 5_001,
+      timestampSec: 5,
+      utcOffsetMin: 0,
+      payload: {
+        type: 'message',
+        messageId: 'm51',
+        plainText: 'multi',
+        content: [
+          { type: 'attachment', index: 0 },
+          { type: 'attachment', index: 1 },
+        ],
+        attachments: [
+          { type: 'photo', width: 64, height: 64 },
+          { type: 'photo', width: 32, height: 32 },
+        ],
+      },
+    });
+    vi.mocked(platform.downloadMessageMedia).mockResolvedValueOnce(pngBuf);
+    const readSecond = await exec.execute({
+      callId: 'sp5c',
+      name: 'read_image',
+      args: { file_id: 'm51:1' },
+    });
+    expect(platform.downloadMessageMedia).toHaveBeenLastCalledWith('-1001', 'm51', 1);
+    expect(readSecond.content[0]).toEqual({
+      kind: 'text',
+      text: '<image file-id="m51:1" size="32x32" detail="high">',
     });
 
     const badCaptionRes = await exec.execute({

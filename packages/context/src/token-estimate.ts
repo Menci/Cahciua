@@ -1,3 +1,4 @@
+import { walkRichText } from '@cahciua/contracts';
 import type { RichTextNode, StoredChatEvent, SubagentEventRecord } from '@cahciua/contracts';
 
 // Empirically calibrated against v3 historical logs across DeepSeek, MiniMax,
@@ -77,17 +78,12 @@ const collectUniqueCustomEmojis = (
   seenEmojis: Set<string>,
 ): number => {
   let added = 0;
-  for (const node of nodes) {
-    if (node.type === 'custom_emoji') {
-      if (!seenEmojis.has(node.id)) {
-        seenEmojis.add(node.id);
-        added++;
-      }
-      continue;
+  walkRichText(nodes, node => {
+    if (node.type === 'custom_emoji' && !seenEmojis.has(node.id)) {
+      seenEmojis.add(node.id);
+      added++;
     }
-    if ('children' in node && Array.isArray(node.children))
-      added += collectUniqueCustomEmojis(node.children, seenEmojis);
-  }
+  });
   return added;
 };
 

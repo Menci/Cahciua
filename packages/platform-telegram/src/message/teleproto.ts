@@ -2,6 +2,7 @@ import { reactionKeyId } from '@cahciua/contracts';
 import type { ChatReactionKey, RichTextNode } from '@cahciua/contracts';
 import { Api } from 'teleproto';
 
+import { apiDocumentToAttachment, apiPhotoToAttachment, classifyDocument } from './media';
 import { parseRichMessage } from './rich-message';
 import type {
   Attachment,
@@ -181,101 +182,23 @@ export const convertEntities = (entities: Api.TypeMessageEntity[] | undefined): 
   });
 };
 
-const photoToAttachment = (media: Api.MessageMediaPhoto): Attachment | undefined => {
-  const photo = media.photo;
-  if (!(photo instanceof Api.Photo)) return undefined;
-  const sizes = photo.sizes.filter(
-    (size): size is Api.PhotoSize | Api.PhotoSizeProgressive =>
-      size instanceof Api.PhotoSize || size instanceof Api.PhotoSizeProgressive,
-  );
-  const largest = sizes.sort((a, b) => b.w * b.h - a.w * a.h)[0];
-  return {
-    type: 'photo',
-    ...(largest ? { width: largest.w, height: largest.h } : {}),
-  };
-};
-
-const documentAttribute = <T extends Api.TypeDocumentAttribute>(document: Api.Document, type: new (...args: never[]) => T): T | undefined =>
-  document.attributes.find((attribute): attribute is T => attribute instanceof type);
-
-type DocumentAttachmentType = Exclude<Attachment['type'], 'photo'>;
-
-const classifyDocumentMedia = (media: Api.MessageMediaDocument, document: Api.Document): DocumentAttachmentType => {
-  if (media.voice) return 'voice';
-  if (media.round) return 'video_note';
-  if (documentAttribute(document, Api.DocumentAttributeSticker) || documentAttribute(document, Api.DocumentAttributeCustomEmoji)) return 'sticker';
-  if (documentAttribute(document, Api.DocumentAttributeAnimated)) return 'animation';
-  if (documentAttribute(document, Api.DocumentAttributeAudio)) return 'audio';
-  if (documentAttribute(document, Api.DocumentAttributeVideo)) return 'video';
-  return 'document';
-};
-
-const documentToAttachment = (media: Api.MessageMediaDocument): Attachment | undefined => {
-  const document = media.document;
-  if (!(document instanceof Api.Document)) return undefined;
-  const fileName = documentAttribute(document, Api.DocumentAttributeFilename)?.fileName;
-  const mimeType = document.mimeType === '' ? undefined : document.mimeType;
-  const base = { fileName, mimeType };
-  const type = classifyDocumentMedia(media, document);
-  switch (type) {
-  case 'voice': {
-    const audio = documentAttribute(document, Api.DocumentAttributeAudio);
+const convertMedia = (media: Api.TypeMessageMedia | undefined): {
+  attachments: Attachment[];
+  handles: Api.TypeMessageMedia[];
+} => {
+  if (!media) return { attachments: [], handles: [] };
+  if (media instanceof Api.MessageMediaPhoto && media.photo instanceof Api.Photo)
+    return { attachments: [apiPhotoToAttachment(media.photo)], handles: [media] };
+  if (media instanceof Api.MessageMediaDocument && media.document instanceof Api.Document) {
     return {
-      type,
-      ...(audio ? { duration: Math.round(audio.duration) } : {}),
-      ...base,
+      attachments: [apiDocumentToAttachment(media.document, {
+        voice: media.voice === true,
+        round: media.round === true,
+      })],
+      handles: [media],
     };
   }
-  case 'video_note': {
-    const video = documentAttribute(document, Api.DocumentAttributeVideo);
-    return {
-      type,
-      ...(video ? { width: video.w, height: video.h, duration: Math.round(video.duration) } : {}),
-      ...base,
-    };
-  }
-  case 'sticker': {
-    const sticker = documentAttribute(document, Api.DocumentAttributeSticker);
-    const customEmoji = documentAttribute(document, Api.DocumentAttributeCustomEmoji);
-    const video = documentAttribute(document, Api.DocumentAttributeVideo);
-    const size = video ?? documentAttribute(document, Api.DocumentAttributeImageSize);
-    const stickerSet = sticker?.stickerset ?? customEmoji?.stickerset;
-    return {
-      type,
-      documentId: String(document.id),
-      ...(size ? { width: size.w, height: size.h } : {}),
-      ...(video ? { duration: Math.round(video.duration) } : {}),
-      emoji: sticker?.alt ?? customEmoji?.alt,
-      isAnimatedSticker: mimeType === 'application/x-tgsticker',
-      isVideoSticker: mimeType === 'video/webm',
-      ...(stickerSet instanceof Api.InputStickerSetID
-        ? { stickerSetId: String(stickerSet.id), stickerSetAccessHash: String(stickerSet.accessHash) }
-        : stickerSet instanceof Api.InputStickerSetShortName
-          ? { stickerSetShortName: stickerSet.shortName }
-          : {}),
-      ...base,
-    };
-  }
-  case 'animation': {
-    const video = documentAttribute(document, Api.DocumentAttributeVideo);
-    return {
-      type,
-      documentId: String(document.id),
-      ...(video ? { width: video.w, height: video.h, duration: Math.round(video.duration) } : {}),
-      ...base,
-    };
-  }
-  case 'audio': {
-    const audio = documentAttribute(document, Api.DocumentAttributeAudio)!;
-    return { type, duration: Math.round(audio.duration), ...base };
-  }
-  case 'video': {
-    const video = documentAttribute(document, Api.DocumentAttributeVideo)!;
-    return { type, width: video.w, height: video.h, duration: Math.round(video.duration), ...base };
-  }
-  case 'document':
-    return { type, ...base };
-  }
+  return { attachments: [], handles: [] };
 };
 
 interface ContentResult {
@@ -284,27 +207,15 @@ interface ContentResult {
   richContent?: RichTextNode[];
   richContentTruncated?: boolean;
   attachments?: Attachment[];
+  mediaHandles: Api.TypeMessageMedia[];
 }
-
-const convertMedia = (media: Api.TypeMessageMedia | undefined): Attachment[] | undefined => {
-  if (!media) return undefined;
-  if (media instanceof Api.MessageMediaPhoto) {
-    const att = photoToAttachment(media);
-    return att ? [att] : undefined;
-  }
-  if (media instanceof Api.MessageMediaDocument) {
-    const att = documentToAttachment(media);
-    return att ? [att] : undefined;
-  }
-  return undefined;
-};
 
 const describeReplyMedia = (media: Api.TypeMessageMedia | undefined): string | undefined => {
   if (!media || media instanceof Api.MessageMediaEmpty) return undefined;
   if (media instanceof Api.MessageMediaPhoto) return 'photo';
   if (media instanceof Api.MessageMediaDocument) {
     return media.document instanceof Api.Document
-      ? classifyDocumentMedia(media, media.document)
+      ? classifyDocument(media.document, { voice: media.voice === true, round: media.round === true })
       : 'document';
   }
   if (media instanceof Api.MessageMediaContact) return 'contact';
@@ -364,23 +275,35 @@ export const convertWebPage = (webpage: Api.TypeWebPage): TelegramWebPage | unde
 const extractMessageWebPage = (media: Api.TypeMessageMedia | undefined): TelegramWebPage | undefined =>
   media instanceof Api.MessageMediaWebPage ? convertWebPage(media.webpage) : undefined;
 
-const convertContent = (message: Api.Message): ContentResult => {
-  const attachments = convertMedia(message.media);
+export const convertMessageContent = (message: Api.Message): ContentResult => {
+  const baseMedia = convertMedia(message.media);
   if (message.richMessage instanceof Api.RichMessage && (message.richMessage.blocks.length > 0 || message.richMessage.part === true)) {
-    const rich = parseRichMessage(message.richMessage);
+    const rich = parseRichMessage(message.richMessage, { attachmentOffset: baseMedia.attachments.length });
+    const attachments = [...baseMedia.attachments, ...rich.attachments];
+    const mediaHandles = [...baseMedia.handles, ...rich.mediaHandles];
     return {
       text: rich.plainText,
       richContent: rich.content,
       ...(message.richMessage.part === true ? { richContentTruncated: true } : {}),
-      ...(attachments ? { attachments } : {}),
+      ...(attachments.length > 0 ? { attachments } : {}),
+      mediaHandles,
     };
   }
   return {
     text: message.message,
     entities: convertEntities(message.entities),
-    ...(attachments ? { attachments } : {}),
+    ...(baseMedia.attachments.length > 0 ? { attachments: baseMedia.attachments } : {}),
+    mediaHandles: baseMedia.handles,
   };
 };
+
+/**
+ * Extracts all downloadable MTProto media handles for a message in the exact
+ * index order of `TelegramMessage.attachments` (`message.media` followed by
+ * embedded `richMessage` photos/documents).
+ */
+export const extractMessageMediaHandles = (message: Api.Message): Api.TypeMessageMedia[] =>
+  convertMessageContent(message).mediaHandles;
 
 const populateOriginFromPeer = (
   info: ForwardInfo,
@@ -528,7 +451,7 @@ export const fromTeleprotoMessage = (
   if (message instanceof Api.MessageService) return serviceMessage(message, entities);
   if (!(message instanceof Api.Message)) return null;
   const chatId = peerIdString(message.peerId)!;
-  const content = convertContent(message);
+  const content = convertMessageContent(message);
   const reply = convertReply(message.replyTo, chatId, entities);
   const webPage = extractMessageWebPage(message.media);
   const initialReactions = extractTelegramReactions(message.reactions, entities);
@@ -559,7 +482,7 @@ export const fromTeleprotoEdit = (
 ): TelegramMessageEdit | null => {
   if (!(message instanceof Api.Message) || !message.editDate) return null;
   const entities = effectiveEntities(message, eventEntities);
-  const content = convertContent(message);
+  const content = convertMessageContent(message);
   const webPage = extractMessageWebPage(message.media);
   return {
     messageId: message.id,

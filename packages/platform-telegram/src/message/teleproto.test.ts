@@ -2,7 +2,7 @@ import bigInt from 'big-integer';
 import { Api, Rich } from 'teleproto';
 import { describe, expect, it, vi } from 'vitest';
 
-import { fromTeleprotoEdit, fromTeleprotoMessage } from './teleproto';
+import { extractMessageMediaHandles, fromTeleprotoEdit, fromTeleprotoMessage } from './teleproto';
 import { ensureFullRichMessageForTesting } from '../userbot';
 
 const entityMap = new Map<string, unknown>([
@@ -568,5 +568,160 @@ describe('teleproto message adaptation', () => {
     complete.fetchRichMessage = skipSpy;
     await ensureFullRichMessageForTesting(complete);
     expect(skipSpy).not.toHaveBeenCalled();
+  });
+
+  it('extracts embedded rich-message photos, videos, animations, audio, documents, inline TextImage, and rich captions with aligned media handles', () => {
+    const photo1 = new Api.Photo({
+      id: bigInt(101),
+      accessHash: bigInt(1),
+      fileReference: Buffer.from('p1'),
+      date: 100,
+      sizes: [new Api.PhotoSize({ type: 'y', w: 800, h: 600, size: 1000 })],
+      dcId: 2,
+    });
+    const photo2 = new Api.Photo({
+      id: bigInt(102),
+      accessHash: bigInt(2),
+      fileReference: Buffer.from('p2'),
+      date: 100,
+      sizes: [new Api.PhotoSize({ type: 'y', w: 640, h: 480, size: 900 })],
+      dcId: 2,
+    });
+    const videoDoc = new Api.Document({
+      id: bigInt(201),
+      accessHash: bigInt(3),
+      fileReference: Buffer.from('v1'),
+      date: 100,
+      mimeType: 'video/mp4',
+      size: bigInt(5000),
+      dcId: 2,
+      attributes: [
+        new Api.DocumentAttributeVideo({ duration: 12, w: 1280, h: 720 }),
+        new Api.DocumentAttributeFilename({ fileName: 'clip.mp4' }),
+      ],
+    });
+    const gifDoc = new Api.Document({
+      id: bigInt(202),
+      accessHash: bigInt(4),
+      fileReference: Buffer.from('g1'),
+      date: 100,
+      mimeType: 'video/mp4',
+      size: bigInt(2000),
+      dcId: 2,
+      attributes: [
+        new Api.DocumentAttributeAnimated(),
+        new Api.DocumentAttributeVideo({ duration: 3, w: 320, h: 240 }),
+      ],
+    });
+    const inlineImgDoc = new Api.Document({
+      id: bigInt(203),
+      accessHash: bigInt(5),
+      fileReference: Buffer.from('img1'),
+      date: 100,
+      mimeType: 'image/png',
+      size: bigInt(1500),
+      dcId: 2,
+      attributes: [],
+    });
+
+    const richMessage = new Api.RichMessage({
+      blocks: [
+        new Api.PageBlockParagraph({
+          text: new Api.TextConcat({
+            texts: [
+              new Api.TextPlain({ text: 'Intro ' }),
+              new Api.TextImage({ documentId: bigInt(203), w: 64, h: 64 }),
+            ],
+          }),
+        }),
+        new Api.PageBlockPhoto({
+          photoId: bigInt(101),
+          caption: new Api.PageCaption({
+            text: new Api.TextBold({ text: new Api.TextPlain({ text: '图一' }) }),
+            credit: new Api.TextPlain({ text: 'Alice\n\n' }),
+          }),
+        }),
+        new Api.PageBlockParagraph({ text: new Api.TextPlain({ text: 'Middle' }) }),
+        new Api.PageBlockCollage({
+          items: [
+            new Api.PageBlockPhoto({
+              photoId: bigInt(102),
+              spoiler: true,
+              caption: new Api.PageCaption({ text: new Api.TextEmpty(), credit: new Api.TextEmpty() }),
+            }),
+            // Duplicate photo reference reuses index 1 cleanly without duplicating attachments.
+            new Api.PageBlockPhoto({
+              photoId: bigInt(101),
+              caption: new Api.PageCaption({ text: new Api.TextEmpty(), credit: new Api.TextEmpty() }),
+            }),
+          ],
+          caption: new Api.PageCaption({ text: new Api.TextPlain({ text: 'Album cap' }), credit: new Api.TextEmpty() }),
+        }),
+        new Api.PageBlockVideo({
+          videoId: bigInt(201),
+          caption: new Api.PageCaption({ text: new Api.TextPlain({ text: 'Demo video' }), credit: new Api.TextEmpty() }),
+        }),
+        new Api.PageBlockVideo({
+          videoId: bigInt(202),
+          caption: new Api.PageCaption({ text: new Api.TextEmpty(), credit: new Api.TextEmpty() }),
+        }),
+      ],
+      photos: [photo1, photo2],
+      documents: [videoDoc, gifDoc, inlineImgDoc],
+    });
+
+    const msg = new Api.Message({
+      id: 99,
+      peerId: new Api.PeerChannel({ channelId: bigInt(123) }),
+      date: 500,
+      message: '',
+    });
+    msg.richMessage = richMessage;
+
+    const adapted = fromTeleprotoMessage(msg);
+    expect(adapted?.attachments).toEqual([
+      { type: 'photo', documentId: '203', width: 64, height: 64, mimeType: 'image/png' },
+      { type: 'photo', width: 800, height: 600 },
+      { type: 'photo', width: 640, height: 480 },
+      { type: 'video', width: 1280, height: 720, duration: 12, fileName: 'clip.mp4', mimeType: 'video/mp4' },
+      { type: 'animation', documentId: '202', width: 320, height: 240, duration: 3, mimeType: 'video/mp4' },
+    ]);
+    expect(adapted?.richContent).toEqual([
+      { type: 'text', text: 'Intro ' },
+      { type: 'attachment', index: 0 },
+      { type: 'text', text: '\n\n' },
+      {
+        type: 'attachment',
+        index: 1,
+        caption: [
+          { type: 'bold', children: [{ type: 'text', text: '图一' }] },
+          { type: 'text', text: ' — Alice' },
+        ],
+      },
+      { type: 'text', text: '\n\nMiddle\n\n' },
+      { type: 'spoiler', children: [{ type: 'attachment', index: 2 }] },
+      { type: 'text', text: '\n\n' },
+      { type: 'attachment', index: 1 },
+      { type: 'text', text: '\n' },
+      { type: 'footer', children: [{ type: 'text', text: 'Album cap' }] },
+      { type: 'text', text: '\n\n' },
+      { type: 'attachment', index: 3, caption: [{ type: 'text', text: 'Demo video' }] },
+      { type: 'text', text: '\n\n' },
+      { type: 'attachment', index: 4 },
+    ]);
+    expect(adapted?.text).not.toContain('[photo');
+    expect(adapted?.text).not.toContain('[video');
+    expect(adapted?.text).toContain('Intro');
+    expect(adapted?.text).toContain('Middle');
+    expect(adapted?.text).toContain('Demo video');
+
+    const handles = extractMessageMediaHandles(msg);
+    expect(handles).toHaveLength(5);
+    expect(handles[0]).toBeInstanceOf(Api.MessageMediaDocument);
+    expect(handles[1]).toBeInstanceOf(Api.MessageMediaPhoto);
+    expect((handles[1] as Api.MessageMediaPhoto).photo).toBe(photo1);
+    expect((handles[2] as Api.MessageMediaPhoto).photo).toBe(photo2);
+    expect((handles[3] as Api.MessageMediaDocument).document).toBe(videoDoc);
+    expect((handles[4] as Api.MessageMediaDocument).document).toBe(gifDoc);
   });
 });

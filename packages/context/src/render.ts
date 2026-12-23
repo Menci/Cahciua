@@ -1,5 +1,6 @@
 import { DEFAULT_MEMORY_LIMITS, formatFileRef } from '@cahciua/contracts';
 import type {
+  ChatAttachment,
   ChatPinnedMessage,
   ChatReactionChange,
   ChatReactionKey,
@@ -8,6 +9,7 @@ import type {
   MediaBlobPersister,
   MemoryLimits,
   PromptEnvelope,
+  RichTextNode,
   ToolCallResultPart,
   WindowStickerPacksSnapshot,
 } from '@cahciua/contracts';
@@ -138,6 +140,45 @@ const renderToolCallParts = (
   return parts;
 };
 
+const appendBodyAndAttachments = (
+  target: XmlChild[],
+  params: {
+    readonly messageId: string;
+    readonly content: readonly RichTextNode[];
+    readonly attachments: readonly ChatAttachment[];
+    readonly lookupCustomEmoji: CustomEmojiLookup;
+    readonly lookupMediaBlob: MediaBlobLookup;
+  },
+): void => {
+  const { messageId, content, attachments, lookupCustomEmoji, lookupMediaBlob } = params;
+  const renderedIndices = new Set<number>();
+
+  const renderInlineAttachment = (index: number, caption?: readonly RichTextNode[]): XmlChild => {
+    const att = attachments[index];
+    if (!att) {
+      return caption && caption.length > 0
+        ? frag(['[attachment unavailable]\n', el('footer', null, richTextToXml(caption, lookupCustomEmoji, renderInlineAttachment), { syntax: 'html' })])
+        : '[attachment unavailable]';
+    }
+    renderedIndices.add(index);
+    const mediaEl = renderAttachmentXml(att, messageId, index, lookupMediaBlob);
+    if (!caption || caption.length === 0) return mediaEl;
+    return frag([
+      mediaEl,
+      '\n',
+      el('footer', null, richTextToXml(caption, lookupCustomEmoji, renderInlineAttachment), { syntax: 'html' }),
+    ]);
+  };
+
+  const bodyNodes = richTextToXml(content, lookupCustomEmoji, renderInlineAttachment);
+  if (bodyNodes.length > 0) target.push(frag(bodyNodes));
+
+  for (let i = 0; i < attachments.length; i++) {
+    if (renderedIndices.has(i)) continue;
+    target.push(renderAttachmentXml(attachments[i]!, messageId, i, lookupMediaBlob));
+  }
+};
+
 const renderTimelineItem = (
   item: TimelineItem,
   options: {
@@ -205,11 +246,13 @@ const renderTimelineItem = (
       }, replyChildren));
     }
 
-    const bodyNodes = richTextToXml(item.content, lookupCustomEmoji);
-    if (bodyNodes.length > 0) children.push(frag(bodyNodes));
-
-    for (let i = 0; i < item.attachments.length; i++)
-      children.push(renderAttachmentXml(item.attachments[i]!, item.messageId, i, lookupMediaBlob));
+    appendBodyAndAttachments(children, {
+      messageId: item.messageId,
+      content: item.content,
+      attachments: item.attachments,
+      lookupCustomEmoji,
+      lookupMediaBlob,
+    });
     for (const lp of item.linkPreviews)
       children.push(renderLinkPreviewXml(lp, item.messageId, lookupMediaBlob));
     if (item.reactions.length > 0)
@@ -220,11 +263,13 @@ const renderTimelineItem = (
 
   case 'message_edit': {
     const children: XmlChild[] = [];
-    const bodyNodes = richTextToXml(item.content, lookupCustomEmoji);
-    if (bodyNodes.length > 0) children.push(frag(bodyNodes));
-
-    for (let i = 0; i < item.attachments.length; i++)
-      children.push(renderAttachmentXml(item.attachments[i]!, item.messageId, i, lookupMediaBlob));
+    appendBodyAndAttachments(children, {
+      messageId: item.messageId,
+      content: item.content,
+      attachments: item.attachments,
+      lookupCustomEmoji,
+      lookupMediaBlob,
+    });
     for (const lp of item.linkPreviews)
       children.push(renderLinkPreviewXml(lp, item.messageId, lookupMediaBlob));
 

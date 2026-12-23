@@ -24,6 +24,7 @@ export type SendStickerTarget =
   | {
     readonly kind: 'message';
     readonly sourceMessageId: string;
+    readonly attachmentIndex?: number;
     readonly attachment: StickerOrAnimationAttachment;
   }
   | ({ readonly kind: 'pack' } & ResolvedPackSticker)
@@ -268,7 +269,11 @@ export interface ChatPlatform {
   setMessageReaction: (chatId: string, messageId: string, emoji: string | undefined) => Promise<void>;
   sendTypingAction: (chatId: string) => Promise<void>;
   setTypingPolling: (chatId: string, active: boolean) => void;
-  downloadMessageMedia: (chatId: string, messageId: string) => Promise<Buffer | undefined>;
+  downloadMessageMedia: (
+    chatId: string,
+    messageId: string,
+    attachmentIndex?: number,
+  ) => Promise<Buffer | undefined>;
   downloadWebPagePhoto?: (chatId: string, messageId: string) => Promise<Buffer | undefined>;
   downloadUserAvatar?: (userId: string, photoId: string) => Promise<Buffer | undefined>;
   downloadChatAvatar?: (chatId: string, photoId: string) => Promise<Buffer | undefined>;

@@ -13,15 +13,17 @@ import type { StringSession } from 'teleproto/sessions';
 
 import { getLru, setLru } from './lru';
 import type {
+  Attachment,
   TelegramMessage,
   TelegramMessageDelete,
   TelegramMessageEdit,
   TelegramReactionUpdate,
   TelegramWebPage,
 } from './message';
-import { parseRichMessage } from './message/rich-message';
 import {
+  convertMessageContent,
   convertWebPage,
+  extractMessageMediaHandles,
   extractTelegramReactions,
   fromTeleprotoDelete,
   fromTeleprotoEdit,
@@ -244,6 +246,7 @@ export interface DownloadUserProfilePhotoOptions extends DownloadChatProfilePhot
 export interface RichMessageContent {
   text: string;
   richContent: RichTextNode[];
+  attachments?: Attachment[];
 }
 
 export interface UserbotClient {
@@ -271,7 +274,7 @@ export interface UserbotClient {
   getCachedUser: (userId: string) => Api.User | undefined;
   cacheUserPhoto: (userId: string, photo: Api.Photo) => void;
   cacheChatPhoto: (photo: Api.Photo) => void;
-  downloadMessageMedia(chatId: string, messageId: number, signal?: AbortSignal): Promise<Buffer | undefined>;
+  downloadMessageMedia(chatId: string, messageId: number, attachmentIndex?: number, signal?: AbortSignal): Promise<Buffer | undefined>;
   downloadWebPagePhoto(chatId: string, messageId: number, webPageId?: string, signal?: AbortSignal): Promise<Buffer | undefined>;
   downloadUserProfilePhoto: (userId: string, options: DownloadUserProfilePhotoOptions) => Promise<Buffer | undefined>;
   downloadChatProfilePhoto: (chatId: string, options: DownloadChatProfilePhotoOptions) => Promise<Buffer | undefined>;
@@ -327,8 +330,12 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
   const USER_PHOTO_TTL_MS = 10 * 60 * 1_000;
   const MAX_CACHED_USER_PHOTOS = 1024;
   const recentUserPhotos = new Map<string, { photo: Api.Photo; expiresAt: number }>();
+  const MESSAGE_MEDIA_TTL_MS = 5 * 60 * 1_000;
+  const MAX_CACHED_MESSAGE_MEDIA = 256;
+  const recentMessageMedia = new Map<string, { handles: readonly Api.TypeMessageMedia[]; expiresAt: number }>();
 
   const userPhotoKey = (userId: string, photoId: string): string => `${userId}:${photoId}`;
+  const messageMediaKey = (chatId: string, messageId: number): string => `${chatId}:${messageId}`;
 
   const cacheUserEntity = (entity: unknown): void => {
     if (!(entity instanceof Api.User)) return;
@@ -410,12 +417,31 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
       cacheWebPagePhoto(message.media.webpage);
   };
 
+  const cacheMessageMediaHandles = (message: Api.Message | Api.MessageService): void => {
+    if (!(message instanceof Api.Message)) return;
+    const chatId = peerIdString(message.peerId);
+    if (!chatId) return;
+    const handles = extractMessageMediaHandles(message);
+    if (handles.length === 0) return;
+    const now = Date.now();
+    for (const [key, entry] of recentMessageMedia) {
+      if (entry.expiresAt <= now) recentMessageMedia.delete(key);
+    }
+    setLru(
+      recentMessageMedia,
+      messageMediaKey(chatId, message.id),
+      { handles, expiresAt: now + MESSAGE_MEDIA_TTL_MS },
+      MAX_CACHED_MESSAGE_MEDIA,
+    );
+  };
+
   const adaptCachedMessage = (
     message: Api.Message | Api.MessageService,
     entities?: ReadonlyMap<string, unknown>,
   ): TelegramMessage | null => {
     cacheMessageWebPagePhoto(message);
     cacheMessageChatPhoto(message);
+    cacheMessageMediaHandles(message);
     cacheMessageUsers(message, entities);
     const adapted = fromTeleprotoMessage(message, entities);
     if (adapted?.initialReactions)
@@ -449,6 +475,7 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
       const raw = event.message;
       if (!raw) return;
       cacheMessageWebPagePhoto(raw);
+      cacheMessageMediaHandles(raw);
       cacheMessageUsers(raw, event._entities);
       const edit = fromTeleprotoEdit(raw, event._entities);
       if (edit) editBus.emit(edit);
@@ -601,10 +628,16 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
   ): Promise<RichMessageContent | undefined> => {
     try {
       const full = await client.getRichMessage(chatId, messageId);
-      if (!(full?.richMessage instanceof Api.RichMessage) || full.richMessage.blocks.length === 0)
+      if (!(full instanceof Api.Message) || !(full.richMessage instanceof Api.RichMessage) || full.richMessage.blocks.length === 0)
         return undefined;
-      const rich = parseRichMessage(full.richMessage);
-      return { text: rich.plainText, richContent: rich.content };
+      cacheMessageMediaHandles(full);
+      const content = convertMessageContent(full);
+      if (!content.richContent) return undefined;
+      return {
+        text: content.text,
+        richContent: content.richContent,
+        ...(content.attachments ? { attachments: content.attachments } : {}),
+      };
     } catch (error) {
       if (
         isInaccessibleChatError(error)
@@ -699,14 +732,43 @@ export const createUserbotClient = (options: UserbotOptions, logger: Logger): Us
   const downloadMessageMedia = async (
     chatId: string,
     messageId: number,
+    attachmentIndex = 0,
     signal?: AbortSignal,
   ): Promise<Buffer | undefined> => {
+    signal?.throwIfAborted();
+    if (attachmentIndex < 0) return undefined;
+
+    const cacheKey = messageMediaKey(chatId, messageId);
+    const cached = getLru(recentMessageMedia, cacheKey);
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        const handle = cached.handles[attachmentIndex];
+        if (handle) {
+          try {
+            const buffer = nonEmptyBuffer(await client.downloadMedia(handle, signal ? { signal } : {}));
+            if (buffer) return buffer;
+          } catch (error) {
+            if (!(error instanceof FileReferenceExpiredError)) throw error;
+            recentMessageMedia.delete(cacheKey);
+          }
+        }
+      } else {
+        recentMessageMedia.delete(cacheKey);
+      }
+    }
+
     signal?.throwIfAborted();
     const messages = await client.getMessages(chatId, { ids: [messageId] });
     signal?.throwIfAborted();
     const message = messages[0];
-    if (!message?.media) return undefined;
-    return nonEmptyBuffer(await client.downloadMedia(message, signal ? { signal } : {}));
+    if (!(message instanceof Api.Message)) return undefined;
+    await ensureFullRichMessage(message);
+    signal?.throwIfAborted();
+    const handles = extractMessageMediaHandles(message);
+    if (handles.length > 0) cacheMessageMediaHandles(message);
+    const handle = handles[attachmentIndex];
+    if (!handle) return undefined;
+    return nonEmptyBuffer(await client.downloadMedia(handle, signal ? { signal } : {}));
   };
 
   const downloadWebPagePhoto = async (

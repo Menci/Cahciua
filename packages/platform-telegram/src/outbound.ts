@@ -236,7 +236,7 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
           messageId: `pack:${sticker.packId}:${sticker.sticker.documentId}`,
           attachments: [baseAttachment],
           customEmojis: [],
-          downloadMedia: signal => bot.downloadPackSticker(sticker.packId, sticker.sticker.documentId, signal),
+          downloadMedia: (_index, signal) => bot.downloadPackSticker(sticker.packId, sticker.sticker.documentId, signal),
           attachmentEnrichments: [{}],
         };
         await enricher.enrichRequired(enrichTarget);
@@ -283,7 +283,9 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
     const sourceMessageId = parseTelegramMessageId(sticker.sourceMessageId);
     const sent = await bot.sendSticker(chatId, {
       attachment: sticker.attachment,
-      downloadMedia: () => userbot.downloadMessageMedia(chatId, sourceMessageId),
+      downloadMedia: () => sticker.attachmentIndex !== undefined
+        ? userbot.downloadMessageMedia(chatId, sourceMessageId, sticker.attachmentIndex)
+        : userbot.downloadMessageMedia(chatId, sourceMessageId),
     }, {
       replyToMessageId: replyToNum,
       ...(caption ? { caption } : {}),

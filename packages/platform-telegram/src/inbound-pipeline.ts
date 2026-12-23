@@ -345,6 +345,8 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
     if (full) {
       resolved.text = full.text;
       resolved.richContent = full.richContent;
+      if (full.attachments) resolved.attachments = full.attachments;
+      else delete resolved.attachments;
     }
     return resolved;
   };
@@ -412,9 +414,9 @@ export const createInboundPipeline = (deps: InboundPipelineDeps): InboundPipelin
             options.getExtraSpans?.(resolved),
             'initialReactions' in resolved ? resolved.initialReactions : undefined,
           ),
-          downloadMedia: async signal => {
+          downloadMedia: async (attachmentIndex, signal) => {
             try {
-              return await userbot.downloadMessageMedia(resolved.chatId, resolved.messageId, signal);
+              return await userbot.downloadMessageMedia(resolved.chatId, resolved.messageId, attachmentIndex, signal);
             } catch (error) {
               if (isPermanentTelegramError(error))
                 throw new NonRetriableEnrichmentError(error instanceof Error ? error.message : String(error), { cause: error });

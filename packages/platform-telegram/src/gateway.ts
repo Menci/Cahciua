@@ -298,8 +298,8 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
       bot.setMessageReaction(chatId, parseTelegramMessageId(messageId), emoji),
     sendTypingAction: chatId => bot.sendTypingAction(chatId),
     setTypingPolling: userbot.setTypingPolling,
-    downloadMessageMedia: (chatId, messageId) =>
-      userbot.downloadMessageMedia(chatId, parseTelegramMessageId(messageId)),
+    downloadMessageMedia: (chatId, messageId, attachmentIndex) =>
+      userbot.downloadMessageMedia(chatId, parseTelegramMessageId(messageId), attachmentIndex),
     downloadWebPagePhoto: (chatId, messageId) =>
       userbot.downloadWebPagePhoto(chatId, parseTelegramMessageId(messageId)),
     downloadUserAvatar: (userId, photoId) =>

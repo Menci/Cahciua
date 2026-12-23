@@ -74,7 +74,7 @@ export interface MediaDescriber {
     chatId: string;
     attachments: readonly InboundMediaAttachment[];
     customEmojis: readonly ChatCustomEmoji[];
-    downloadMedia: (signal?: AbortSignal) => Promise<Buffer | undefined>;
+    downloadMedia: (attachmentIndex: number, signal?: AbortSignal) => Promise<Buffer | undefined>;
     signal?: AbortSignal;
   }) => Promise<InboundAttachmentEnrichment[]>;
   describeImage: (params: {

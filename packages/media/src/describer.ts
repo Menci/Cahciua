@@ -424,7 +424,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
         tasks.push((async () => {
           signal?.throwIfAborted();
           try {
-            const buffer = await raceWithAbort(downloadMedia(signal), signal);
+            const buffer = await raceWithAbort(downloadMedia(index, signal), signal);
             signal?.throwIfAborted();
             if (!buffer)
               throw new NonRetriableEnrichmentError('media unavailable or deleted');
@@ -446,7 +446,7 @@ export const createMediaDescriber = (deps: MediaDescriberDeps): MediaDescriber =
         tasks.push((async () => {
           signal?.throwIfAborted();
           try {
-            const buffer = await raceWithAbort(downloadMedia(signal), signal);
+            const buffer = await raceWithAbort(downloadMedia(index, signal), signal);
             signal?.throwIfAborted();
             if (!buffer)
               throw new NonRetriableEnrichmentError('animation media unavailable or deleted');

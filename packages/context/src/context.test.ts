@@ -772,4 +772,75 @@ describe('L3 context engine', () => {
     expect(deltaText).toContain('from-tag="Old Tag" to-tag="New Tag"');
     expect(deltaText).not.toContain('second reply');
   });
+
+  it('renders rich-message inline attachments in place with identical visual tags, supports budget downgrade, and summarizes replies cleanly', async () => {
+    const events: StoredChatEvent[] = [
+      makeEvent(1, {
+        type: 'message',
+        messageId: '285303',
+        sender: bob,
+        plainText: 'teleproto冒烟测试\n\n图片X\n\n图片2',
+        content: [
+          { type: 'text', text: 'teleproto冒烟测试\n\n' },
+          { type: 'attachment', index: 0, caption: [{ type: 'text', text: '图片X' }] },
+          { type: 'text', text: '\n\n图片2\n\n' },
+          { type: 'attachment', index: 1 },
+          { type: 'text', text: '\n\n' },
+          { type: 'attachment', index: 2 },
+        ],
+        attachments: [
+          { type: 'photo', width: 800, height: 600, thumbnailHash: 'h-img-0' },
+          { type: 'photo', width: 640, height: 480, thumbnailHash: 'h-img-1' },
+          { type: 'video', width: 1280, height: 720, duration: 10, fileName: 'demo.mp4', mimeType: 'video/mp4' },
+        ],
+      }),
+      makeEvent(2, {
+        type: 'message',
+        messageId: '285304',
+        sender: alice,
+        replyToMessageId: '285303',
+        plainText: '看到了',
+        content: [{ type: 'text', text: '看到了' }],
+        attachments: [],
+      }),
+    ];
+
+    const tl = reduceChatEvents(events, {
+      botUserId: 'bot',
+      lookupMessageSnapshot: () => undefined,
+      lookupMessageLinkPreviews: () => undefined,
+    });
+    const blobs = new Map<string, Buffer>([
+      ['h-img-0', Buffer.from('webp-0')],
+      ['h-img-1', Buffer.from('webp-1')],
+    ]);
+
+    const envelope = renderTimelinePrompt(tl, {
+      chatId: '-1001',
+      lookupCustomEmoji: () => null,
+      lookupMediaBlob: hash => blobs.get(hash) ?? null,
+    });
+    // Only 2 inline images (no duplicated trailing attachments, no image bytes inside <in-reply-to>).
+    const imageParts = flattenPromptEnvelope(envelope).filter(p => p.kind === 'image');
+    expect(imageParts).toHaveLength(2);
+
+    const downgraded = await applyPromptMediaBudget(envelope, {
+      maxImagesAllowed: 0,
+      strategy: 'exact',
+      describeImage: async ({ buffer }) => `DESC:${buffer.toString('utf8')}`,
+    });
+    const rendered = flattenPromptEnvelope(downgraded)
+      .map(p => (p.kind === 'text' ? p.text : '[IMG]'))
+      .join('\n');
+
+    expect(rendered).toContain(
+      'teleproto冒烟测试\n\n<image file-id="285303:0" size="800x600">DESC:webp-0</image>\n<footer>图片X</footer>\n\n图片2\n\n<image file-id="285303:1" size="640x480">DESC:webp-1</image>\n\n<attachment type="video" name="demo.mp4" mime="video/mp4" size="1280x720" duration="10s" file-id="285303:2"/>',
+    );
+    // Each file-id appears exactly once (rendered inline, not duplicated after the body).
+    expect(rendered.match(/file-id="285303:0"/g)).toHaveLength(1);
+    expect(rendered.match(/file-id="285303:1"/g)).toHaveLength(1);
+    expect(rendered.match(/file-id="285303:2"/g)).toHaveLength(1);
+    // Reply preview summarizes inline attachments cleanly without dumping image blobs.
+    expect(rendered).toContain('<in-reply-to id="285303" sender="Bob (@bob)">teleproto冒烟测试\n\n[media: 图片X]\n\n图片2\n\n[media]\n\n[media]</in-reply-to>');
+  });
 });

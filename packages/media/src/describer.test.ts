@@ -154,6 +154,24 @@ describe('@cahciua/media unified pipeline', () => {
     expect(blobCache.get(animRes[0]!.thumbnailHash!)).toBeInstanceOf(Buffer);
     expect(animRes[0]?.frameTimestamps?.length).toBeGreaterThan(1);
 
+    // 1b. Multi-attachment rich message passes exact attachmentIndex per item.
+    const png2 = await makeSolidPng(20, 200, 40, 128);
+    const seenIndices: number[] = [];
+    const multiRes = await describer.enrichInboundMedia({
+      chatId: '-1001',
+      attachments: [{ type: 'photo' }, { type: 'photo' }, { type: 'video' }],
+      customEmojis: [],
+      downloadMedia: async idx => {
+        seenIndices.push(idx);
+        return idx === 0 ? png : png2;
+      },
+    });
+    expect(seenIndices.sort()).toEqual([0, 1]);
+    expect(multiRes[0]?.thumbnailHash).toBeTruthy();
+    expect(multiRes[1]?.thumbnailHash).toBeTruthy();
+    expect(multiRes[0]!.thumbnailHash).not.toBe(multiRes[1]!.thumbnailHash);
+    expect(multiRes[2]).toEqual({});
+
     // 2. Permanent download failure records explicit mediaError instead of silent empty enrichment
     const errRes = await describer.enrichInboundMedia({
       chatId: '-1001',

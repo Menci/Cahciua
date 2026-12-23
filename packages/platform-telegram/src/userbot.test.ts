@@ -18,6 +18,8 @@ const clientMock = vi.hoisted(() => {
     getDialogs: vi.fn(async () => []),
     getInputEntity: vi.fn(async () => new Api.InputPeerChannel({ channelId: bigInt(1), accessHash: bigInt(2) })),
     getEntity: vi.fn(),
+    getMessages: vi.fn(),
+    getRichMessage: vi.fn(),
     downloadMedia: vi.fn(),
     downloadProfilePhoto: vi.fn(),
     invoke: vi.fn<(req?: unknown) => Promise<unknown>>(async () => true),
@@ -38,6 +40,8 @@ vi.mock('teleproto', async importOriginal => ({
     getDialogs = clientMock.getDialogs;
     getInputEntity = clientMock.getInputEntity;
     getEntity = clientMock.getEntity;
+    getMessages = clientMock.getMessages;
+    getRichMessage = clientMock.getRichMessage;
     downloadMedia = clientMock.downloadMedia;
     downloadProfilePhoto = clientMock.downloadProfilePhoto;
     invoke = clientMock.invoke;
@@ -240,5 +244,74 @@ describe('createUserbotClient', () => {
       .resolves.toEqual(Buffer.from('refreshed-jpeg'));
     expect(clientMock.getEntity).not.toHaveBeenCalled();
     expect(clientMock.invoke).toHaveBeenCalledWith(expect.any(Api.photos.GetUserPhotos));
+  });
+
+  it('downloads rich-message embedded media by attachmentIndex and refreshes via getMessages + fetchRichMessage on expiry', async () => {
+    const userbot = createUserbotClient({ apiId: 1, apiHash: 'h', session: {} as never }, logger as never);
+    const makePhoto = (id: number, ref: string) => new Api.Photo({
+      id: bigInt(id),
+      accessHash: bigInt(id),
+      fileReference: Buffer.from(ref),
+      date: 1700000000,
+      sizes: [new Api.PhotoSize({ type: 'y', w: 400, h: 300, size: 500 })],
+      dcId: 2,
+    });
+    const staleP0 = makePhoto(10, 'stale-0');
+    const staleP1 = makePhoto(20, 'stale-1');
+    const freshP1 = makePhoto(20, 'fresh-1');
+
+    const fullMsg = new Api.Message({
+      id: 88,
+      peerId: new Api.PeerChannel({ channelId: bigInt(1001) }),
+      date: 1700000000,
+      message: '',
+    });
+    fullMsg.richMessage = new Api.RichMessage({
+      blocks: [
+        new Api.PageBlockPhoto({ photoId: bigInt(10), caption: new Api.PageCaption({ text: new Api.TextEmpty(), credit: new Api.TextEmpty() }) }),
+        new Api.PageBlockPhoto({ photoId: bigInt(20), caption: new Api.PageCaption({ text: new Api.TextPlain({ text: 'second' }), credit: new Api.TextEmpty() }) }),
+      ],
+      photos: [staleP0, staleP1],
+      documents: [],
+    });
+
+    clientMock.getRichMessage.mockResolvedValueOnce(fullMsg);
+    const fetched = await userbot.fetchRichMessageContent('-1001001', 88);
+    expect(fetched?.attachments).toHaveLength(2);
+    expect(fetched?.richContent).toEqual([
+      { type: 'attachment', index: 0 },
+      { type: 'text', text: '\n\n' },
+      { type: 'attachment', index: 1, caption: [{ type: 'text', text: 'second' }] },
+    ]);
+
+    // Downloads index 1 directly from cached rich-message media handles without getMessages.
+    clientMock.downloadMedia.mockResolvedValueOnce(Buffer.from('photo-1-bytes'));
+    await expect(userbot.downloadMessageMedia('-1001001', 88, 1)).resolves.toEqual(Buffer.from('photo-1-bytes'));
+    expect(clientMock.getMessages).not.toHaveBeenCalled();
+
+    // Expired fileReference refetches message + fetchRichMessage() and retries cleanly.
+    const refreshedMsg = new Api.Message({
+      id: 88,
+      peerId: new Api.PeerChannel({ channelId: bigInt(1001) }),
+      date: 1700000000,
+      message: '',
+    });
+    refreshedMsg.richMessage = new Api.RichMessage({ part: true, blocks: [], photos: [], documents: [] });
+    refreshedMsg.fetchRichMessage = vi.fn(async () => {
+      refreshedMsg.richMessage = new Api.RichMessage({
+        part: false,
+        blocks: fullMsg.richMessage!.blocks,
+        photos: [staleP0, freshP1],
+        documents: [],
+      });
+      return refreshedMsg;
+    });
+    clientMock.getMessages.mockResolvedValueOnce([refreshedMsg]);
+    clientMock.downloadMedia
+      .mockRejectedValueOnce(new FileReferenceExpiredError({} as never))
+      .mockResolvedValueOnce(Buffer.from('refreshed-photo-1'));
+
+    await expect(userbot.downloadMessageMedia('-1001001', 88, 1)).resolves.toEqual(Buffer.from('refreshed-photo-1'));
+    expect(refreshedMsg.fetchRichMessage).toHaveBeenCalledTimes(1);
   });
 });

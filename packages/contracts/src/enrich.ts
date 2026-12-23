@@ -41,7 +41,7 @@ export interface InboundRequiredEnrichTarget {
   readonly messageId: string;
   readonly attachments: readonly InboundMediaAttachment[];
   readonly customEmojis: readonly ChatCustomEmoji[];
-  readonly downloadMedia: (signal?: AbortSignal) => Promise<Buffer | undefined>;
+  readonly downloadMedia: (attachmentIndex: number, signal?: AbortSignal) => Promise<Buffer | undefined>;
   attachmentEnrichments: InboundAttachmentEnrichment[];
 }
 

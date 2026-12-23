@@ -127,7 +127,8 @@ export type RichTextNode =
   | { type: 'details'; open?: boolean; summary: RichTextNode[]; children: RichTextNode[] }
   | { type: 'hr' }
   | ({ type: 'custom_emoji' } & ChatCustomEmoji)
-  | { type: 'contact'; name: string; phone: string; uid?: string; vcard?: string };
+  | { type: 'contact'; name: string; phone: string; uid?: string; vcard?: string }
+  | { type: 'attachment'; index: number; caption?: RichTextNode[] };
 
 export const appendRichTextNodes = (target: RichTextNode[], nodes: readonly RichTextNode[]): void => {
   for (const node of nodes) {
@@ -173,6 +174,9 @@ export const walkRichText = (
     case 'details':
       if (!walkRichText(node.summary, visit)) return false;
       if (!walkRichText(node.children, visit)) return false;
+      break;
+    case 'attachment':
+      if (node.caption && !walkRichText(node.caption, visit)) return false;
       break;
     default:
       if (!walkRichText(node.children, visit)) return false;
@@ -221,6 +225,11 @@ export const mapRichText = (
         ...node,
         summary: mapRichText(node.summary, transform),
         children: mapRichText(node.children, transform),
+      });
+    case 'attachment':
+      return transform({
+        ...node,
+        ...(node.caption ? { caption: mapRichText(node.caption, transform) } : {}),
       });
     default:
       return transform({

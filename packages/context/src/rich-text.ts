@@ -50,7 +50,16 @@ const htmlInline = (tag: string, attrs?: XmlAttrs | null, children?: readonly Xm
 const htmlBlock = (tag: string, attrs?: XmlAttrs | null, children?: readonly XmlChild[] | XmlChild): XmlElement =>
   el(tag, attrs, children, { block: true, syntax: 'html' });
 
-const richTextNodeToXml = (node: RichTextNode, lookupCustomEmoji: CustomEmojiLookup): XmlChild => {
+export type InlineAttachmentRenderer = (
+  index: number,
+  caption?: readonly RichTextNode[],
+) => XmlChild;
+
+const richTextNodeToXml = (
+  node: RichTextNode,
+  lookupCustomEmoji: CustomEmojiLookup,
+  renderAttachment?: InlineAttachmentRenderer,
+): XmlChild => {
   switch (node.type) {
   case 'text':
     return node.text;
@@ -72,37 +81,37 @@ const richTextNodeToXml = (node: RichTextNode, lookupCustomEmoji: CustomEmojiLoo
   case 'sup':
   case 'footer':
   case 'aside':
-    return htmlInline(SIMPLE_HTML_TAGS[node.type], null, richTextToXml(node.children, lookupCustomEmoji));
+    return htmlInline(SIMPLE_HTML_TAGS[node.type], null, richTextToXml(node.children, lookupCustomEmoji, renderAttachment));
   case 'blockquote':
-    return htmlInline('blockquote', { expandable: node.expandable }, richTextToXml(node.children, lookupCustomEmoji));
+    return htmlInline('blockquote', { expandable: node.expandable }, richTextToXml(node.children, lookupCustomEmoji, renderAttachment));
   case 'link':
-    return htmlInline('a', { href: node.href }, richTextToXml(node.children, lookupCustomEmoji));
+    return htmlInline('a', { href: node.href }, richTextToXml(node.children, lookupCustomEmoji, renderAttachment));
   case 'heading':
-    return htmlInline(`h${node.level}`, null, richTextToXml(node.children, lookupCustomEmoji));
+    return htmlInline(`h${node.level}`, null, richTextToXml(node.children, lookupCustomEmoji, renderAttachment));
   case 'list':
     return htmlBlock(
       node.ordered ? 'ol' : 'ul',
       node.ordered && node.start != null ? { start: node.start } : null,
       node.items.map(item => htmlInline('li', null, [
         ...(item.checked !== undefined ? [item.checked ? '[x] ' : '[ ] '] : []),
-        ...richTextToXml(item.children, lookupCustomEmoji),
+        ...richTextToXml(item.children, lookupCustomEmoji, renderAttachment),
       ])),
     );
   case 'table':
     return htmlBlock('table', null, [
       ...(node.caption && node.caption.length > 0
-        ? [htmlInline('caption', null, richTextToXml(node.caption, lookupCustomEmoji))]
+        ? [htmlInline('caption', null, richTextToXml(node.caption, lookupCustomEmoji, renderAttachment))]
         : []),
       ...node.rows.map(row => htmlInline('tr', null, row.cells.map(cell => htmlInline(
         cell.header ? 'th' : 'td',
         { colspan: cell.colspan, rowspan: cell.rowspan, align: cell.align },
-        richTextToXml(cell.children, lookupCustomEmoji),
+        richTextToXml(cell.children, lookupCustomEmoji, renderAttachment),
       )))),
     ]);
   case 'details':
     return htmlBlock('details', { open: node.open }, [
-      htmlInline('summary', null, richTextToXml(node.summary, lookupCustomEmoji)),
-      frag(richTextToXml(node.children, lookupCustomEmoji)),
+      htmlInline('summary', null, richTextToXml(node.summary, lookupCustomEmoji, renderAttachment)),
+      frag(richTextToXml(node.children, lookupCustomEmoji, renderAttachment)),
     ]);
   case 'hr':
     return el('hr', null, undefined, { syntax: 'html-void' });
@@ -110,11 +119,20 @@ const richTextNodeToXml = (node: RichTextNode, lookupCustomEmoji: CustomEmojiLoo
     return renderCustomEmojiXml(node, lookupCustomEmoji);
   case 'contact':
     return el('contact', { name: node.name, phone: node.phone, uid: nonEmpty(node.uid) }, nonEmpty(node.vcard));
+  case 'attachment':
+    if (renderAttachment) return renderAttachment(node.index, node.caption);
+    if (node.caption && node.caption.length > 0)
+      return frag(['[media: ', ...richTextToXml(node.caption, lookupCustomEmoji), ']']);
+    return '[media]';
   }
 };
 
-export const richTextToXml = (nodes: readonly RichTextNode[], lookupCustomEmoji: CustomEmojiLookup): XmlChild[] =>
-  nodes.map(node => richTextNodeToXml(node, lookupCustomEmoji));
+export const richTextToXml = (
+  nodes: readonly RichTextNode[],
+  lookupCustomEmoji: CustomEmojiLookup,
+  renderAttachment?: InlineAttachmentRenderer,
+): XmlChild[] =>
+  nodes.map(node => richTextNodeToXml(node, lookupCustomEmoji, renderAttachment));
 
 export const truncateXmlPreview = (nodes: readonly XmlChild[], maxLen = REPLY_PREVIEW_MAX_CHARS): XmlChild[] => {
   if (maxLen <= 0) return [];
@@ -213,6 +231,9 @@ export const extractPlainText = (nodes: readonly RichTextNode[]): string => {
       case 'details':
         visit(node.summary);
         visit(node.children);
+        break;
+      case 'attachment':
+        if (node.caption) visit(node.caption);
         break;
       default:
         visit(node.children);

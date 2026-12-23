@@ -271,7 +271,7 @@ const createSendMessageTool = (deps: PrimaryToolsDeps): ToolDefinition => {
 
             const sent = await deps.platform.sendSticker(
               deps.chatId,
-              { kind: 'message', sourceMessageId: ref.messageId, attachment: att },
+              { kind: 'message', sourceMessageId: ref.messageId, attachmentIndex: ref.index, attachment: att },
               replyTo,
               hasText ? messageText : undefined,
             );
