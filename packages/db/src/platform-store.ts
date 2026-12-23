@@ -2,6 +2,7 @@ import type { PlatformStore } from '@cahciua/contracts';
 
 import type { DB } from './client';
 import {
+  loadForwardSource,
   loadKnownChatIds,
   loadLatestChatProfile,
   loadLatestEventContent,
@@ -19,6 +20,7 @@ export const createPlatformStore = (db: DB): PlatformStore => ({
   loadKnownChatIds: () => loadKnownChatIds(db),
   loadTopMessageId: chatId => loadTopMessageId(db, chatId),
   loadLatestEventContent: (chatId, messageId) => loadLatestEventContent(db, chatId, messageId),
+  loadForwardSource: (chatId, messageId) => loadForwardSource(db, chatId, messageId),
   loadMessageLinkPreviews: (chatId, messageId) => loadMessageLinkPreviews(db, chatId, messageId),
   loadLatestChatProfile: chatId => loadLatestChatProfile(db, chatId),
   loadPinnedMessage: (chatId, messageId) => loadPinnedMessage(db, chatId, messageId),

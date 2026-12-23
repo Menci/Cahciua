@@ -36,7 +36,7 @@ export interface PrimarySystemPromptParams {
 }
 
 export type PrimaryTurnTrigger =
-  | { readonly kind: 'probe'; readonly encourageSticker?: boolean }
+  | { readonly kind: 'probe'; readonly encourageSticker?: boolean; readonly encourageEcho?: boolean }
   | { readonly kind: 'direct' }
   | { readonly kind: 'restart' };
 

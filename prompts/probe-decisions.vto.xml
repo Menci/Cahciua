@@ -43,6 +43,14 @@ const notThisBot = botUsername ? ` (not \`@${botUsername}\`)` : '';
     <yes>Casual sticker/meme or playful teasing/joke cue with no serious or technical question.</yes>
     <no>No playful cue, or a technical/factual/serious topic.</no>
   </predicate>
+
+  <predicate name="should_echo">
+    <instructions>
+      Look at the last few messages of the chatlog. Has someone just echoed/repeated a recent message from another participant (either by forwarding it right back into the chat or posting the exact same short line, sticker, or meme, so the same message now appears 2+ times from different people near the tail), in a casual/playful mood where {{ botIdentity }} has NOT already sent or echoed it and no serious or sensitive topic is involved?
+    </instructions>
+    <yes>Another participant just repeated or forwarded a recent casual message near the tail (2+ occurrences from different people), and {{ botRef }} has not sent or echoed it yet.</yes>
+    <no>No recent repeat near the tail, only 1 occurrence, forwarding an old/external post once, serious/sensitive topic, or {{ botRef }} already sent or echoed it.</no>
+  </predicate>
 {{ if hasModeration }}
   <predicate name="spam_moderation_needed">
     <instructions>

@@ -2,6 +2,9 @@ import type {
   ChatPlatform,
   DeleteOwnMessageResult,
   EditOwnMessageResult,
+  ForwardMessagesOptions,
+  ForwardMessagesResult,
+  ForwardSourceSnapshot,
   InboundEnrichmentPipeline,
   InboundRequiredEnrichTarget,
   PlatformStore,
@@ -17,7 +20,7 @@ import {
 } from 'teleproto/errors';
 
 import type { TelegramMessageAdapter } from './adaptation';
-import type { BotClient, SentMessage } from './bot';
+import type { BotClient, ForwardedBotMessage, SentMessage } from './bot';
 import { mergeAttachmentEnrichments } from './inbound-pipeline';
 import { captureIngressMetadata } from './ingress-meta';
 import type { IngressTelegramMessage, IngressTelegramMessageEdit } from './ingress-meta';
@@ -46,9 +49,11 @@ export interface TelegramOutbound {
   readonly sendSticker: ChatPlatform['sendSticker'];
   readonly editOwnMessage: NonNullable<ChatPlatform['editOwnMessage']>;
   readonly deleteOwnMessage: NonNullable<ChatPlatform['deleteOwnMessage']>;
+  readonly forwardMessages: NonNullable<ChatPlatform['forwardMessages']>;
 }
 
 const NOT_EDITABLE_RPC_CODES = new Set(['MESSAGE_CANT_BE_EDITED', 'MEDIA_CAPTION_TOO_LONG', 'MESSAGE_EMPTY']);
+const FORWARD_UNKNOWN_RPC_CODES = new Set(['MESSAGE_ID_INVALID', 'MSG_ID_INVALID', 'MESSAGE_IDS_EMPTY']);
 
 /** Handles outbound Telegram message/media/sticker delivery, self-edits, self-deletes, and event persistence. */
 export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutbound => {
@@ -392,5 +397,127 @@ export const createTelegramOutbound = (deps: TelegramOutboundDeps): TelegramOutb
     return { status: 'deleted', messageId: String(messageIdNum) };
   };
 
-  return { sendMessage, sendSticker, editOwnMessage, deleteOwnMessage };
+  const recordSelfForwarded = (
+    chatId: string,
+    sent: ForwardedBotMessage,
+    source: ForwardSourceSnapshot | undefined,
+    dropAuthor: boolean,
+  ): void => {
+    const synthetic: IngressTelegramMessage = captureIngressMetadata({
+      chatId,
+      messageId: sent.messageId,
+      sender: buildSelfSender(chatId, 'self-forwarded message'),
+      date: sent.date,
+      text: sent.text,
+      entities: sent.entities ?? [],
+      ...(sent.richContent ? { richContent: sent.richContent } : {}),
+      attachments: sent.attachments ?? [],
+      ...(!dropAuthor && sent.forwardInfo ? { forwardInfo: sent.forwardInfo } : {}),
+      ...(sent.mediaGroupId ? { mediaGroupId: sent.mediaGroupId } : {}),
+    });
+    const event = adapter.adaptMessage(synthetic);
+    event.payload.isSelfSent = true;
+
+    // Enrich the synthetic self-sent event from the archived source snapshot so
+    // thumbnails, untruncated rich content, and resolved `forwarded-from` sender
+    // names are immediately available even if frozen before the userbot echo arrives.
+    if (source) {
+      if (sent.richContentTruncated || (event.payload.content.length === 0 && source.content.length > 0)) {
+        event.payload.content = source.content.map(node => ({ ...node }));
+        event.payload.plainText = source.plainText;
+      }
+      if (source.attachments.length > 0) {
+        if (event.payload.attachments.length === source.attachments.length) {
+          event.payload.attachments = event.payload.attachments.map((att, index) => {
+            const src = source.attachments[index]!;
+            return {
+              ...att,
+              ...(att.thumbnailHash === undefined && src.thumbnailHash ? { thumbnailHash: src.thumbnailHash } : {}),
+              ...(att.frameTimestamps === undefined && src.frameTimestamps ? { frameTimestamps: [...src.frameTimestamps] } : {}),
+              ...(att.stickerSetName === undefined && src.stickerSetName ? { stickerSetName: src.stickerSetName } : {}),
+              ...(att.stickerSetShortName === undefined && src.stickerSetShortName ? { stickerSetShortName: src.stickerSetShortName } : {}),
+              ...(att.documentId === undefined && src.documentId ? { documentId: src.documentId } : {}),
+              ...(att.emoji === undefined && src.emoji ? { emoji: src.emoji } : {}),
+            };
+          });
+        } else if (event.payload.attachments.length === 0) {
+          event.payload.attachments = source.attachments.map(att => ({ ...att }));
+        }
+      }
+      if (source.linkPreviews && source.linkPreviews.length > 0 && !event.payload.linkPreviews?.length) {
+        event.payload.linkPreviews = source.linkPreviews.map(lp => ({ ...lp }));
+      }
+      if (!dropAuthor && !event.payload.forwardInfo?.sender && !event.payload.forwardInfo?.senderName) {
+        const resolvedForwardInfo = source.forwardInfo
+          ?? (source.sender ? { fromUserId: source.sender.id, sender: source.sender } : undefined);
+        if (resolvedForwardInfo) event.payload.forwardInfo = resolvedForwardInfo;
+      }
+    }
+
+    if (dropAuthor) delete event.payload.forwardInfo;
+    store.persistEvent(event);
+  };
+
+  const forwardMessages = async (
+    chatId: string,
+    messageIds: readonly string[],
+    options?: ForwardMessagesOptions,
+  ): Promise<ForwardMessagesResult> => {
+    if (messageIds.length === 0) {
+      return {
+        status: 'rejected',
+        reason: 'unknown_message',
+        message: 'At least one message ID is required to forward.',
+      };
+    }
+
+    const messageIdNums = messageIds.map(parseTelegramMessageId);
+    const dropAuthor = options?.dropAuthor === true;
+
+    let forwarded: ForwardedBotMessage[];
+    try {
+      forwarded = await bot.forwardMessages(chatId, messageIdNums, options);
+    } catch (error) {
+      if (
+        error instanceof MessageIdInvalidError
+        || error instanceof MsgIdInvalidError
+        || (error instanceof RPCError && FORWARD_UNKNOWN_RPC_CODES.has(error.errorMessage))
+      ) {
+        return {
+          status: 'rejected',
+          reason: 'unknown_message',
+          message: `One or more requested messages (${messageIds.join(', ')}) were not found or cannot be forwarded.`,
+        };
+      }
+      if (error instanceof RPCError && error.errorMessage === 'CHAT_FORWARDS_RESTRICTED') {
+        return {
+          status: 'rejected',
+          reason: 'forwards_restricted',
+          message: 'Forwarding messages is restricted in this chat.',
+        };
+      }
+      throw error;
+    }
+
+    if (forwarded.length === 0) {
+      return {
+        status: 'rejected',
+        reason: 'not_forwardable',
+        message: 'None of the requested messages could be forwarded (they may be deleted or non-forwardable service messages).',
+      };
+    }
+
+    const pairSources = forwarded.length === messageIds.length;
+    for (let i = 0; i < forwarded.length; i++) {
+      const source = pairSources ? store.loadForwardSource(chatId, messageIds[i]!) : undefined;
+      recordSelfForwarded(chatId, forwarded[i]!, source, dropAuthor);
+    }
+
+    return {
+      status: 'forwarded',
+      messages: forwarded.map(sent => ({ messageId: String(sent.messageId), date: sent.date })),
+    };
+  };
+
+  return { sendMessage, sendSticker, editOwnMessage, deleteOwnMessage, forwardMessages };
 };

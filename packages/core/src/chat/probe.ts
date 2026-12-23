@@ -33,6 +33,7 @@ export interface ProbeOutcome {
   readonly decision: ProbeDecisionKind;
   readonly reason?: string;
   readonly encourageSticker?: boolean;
+  readonly encourageEcho?: boolean;
   readonly fedUpToEventId: number;
   readonly usage: TokenUsage;
 }
@@ -64,6 +65,7 @@ export interface ProbeDecisionThresholds {
   readonly strongDirectExpected: number;
   readonly staySilent: number;
   readonly stickerCue: number;
+  readonly shouldEcho: number;
   readonly spamModeration: number;
 }
 
@@ -80,6 +82,9 @@ export interface ProbeDecisionThresholds {
 //   silent spam cleanup.
 // - `stickerCue` never triggers `act` on its own; it sets advisory `encourageSticker` only on
 //   already-active conversational turns.
+// - `shouldEcho` is a standalone conversational trigger for active playful group echo/repeat
+//   chains (calibrated on real chat echo chains vs. non-echo chatter with gpt-6-luna-decisions),
+//   still subject to `staySilent` and `directedToOther` vetoes, and sets advisory `encourageEcho`.
 export const DEFAULT_PROBE_DECISION_THRESHOLDS: ProbeDecisionThresholds = {
   directlyEngaged: 0.50,
   replyExpected: 0.08,
@@ -88,13 +93,14 @@ export const DEFAULT_PROBE_DECISION_THRESHOLDS: ProbeDecisionThresholds = {
   strongDirectExpected: 0.70,
   staySilent: 0.85,
   stickerCue: 0.55,
+  shouldEcho: 0.55,
   spamModeration: 0.80,
 };
 
 /**
  * Deterministic policy combining pure binary TC0 probe predicate probabilities
- * into an `act | no_action` verdict, an optional advisory `encourageSticker`
- * flag, and a diagnostic reason for logs.
+ * into an `act | no_action` verdict, optional advisory `encourageSticker` /
+ * `encourageEcho` flags, and a diagnostic reason for logs.
  */
 export const evaluateProbeDecisions = (
   answers: ReadonlyMap<string, DecisionAnswer>,
@@ -103,7 +109,12 @@ export const evaluateProbeDecisions = (
     readonly directBotMention?: boolean;
     readonly thresholds?: ProbeDecisionThresholds;
   },
-): { readonly decision: ProbeDecisionKind; readonly reason: string; readonly encourageSticker?: boolean } => {
+): {
+  readonly decision: ProbeDecisionKind;
+  readonly reason: string;
+  readonly encourageSticker?: boolean;
+  readonly encourageEcho?: boolean;
+} => {
   const t = options.thresholds ?? DEFAULT_PROBE_DECISION_THRESHOLDS;
   const refusals = [...answers.values()].filter(
     (a): a is Extract<DecisionAnswer, { type: 'refusal' }> => a.type === 'refusal',
@@ -130,6 +141,7 @@ export const evaluateProbeDecisions = (
   const pOther = requirePredicateProbability(answers, 'directed_to_other_person', 'Probe');
   const pSilent = requirePredicateProbability(answers, 'should_stay_silent', 'Probe');
   const pStickerCue = requirePredicateProbability(answers, 'sticker_cue', 'Probe');
+  const pEcho = requirePredicateProbability(answers, 'should_echo', 'Probe');
   const pSpam = options.hasModeration
     ? requirePredicateProbability(answers, 'spam_moderation_needed', 'Probe')
     : undefined;
@@ -140,6 +152,7 @@ export const evaluateProbeDecisions = (
     `other=${formatProbability(pOther)}`,
     `silent=${formatProbability(pSilent)}`,
     `scue=${formatProbability(pStickerCue)}`,
+    `echo=${formatProbability(pEcho)}`,
     ...(options.directBotMention ? ['mention=true'] : []),
     ...(pSpam !== undefined ? [`spam=${formatProbability(pSpam)}`] : []),
   ];
@@ -151,11 +164,16 @@ export const evaluateProbeDecisions = (
   const blockedByOther = pOther >= t.directedToOther && !strongDirectEngagement;
 
   const triggers: string[] = [];
+  let encourageEcho = false;
   if (!blockedBySilent && !blockedByOther) {
     if (pEngaged >= t.directlyEngaged)
       triggers.push('directly engaged');
     if (pExpected >= t.replyExpected)
       triggers.push('reply or reaction expected');
+    if (pEcho >= t.shouldEcho) {
+      triggers.push('group echo moment');
+      encourageEcho = true;
+    }
   }
 
   const conversationalAct = triggers.length > 0;
@@ -172,6 +190,7 @@ export const evaluateProbeDecisions = (
       decision: 'act',
       reason: `Spam moderation needed + ${triggers.join('; ')} ${stats}`,
       ...(encourageSticker ? { encourageSticker: true } : {}),
+      ...(encourageEcho ? { encourageEcho: true } : {}),
     };
   }
   if (conversationalAct) {
@@ -179,6 +198,7 @@ export const evaluateProbeDecisions = (
       decision: 'act',
       reason: `${triggers.join('; ')} ${stats}`,
       ...(encourageSticker ? { encourageSticker: true } : {}),
+      ...(encourageEcho ? { encourageEcho: true } : {}),
     };
   }
   if (blockedBySilent) {
@@ -254,7 +274,7 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
 
   signal?.throwIfAborted();
 
-  let parsed: { decision: ProbeDecisionKind; reason?: string; encourageSticker?: boolean };
+  let parsed: { decision: ProbeDecisionKind; reason?: string; encourageSticker?: boolean; encourageEcho?: boolean };
   let usage: TokenUsage;
 
   if (isDecisions) {
@@ -323,6 +343,7 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
   log.withFields({
     decision: parsed.decision,
     ...(parsed.encourageSticker ? { encourageSticker: true } : {}),
+    ...(parsed.encourageEcho ? { encourageEcho: true } : {}),
     ...(parsed.reason ? { reason: parsed.reason } : {}),
     fedUpTo: fedUpToEventId,
     model: probeModel.model,
@@ -336,6 +357,7 @@ export const runProbe = async (params: RunProbeParams): Promise<ProbeOutcome> =>
     decision: parsed.decision,
     ...(parsed.reason ? { reason: parsed.reason } : {}),
     ...(parsed.encourageSticker ? { encourageSticker: true } : {}),
+    ...(parsed.encourageEcho ? { encourageEcho: true } : {}),
     fedUpToEventId,
     usage,
   };

@@ -188,10 +188,10 @@ export const createChatController = (env: ChatEnv): ChatController => {
       typing.onStepCompleted(event.stepNumber, event.willContinue);
       break;
     case 'tool_started':
-      if (event.name === 'send_message') typing.onSendMessageStarted();
+      if (event.name === 'send_message' || event.name === 'forward_messages') typing.onSendMessageStarted();
       break;
     case 'tool_ended':
-      if (event.name === 'send_message') typing.onSendMessageEnded(event.turnControl === 'continue');
+      if (event.name === 'send_message' || event.name === 'forward_messages') typing.onSendMessageEnded(event.turnControl === 'continue');
       break;
     case 'turn_ended':
       typing.onRunEnded();
@@ -294,7 +294,11 @@ export const createChatController = (env: ChatEnv): ChatController => {
           }
 
           await runPrimaryTurn(
-            { kind: 'probe', ...(probeRes.encourageSticker ? { encourageSticker: true } : {}) },
+            {
+              kind: 'probe',
+              ...(probeRes.encourageSticker ? { encourageSticker: true } : {}),
+              ...(probeRes.encourageEcho ? { encourageEcho: true } : {}),
+            },
             signal,
           );
           failedAtEventId = 0;

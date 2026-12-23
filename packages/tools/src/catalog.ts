@@ -375,6 +375,73 @@ const ReactSchema = v.object({
   still_working: v.optional(v.pipe(v.boolean(), v.description('Set true if continuing foreground work after reacting; false/omitted ends the turn.'))),
 });
 
+const ForwardMessagesSchema = v.object({
+  message_ids: v.pipe(
+    v.array(v.pipe(v.string(), v.minLength(1))),
+    v.minLength(1),
+    v.maxLength(10),
+    v.description('One or more message IDs in the current chat to forward in order (pass multiple IDs together to preserve an album or forward a short sequence).'),
+  ),
+  hide_sender: v.optional(v.pipe(
+    v.boolean(),
+    v.description('Omit/false to preserve the original "Forwarded from" header; set true to resend as an unattributed copy.'),
+  )),
+  still_working: v.optional(v.pipe(
+    v.boolean(),
+    v.description('Set true if you have more foreground work to do after forwarding (e.g. adding commentary via `send_message`); false/omitted ends the turn.'),
+  )),
+});
+
+const createForwardMessagesTool = (deps: PrimaryToolsDeps): ToolDefinition => ({
+  name: 'forward_messages',
+  description: 'Forward one or more existing messages from the current chat (text, media, stickers, albums, or rich messages). Preserves original sender attribution by default (useful for resurfacing, highlighting, or quoting messages alongside or as an alternative to `reply_to` and message links, as well as joining Telegram forward-echo chains), or set `hide_sender: true` to resend without the "Forwarded from" header.',
+  schema: ForwardMessagesSchema,
+  meta: { concurrency: 'exclusive', recordEvent: false, truncateOutput: false },
+  execute: async input => {
+    const forwardFn = deps.platform.forwardMessages;
+    if (!forwardFn)
+      return { content: JSON.stringify({ error: 'Message forwarding is not supported on this platform.' }), turnControl: 'continue' };
+
+    const { message_ids, hide_sender, still_working } = input as v.InferOutput<typeof ForwardMessagesSchema>;
+    const uniqueIds = [...new Set(message_ids.map(id => id.trim()).filter(id => id.length > 0))];
+    if (uniqueIds.length === 0)
+      return { content: JSON.stringify({ error: 'Provide at least one non-empty message ID in `message_ids`.' }), turnControl: 'continue' };
+
+    for (const id of uniqueIds) {
+      const snap = deps.eventStore.loadMessageSnapshot(id);
+      if (!snap) {
+        return {
+          content: JSON.stringify({ error: `Unknown message_id "${id}" in this chat.` }),
+          turnControl: 'continue',
+        };
+      }
+      if (snap.sender && deps.blockedUserIds.has(snap.sender.id)) {
+        return {
+          content: JSON.stringify({ error: `Message "${id}" is from a blocked user and cannot be forwarded.` }),
+          turnControl: 'continue',
+        };
+      }
+    }
+
+    const res = await forwardFn(
+      deps.chatId,
+      uniqueIds,
+      hide_sender ? { dropAuthor: true } : undefined,
+    );
+    if (res.status === 'rejected') {
+      return {
+        content: JSON.stringify({ ok: false, reason: res.reason, error: res.message }),
+        turnControl: 'continue',
+      };
+    }
+
+    return {
+      content: JSON.stringify({ ok: true, message_ids: res.messages.map(m => m.messageId) }),
+      turnControl: still_working ? 'continue' : 'yield',
+    };
+  },
+});
+
 const createReactTool = (deps: PrimaryToolsDeps): ToolDefinition => ({
   name: 'react',
   description: 'Attach or remove an emoji reaction on a message.',
@@ -630,6 +697,7 @@ const buildSharedToolMap = (deps: SharedToolsDeps): Map<SubagentInternalToolName
 export const createPrimaryToolPartition = (deps: PrimaryToolsDeps): ToolPartition => {
   const direct: ToolDefinition[] = [
     createSendMessageTool(deps),
+    ...(deps.platform.forwardMessages ? [createForwardMessagesTool(deps)] : []),
     createReactTool(deps),
   ];
   if (deps.toolsConfig.banSpammer)

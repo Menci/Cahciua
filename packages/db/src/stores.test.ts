@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createDatabase, runMigrations } from './client';
 import { loadCustomEmoji, persistCustomEmoji } from './custom-emojis';
 import { loadMediaBlob, persistMediaBlob } from './media-blobs';
+import { createPlatformStore } from './platform-store';
 import * as schema from './schema';
 import { createStickerPackStore } from './sticker-packs';
 import { createChatStores, createSqliteCodemodeStore } from './stores';
@@ -1089,5 +1090,49 @@ describe('@cahciua/db stores and migrations', () => {
     // Chat isolation: another chat cannot load chat A's generated image.
     expect(chatB.generatedImages.load(saved.id)).toBeNull();
     expect(chatA.generatedImages.load(999_999)).toBeNull();
+  });
+
+  it('loads forward source snapshot with latest edited content and original sender/forwardInfo', () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const platform = createPlatformStore(db);
+
+    platform.persistEvent({
+      chatId: '-1001',
+      receivedAtMs: 1_000,
+      timestampSec: 1,
+      utcOffsetMin: 480,
+      payload: {
+        type: 'message',
+        messageId: '42',
+        sender: { id: 'u1', displayName: 'Alice', username: 'alice', isBot: false },
+        content: [{ type: 'text', text: 'original' }],
+        plainText: 'original',
+        attachments: [{ type: 'photo', width: 800, height: 600, thumbnailHash: 'thumb-1' }],
+        forwardInfo: { fromUserId: 'u0', senderName: 'OriginalAuthor' },
+      },
+    });
+    platform.persistEvent({
+      chatId: '-1001',
+      receivedAtMs: 2_000,
+      timestampSec: 2,
+      utcOffsetMin: 480,
+      payload: {
+        type: 'edit',
+        messageId: '42',
+        content: [{ type: 'text', text: 'edited' }],
+        plainText: 'edited',
+        attachments: [{ type: 'photo', width: 800, height: 600, thumbnailHash: 'thumb-1' }],
+      },
+    });
+
+    const source = platform.loadForwardSource('-1001', '42');
+    expect(source).toMatchObject({
+      plainText: 'edited',
+      sender: { id: 'u1', displayName: 'Alice' },
+      forwardInfo: { fromUserId: 'u0', senderName: 'OriginalAuthor' },
+      attachments: [{ type: 'photo', thumbnailHash: 'thumb-1' }],
+    });
+    expect(platform.loadForwardSource('-1001', '999')).toBeUndefined();
   });
 });

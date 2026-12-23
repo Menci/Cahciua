@@ -679,6 +679,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
         directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.1 },
         should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.05 },
         sticker_cue: { type: 'predicate', name: 'sticker_cue', probability: 0.01 },
+        should_echo: { type: 'predicate', name: 'should_echo', probability: 0.01 },
       };
       return new Map(Object.entries({ ...base, ...overrides }) as Array<[string, DecisionAnswer]>);
     };
@@ -754,6 +755,29 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     }), { hasModeration: false });
     expect(stickerOnlyNoAct.decision).toBe('no_action');
     expect(stickerOnlyNoAct.encourageSticker).toBeUndefined();
+
+    // should_echo triggers act standalone and sets encourageEcho when not vetoed
+    const echoStandalone = evaluateProbeDecisions(makeProbeAnswers({
+      should_echo: { type: 'predicate', name: 'should_echo', probability: 0.85 },
+    }), { hasModeration: false });
+    expect(echoStandalone.decision).toBe('act');
+    expect(echoStandalone.encourageEcho).toBe(true);
+    expect(echoStandalone.reason).toContain('group echo moment');
+
+    // should_echo still obeys stay_silent and directed_to_other_person vetoes
+    const echoBlockedSilent = evaluateProbeDecisions(makeProbeAnswers({
+      should_echo: { type: 'predicate', name: 'should_echo', probability: 0.95 },
+      should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.92 },
+    }), { hasModeration: false });
+    expect(echoBlockedSilent.decision).toBe('no_action');
+    expect(echoBlockedSilent.encourageEcho).toBeUndefined();
+
+    const echoBlockedOther = evaluateProbeDecisions(makeProbeAnswers({
+      should_echo: { type: 'predicate', name: 'should_echo', probability: 0.95 },
+      directed_to_other_person: { type: 'predicate', name: 'directed_to_other_person', probability: 0.92 },
+    }), { hasModeration: false });
+    expect(echoBlockedOther.decision).toBe('no_action');
+    expect(echoBlockedOther.encourageEcho).toBeUndefined();
 
     // Refusal defaults safely to no_action
     expect(evaluateProbeDecisions(makeProbeAnswers({
@@ -852,6 +876,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
             { type: 'predicate', name: 'directed_to_other_person', probability: 0.02 },
             { type: 'predicate', name: 'should_stay_silent', probability: 0.02 },
             { type: 'predicate', name: 'sticker_cue', probability: 0.05 },
+            { type: 'predicate', name: 'should_echo', probability: 0.01 },
           ],
           usage: { input_tokens: 100, output_tokens: 0 },
         };
@@ -1129,6 +1154,7 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
             { type: 'predicate', name: 'directed_to_other_person', probability: 0.01 },
             { type: 'predicate', name: 'should_stay_silent', probability: 0.01 },
             { type: 'predicate', name: 'sticker_cue', probability: 0.01 },
+            { type: 'predicate', name: 'should_echo', probability: 0.01 },
           ],
           usage: { input_tokens: 1500, output_tokens: 0 },
         };

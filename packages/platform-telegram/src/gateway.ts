@@ -316,5 +316,6 @@ export const createTelegramGateway = (deps: TelegramGatewayDeps): ChatPlatform =
     getChatInfo: directory.getChatInfo,
     editOwnMessage: outbound.editOwnMessage,
     deleteOwnMessage: outbound.deleteOwnMessage,
+    forwardMessages: outbound.forwardMessages,
   };
 };

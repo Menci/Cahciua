@@ -1,5 +1,6 @@
 import type {
   CustomEmojiMedia,
+  ForwardMessagesOptions,
   PlatformCommandRegistration,
   RemoteStickerPackFetchResult,
   RichTextNode,
@@ -22,9 +23,9 @@ import {
   TELEGRAM_MAX_MESSAGE_LENGTH,
 } from './html';
 import { decideLinkPreviewOptions } from './link-preview';
-import type { MessageEntity } from './message';
+import type { Attachment, ForwardInfo, MessageEntity } from './message';
 import { parseRichMessage } from './message/rich-message';
-import { convertEntities } from './message/teleproto';
+import { convertEntities, fromTeleprotoMessage } from './message/teleproto';
 import { createChatPeerResolver } from './peer';
 import type { ChatPeerResolver } from './peer';
 import { isParticipantLookupError } from './telegram-errors';
@@ -52,6 +53,13 @@ export interface SentMessage {
   text: string;
   entities?: MessageEntity[];
   richContent?: RichTextNode[];
+}
+
+export interface ForwardedBotMessage extends SentMessage {
+  richContentTruncated?: boolean;
+  attachments?: Attachment[];
+  forwardInfo?: ForwardInfo;
+  mediaGroupId?: string;
 }
 
 export interface SendOptions {
@@ -92,6 +100,7 @@ export interface BotClient {
   start(): Promise<void>;
   stop(): Promise<void>;
   sendMessage(chatId: string, text: string, options?: SendOptions): Promise<SentMessage[]>;
+  forwardMessages(chatId: string, messageIds: readonly number[], options?: ForwardMessagesOptions): Promise<ForwardedBotMessage[]>;
   editMessage(chatId: string, messageId: number, text: string): Promise<BotEditMessageResult>;
   deleteMessage(chatId: string, messageId: number): Promise<void>;
   sendAttachment(chatId: string, attachment: BotAttachment, options?: MediaSendOptions): Promise<SentMessage>;
@@ -398,10 +407,45 @@ export const createBotClient = (options: BotClientOptions, logger: Logger): BotC
     }));
   };
 
+  const forwardMessages = async (
+    chatId: string,
+    messageIds: readonly number[],
+    opts?: ForwardMessagesOptions,
+  ): Promise<ForwardedBotMessage[]> => {
+    const peer = await resolveChatPeer(chatId);
+    const forwarded = await client.forwardMessages(peer, {
+      messages: [...messageIds],
+      fromPeer: peer,
+      ...(opts?.dropAuthor ? { dropAuthor: true } : {}),
+    });
+    const results: ForwardedBotMessage[] = [];
+    for (const item of forwarded) {
+      if (!(item instanceof Api.Message)) continue;
+      const parsed = fromTeleprotoMessage(item);
+      if (parsed) {
+        results.push({
+          messageId: parsed.messageId,
+          date: parsed.date,
+          text: parsed.text,
+          ...(parsed.entities ? { entities: parsed.entities } : {}),
+          ...(parsed.richContent ? { richContent: parsed.richContent } : {}),
+          ...(parsed.richContentTruncated ? { richContentTruncated: true } : {}),
+          ...(parsed.attachments && parsed.attachments.length > 0 ? { attachments: parsed.attachments } : {}),
+          ...(parsed.forwardInfo ? { forwardInfo: parsed.forwardInfo } : {}),
+          ...(parsed.mediaGroupId ? { mediaGroupId: parsed.mediaGroupId } : {}),
+        });
+      } else {
+        results.push(toSent(item));
+      }
+    }
+    return results;
+  };
+
   return {
     start,
     stop,
     sendMessage,
+    forwardMessages,
     editMessage,
     deleteMessage,
     sendAttachment,

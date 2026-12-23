@@ -48,6 +48,6 @@ const botRef = botUsername ? `\`@${botUsername}\`` : 'this chatbot';
       Looking at the chatlog and {{ botRef }}'s `myself="true"` messages, is `&lt;candidate-outgoing-message&gt;` stealing another person/bot's 1-on-1 turn, double-replying/echoing {{ botRef }}'s own just-sent answer, replying to a trivial closer ("谢谢/懂了/没事了/闭嘴"), or replying late to an old topic without `reply-to`?
     </instructions>
     <yes>Steals another's turn, double-replies/echoes, replies to a trivial closer, or replies late without `reply-to`.</yes>
-    <no>Invited, explicitly requested, or adds a fresh remark to the active thread.</no>
+    <no>Invited, explicitly requested, adds a fresh remark to the active thread, or intentionally joins an active playful group echo/repeat chain.</no>
   </predicate>
 </questions>

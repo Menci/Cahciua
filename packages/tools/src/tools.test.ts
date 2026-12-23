@@ -6,6 +6,7 @@ import type { UnobservedCellCompletion } from '@cahciua/codemode';
 import type {
   AgentCollabControl,
   ChatPlatform,
+  ForwardMessagesResult,
   ImageGenControl,
   ImageGenRequest,
   SendMessageAttachment,
@@ -1515,5 +1516,113 @@ describe('L4 tools and codemode runtime', () => {
     expect(cmRes.isError).toBeFalsy();
     expect(cmRes.content.some(p => p.kind === 'image' && p.mimeType === 'image/webp')).toBe(true);
     expect(cmRes.content.filter(p => p.kind === 'text').map(p => p.text).join('')).toContain('"file_id":"generated:3"');
+  });
+
+  it('exposes direct forward_messages tool with validation, blocked-user guard, hide_sender, and still_working control', async () => {
+    const db = createDatabase(':memory:', logger);
+    runMigrations(db, logger);
+    const stores = createChatStores(db, '-1001');
+
+    stores.events.persistEvent({
+      receivedAtMs: 1_000,
+      timestampSec: 1,
+      utcOffsetMin: 480,
+      payload: {
+        type: 'message',
+        messageId: '101',
+        sender: { id: 'u-good', displayName: 'Alice', isBot: false },
+        content: [{ type: 'text', text: 'Arc<aea>' }],
+        plainText: 'Arc<aea>',
+        attachments: [],
+      },
+    });
+    stores.events.persistEvent({
+      receivedAtMs: 2_000,
+      timestampSec: 2,
+      utcOffsetMin: 480,
+      payload: {
+        type: 'message',
+        messageId: '102',
+        sender: { id: 'u-blocked', displayName: 'Blocked', isBot: false },
+        content: [{ type: 'text', text: 'spam' }],
+        plainText: 'spam',
+        attachments: [],
+      },
+    });
+
+    const forwardCalls: Array<{ chatId: string; ids: readonly string[]; dropAuthor?: boolean }> = [];
+    const forwardMessages = vi.fn(
+      async (
+        chatId: string,
+        ids: readonly string[],
+        options?: { dropAuthor?: boolean },
+      ): Promise<ForwardMessagesResult> => {
+        forwardCalls.push({ chatId, ids, ...(options?.dropAuthor ? { dropAuthor: true } : {}) });
+        return {
+          status: 'forwarded',
+          messages: ids.map((_id, i) => ({ messageId: String(500 + i), date: 100 + i })),
+        };
+      },
+    );
+
+    const { direct } = createPrimaryToolPartition({
+      chatId: '-1001',
+      platform: {
+        ...makeStubPlatform(),
+        forwardMessages,
+      },
+      eventStore: stores.events,
+      toolOutputStore: stores.toolOutputs,
+      memories: stores.memories,
+      stickerPacks: makeStubStickerPacks(),
+      runtime: { shell: ['/bin/bash', '-c'], writeFile: ['tee'], readFile: ['cat'], writeFileSizeLimit: 1_000_000, readFileSizeLimit: 1_000_000 },
+      toolsConfig: { banSpammer: false },
+      maxToolTextBytes: 8_000,
+      blockedUserIds: new Set(['u-blocked']),
+      lookupCustomEmoji: () => null,
+      lookupMediaBlob: () => null,
+      logger,
+    });
+
+    const exec = createToolExecutor({
+      tools: direct,
+      toolOutputStore: stores.toolOutputs,
+      maxToolTextBytes: 8_000,
+      logger,
+    });
+
+    // Rejects unknown message ID and blocked user without touching platform.
+    const unknown = await exec.execute({ callId: 'f-unk', name: 'forward_messages', args: { message_ids: ['999'] } });
+    expect(unknown.turnControl).toBe('continue');
+    expect(unknown.content).toMatchObject([{ kind: 'text', text: expect.stringContaining('Unknown message_id') }]);
+
+    const blocked = await exec.execute({ callId: 'f-blk', name: 'forward_messages', args: { message_ids: ['102'] } });
+    expect(blocked.turnControl).toBe('continue');
+    expect(blocked.content).toMatchObject([{ kind: 'text', text: expect.stringContaining('blocked user') }]);
+    expect(forwardMessages).not.toHaveBeenCalled();
+
+    // Default forward preserves author and yields turn; deduplicates repeated IDs.
+    const ok = await exec.execute({ callId: 'f-ok', name: 'forward_messages', args: { message_ids: ['101', '101'] } });
+    expect(ok.turnControl).toBe('yield');
+    expect(forwardCalls[0]).toEqual({ chatId: '-1001', ids: ['101'] });
+
+    // hide_sender + still_working keeps turn active.
+    const copy = await exec.execute({
+      callId: 'f-copy',
+      name: 'forward_messages',
+      args: { message_ids: ['101'], hide_sender: true, still_working: true },
+    });
+    expect(copy.turnControl).toBe('continue');
+    expect(forwardCalls[1]).toEqual({ chatId: '-1001', ids: ['101'], dropAuthor: true });
+
+    // Platform rejection returns continue with error detail.
+    forwardMessages.mockResolvedValueOnce({
+      status: 'rejected',
+      reason: 'forwards_restricted',
+      message: 'Forwarding messages is restricted in this chat.',
+    });
+    const restricted = await exec.execute({ callId: 'f-res', name: 'forward_messages', args: { message_ids: ['101'] } });
+    expect(restricted.turnControl).toBe('continue');
+    expect(restricted.content).toMatchObject([{ kind: 'text', text: expect.stringContaining('forwards_restricted') }]);
   });
 });

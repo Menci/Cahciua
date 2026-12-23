@@ -100,6 +100,26 @@ const createMemoryPlatformStore = (): {
         return undefined;
       return { content: latest.event.payload.content, attachments: latest.event.payload.attachments };
     },
+    loadForwardSource: (chatId, messageId) => {
+      const latest = events.findLast(row =>
+        row.event.chatId === chatId
+        && (row.event.payload.type === 'message' || row.event.payload.type === 'edit')
+        && row.event.payload.messageId === messageId);
+      if (!latest || (latest.event.payload.type !== 'message' && latest.event.payload.type !== 'edit'))
+        return undefined;
+      const orig = events.find(row =>
+        row.event.chatId === chatId
+        && row.event.payload.type === 'message'
+        && row.event.payload.messageId === messageId);
+      const origMsg = orig?.event.payload.type === 'message' ? orig.event.payload : undefined;
+      return {
+        content: latest.event.payload.content,
+        plainText: latest.event.payload.plainText,
+        attachments: latest.event.payload.attachments,
+        ...(latest.event.payload.sender ?? origMsg?.sender ? { sender: latest.event.payload.sender ?? origMsg?.sender } : {}),
+        ...(origMsg?.forwardInfo ? { forwardInfo: origMsg.forwardInfo } : {}),
+      };
+    },
     loadMessageLinkPreviews: (chatId, messageId) => {
       const matching = events.filter(row =>
         row.event.chatId === chatId

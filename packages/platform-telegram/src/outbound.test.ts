@@ -5,6 +5,8 @@ import PQueue from 'p-queue';
 import {
   MessageDeleteForbiddenError,
   MessageEditTimeExpiredError,
+  MessageIdInvalidError,
+  RPCError,
 } from 'teleproto/errors';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -18,6 +20,7 @@ import type { UserbotClient } from './userbot';
 describe('createTelegramOutbound editOwnMessage & deleteOwnMessage', () => {
   const botEditMessage = vi.fn();
   const botDeleteMessage = vi.fn();
+  const botForwardMessages = vi.fn();
   const botSendAttachment = vi.fn();
   const botSendUploadedSticker = vi.fn();
   const userbotFetchMessage = vi.fn();
@@ -29,6 +32,7 @@ describe('createTelegramOutbound editOwnMessage & deleteOwnMessage', () => {
     botInfo: () => ({ id: 999, firstName: 'Cahciua', username: 'cahciua_bot' }),
     editMessage: botEditMessage,
     deleteMessage: botDeleteMessage,
+    forwardMessages: botForwardMessages,
     sendAttachment: botSendAttachment,
     sendUploadedSticker: botSendUploadedSticker,
   } as unknown as BotClient;
@@ -46,6 +50,7 @@ describe('createTelegramOutbound editOwnMessage & deleteOwnMessage', () => {
     loadKnownChatIds: vi.fn(() => []),
     loadTopMessageId: vi.fn(() => undefined),
     loadLatestEventContent: vi.fn(() => undefined),
+    loadForwardSource: vi.fn(() => undefined),
     loadMessageLinkPreviews: vi.fn(() => undefined),
     loadLatestChatProfile: vi.fn(() => undefined),
     loadPinnedMessage: vi.fn(() => undefined),
@@ -228,6 +233,69 @@ describe('createTelegramOutbound editOwnMessage & deleteOwnMessage', () => {
       messageId: '72',
       isSelfSent: true,
       attachments: [{ type: 'sticker', mimeType: 'image/webp', width: 512, height: 400 }],
+    });
+  });
+
+  it('forwards messages, enriches synthetic self-sent rows from source snapshot, strips forwardInfo on dropAuthor, and maps Telegram rejections', async () => {
+    const outbound = makeOutbound();
+
+    (store.loadForwardSource as ReturnType<typeof vi.fn>).mockReturnValueOnce({
+      content: [{ type: 'text', text: 'Arc<aea>' }],
+      plainText: 'Arc<aea>',
+      attachments: [{ type: 'photo', width: 800, height: 600, thumbnailHash: 'hash-photo-1' }],
+      sender: { id: '42', displayName: 'Alice', username: 'alice', isBot: false },
+    });
+    botForwardMessages.mockResolvedValueOnce([
+      {
+        messageId: 301,
+        date: 700,
+        text: 'Arc<aea>',
+        attachments: [{ type: 'photo', width: 800, height: 600 }],
+        forwardInfo: { fromUserId: '42' },
+      },
+    ]);
+
+    const res = await outbound.forwardMessages('-1001', ['100']);
+    expect(res).toEqual({ status: 'forwarded', messages: [{ messageId: '301', date: 700 }] });
+    expect(persistedEvents.at(-1)!.payload).toMatchObject({
+      type: 'message',
+      messageId: '301',
+      isSelfSent: true,
+      plainText: 'Arc<aea>',
+      attachments: [{ type: 'photo', width: 800, height: 600, thumbnailHash: 'hash-photo-1' }],
+      forwardInfo: { fromUserId: '42', sender: { id: '42', displayName: 'Alice', username: 'alice' } },
+    });
+
+    // dropAuthor strips forwardInfo on the synthetic row.
+    (store.loadForwardSource as ReturnType<typeof vi.fn>).mockReturnValueOnce({
+      content: [{ type: 'text', text: 'Arc<aea>' }],
+      plainText: 'Arc<aea>',
+      attachments: [],
+      sender: { id: '42', displayName: 'Alice', isBot: false },
+    });
+    botForwardMessages.mockResolvedValueOnce([{ messageId: 302, date: 701, text: 'Arc<aea>' }]);
+    const copyRes = await outbound.forwardMessages('-1001', ['100'], { dropAuthor: true });
+    expect(copyRes).toEqual({ status: 'forwarded', messages: [{ messageId: '302', date: 701 }] });
+    const copyPayload = persistedEvents.at(-1)!.payload;
+    expect(copyPayload.type === 'message' ? copyPayload.forwardInfo : 'wrong').toBeUndefined();
+
+    // Telegram rejections map cleanly without throwing.
+    botForwardMessages.mockRejectedValueOnce(new MessageIdInvalidError({} as never));
+    expect(await outbound.forwardMessages('-1001', ['999'])).toMatchObject({
+      status: 'rejected',
+      reason: 'unknown_message',
+    });
+
+    botForwardMessages.mockRejectedValueOnce(new RPCError('CHAT_FORWARDS_RESTRICTED', {} as never, 400));
+    expect(await outbound.forwardMessages('-1001', ['100'])).toMatchObject({
+      status: 'rejected',
+      reason: 'forwards_restricted',
+    });
+
+    botForwardMessages.mockResolvedValueOnce([]);
+    expect(await outbound.forwardMessages('-1001', ['100'])).toMatchObject({
+      status: 'rejected',
+      reason: 'not_forwardable',
     });
   });
 });

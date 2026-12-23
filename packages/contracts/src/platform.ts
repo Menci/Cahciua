@@ -1,9 +1,11 @@
 import type {
   ChatAttachment,
   ChatEvent,
+  ChatForwardInfo,
   ChatLinkPreview,
   ChatPinnedMessage,
   ChatProfile,
+  ChatUser,
   ChatUserRole,
   RichTextNode,
 } from './events';
@@ -243,6 +245,32 @@ export type DeleteOwnMessageResult =
     readonly message: string;
   };
 
+export interface ForwardMessagesOptions {
+  readonly dropAuthor?: boolean;
+}
+
+export interface ForwardedMessage {
+  readonly messageId: string;
+  readonly date: number;
+}
+
+export type ForwardMessagesResult =
+  | { readonly status: 'forwarded'; readonly messages: readonly ForwardedMessage[] }
+  | {
+    readonly status: 'rejected';
+    readonly reason: 'unknown_message' | 'forwards_restricted' | 'not_forwardable';
+    readonly message: string;
+  };
+
+export interface ForwardSourceSnapshot {
+  readonly content: RichTextNode[];
+  readonly plainText: string;
+  readonly attachments: ChatAttachment[];
+  readonly sender?: ChatUser;
+  readonly forwardInfo?: ChatForwardInfo;
+  readonly linkPreviews?: ChatLinkPreview[];
+}
+
 export interface ChatPlatformHandlers {
   onEvent: (chatId: string, eventId: number, event: ChatEvent) => void;
   onTyping: (chatId: string, userId: string, isBot?: boolean) => void;
@@ -291,6 +319,11 @@ export interface ChatPlatform {
   getChatInfo?: (chatId: string, options?: { readonly maxPinned?: number }) => Promise<ChatInfoDetail | null>;
   editOwnMessage?: (chatId: string, messageId: string, text: string) => Promise<EditOwnMessageResult>;
   deleteOwnMessage?: (chatId: string, messageId: string) => Promise<DeleteOwnMessageResult>;
+  forwardMessages?: (
+    chatId: string,
+    messageIds: readonly string[],
+    options?: ForwardMessagesOptions,
+  ) => Promise<ForwardMessagesResult>;
 }
 
 export interface PlatformStore {
@@ -299,6 +332,7 @@ export interface PlatformStore {
   loadKnownChatIds: () => string[];
   loadTopMessageId: (chatId: string) => number | undefined;
   loadLatestEventContent: (chatId: string, messageId: string) => { content: RichTextNode[]; attachments: ChatAttachment[] } | undefined;
+  loadForwardSource: (chatId: string, messageId: string) => ForwardSourceSnapshot | undefined;
   loadMessageLinkPreviews: (chatId: string, messageId: string) => ChatLinkPreview[] | undefined;
   loadLatestChatProfile: (chatId: string) => ChatProfile | undefined;
   loadPinnedMessage: (chatId: string, messageId: string) => ChatPinnedMessage | undefined;

@@ -260,6 +260,7 @@ describe('prompts catalog spam moderation injection', () => {
       'directed_to_other_person',
       'should_stay_silent',
       'sticker_cue',
+      'should_echo',
     ]);
     expect(probeWithoutMod.every(q => q.type === 'predicate')).toBe(true);
     expect(probeWithoutMod[0]!.instructions).toContain('`@CahciuaBot`');
@@ -341,6 +342,21 @@ describe('prompts catalog spam moderation injection', () => {
     expect(primaryStickerTail).not.toContain('Hint:');
     expect(primaryStickerTail).toContain('playful moment where replying with a fitting sticker');
     expect(primaryStickerTail).toContain('cell #3 running 10s [awaiting: bash]:');
+
+    const primaryEchoTail = await renderPrimaryVolatileTail({
+      model: 'gpt-test',
+      nowMs: 1_700_000_000_000,
+      utcOffsetMin: 480,
+      activeTasks: [],
+      activeSubagents: [],
+      trigger: { kind: 'probe', encourageEcho: true },
+    });
+    expect(primaryEchoTail).toContain('forward_messages');
+    expect(primaryEchoTail).toContain('echoing a recent message');
+
+    const primarySys = await renderPrimarySystemPrompt({ ...base, hasSubagents: false });
+    expect(primarySys).toContain('### Referencing & forwarding messages');
+    expect(primarySys).toContain('forward_messages');
 
     const guardLlmSys = await renderSendGuardSystemPrompt({ ...guardBase, mode: 'llm', hasModeration: true });
     expect(guardLlmSys).toContain('<candidate-outgoing-message>');

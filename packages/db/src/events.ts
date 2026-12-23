@@ -8,6 +8,7 @@ import type {
   ChatMessagePayload,
   ChatPinnedMessage,
   ChatProfile,
+  ForwardSourceSnapshot,
   MessageSnapshot,
   RichTextNode,
   StoredChatEvent,
@@ -171,6 +172,29 @@ export const loadLatestEventContent = (
   const row = loadLatestMessageOrEditRow(db, chatId, messageId);
   if (!row) return undefined;
   return { content: row.payload.content, attachments: row.payload.attachments };
+};
+
+export const loadForwardSource = (
+  db: DB,
+  chatId: string,
+  messageId: string,
+): ForwardSourceSnapshot | undefined => {
+  const row = loadLatestMessageOrEditRow(db, chatId, messageId);
+  if (!row) return undefined;
+  const orig = row.payload.type === 'edit'
+    ? loadOriginalMessageRow(db, chatId, messageId)?.payload
+    : row.payload;
+  const sender = row.payload.sender ?? orig?.sender;
+  const forwardInfo = orig?.forwardInfo;
+  const linkPreviews = loadMessageLinkPreviews(db, chatId, messageId);
+  return {
+    content: row.payload.content,
+    plainText: row.payload.plainText,
+    attachments: row.payload.attachments,
+    ...(sender ? { sender } : {}),
+    ...(forwardInfo ? { forwardInfo } : {}),
+    ...(linkPreviews && linkPreviews.length > 0 ? { linkPreviews } : {}),
+  };
 };
 
 export const loadMessageLinkPreviews = (

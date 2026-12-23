@@ -12,6 +12,7 @@ const client = vi.hoisted(() => ({
   addEventHandler: vi.fn(),
   invoke: vi.fn<(req?: unknown) => Promise<unknown>>(async () => ({ chats: [new Api.Channel({ id: bigInt(1), accessHash: bigInt(123), title: 'chat', photo: new Api.ChatPhotoEmpty(), date: 0 })] })),
   sendMessage: vi.fn(),
+  forwardMessages: vi.fn(),
   editMessage: vi.fn(),
   sendFile: vi.fn(),
   uploadFile: vi.fn(),
@@ -29,6 +30,7 @@ vi.mock('teleproto', async importOriginal => ({
     addEventHandler = client.addEventHandler;
     invoke = client.invoke;
     sendMessage = client.sendMessage;
+    forwardMessages = client.forwardMessages;
     editMessage = client.editMessage;
     sendFile = client.sendFile;
     uploadFile = client.uploadFile;
@@ -781,5 +783,56 @@ describe('teleproto bot client', () => {
     expect(stickerAttr.stickerset).toBeInstanceOf(Api.InputStickerSetEmpty);
     expect(params.attributes[1]).toBeInstanceOf(Api.DocumentAttributeImageSize);
     expect((params.attributes[1] as Api.DocumentAttributeImageSize)).toMatchObject({ w: 512, h: 320 });
+  });
+
+  it('forwards single or multiple messages within the same chat with optional dropAuthor', async () => {
+    const b = bot();
+    client.forwardMessages.mockResolvedValueOnce([
+      new Api.Message({
+        id: 201,
+        date: 500,
+        peerId: new Api.PeerChannel({ channelId: bigInt(1) }),
+        message: 'Arc<aea>',
+        fwdFrom: new Api.MessageFwdHeader({
+          date: 400,
+          fromName: 'Chiyuki',
+        }),
+      }),
+    ]);
+
+    const forwarded = await b.forwardMessages('-1001', [100]);
+    expect(client.forwardMessages).toHaveBeenCalledWith(
+      expect.objectContaining({ className: 'InputPeerChannel' }),
+      {
+        messages: [100],
+        fromPeer: expect.objectContaining({ className: 'InputPeerChannel' }),
+      },
+    );
+    expect(forwarded).toEqual([
+      expect.objectContaining({
+        messageId: 201,
+        date: 500,
+        text: 'Arc<aea>',
+        forwardInfo: { senderName: 'Chiyuki' },
+      }),
+    ]);
+
+    client.forwardMessages.mockResolvedValueOnce([
+      new Api.Message({
+        id: 202,
+        date: 501,
+        peerId: new Api.PeerChannel({ channelId: bigInt(1) }),
+        message: 'copy me',
+      }),
+    ]);
+    await b.forwardMessages('-1001', [100, 101], { dropAuthor: true });
+    expect(client.forwardMessages).toHaveBeenLastCalledWith(
+      expect.objectContaining({ className: 'InputPeerChannel' }),
+      {
+        messages: [100, 101],
+        fromPeer: expect.objectContaining({ className: 'InputPeerChannel' }),
+        dropAuthor: true,
+      },
+    );
   });
 });
