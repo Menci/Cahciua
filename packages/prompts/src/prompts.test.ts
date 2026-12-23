@@ -15,6 +15,7 @@ import {
   renderSendGuardSystemPrompt,
   renderSendGuardVolatileTail,
   renderStickerPackSummarySystemPrompt,
+  renderSubagentSystemPrompt,
 } from './catalog';
 import { parseDecisionQuestionsXml } from './decision-questions';
 
@@ -357,6 +358,21 @@ describe('prompts catalog spam moderation injection', () => {
     const primarySys = await renderPrimarySystemPrompt({ ...base, hasSubagents: false });
     expect(primarySys).toContain('### Referencing & forwarding messages');
     expect(primarySys).toContain('forward_messages');
+    expect(primarySys).not.toContain('### Delegating heavy work to subagents');
+
+    const primaryWithSubagents = await renderPrimarySystemPrompt({ ...base, hasSubagents: true });
+    expect(primaryWithSubagents).toContain('### Delegating heavy work to subagents');
+    expect(primaryWithSubagents).toContain('Verify before reporting');
+    expect(primaryWithSubagents).toContain('without mentioning internal subagent mechanics');
+
+    const subagentSys = await renderSubagentSystemPrompt({
+      agentPath: '/root/worker',
+      parentPath: '/root',
+      depth: 1,
+      maxDepth: 3,
+      model: 'gpt-test',
+    });
+    expect(subagentSys).toContain('Make reports concise and directly verifiable');
 
     const guardLlmSys = await renderSendGuardSystemPrompt({ ...guardBase, mode: 'llm', hasModeration: true });
     expect(guardLlmSys).toContain('<candidate-outgoing-message>');
