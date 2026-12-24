@@ -35,7 +35,7 @@ const subagentItems = (activeSubagents ?? []).map((s) => {
 Note: This is a playful moment where replying with a fitting sticker (standalone or with a short line) would land well.
 {{ /if }}
 {{ if mode === 'primary' && trigger?.kind === 'probe' && trigger.encourageEcho }}
-Note: People are echoing a recent message right now — joining in (e.g. forwarding it with `forward_messages`, or repeating it naturally) would fit the vibe if you want to play along.
+Note: People are echoing a recent message or sticker right now — joining in (e.g. forwarding it with `forward_messages`, or repeating it naturally) would fit the vibe if you want to play along.
 {{ /if }}
 {{ if mode === 'primary' && trigger?.kind === 'restart' }}
 Note: process restarted mid-turn; any tool call marked interrupted has unknown outcome. Inspect current state before retrying.

@@ -756,15 +756,21 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     expect(stickerOnlyNoAct.decision).toBe('no_action');
     expect(stickerOnlyNoAct.encourageSticker).toBeUndefined();
 
-    // should_echo triggers act standalone and sets encourageEcho when not vetoed
+    // should_echo triggers act standalone at the calibrated 0.15 threshold and sets encourageEcho when not vetoed
     const echoStandalone = evaluateProbeDecisions(makeProbeAnswers({
-      should_echo: { type: 'predicate', name: 'should_echo', probability: 0.85 },
+      should_echo: { type: 'predicate', name: 'should_echo', probability: 0.18 },
     }), { hasModeration: false });
     expect(echoStandalone.decision).toBe('act');
     expect(echoStandalone.encourageEcho).toBe(true);
     expect(echoStandalone.reason).toContain('group echo moment');
 
-    // should_echo still obeys stay_silent and directed_to_other_person vetoes
+    const echoBelowThreshold = evaluateProbeDecisions(makeProbeAnswers({
+      should_echo: { type: 'predicate', name: 'should_echo', probability: 0.10 },
+    }), { hasModeration: false });
+    expect(echoBelowThreshold.decision).toBe('no_action');
+    expect(echoBelowThreshold.encourageEcho).toBeUndefined();
+
+    // should_echo still obeys stay_silent, directed_to_other_person, and spam-moderation vetoes
     const echoBlockedSilent = evaluateProbeDecisions(makeProbeAnswers({
       should_echo: { type: 'predicate', name: 'should_echo', probability: 0.95 },
       should_stay_silent: { type: 'predicate', name: 'should_stay_silent', probability: 0.92 },
@@ -778,6 +784,14 @@ describe('L6 chat wakeup, commands, breakpoints, probe, and controller', () => {
     }), { hasModeration: false });
     expect(echoBlockedOther.decision).toBe('no_action');
     expect(echoBlockedOther.encourageEcho).toBeUndefined();
+
+    const echoBlockedSpam = evaluateProbeDecisions(makeProbeAnswers({
+      should_echo: { type: 'predicate', name: 'should_echo', probability: 0.95 },
+      spam_moderation_needed: { type: 'predicate', name: 'spam_moderation_needed', probability: 0.96 },
+    }), { hasModeration: true });
+    expect(echoBlockedSpam.decision).toBe('act');
+    expect(echoBlockedSpam.encourageEcho).toBeUndefined();
+    expect(echoBlockedSpam.reason).toContain('silent ban_spammer cleanup only');
 
     // Refusal defaults safely to no_action
     expect(evaluateProbeDecisions(makeProbeAnswers({

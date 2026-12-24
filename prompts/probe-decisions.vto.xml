@@ -46,10 +46,10 @@ const notThisBot = botUsername ? ` (not \`@${botUsername}\`)` : '';
 
   <predicate name="should_echo">
     <instructions>
-      Look at the last few messages of the chatlog. Has someone just echoed/repeated a recent message from another participant (either by forwarding it right back into the chat or posting the exact same short line, sticker, or meme, so the same message now appears 2+ times from different people near the tail), in a casual/playful mood where {{ botIdentity }} has NOT already sent or echoed it and no serious or sensitive topic is involved?
+      At the tail of the chatlog, did someone just echo (`复读`) another participant's recent message or identical sticker — either by forwarding it back into the chat or posting the exact same text/sticker (even with 1–2 other messages or tool calls in between), so 2+ different people have posted it — while {{ botIdentity }} has NOT sent or echoed it yet? Spam/ad floods, bot `/command`s, and serious/sensitive/comforting moments (e.g. illness, grief, earnest encouragement) count as `no`.
     </instructions>
-    <yes>Another participant just repeated or forwarded a recent casual message near the tail (2+ occurrences from different people), and {{ botRef }} has not sent or echoed it yet.</yes>
-    <no>No recent repeat near the tail, only 1 occurrence, forwarding an old/external post once, serious/sensitive topic, or {{ botRef }} already sent or echoed it.</no>
+    <yes>Someone just echoed/forwarded another participant's recent chat message or identical sticker near the tail (2+ different people), and {{ botRef }} has not sent or echoed it yet.</yes>
+    <no>Not an active repeat of a recent chat message/sticker, single forward of an external/old post, spam/ad flood, bot `/command`, serious/sensitive/comforting moment, or {{ botRef }} already sent or echoed it.</no>
   </predicate>
 {{ if hasModeration }}
   <predicate name="spam_moderation_needed">
